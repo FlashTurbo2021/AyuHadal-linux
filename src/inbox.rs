@@ -259,7 +259,7 @@ impl App {
         }
     }
     pub fn viewed(&self) {
-        if self.locked.get() || self.nav.suppress_read.get() || self.contact_is_open() || self.panel.open()
+        if self.locked.get() || self.reading_filter_active() || self.nav.suppress_read.get() || self.contact_is_open() || self.panel.open()
             || !self.active.get()
             || self.scroll.get() > 0
             || self.busy.get()
@@ -384,6 +384,7 @@ impl App {
     }
     unsafe fn event(&self, mut v: Value) {
         if self.secret_event(&mut v){return;}
+        if self.reading_extras_event(&v){config::clear_value(&mut v);return;}
         if self.nav_unread_event(&v)||self.nav_restore_event(&v){return;}
         self.nav_invalidate_event(&v);
         if matches!(v["@type"].as_str(),Some("updateNewMessage"|"updateMessageContent"|"updateDeleteMessages"|"updateMessageEdited"|"updateMessageInteractionInfo")){self.nav_preserve_anchor();}
@@ -394,6 +395,7 @@ impl App {
         self.live_location_event(&v);
         self.dev_archive_event(&v);
         self.file_tools_event(&v);
+        self.transfer_policy_event(&v);
         if self.last_download_event(&v)||self.local_stats_event(&v){return;}
         self.draft_event(&v);
         if self.contact_event(&v){return;}
@@ -614,7 +616,7 @@ impl App {
                 self.resume.borrow_mut().recover.push(json!({"chat":f.chat,"topic":f.topic,"text":f.text,"reply":f.reply,"format":f.format,"failed":true}));
             }
             if !self.busy.get() {
-                self.alert("Сообщение не отправлено. Восстанови его через Ctrl+R в исходном чате.");
+                self.alert(&format!("Сообщение не отправлено. В исходном чате: «Данные и чтение → Восстановить неотправленное» или сочетание {}.",self.shortcut_label(crate::hotkey_data::Action::RestoreFailed)));
             }
         }
         if !failed_files.is_empty() {
@@ -635,7 +637,7 @@ impl App {
             }
             drop(m);
             if !self.busy.get() {
-                self.alert("Вложение не отправлено. В пустом поле этого чата нажми Ctrl+R, чтобы восстановить файл и подпись.");
+                self.alert(&format!("Вложение не отправлено. В пустом поле этого чата: «Данные и чтение → Восстановить неотправленное» или сочетание {}.",self.shortcut_label(crate::hotkey_data::Action::RestoreFailed)));
             }
         }
     }

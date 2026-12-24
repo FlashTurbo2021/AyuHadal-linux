@@ -37,11 +37,18 @@ pub fn select_text(parent:HWND,title:&str,text:&str,approve:&str)->Option<(u32,u
 /// guard closes the window if the account/chat's authorization is revoked.
 pub fn rich_preview(parent:HWND,title:&str,text:&str,fmt:&serde_json::Value,preview:Option<&str>,fallback:Option<&str>,guard:&dyn Fn()->bool){let _=run_inner_opts(parent,title,text,"Закрыть",None,false,Some((fmt,guard,preview,fallback)));}
 
+pub fn guarded_multiline(parent: HWND,title:&str,hint:&str,initial:&str,max:usize,guard:&dyn Fn()->bool)->Option<String>{
+    run_inner_options(parent,title,hint,"Сохранить",Some((false,max)),false,Some((&serde_json::Value::Null,guard,None,None)),Some(initial)).map(|p|p.0)
+}
+pub fn guarded_confirm(parent:HWND,title:&str,text:&str,button:&str,guard:&dyn Fn()->bool)->bool{
+    run_inner_opts(parent,title,text,button,None,false,Some((&serde_json::Value::Null,guard,None,None))).is_some()
+}
 struct Dialog<'a> {
     title: &'a str,
     text: &'a str,
     approve: &'a str,
     input: Option<(bool, usize)>,
+    initial:Option<&'a str>,
     output: Cell<Option<String>>,
     capture:bool,
     rich:Option<(&'a serde_json::Value,&'a dyn Fn()->bool,Option<&'a str>,Option<&'a str>)>,
@@ -69,12 +76,15 @@ fn run(
 }
 fn run_inner(parent:HWND,title:&str,text:&str,approve:&str,input:Option<(bool,usize)>,capture:bool)->Option<(String,Option<(u32,u32)>)>{run_inner_opts(parent,title,text,approve,input,capture,None)}
 fn run_inner_opts(parent:HWND,title:&str,text:&str,approve:&str,input:Option<(bool,usize)>,capture:bool,rich:Option<(&serde_json::Value,&dyn Fn()->bool,Option<&str>,Option<&str>)>)->Option<(String,Option<(u32,u32)>)>{
+    run_inner_options(parent,title,text,approve,input,capture,rich,None)
+}
+fn run_inner_options(parent:HWND,title:&str,text:&str,approve:&str,input:Option<(bool,usize)>,capture:bool,rich:Option<(&serde_json::Value,&dyn Fn()->bool,Option<&str>,Option<&str>)>,initial:Option<&str>)->Option<(String,Option<(u32,u32)>)>{
     unsafe {
         let dialog = Dialog {
             title,
             text,
             approve,
-            input,
+            input,initial,
             output: Cell::new(None),
             capture,rich,archive_picture:Default::default(),archive_source:rich.and_then(|(_,_,preview,_)|preview).map(std::sync::Arc::from),archive_fallback:rich.and_then(|(_,_,_,fallback)|fallback).map(std::sync::Arc::from),
             selection:Cell::new(None),
@@ -134,10 +144,11 @@ impl Dialog<'_> {
             )
         };
         let style = match self.input {
+            Some(_) if self.initial.is_some()=>WS_VSCROLL|(ES_MULTILINE|ES_AUTOVSCROLL|ES_WANTRETURN)as u32,
             Some((secret, _)) => (ES_AUTOHSCROLL | if secret { ES_PASSWORD } else { 0 }) as u32,
             None => WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
         };
-        static RICH:std::sync::OnceLock<bool>=std::sync::OnceLock::new();let use_rich=self.rich.is_some()&&*RICH.get_or_init(||!windows_sys::Win32::System::LibraryLoader::LoadLibraryExW(w!("Msftedit.dll"),std::ptr::null_mut(),windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32).is_null());
+        static RICH:std::sync::OnceLock<bool>=std::sync::OnceLock::new();let use_rich=self.rich.is_some()&&self.initial.is_none()&&*RICH.get_or_init(||!windows_sys::Win32::System::LibraryLoader::LoadLibraryExW(w!("Msftedit.dll"),std::ptr::null_mut(),windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32).is_null());
         let field = child(if use_rich{w!("RICHEDIT50W")}else{w!("EDIT")}, FIELD, style | WS_TABSTOP, null());
         let button = BS_OWNERDRAW as u32 | WS_TABSTOP;
         if field.is_null()
@@ -157,6 +168,7 @@ impl Dialog<'_> {
                 SendMessageW(field, EM_SETPASSWORDCHAR, '●' as usize, 0);
             }
             SendMessageW(field, EM_SETLIMITTEXT, max.max(1), 0);
+            if let Some(initial)=self.initial{let text=crate::code_extras_data::normalize(initial).replace('\n',"\r\n");if SetWindowTextW(field,wide(&text).as_ptr())==0{return false}}
         } else {
             let body = self
                 .text
@@ -249,7 +261,7 @@ impl Dialog<'_> {
         }
         let available=work.bottom-work.top-dy;
         if image{let image_h=(available-top-s(170)).min(s(660)).max(s(90));MoveWindow(GetDlgItem(hwnd,ARCHIVE_IMAGE),pad,top,inner,image_h,0);top+=image_h+s(8);}
-        let height=(top+s(if self.input.is_some(){105}else if image{165}else{390})).min(available);
+        let height=(top+s(if self.initial.is_some(){390}else if self.input.is_some(){105}else if image{165}else{390})).min(available);
         let mut bounds = suggested.unwrap_or_else(|| zeroed());
         if suggested.is_none() {
             GetWindowRect(anchor, &mut bounds);
@@ -378,6 +390,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
     };
     match msg {
         WM_COMMAND if (wp & 0xffff) == IDOK as usize => {
+            if dialog.rich.is_some_and(|(_,guard,_,_)|!guard()){EndDialog(hwnd,IDCANCEL as isize);return 1}
             // With BS_OWNERDRAW the dialog manager sends IDOK even on Enter over Cancel.
             if GetFocus() == GetDlgItem(hwnd, IDCANCEL) {
                 EndDialog(hwnd, IDCANCEL as isize);

@@ -6,6 +6,9 @@ use crate::{
 };
 use serde_json::{Value,json};
 use crate::autoload_data::{self,Kind as AutoKind};
+use crate::transfer_data::{Row as TransferRow,Phase};
+use std::sync::{Arc,atomic::{AtomicBool,AtomicU64,Ordering}};
+static TRANSFER_SERIAL:AtomicU64=AtomicU64::new(1);
 use std::{
     collections::{HashMap, HashSet},
     sync::mpsc::Receiver,
@@ -21,7 +24,9 @@ pub enum Goal {
     Save,
     Copy,
     Fetch,
+    Preview,
 }
+impl Goal{fn key(self)->&'static str{match self{Self::View=>"view",Self::Listen=>"listen",Self::Save=>"save",Self::Copy=>"copy",Self::Fetch=>"fetch",Self::Preview=>"preview"}}}
 #[derive(Clone)]
 struct AutoJob{kind:AutoKind,profile:String,chat:i64,limit:u64,expected:u64,explicit:bool}
 fn limited_request(id:i64,priority:i32,limit:u64)->Value{
@@ -29,12 +34,19 @@ fn limited_request(id:i64,priority:i32,limit:u64)->Value{
     v["limit"]=json!(limit);v["@extra"]["op"]=json!("autoload");v
 }
 fn policy_cancel(id:i64)->Value{let mut v=media::cancel(id);v["@extra"]["op"]=json!("autoload_cancel");v}
+#[derive(Clone)]
 struct Waiting {
     chat: i64,
     id: i64,
     goal: Goal,
     initiated:bool,
+    meta:Option<TransferRow>,
+    since:Instant,
 }
+struct CopyJob{rx:Receiver<bool>,chat:i64,profile:String,meta:Option<TransferRow>,cancel:Arc<AtomicBool>,progress:Arc<AtomicU64>}
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub enum ManagerAction{Retry,Folder,Open,Preview}
+struct ManagerRequest{row:TransferRow,action:ManagerAction,scope:(String,i64),started:Instant}
 #[derive(Default)]
 pub struct Files {
     pub autoload:crate::autoload::State,
@@ -50,7 +62,13 @@ pub struct Files {
     paused: HashSet<i64>,
     manual: HashMap<i64, Waiting>,
     manual_ack:HashSet<i64>,
-    copies: Vec<(Receiver<bool>,i64,String)>,
+    copies: Vec<CopyJob>,
+    cancel_pending:HashMap<i64,(TransferRow,Instant,u64)>,
+    manager_timeout:bool,
+    manager_requests:HashMap<u64,ManagerRequest>,
+    revoked:HashMap<(i64,i64),u64>,
+    revoke_serial:u64,
+    revoke_epoch:u64,
     ready: Vec<(Waiting, i64, String)>,
     verifying: HashMap<u64, (Waiting, i64, String)>,
     serial: u64,
@@ -73,10 +91,11 @@ impl Files {
         for id in ids{
             if let Some(mut f)=self.current.remove(id){had_path|=!f.path.is_empty();crate::config::wipe(&mut f.path);}
             self.queued.remove(id);self.visible.remove(id);self.retry.remove(id);self.autos.remove(id);
-            self.manual.remove(id);self.manual_ack.remove(id);self.paused.remove(id);
+            self.manual.remove(id);self.manual_ack.remove(id);self.paused.remove(id);self.cancel_pending.remove(id);
         }
         self.ready.retain_mut(|(_,id,path)|{if ids.contains(id){crate::config::wipe(path);had_path=true;false}else{true}});
         self.verifying.retain(|_,(_,id,path)|{if ids.contains(id){crate::config::wipe(path);had_path=true;false}else{true}});
+        self.manager_requests.retain(|_,r|!ids.contains(&r.row.file));
         if had_path{self.pictures.clear();self.tgs=Default::default();}
     }
     pub fn latest<'a>(&'a self, f: &'a File) -> &'a File {
@@ -320,41 +339,137 @@ impl App {
     }
     pub fn forget_view(&self, id: i64) {
         let mut files = self.files.borrow_mut();
-        if files.manual.get(&id).is_some_and(|x| x.goal == Goal::View) {
+        if files.manual.get(&id).is_some_and(|x| x.goal == Goal::View&&x.meta.is_none()) {
             files.manual.remove(&id);files.manual_ack.remove(&id);
         }
+    }
+    pub(crate) fn transfers_scope(&self)->Option<(String,i64)>{
+        let m=self.model.borrow();if self.locked.get()||!m.ready||m.demo||m.bot||m.stream||m.me<=0||!self.resume.borrow().loaded{return None}Some((self.profile()?.id,m.me))
+    }
+    fn transfer_meta(&self,msg:&Message,goal:Goal,file:&File)->Option<TransferRow>{
+        if !self.file_tools_allowed(msg.chat_id)||!msg.archive_safe||msg.protected||msg.restricted||msg.local_deleted||msg.pending||msg.failed||msg.attachment.as_ref().is_none_or(|a|a.spoiler){return None}
+        let m=self.model.borrow();let title=m.ids.get(&msg.chat_id).and_then(|&i|m.chats.get(i)).map(|c|c.name.as_str()).unwrap_or("Чат");
+        let a=msg.attachment.as_ref()?;let fallback=format!("{}-{}",a.kind,msg.id);let name=if a.name.trim().is_empty(){fallback.as_str()}else{a.name.as_str()};
+        let safe=|s:&str,n|s.chars().filter(|c|!c.is_control()).take(n).collect::<String>();
+        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+        let key=now.wrapping_add(TRANSFER_SERIAL.fetch_add(1,Ordering::Relaxed));
+        Some(TransferRow{key,chat:msg.chat_id,message:msg.id,file:file.id,name:safe(name,256),title:safe(title,180),date:date_ui::now(),goal:goal.key().into(),phase:Phase::Download,path:String::new(),bytes:file.downloaded.max(0)as u64,total:file.size.max(0)as u64})
+    }
+    fn terminal_transfer(&self,meta:Option<TransferRow>,phase:Phase,path:Option<&str>){
+        let Some(mut row)=meta else{return};if !self.file_tools_allowed(row.chat)||self.files.borrow().secret_excluded(row.file){return}
+        row.phase=phase;row.path=String::new();
+        if phase==Phase::Done{if let Some((p,(bytes,_)))=path.and_then(|p|file_tools::fingerprint(p).map(|fp|(p,fp))){row.path=p.to_owned();row.bytes=bytes;row.total=bytes;}else{row.phase=Phase::Unknown;}}
+
+        crate::transfer_data::insert(&mut self.resume.borrow_mut().file_tools.data.transfer_history,row);
+    }
+    pub(crate) fn transfer_rows(&self)->Vec<TransferRow>{if self.transfers_scope().is_none(){return Vec::new()}self.transfer_rows_inner()}
+    pub(crate) fn transfer_snapshot_rows(&self)->Vec<TransferRow>{let m=self.model.borrow();if !m.ready||m.demo||m.bot||m.me<=0||!self.resume.borrow().loaded||self.profile().is_none(){return Vec::new()}drop(m);self.transfer_rows_inner().into_iter().filter(|r|!r.phase.terminal()).collect()}
+    fn transfer_rows_inner(&self)->Vec<TransferRow>{
+        let r=self.resume.borrow();let f=self.files.borrow();let allowed=|row:&TransferRow|r.dev_archive.policy.allowed(row.chat)&&!f.secret_excluded(row.file);
+        let mut rows=Vec::new();let mut add=|task:&Waiting,id:i64,phase:Phase|{if let Some(mut row)=task.meta.clone().filter(|x|allowed(x)){row.phase=phase;if let Some(file)=f.current.get(&id){row.bytes=file.downloaded.max(0)as u64;row.total=file.size.max(0)as u64}rows.push(row);}};
+        for (&id,t) in &f.manual{if !f.cancel_pending.contains_key(&id){add(t,id,if f.current.get(&id).is_some_and(|x|x.active){Phase::Download}else{Phase::Queued})}}for (t,id,_) in &f.ready{add(t,*id,Phase::Verify)}for (t,id,_) in f.verifying.values(){add(t,*id,Phase::Verify)}
+        for c in &f.copies{if let Some(mut row)=c.meta.clone().filter(|x|allowed(x)){row.phase=if c.cancel.load(Ordering::Relaxed){Phase::Cancelling}else{Phase::Save};row.bytes=c.progress.load(Ordering::Relaxed);row.path.clear();rows.push(row)}}
+        for (row,_,_) in f.cancel_pending.values().filter(|x|allowed(&x.0)){let mut row=row.clone();row.phase=Phase::Cancelling;rows.push(row);}
+        rows.sort_by_key(|r|std::cmp::Reverse(r.key));rows.extend(r.file_tools.data.transfer_history.iter().filter(|x|allowed(x)).cloned());rows
+    }
+    pub(crate) unsafe fn manager_cancel(&self,row:&TransferRow){
+        if !self.file_tools_allowed(row.chat){return}
+        let mut f=self.files.borrow_mut();
+        if f.manual.get(&row.file).and_then(|t|t.meta.as_ref()).is_some_and(|r|r.key==row.key){drop(f);self.cancel_file(row.file);return}
+        let mut cancelled=None;
+        f.ready.retain(|(t,_,_)|{let hit=t.meta.as_ref().is_some_and(|r|r.key==row.key);if hit{cancelled=t.meta.clone()}!hit});
+        f.verifying.retain(|_,(t,_,_)|{let hit=t.meta.as_ref().is_some_and(|r|r.key==row.key);if hit{cancelled=t.meta.clone()}!hit});
+        if let Some(c)=f.copies.iter().find(|c|c.meta.as_ref().is_some_and(|r|r.key==row.key)){c.cancel.store(true,Ordering::Relaxed);return}
+        drop(f);if cancelled.is_some(){self.terminal_transfer(cancelled,Phase::Cancelled,None);}
+    }
+    pub(crate) unsafe fn manager_clear_history(&self){
+        let Some((_,me))=self.transfers_scope()else{return};let Some(p)=self.profile()else{return};
+        let result=(||{let mut packet=profiles::resume(&p,me,None)?;if packet.is_null(){return Ok(())}
+            if let Some(tools)=packet["file_tools"].as_object_mut(){tools.insert("transfer_history".into(),json!([]));profiles::resume(&p,me,Some(&packet))?;}Ok::<(),String>(())})();
+        if let Err(e)=result{self.alert(&format!("История не очищена: {e}"));return}
+        self.resume.borrow_mut().file_tools.data.transfer_history.clear();
+    }
+    pub(crate) unsafe fn manager_request(&self,row:TransferRow,action:ManagerAction){
+        let Some(scope)=self.transfers_scope()else{return};if !self.file_tools_allowed(row.chat)||self.files.borrow().secret_excluded(row.file)||!row.valid()||if action==ManagerAction::Retry{!row.phase.terminal()}else{row.phase!=Phase::Done}{return}
+        let token=TRANSFER_SERIAL.fetch_add(1,Ordering::Relaxed);
+        let mut f=self.files.borrow_mut();if f.cancel_pending.contains_key(&row.file)||f.manual.contains_key(&row.file)&&action==ManagerAction::Retry{drop(f);self.alert("Загрузка или отмена ещё не подтверждена.");return}if f.manager_requests.len()>=16||f.manager_requests.values().any(|q|q.row.file==row.file){drop(f);self.alert("Дождись проверки предыдущих файлов.");return}
+        if self.send(json!({"@type":"getMessage","chat_id":row.chat,"message_id":row.message,"@extra":{"op":"transfer_action","token":token}})){f.manager_requests.insert(token,ManagerRequest{row,action,scope,started:Instant::now()});SetTimer(self.hwnd,crate::timer_ids::TRANSFER_PROGRESS,250,None);}else{drop(f);self.alert("Не удалось проверить доступ к сообщению.");}
+    }
+    pub(crate) fn transfer_revision(&self,chat:i64,id:i64)->u64{let f=self.files.borrow();f.revoked.get(&(chat,id)).copied().unwrap_or(f.revoke_epoch)}
+    pub(crate) fn transfer_pending_count(&self)->usize{let f=self.files.borrow();f.manual.len()+f.ready.len()+f.verifying.len()+f.copies.len()+f.cancel_pending.keys().filter(|id|!f.manual.contains_key(id)).count()}
+    pub(crate) fn transfer_retire_snapshot(&self){
+        let mut rows=self.transfer_snapshot_rows();let mut r=self.resume.borrow_mut();for row in &mut rows{if !row.phase.terminal(){row.phase=Phase::Unknown;row.path.clear();crate::transfer_data::insert(&mut r.file_tools.data.transfer_history,row.clone());}}
+        drop(r);for c in &self.files.borrow().copies{c.cancel.store(true,Ordering::Relaxed);}
+    }
+    pub(crate) unsafe fn transfer_maintenance(&self){
+        let now=Instant::now();let mut unknown=Vec::new();let mut f=self.files.borrow_mut();
+        let mut timed_out=false;
+        f.manager_requests.retain(|_,req|{let keep=now.duration_since(req.started)<Duration::from_secs(20);timed_out|=!keep;keep});f.manager_timeout|=timed_out;
+        f.verifying.retain(|_,(t,_,_)|{let keep=now.duration_since(t.since)<Duration::from_secs(20);if !keep{unknown.push(t.meta.clone());}keep});
+        let expired=f.cancel_pending.iter().filter(|(_,(_,when,_))|now.duration_since(*when)>=Duration::from_secs(20)).map(|(&id,_)|id).collect::<Vec<_>>();
+        for id in expired{if let Some((row,_,_))=f.cancel_pending.remove(&id){if !f.manual.contains_key(&id){unknown.push(Some(row));}else{f.manager_timeout=true;}}}
+        let notify=f.manager_timeout&&!self.busy.get();if notify{f.manager_timeout=false}
+        let waiting=!f.manager_requests.is_empty()||!f.verifying.is_empty()||!f.cancel_pending.is_empty()||f.manager_timeout;drop(f);
+        for m in unknown{self.terminal_transfer(m,Phase::Unknown,None);}
+        if notify{self.alert("Telegram не подтвердил действие с файлом. Проверь состояние передачи.");}
+        if waiting{SetTimer(self.hwnd,crate::timer_ids::TRANSFER_PROGRESS,250,None);}
+    }
+    pub(crate) fn transfer_policy_event(&self,v:&Value){
+        let tag=v["@type"].as_str().unwrap_or("");let chat=live::number(&v["chat_id"]);let mut keys=Vec::new();
+        if tag=="updateDeleteMessages"{keys.extend(v["message_ids"].as_array().into_iter().flatten().map(|id|(chat,live::number(id))));}
+        if matches!(tag,"updateMessageContent"|"updateMessageEdited"){keys.push((chat,live::number(&v["message_id"])));}
+        let mut raw=Vec::new();match tag{"message"=>raw.push(v),"messages"=>raw.extend(v["messages"].as_array().into_iter().flatten().take(100)),"updateNewMessage"|"updateMessageSendSucceeded"=>raw.push(&v["message"]),_=>{}}
+        for v in raw{if !archive_data::message_allowed(v){keys.push(archive_data::key(v));}}
+        let mut scoped=self.resume.borrow_mut();let r=&mut *scoped;let mut f=self.files.borrow_mut();
+        if !keys.is_empty(){for key in &keys{f.revoke_serial=f.revoke_serial.wrapping_add(1);let serial=f.revoke_serial;f.revoked.insert(*key,serial);}if f.revoked.len()>4096{f.revoked.clear();f.revoke_serial=f.revoke_serial.wrapping_add(1);f.revoke_epoch=f.revoke_serial;}}
+        let bad=|row:&TransferRow|r.dev_archive.policy.denied(row.chat)||keys.contains(&(row.chat,row.message));
+        let purge=|m:&mut Option<TransferRow>|{if m.as_ref().is_some_and(&bad){*m=None}};
+        for t in f.manual.values_mut(){purge(&mut t.meta)}for (t,_,_) in &mut f.ready{purge(&mut t.meta)}for (t,_,_) in f.verifying.values_mut(){purge(&mut t.meta)}
+        for c in &mut f.copies{if c.meta.as_ref().is_some_and(&bad){c.meta=None;c.cancel.store(true,Ordering::Relaxed);}}
+        f.cancel_pending.retain(|_,(row,_,_)|!bad(row));let pending=f.manager_requests.len();f.manager_requests.retain(|_,q|!bad(&q.row));if f.manager_requests.len()!=pending{f.manager_timeout=true;}
+        let before=r.file_tools.data.transfer_history.len();
+        r.file_tools.data.transfer_history.retain(|row|!bad(row)&&!f.secret_excluded(row.file));
+        let persist=before!=r.file_tools.data.transfer_history.len()&&r.loaded;
+        let history=if persist{Some(json!(r.file_tools.data.transfer_history.iter().map(TransferRow::packet).collect::<Vec<_>>()))}else{None};
+        drop(f);drop(scoped);
+        // A revoked row is removed from the in-memory panel immediately;
+        // mirror it into the existing encrypted account-local resume packet.
+        if let Some(history)=history{if let Some(p)=self.profile(){let me=self.model.borrow().me;if me>0{if let Ok(mut packet)=profiles::resume(&p,me,None){if let Some(tools)=packet["file_tools"].as_object_mut(){tools.insert("transfer_history".into(),history);let _=profiles::resume(&p,me,Some(&packet));}}}}}
     }
     pub unsafe fn attachment_action(&self, msg: &Message, goal: Goal) {
         let Some(media) = msg.attachment.as_ref() else {
             return;
         };
         if !self.media_visible(msg){return;}
-        if matches!(goal, Goal::Save | Goal::Copy)
-            && (msg.protected || self.model.borrow().selected().is_none_or(|c| c.private))
+        if matches!(goal, Goal::Save | Goal::Copy | Goal::Preview)
+            && (msg.protected || !self.export_allowed(msg.chat_id))
         {
             return;
         }
         let file = self.files.borrow().latest(&media.file).clone();
         if self.files.borrow().secret_excluded(file.id){return}
+        if goal==Goal::Preview&&(!msg.archive_safe||media.spoiler||!self.file_tools_allowed(msg.chat_id)||!crate::transfer_data::text_extension(&media.name)){return}
+        let meta=if file.path.is_empty()||goal==Goal::Save{self.transfer_meta(msg,goal,&file)}else{None};
         if goal==Goal::Listen && !media.is_audio(){return;}
         if goal == Goal::View && (!media.viewable() || !self.show_gallery(msg, media)) {
             return;
         }
         if !file.path.is_empty() {
-            if matches!(goal, Goal::Save | Goal::Copy) && !self.model.borrow().demo {
+            if matches!(goal, Goal::Save | Goal::Copy | Goal::Preview) && !self.model.borrow().demo {
                 self.files.borrow_mut().ready.push((
                     Waiting {
                         chat: msg.chat_id,
                         id: msg.id,
                         goal,
                         initiated:false,
+                        meta,since:Instant::now(),
                     },
                     file.id,
                     file.path,
                 ));
                 self.finish_waiting();
             } else {
-                self.finish_file(msg, media, goal, &file.path);
+                self.finish_file(msg, media, goal, &file.path,meta);
             }
             return;
         }
@@ -362,10 +477,11 @@ impl App {
         if files
             .manual
             .get(&file.id)
-            .is_some_and(|t| matches!(t.goal, Goal::Save | Goal::Copy))
+            .is_some_and(|t| t.meta.is_some()||matches!(t.goal, Goal::Save | Goal::Copy | Goal::Preview))
         {
             drop(files);
-            self.alert("Для этого файла уже выполняется сохранение или копирование.");
+            if goal==Goal::View{self.dismiss();}
+            self.alert("Для этого файла уже выполняется передача.");
             return;
         }
         if files.manual.len() >= 16 && !files.manual.contains_key(&file.id) {
@@ -388,6 +504,7 @@ impl App {
                     id: msg.id,
                     goal,
                     initiated:!joined,
+                    meta,since:Instant::now(),
                 },
             );
             self.redraw();
@@ -396,20 +513,21 @@ impl App {
             if goal == Goal::View {
                 self.dismiss();
             }
+            self.terminal_transfer(meta,Phase::Error,None);
             self.alert("Не удалось начать загрузку.");
         }
     }
-    pub unsafe fn cancel_file(&self, id: i64) {
-        if self.send(media::cancel(id)) {
-            let mut files = self.files.borrow_mut();
-            files.manual.remove(&id);files.manual_ack.remove(&id);files.autos.remove(&id);
-            files.queued.remove(&id);
-            files.paused.insert(id);files.visible.remove(&id);
-            files.retry.remove(&id);
-        }
+    pub unsafe fn cancel_file(&self,id:i64){
+        if self.files.borrow().cancel_pending.contains_key(&id){return}
+        let token=TRANSFER_SERIAL.fetch_add(1,Ordering::Relaxed);let mut req=media::cancel(id);req["@extra"]["token"]=json!(token);
+        if self.send(req){let mut files=self.files.borrow_mut();if let Some(row)=files.manual.get(&id).and_then(|t|t.meta.clone()){files.cancel_pending.insert(id,(row,Instant::now(),token));SetTimer(self.hwnd,crate::timer_ids::TRANSFER_PROGRESS,250,None);}else{files.manual.remove(&id);files.manual_ack.remove(&id);}
+            files.autos.remove(&id);files.queued.remove(&id);files.paused.insert(id);files.visible.remove(&id);files.retry.remove(&id);
+        }else{self.alert("Не удалось отправить запрос отмены.");}
     }
-    unsafe fn finish_file(&self, msg: &Message, media: &Attachment, goal: Goal, path: &str) {
+    unsafe fn finish_file(&self, msg: &Message, media: &Attachment, goal: Goal, path: &str,meta:Option<TransferRow>) {
         if !self.media_visible(msg){return;}
+        if goal==Goal::Preview{self.terminal_transfer(meta.clone(),Phase::Done,Some(path));self.preview_document(msg,media,path);return}
+        if matches!(goal,Goal::Fetch|Goal::View|Goal::Listen){self.terminal_transfer(meta.clone(),Phase::Done,Some(path));}
         if goal==Goal::Listen{
             if self.model.borrow().current_id()==Some(msg.chat_id)&&self.audio_requested(msg.chat_id,msg.id){
                 self.start_audio(msg,media,path);
@@ -431,8 +549,9 @@ impl App {
         if msg.protected || !self.export_allowed(msg.chat_id) {
             return;
         }
-        let profile=self.profile();
+        let profile=self.profile();let revision=self.transfer_revision(msg.chat_id,msg.id);
         self.busy.set(true);
+        let mut spawned=false;
         let result = if goal == Goal::Copy {
             pictures::copy_image(self.hwnd, path)
         } else {
@@ -444,7 +563,7 @@ impl App {
             let initial=self.save_directory(msg.chat_id,&name);
             file_ui::destination_in(self.gallery.owner(self.hwnd), &name,initial.as_deref()).and_then(|dest| {
                 let Some(dest) = dest else { return Ok(()) };
-                if self.locked.get()||self.profile()!=profile||!self.export_allowed(msg.chat_id) {
+                if self.locked.get()||self.profile()!=profile||!self.export_allowed(msg.chat_id)||self.transfer_revision(msg.chat_id,msg.id)!=revision {
                     return Err("Нет разрешения на сохранение.".into());
                 }
                 let existing=match std::fs::symlink_metadata(&dest){
@@ -453,72 +572,76 @@ impl App {
                     Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
                     Err(e)=>return Err(e.to_string())
                 };
-                if self.locked.get()||self.profile()!=profile||!self.export_allowed(msg.chat_id){return Err("Доступ к сохранению изменился.".into())}
+                if self.locked.get()||self.profile()!=profile||!self.export_allowed(msg.chat_id)||self.transfer_revision(msg.chat_id,msg.id)!=revision{return Err("Доступ к сохранению изменился.".into())}
                 let source = path.to_owned();
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();let progress=Arc::new(AtomicU64::new(0));let report=progress.clone();let mut save_meta=meta.clone();if let Some(row)=&mut save_meta{row.path=dest.clone();row.total=file_tools::fingerprint(path).map_or(row.total,|fp|fp.0);row.bytes=0;}
                 let handle = self.hwnd as isize;
                 std::thread::Builder::new()
                     .name("hadal-save".into())
                     .spawn(move || {
-                        let ok = save_copy(&source, &dest,existing).is_ok();
+                        let ok = save_copy_cancel(&source, &dest,existing,&stop,&report).is_ok();
                         if tx.send(ok).is_ok() {
                             PostMessageW(handle as HWND, SAVED, 0, 0);
                         }
                     })
                     .map_err(|_| "Не удалось начать сохранение.")?;
-                self.files.borrow_mut().copies.push((rx,msg.chat_id,self.profile().map(|p|p.id).unwrap_or_default()));
+                self.files.borrow_mut().copies.push(CopyJob{rx,chat:msg.chat_id,profile:self.profile().map(|p|p.id).unwrap_or_default(),meta:save_meta,cancel,progress});spawned=true;
                 Ok(())
             })
         };
         self.busy.set(self.locked.get());
+        if !spawned{self.terminal_transfer(meta,if result.is_err(){Phase::Error}else if goal==Goal::Copy{Phase::Done}else{Phase::Cancelled},if goal==Goal::Copy{Some(path)}else{None});}
         if let Err(e) = result {
             self.alert(&e);
         }
     }
     pub unsafe fn saved(&self) {
-        let mut failed = false;
-        let mut completed=Vec::new();
-        self.files
-            .borrow_mut()
-            .copies
-            .retain(|(c,chat,profile)| match c.try_recv() {
-                Ok(ok) => {
-                    failed |= !ok;
-                    if ok{completed.push((*chat,profile.clone()));}
-                    false
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    failed = true;
-                    false
-                }
-                _ => true,
-            });
-        for (chat,p) in completed{if self.profile().is_some_and(|x|x.id==p){self.count_export(chat);}}
-        if failed {
-            self.alert("Не удалось сохранить файл. Проверь свободное место и доступ к папке.");
-        }
+        let mut results=Vec::new();self.files.borrow_mut().copies.retain(|c|match c.rx.try_recv(){Ok(ok)=>{results.push((ok,c.cancel.load(Ordering::Relaxed),c.chat,c.profile.clone(),c.meta.clone()));false},Err(std::sync::mpsc::TryRecvError::Disconnected)=>{results.push((false,false,c.chat,c.profile.clone(),c.meta.clone()));false},_=>true});
+        let mut failed=false;
+        for (ok,cancel,chat,p,meta) in results{if !self.profile().is_some_and(|x|x.id==p){continue}if ok{self.count_export(chat);}else{failed|=!cancel;}let path=meta.as_ref().map(|r|r.path.clone());self.terminal_transfer(meta,if ok{Phase::Done}else if cancel{Phase::Cancelled}else{Phase::Error},path.as_deref());}
+        if failed{self.alert("Не удалось сохранить файл. Проверь свободное место и доступ к папке.");}
     }
     fn export_allowed(&self, chat: i64) -> bool {
         let m = self.model.borrow();
         m.demo || m.ready && !self.locked.get() && !self.resume.borrow().dev_archive.policy.denied(chat) && m.ids.get(&chat).is_some_and(|&i| !m.chats[i].private)
     }
     pub unsafe fn finish_waiting(&self) {
+        self.transfer_maintenance();
         if self.busy.get() {
             SetTimer(self.hwnd, crate::timer_ids::TRANSFER_PROGRESS, 250, None);
             return;
         }
         let mut files = self.files.borrow_mut();
-        while let Some((task, file, path)) = files.ready.pop() {
+        while let Some((mut task, file, path)) = files.ready.pop() {
+            task.since=Instant::now();
             files.serial += 1;
             let token = files.serial;
             if !self.send(serde_json::json!({"@type":"getMessage","chat_id":task.chat,"message_id":task.id,"@extra":{"op":"export","token":token}})){
- drop(files);self.alert("Не удалось проверить доступ к файлу.");return;
+ drop(files);self.terminal_transfer(task.meta,Phase::Unknown,None);self.alert("Не удалось проверить доступ к файлу.");return;
  }
             files.verifying.insert(token, (task, file, path));
+            SetTimer(self.hwnd,crate::timer_ids::TRANSFER_PROGRESS,250,None);
         }
     }
     pub unsafe fn file_event(&self, v: &Value) -> bool {
         let op = v["@extra"]["op"].as_str().unwrap_or("");
+        if op=="transfer_action"{
+            let token=v["@extra"]["token"].as_u64().unwrap_or_default();let req=self.files.borrow_mut().manager_requests.remove(&token);
+            if let Some(req)=req{if self.busy.get(){self.files.borrow_mut().manager_timeout=true;SetTimer(self.hwnd,crate::timer_ids::TRANSFER_PROGRESS,250,None);return true}let scope=self.transfers_scope();let row=req.row;
+                if scope.as_ref()!=Some(&req.scope){return true}if !self.file_tools_allowed(row.chat)||!archive_data::message_allowed(v)||archive_data::key(v)!=(row.chat,row.message){self.alert("Доступ к файлу не подтверждён.");return true}
+                let Some(msg)=dialogs::message(v)else{return true};let Some(a)=msg.attachment.as_ref().filter(|a|a.file.id==row.file&&!a.spoiler)else{self.alert("Сообщение или вложение изменилось.");return true};
+                if self.files.borrow().secret_excluded(row.file){return true}
+                match req.action{ManagerAction::Retry=>self.attachment_action(&msg,if row.goal=="save"{Goal::Save}else if row.goal=="preview"{Goal::Preview}else{Goal::Fetch}),
+                    ManagerAction::Preview=>{let path=if row.goal=="save"&&row.phase==Phase::Done&&!row.path.is_empty(){row.path}else{self.files.borrow().latest(&a.file).path.clone()};self.preview_document(&msg,a,&path);},
+                    ManagerAction::Folder|ManagerAction::Open=>{
+                        let latest=self.files.borrow().latest(&a.file).path.clone();
+                        let path=if row.goal=="save"&&row.phase==Phase::Done&&!row.path.is_empty(){row.path}else{latest};
+                        self.external_transfer_file(&msg,&path,req.action==ManagerAction::Open);
+                    }
+                }
+            }return true
+        }
         if op == "export" {
             let token = v["@extra"]["token"].as_u64().unwrap_or_default();
             let task = self.files.borrow_mut().verifying.remove(&token);
@@ -537,10 +660,11 @@ impl App {
                 }) {
                     if let Some(media) = msg.attachment.as_ref().filter(|a| a.file.id == id) {
                         if task.initiated{self.count_download(&msg,&path);}
-                        self.finish_file(&msg, media, task.goal, &path);
+                        self.finish_file(&msg, media, task.goal, &path,task.meta);
                         return true;
                     }
                 }
+                self.terminal_transfer(task.meta,Phase::Error,None);
                 self.alert("Файл изменился или Telegram не разрешил сохранение.");
             }
             return true;
@@ -550,20 +674,28 @@ impl App {
             return false;
         }
         if op=="autoload_cancel"{return true}
+        if op=="cancel_download"{
+            let id=live::number(&v["@extra"]["file"]);let token=v["@extra"]["token"].as_u64().unwrap_or_default();let ok=v["@type"]=="ok";
+            let mut f=self.files.borrow_mut();let pending=if f.cancel_pending.get(&id).is_some_and(|(_,_,t)|*t==token){f.cancel_pending.remove(&id)}else{None};
+            if let Some((row,_,_))=pending{if ok{f.manual.remove(&id);f.manual_ack.remove(&id);drop(f);self.terminal_transfer(Some(row),Phase::Cancelled,None);}else{f.paused.remove(&id);let active=f.manual.contains_key(&id);drop(f);if !active{self.terminal_transfer(Some(row),Phase::Unknown,None);}self.alert("Telegram не подтвердил отмену загрузки.");}}
+            else if !ok{drop(f);self.alert("Telegram не смог отменить загрузку.");}
+            return true
+        }
         if self.files.borrow().secret_excluded(live::number(&v["@extra"]["file"])){return true}
         if op=="autoload"&&!self.files.borrow().autos.contains_key(&live::number(&v["@extra"]["file"])){return true}
         if v["@type"] == "error" {
             let id = live::number(&v["@extra"]["file"]);
             let requested = {
                 let mut files = self.files.borrow_mut();
-                let manual=if op=="autoload"{false}else{files.manual_ack.remove(&id);files.manual.remove(&id).is_some()};
+                let manual=if op=="autoload"{None}else{files.manual_ack.remove(&id);files.manual.remove(&id)};
                 if op=="cancel_download" {files.queued.remove(&id);}else{if let Some(f)=files.current.get_mut(&id){f.active=false;}files.retry_after(id); SetTimer(self.hwnd,RETRY_TIMER,2000,None);}
                 manual
             };
             if self.gallery.file.get() == id && id > 0 {
                 self.dismiss();
             }
-            if requested || op == "cancel_download" {
+            let was_requested=requested.is_some();if let Some(t)=requested{self.terminal_transfer(t.meta,Phase::Error,None);}
+            if was_requested || op == "cancel_download" {
                 self.alert("Telegram не смог выполнить запрос к файлу.");
             }
             return true;
@@ -581,6 +713,8 @@ impl App {
         // update may refer to the earlier bounded auto request, not the user.
         if op=="download"&&f.active&&files.manual.contains_key(&id){files.manual_ack.insert(id);}
         let manual_stopped=(stopped&&files.manual_ack.contains(&id))||op=="download"&&!done&&!f.active&&files.manual.contains_key(&id);
+        if done{files.cancel_pending.remove(&id);}
+        let waiting_cancel=files.cancel_pending.contains_key(&id);
         let pending = if done || manual_stopped {
             files.manual_ack.remove(&id);files.manual.remove(&id)
         } else {None};
@@ -595,13 +729,15 @@ impl App {
         }
         if let Some(task) = pending {
             if manual_stopped {
+                if waiting_cancel{return true}
                 if task.goal == Goal::View {
                     self.dismiss();
                 }
+                self.terminal_transfer(task.meta,Phase::Error,None);
                 self.alert("Загрузка прервалась. Можно запустить её снова.");
                 return true;
             }
-            if matches!(task.goal, Goal::Save | Goal::Copy) {
+            if matches!(task.goal, Goal::Save | Goal::Copy | Goal::Preview)||task.meta.is_some() {
                 self.files.borrow_mut().ready.push((task, id, path));
                 self.finish_waiting();
                 return true;
@@ -615,7 +751,7 @@ impl App {
             if let Some(msg) = message {
                 if let Some(a) = msg.attachment.as_ref().filter(|a| a.file.id == id) {
                     if task.initiated{self.count_download(&msg,&path);}
-                    self.finish_file(&msg, a, task.goal, &path);
+                    self.finish_file(&msg, a, task.goal, &path,task.meta);
                 }
             }
         }
@@ -625,7 +761,9 @@ impl App {
 
 // Write a fresh file in the chosen directory, then replace only after a complete copy.
 // Even a hard link to the source must never truncate the original.
-fn save_copy(source: &str, dest: &str,existing:Option<(u64,u64)>) -> std::io::Result<()> {
+#[cfg(test)]
+fn save_copy(source:&str,dest:&str,existing:Option<(u64,u64)>)->std::io::Result<()>{save_copy_cancel(source,dest,existing,&AtomicBool::new(false),&AtomicU64::new(0))}
+fn save_copy_cancel(source: &str, dest: &str,existing:Option<(u64,u64)>,cancel:&AtomicBool,progress:&AtomicU64) -> std::io::Result<()> {
     use std::{fs, io, os::windows::ffi::OsStrExt, path::Path};
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -638,7 +776,11 @@ fn save_copy(source: &str, dest: &str,existing:Option<(u64,u64)>) -> std::io::Re
     {
         return Ok(());
     }
-    let mut input = fs::File::open(source)?;
+    use std::os::windows::fs::{OpenOptionsExt,MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT,FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ};
+    let src=Path::new(source);let _source_dirs=crate::update_winfile::lock_dirs(src.parent().ok_or(io::ErrorKind::InvalidInput)?).map_err(io::Error::other)?;
+    let mut input=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(src)?;
+    let meta=input.metadata()?;if !meta.is_file()||meta.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT!=0{return Err(io::Error::other("Небезопасный исходный файл"));}
     let dir = dst.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let _dirs=crate::update_winfile::lock_dirs(dir).map_err(io::Error::other)?;
     let temp = dir.join(format!(
@@ -654,11 +796,13 @@ fn save_copy(source: &str, dest: &str,existing:Option<(u64,u64)>) -> std::io::Re
         .create_new(true)
         .open(&temp)?;
     let result = (|| {
-        io::copy(&mut input, &mut out)?;
+        use std::io::{Read,Write};let mut block=vec![0u8;1024*1024];loop{if cancel.load(Ordering::Relaxed){return Err(io::Error::other("Отменено"))}let n=input.read(&mut block)?;if n==0{break}out.write_all(&block[..n])?;progress.fetch_add(n as u64,Ordering::Relaxed);}
+        if cancel.load(Ordering::Relaxed){return Err(io::Error::other("Отменено"));}
         out.sync_all()?;
         drop(out);
         let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
         if existing.is_some()&&crate::file_tools::fingerprint(dest)!=existing{return Err(io::Error::other("Файл назначения изменился"));}
+        if cancel.load(Ordering::Relaxed){return Err(io::Error::other("Отменено"));}
         if unsafe {
             MoveFileExW(
                 wide(&temp).as_ptr(),
@@ -681,6 +825,11 @@ fn save_copy(source: &str, dest: &str,existing:Option<(u64,u64)>) -> std::io::Re
 #[cfg(test)]
 mod save_tests{
  use super::*;
+ #[test] fn cancelled_copy_never_replaces_destination(){
+  let root=std::env::temp_dir().join(format!("hadal-cancel-copy-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));std::fs::create_dir(&root).unwrap();
+  let source=root.join("source.txt");let dest=root.join("dest.txt");std::fs::write(&source,b"new").unwrap();std::fs::write(&dest,b"old").unwrap();
+  let dst=dest.to_str().unwrap();let fp=crate::file_tools::fingerprint(dst).unwrap();assert!(save_copy_cancel(source.to_str().unwrap(),dst,Some(fp),&AtomicBool::new(true),&AtomicU64::new(0)).is_err());assert_eq!(std::fs::read(&dest).unwrap(),b"old");assert_eq!(std::fs::read_dir(&root).unwrap().count(),2);std::fs::remove_dir_all(root).unwrap();
+ }
  #[test] fn explicit_conflict_and_atomic_copy(){
   let root=std::env::temp_dir().join(format!("hadal-save-test-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
   std::fs::create_dir(&root).unwrap();

@@ -102,7 +102,8 @@ fn run(kind:Kind,commands:Receiver<Command>,events:SyncSender<Event>)->Result<Op
         temp=masked;path=dest;
     }
     let name=temp.0.file_name().unwrap_or_default().to_string_lossy().to_string();
-    Ok(Some(Upload{path,name,photo:true,can_photo:true,kind,info,spoiler:false,strip_metadata:false,conversion:None,temp:Some(temp),recent_lock:None,recent_digest:None}))
+    let lock=crate::file_tools::LockedFile::capture(&path,false)?;
+    Ok(Some(Upload{path,name,photo:true,can_photo:true,kind,info,spoiler:false,strip_metadata:false,conversion:None,temp:Some(temp),recent_lock:Some(lock),recent_digest:None}))
 }
 struct LocalPreview{player:Option<Player>,window:HWND,com:bool}
 impl Drop for LocalPreview{
@@ -308,6 +309,7 @@ impl App{
         // approves the exact recipient and full frame.
         if file.kind==Kind::VideoNote && !self.approve("Отправить видеосообщение?","Проверь подготовленное видео и получателя. Вне круга кадр закрыт чёрной маской.","Отправить"){return}
         if self.model.borrow().current_id()!=Some(chat)||self.current_topic()!=topic{return}
+        if let Err(e)=file.verify_bytes(){self.alert(&e);return}
         let seq={let mut book=self.book.borrow_mut();match book.allocate_upload(chat,file.clone(),"",reply){
             Ok(n)=>{book.set_topic(n,topic);n},Err(e)=>{drop(book);self.alert(&e);return}
         }};

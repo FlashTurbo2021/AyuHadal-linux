@@ -18,3 +18,5 @@ fn actual_latest_contract_if_provided() {
     }
 }
 #[path="../../src/shortcut_data.rs"] mod shortcut_data;
+
+#[path="../../src/runtime_ownership_data.rs"] mod runtime_ownership_data;

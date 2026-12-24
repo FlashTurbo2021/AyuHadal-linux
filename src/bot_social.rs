@@ -1124,15 +1124,9 @@ impl App {
         let remove=msg.reactions.iter().any(|(e,_,mine)|e==key&&*mine);
         if !self.send(crate::social::react(chat,id,key,remove)){self.alert("Telegram недоступен.");}
     }
-    pub unsafe fn social_key(&self,key:u16,focus:HWND)->bool{
-        let ctrl=GetKeyState(VK_CONTROL as i32)<0;let shift=GetKeyState(VK_SHIFT as i32)<0;
+    pub unsafe fn social_key(&self,key:u16,_focus:HWND)->bool{
         if key==VK_ESCAPE && self.ui.borrow().bot_social.inline.is_some(){self.ui.borrow_mut().bot_social.inline=None;return true}
-        if focus!=self.editor||!ctrl||!shift||self.panel.open(){return false}
-        match key{
-            VK_J=>{self.social_composer_menu();true},
-            VK_I=>{self.inline_search();true},
-            _=>false
-        }
+        false
     }
 }
 impl App {

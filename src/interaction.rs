@@ -37,6 +37,18 @@ pub struct Upload {
     pub conversion:Option<crate::media_input::VideoQuality>,
 }
 impl Upload{
+    pub fn same_selection(&self,other:&Self)->bool{
+        self.path==other.path&&self.recent_digest==other.recent_digest&&match(&self.recent_lock,&other.recent_lock){
+            (Some(a),Some(b))=>std::sync::Arc::ptr_eq(a,b),(None,None)=>true,_=>false
+        }
+    }
+    pub fn verify_bytes(&self)->Result<(),String>{
+        let guard=self.recent_lock.as_ref().ok_or("Вложение восстановлено без проверки. В меню вложений выбери «Проверить восстановленные» или выбери файл заново.")?;
+        if !guard.matches_path(&self.path){return Err("Файл изменился или недоступен. Выбери его заново.".into())}
+        if self.temp.is_none()&&guard.digest().is_none(){return Err(if guard.failed(){"Не удалось проверить SHA-256. Удали вложение и выбери файл заново."}else{"Идёт проверка SHA-256 выбранного файла. Дождись её завершения и повтори отправку."}.into())}
+        if self.recent_digest.is_some()&&guard.digest()!=self.recent_digest{return Err("SHA-256 вложения не совпадает. Выбери файл заново.".into())}
+        Ok(())
+    }
     pub fn actual_kind(&self)->crate::media_input::Kind{
         if self.conversion.is_some(){crate::media_input::Kind::Video}else if self.photo{self.kind}else{crate::media_input::Kind::Document}
     }
@@ -88,6 +100,7 @@ pub struct State {
     pub article_hits: Vec<([i32; 4], i64)>,
     pub speech_hits:Vec<([i32;4],i64)>,
     pub article_pending: Option<(u64, i64, i64, String)>,
+    pub expanded_code:HashMap<i64,u64>,
     pub format: Value,
     pub editing: Value,
     pub split_files: bool,
@@ -420,6 +433,11 @@ impl App {
         };
         let mut items: Vec<(usize, String)> = Vec::new();
         if ids.len() == 1 {
+            let code=crate::code_extras_data::blocks(&msg.format);
+            if crate::code_extras_data::collapse(&msg.format).is_some()&&!msg.local_deleted&&!msg.restricted&&!self.model.borrow().stream {
+                items.push((4480,if self.code_expanded(&msg){"Свернуть код".into()}else{"Развернуть код".into()}));
+            }
+            if !code.is_empty()&&self.code_access(&msg){items.push((4481,"Поиск внутри блока…".into()));items.push((4482,"Копировать блок".into()));}
             if demo {
                 emoji = ["👍", "❤️", "🔥", "😄", "👏", "💯"]
                     .map(str::to_string)
@@ -515,6 +533,7 @@ impl App {
                     items.push((8, "Загрузить".into()));
                 }
                 if !private && !msg.protected {
+                    if msg.archive_safe&&!a.spoiler&&crate::transfer_data::text_extension(&a.name)&&self.file_tools_allowed(chat){items.push((4460,"Просмотр текста…".into()));}
                     items.push((7, "Сохранить как…".into()));
                     if a.kind == "photo" {
                         items.push((10, "Копировать изображение".into()));
@@ -567,6 +586,7 @@ impl App {
             .into(),
         ));
         if selected {
+            if !demo&&!bot&&!private&&self.selection_export_allowed(chat){items.push((4671,"Экспорт выбранных…".into()));}
             items.push((14, "Очистить выделение".into()));
         }
         let g = self.geo.get();
@@ -586,6 +606,10 @@ impl App {
             return;
         };
         match action {
+            4480=>{if !self.locked.get()&&!msg.restricted&&!msg.local_deleted&&!self.model.borrow().stream{self.code_toggle(&msg);}},
+            4481=>self.code_block_action(&msg,true,x,y),
+            4482=>self.code_block_action(&msg,false,x,y),
+            4671=>self.export_selected(&ids,chat,x,y),
             4405=>self.show_message_viewers(id),
             4410=>self.show_archive_versions(chat,id),
             4413=>self.report_message(chat,id),
@@ -631,6 +655,7 @@ impl App {
                 self.ui.borrow_mut().zoom = None;
                 self.toggle_selection(id);
             }
+            4460=>self.attachment_action(&msg,Goal::Preview),
             7 => self.attachment_action(&msg, Goal::Save),
             8 => self.attachment_action(&msg, Goal::Fetch),
             9 => {
@@ -1185,13 +1210,6 @@ impl App {
             return true;
         }
         if self.ui.borrow().zoom.is_some() {
-            return true;
-        }
-        if ctrl&&key==VK_R&&GetKeyState(VK_SHIFT as i32)<0{
-            self.record_start(crate::media_input::Kind::Voice);return true;
-        }
-        if ctrl && key == VK_O {
-            self.pick_file();
             return true;
         }
         let ids = self

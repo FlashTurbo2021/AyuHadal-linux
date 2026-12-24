@@ -175,16 +175,16 @@ fn wait_exit(parent:&Parent,stage:&Path,require_commit:bool)->Result<()>{
         if r!=WAIT_TIMEOUT||start.elapsed()>Duration::from_secs(300){return Err("Hadal не завершил работу".into())}
     }
 }
-fn extract(stage:&Path,rel:&Release)->Result<()>{
+fn extract(stage:&Path,rel:&Release)->Result<crate::runtime_ownership::Ownership>{
     let f=verify_zip(stage,rel)?;
     let mut bytes=Vec::new();f.take(rel.size+1).read_to_end(&mut bytes).map_err(|e|ioerr("Не удалось прочитать пакет",e))?;
     if bytes.len()as u64!=rel.size{return Err("Неполный пакет обновления".into())}
     let entries=update_data::entries(&bytes).ok_or("Пакет обновления повреждён или содержит неподдерживаемые файлы")?;
     let dest=stage.join("new");fs::create_dir(&dest).map_err(|e|ioerr("Не удалось создать папку извлечения",e))?;
     let _dest=crate::update_winfile::lock_dirs(&dest)?;
-    for entry in entries{write_new(&dest.join(entry.name),entry.bytes)?;}
+    let mut hashes=crate::runtime_ownership::Hashes::new();for entry in entries{write_new(&dest.join(entry.name),entry.bytes)?;hashes.insert(entry.name,crate::update_winfile::sha256(&mut &entry.bytes[..])?);}
     if crate::update_winfile::file_version(&dest.join("Hadal.exe"))?!=rel.version||crate::update_winfile::file_product(&dest.join("Hadal.exe"))?!="Hadal"{return Err("Версия или имя Hadal.exe не совпали с релизом GitHub".into())}
-    Ok(())
+    Ok(crate::runtime_ownership::Ownership{version:rel.version,hashes})
 }
 fn backup(root:&Path,stage:&Path)->Result<()>{
     let backup=stage.join("backup");fs::create_dir(&backup).map_err(|e|ioerr("Не удалось создать резервную копию",e))?;
@@ -242,22 +242,27 @@ fn restart_new(root:&Path,stage:&Path)->Result<()>{
         thread::sleep(Duration::from_millis(100));
     }
 }
-fn install(root:&Path,stage:&Path)->Result<()>{
+fn install(root:&Path,stage:&Path,receipt:crate::runtime_ownership::Ownership)->Result<()>{
+    let _op=crate::runtime_ownership::Operation::acquire(root)?;
     let _new=crate::update_winfile::lock_dirs(&stage.join("new"))?;
     if let Err(e)=backup(root,stage){
         // No original was changed if the full backup failed.
-        if marker(stage,"done").is_ok(){let _=restart_old(root);}
+        if marker(stage,"done").is_ok(){drop(_op);let _=restart_old(root);}
         return Err(format!("Обновление не начато, предыдущие файлы не изменены. {e}"))
     }
-    match update_data::replace_group(|name|move_replace(&stage.join("new").join(name),&root.join(name)),|name|restore_file(root,stage,name)){
+    match update_data::replace_group(|name|{
+        let source=stage.join("new").join(name);let mut f=open_read(&source)?;
+        if hash(&mut f)?!=receipt.hashes[name]{return Err("Проверенный файл обновления изменился.".into())}drop(f);
+        move_replace(&source,&root.join(name))
+    },|name|restore_file(root,stage,name)){
         Ok(())=>{},
-        Err((e,true))=>{marker(stage,"done")?;let _=restart_old(root);return Err(format!("Обновление отменено, восстановлена предыдущая версия. {e}"))}
+        Err((e,true))=>{marker(stage,"done")?;drop(_op);let _=restart_old(root);return Err(format!("Обновление отменено, восстановлена предыдущая версия. {e}"))}
         Err((e,false))=>return Err(format!("Обновление прервано. Не все файлы восстановлены; резервная копия сохранена. Повторный запуск Hadal восстановит предыдущую версию. {e}"))
     }
     match restart_new(root,stage){
-        Ok(())=>{marker(stage,"done")?;Ok(())}
+        Ok(())=>{if crate::runtime_ownership::collect(root,receipt.version).ok().as_ref()==Some(&receipt){let _=crate::runtime_ownership::publish(root,&receipt);}marker(stage,"done")?;Ok(())}
         Err(e)=>{
-            if restore(root,stage){marker(stage,"done")?;let _=restart_old(root);Err(format!("Новая версия не запустилась, восстановлена предыдущая. {e}"))}
+            if restore(root,stage){marker(stage,"done")?;drop(_op);let _=restart_old(root);Err(format!("Новая версия не запустилась, восстановлена предыдущая. {e}"))}
             else{Err(format!("Новая версия не запустилась; резервная копия сохранена. Повторный запуск Hadal продолжит восстановление. {e}"))}
         }
     }
@@ -277,10 +282,10 @@ fn worker_inner(args:Vec<std::ffi::OsString>)->Result<()>{
         // Resolve the release again through the pinned repository; never
         // trust a manually supplied digest as the source of authorization.
         if update_http::latest(current())?!=Some(rel.clone()){return Err("Релиз GitHub изменился; проверь обновления снова".into())}
-        extract(&stage,&rel)?;
+        let receipt=extract(&stage,&rel)?;
         marker(&stage,"ready")?;
         wait_exit(&parent,&stage,true)?;
-        install(&root,&stage)
+        install(&root,&stage,receipt)
     })();
     if let Err(e)=&result{log_error(&stage,e);if has(&stage,"commit"){alert(e);}}
     result
@@ -346,8 +351,10 @@ fn recover_inner()->Result<()>{
     if !has(&stage,"commit")||!has(&stage,"backup-complete")||has(&stage,"done"){return Err("Нет незавершённого обновления".into())}
     marker(&stage,"recover-ready")?;
     wait_exit(&p,&stage,false)?;
+    let runtime=crate::runtime_ownership::Operation::acquire(&root)?;
     if !restore(&root,&stage){return Err("Не все файлы предыдущей версии восстановлены. Резервная копия сохранена.".into())}
     marker(&stage,"done")?;
+    drop(runtime);
     restart_old(&root)
 }
 pub fn recovery()->i32{match recover_inner(){Ok(())=>0,Err(e)=>{alert(&e);2}}}

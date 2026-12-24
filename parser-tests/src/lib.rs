@@ -66,6 +66,8 @@ mod archive_data;
 mod notice_data;
 #[path="../../src/preview_privacy.rs"]
 mod preview_privacy;
+#[path="../../src/reading_extras_data.rs"]
+mod reading_extras_data;
 #[path="../../src/tray_policy.rs"]
 mod tray_policy;
 #[path="../../src/nav_data.rs"]
@@ -106,3 +108,14 @@ mod file_tools_data;
 
 #[path="../../src/mcp_scope.rs"]
 mod mcp_scope;
+#[path="../../src/code_extras_data.rs"]
+mod code_extras_data;
+
+#[path="../../src/transfer_data.rs"]
+mod transfer_data;
+
+#[path="../../src/local_extras_data.rs"]
+mod local_extras_data;
+
+#[path="../../src/hotkey_data.rs"] mod hotkey_data;
+#[path="../../src/prefs_bundle.rs"] mod prefs_bundle;

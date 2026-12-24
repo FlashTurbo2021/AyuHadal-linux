@@ -99,6 +99,7 @@ fn win32_scenario() {
         }
         a.select(0);
         assert!(a.model.borrow().can_write());
+        crate::hotkey_ui::verify_dispatch(&a);
         // Real RichEdit control, not a string-only fixture. Keep Unicode and
         // all line breaks while switching chats and recalling the old draft.
         let note="Первая 😀\n\nТретья 👩‍💻";
@@ -160,6 +161,7 @@ fn win32_scenario() {
         SetWindowTextW(a.editor, w!(""));
         attachment_scenario(&a);
         a.reset_model("", false, true);
+        a.test_code_extras();
         check_motion(&a);
         a.clock.borrow_mut().time = 3.0;
         frame(&a, "waves3");
@@ -405,6 +407,7 @@ fn preauth_profiles() {
             profiles::Settings {
                 wallpaper: 2,
                 ctrl_enter: false,
+                hotkeys:Default::default(),
                 avatars: false,
                 thumbnails: false,
                 motion: false,theme:0,wide_channel:false,minimize_to_tray:false,close_to_tray:true
@@ -494,6 +497,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
         model.sort_live();
         assert!(model.may_send(model.ids[&222]));
         let app = App {
+            reading: RefCell::default(),
             updater: RefCell::default(),
             account_ui: Default::default(),
             secret: Default::default(),
@@ -526,6 +530,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
             resume: RefCell::default(),
             targets: RefCell::default(),
             mcp_scope:RefCell::default(),
+            local_extras:RefCell::default(),
             updating: Cell::default(),
             loading: Cell::default(),
             done: Cell::default(),
@@ -541,6 +546,26 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
             clock: RefCell::default(),
             frame: RefCell::default(),
         };
+        // The same exact-ID batch entry used by the selection context menu:
+        // verify rows and per-message rights, request fresh chat authorization,
+        // then cancel when the explicit selection changes before its reply.
+        let old_active=app.model.borrow().active;
+        let selected=app.model.borrow().ids[&222];
+        app.model.borrow_mut().active=selected;
+        app.resume.borrow_mut().dev_archive.policy.event(&json!({"@type":"chat","id":222,"type":{"@type":"chatTypePrivate","user_id":222},"has_protected_content":false,"message_auto_delete_time":0}));
+        app.ui.borrow_mut().selected.insert(9);
+        let destination=std::env::temp_dir().join(format!("Hadal-cancel-export-{}.json",profiles::mcp_nonce().unwrap()));
+        let plan=crate::local_export::Plan{profile:"synthetic".into(),me:111,dest:destination.to_string_lossy().into_owned(),format:crate::local_export::Format::Json,group:None,title:String::new(),prepared:None};
+        app.request_batch(&[9],crate::selection::Purpose::Export(plan));
+        let request=commands.try_recv().unwrap();assert_eq!(request["@type"],"getMessages");assert_eq!(request["message_ids"],json!([9]));
+        assert!(app.batch_event(&json!({"@type":"messages","messages":[{"@type":"message","id":9,"chat_id":222,"date":1700000000,"can_be_saved":true,"content":{"@type":"messageText","text":{"text":"synthetic export"}}}],"@extra":request["@extra"]})));
+        let request=commands.try_recv().unwrap();assert_eq!(request["@type"],"getMessageProperties");assert_eq!(request["message_id"],9);
+        assert!(app.batch_event(&json!({"@type":"messageProperties","can_be_saved":true,"@extra":request["@extra"]})));
+        let request=commands.try_recv().unwrap();assert_eq!(request["@type"],"getChat");
+        app.ui.borrow_mut().selected.clear();
+        assert!(app.batch_event(&json!({"@type":"chat","id":222,"type":{"@type":"chatTypePrivate","user_id":222},"has_protected_content":false,"message_auto_delete_time":0,"@extra":request["@extra"]})));
+        assert!(app.ui.borrow().batch.is_none());assert!(!destination.exists());assert_eq!(commands.try_recv(),Err(TryRecvError::Empty));
+        app.model.borrow_mut().active=old_active;
         let call = |value: &Value| {
             bridge::memory_call(value.clone(), |pending| {
                 assert!(requests.try_send(pending).is_ok());
@@ -718,6 +743,26 @@ unsafe fn attachment_scenario(a: &App) {
     a.dismiss();
     assert!(a.show_editor());
     assert_eq!(get_text(a.editor), "Черновик");
+    // Real composer Add Paths entry, not direct construction of Upload.
+    // Demo chats have no TDLib ID; give this isolated chat a synthetic ID so
+    // the actual stash/recall path can be exercised without a real account.
+    let demo_index=a.model.borrow().active;
+    let original_real=a.model.borrow_mut().chats[demo_index].real.replace(crate::dialogs::Dialog{id:999999,title:"Fixture".into(),kind:"private".into(),unread:0,preview:String::new(),date:0,order:0,can_send:true});
+    let base=std::env::temp_dir().join(format!("hadal-add-fixture-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&base).unwrap();let path=base.join("ordinary.txt");std::fs::write(&path,b"AAAA").unwrap();
+    let modified=std::fs::metadata(&path).unwrap().modified().unwrap();
+    a.add_paths(vec![path.to_string_lossy().into_owned()]);
+    let deadline=std::time::Instant::now()+Duration::from_secs(10);
+    while a.ui.borrow().uploads.first().and_then(|f|f.recent_lock.as_ref()).and_then(|g|g.digest()).is_none()&&std::time::Instant::now()<deadline{std::thread::sleep(Duration::from_millis(10));}
+    assert_eq!(a.ui.borrow().uploads.len(),1);assert!(a.ui.borrow().uploads[0].verify_bytes().is_ok());
+    assert!(std::fs::write(&path,b"BBBB").is_err());let weak=std::sync::Arc::downgrade(a.ui.borrow().uploads[0].recent_lock.as_ref().unwrap());a.stash().unwrap();a.ui.borrow_mut().uploads.clear();
+    let deadline=std::time::Instant::now()+Duration::from_secs(2);while weak.upgrade().is_some()&&std::time::Instant::now()<deadline{std::thread::sleep(Duration::from_millis(10));}
+    std::fs::write(&path,b"BBBB").unwrap();std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+    a.recall();assert_eq!(a.ui.borrow().uploads.len(),1);assert!(a.ui.borrow().uploads[0].verify_bytes().is_err());
+    let expected=a.ui.borrow().uploads[0].recent_digest.unwrap();
+    let file=crate::file_tools::LockedFile::open(&path.to_string_lossy()).unwrap();assert_ne!(file.hash(&std::sync::atomic::AtomicBool::new(false)).unwrap(),expected);drop(file);
+    a.ui.borrow_mut().uploads.clear();a.stash().unwrap();a.model.borrow_mut().chats[demo_index].real=original_real;std::fs::remove_file(&path).unwrap();std::fs::remove_dir(&base).unwrap();
+
     let Some(dir) = std::env::var_os("HADAL_TEST_FRAMES") else {
         return;
     };
@@ -939,9 +984,12 @@ unsafe fn navigation_scenario(a: &App) {
         .find(|q| q["@type"] == "sendMessage")
         .unwrap();
     assert_eq!(send["topic_id"], topics::target(2));
-    a.ui.borrow_mut()
-        .uploads
-        .push(a.prepare_upload("Cargo.toml".into(), None).unwrap());
+    let file=a.prepare_upload(std::env::current_dir().unwrap().join("Cargo.toml").to_string_lossy().into_owned(),None).unwrap();
+    let guard=file.recent_lock.as_ref().unwrap();
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);
+    while guard.digest().is_none()&&std::time::Instant::now()<deadline{std::thread::sleep(std::time::Duration::from_millis(10));}
+    assert!(file.verify_bytes().is_ok());
+    a.ui.borrow_mut().uploads.push(file);
     a.submit();
     assert_eq!(
         commands

@@ -28,7 +28,7 @@ unsafe fn bar(p: &Pen, m: &Model, t: &Theme, ui: &crate::interaction::State, a: 
         title = format!("Переслать · {}", ui.forward.len());
         (FORWARD, title.as_str(), "Выбери чат слева")
     } else if let Some(upload) = ui.uploads.last().filter(|_| ui.edit.is_none()) {
-        if ui.uploads.iter().any(|f|f.can_photo||crate::media_input::video_demuxer(&f.path).is_some()){toggle=Some("Качество ▾");}
+        if ui.uploads.iter().any(|f|f.recent_lock.is_some()&&(f.can_photo||crate::media_input::video_demuxer(&f.path).is_some())){toggle=Some("Качество ▾");}
         let kind=upload.actual_kind();
         let icon=if kind==crate::media_input::Kind::Photo{"\u{e91b}"}else{ATTACH};
         if ui.uploads.len() > 1 {
@@ -51,8 +51,8 @@ unsafe fn bar(p: &Pen, m: &Model, t: &Theme, ui: &crate::interaction::State, a: 
                 .join("  ·  ");
             (ATTACH, title.as_str(), names.as_str())
         } else {
-            let bytes=std::fs::metadata(&upload.path).map(|m|m.len()).unwrap_or_default();
-            names=format!("{} · {:.1} МБ{}{}{}",upload.name,bytes as f64/1048576.,if upload.spoiler&&kind.spoiler(){" · спойлер"}else{""},if upload.strip_metadata{" · без EXIF"}else{""},upload.conversion.map(|q|format!(" → MP4 {}p",q.key())).unwrap_or_default());
+            let bytes=upload.recent_lock.as_ref().map_or(0,|g|g.len());
+            names=if upload.recent_lock.is_none(){format!("{} · Нужно проверить файл",upload.name)}else if upload.recent_lock.as_ref().is_some_and(|g|g.failed()){format!("{} · Ошибка SHA-256",upload.name)}else if upload.temp.is_none()&&upload.recent_lock.as_ref().and_then(|g|g.digest()).is_none(){format!("{} · Проверка SHA-256…",upload.name)}else{format!("{} · {:.1} МБ{}{}{}",upload.name,bytes as f64/1048576.,if upload.spoiler&&kind.spoiler(){" · спойлер"}else{""},if upload.strip_metadata{" · без EXIF"}else{""},upload.conversion.map(|q|format!(" → MP4 {}p",q.key())).unwrap_or_default())};
             (icon,kind.label(),names.as_str())
         }
     } else if let Some(edit) = &ui.edit {
@@ -90,15 +90,9 @@ unsafe fn bar(p: &Pen, m: &Model, t: &Theme, ui: &crate::interaction::State, a: 
         && ui.uploads.last().is_some_and(|u| {
             u.kind==crate::media_input::Kind::Photo
                 && ui.forward.is_empty()
-                && a.preview(
-                    p,
-                    &crate::media::File {
-                        path: u.path.clone(),
-                        ..Default::default()
-                    },
-                    [left + 27, y + 6, 36, 36],
-                    7,
-                )
+                && u.recent_lock.as_ref().is_some_and(|guard|{
+                    a.files.borrow_mut().pictures.paint_locked(a.hwnd,p.dc,&u.path,g.rect(left+27,y+6,36,36),crate::pictures::Shape::Image(g.s(7)),guard)
+                })
         });
     if !thumb {
         p.text(left + 21, y, 48, 48, icon, ICON, t.secondary, DT_CENTER);

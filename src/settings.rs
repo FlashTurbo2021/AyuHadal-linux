@@ -154,13 +154,18 @@ impl App {
                     405,
                     "\u{e72a}",
                     "Отправлять по Ctrl+Enter",
-                    "Enter переносит строку. Shift+Enter работает всегда",
+                    "Режим по умолчанию; собственные сочетания задаются в «Горячих клавишах».",
                 );
                 enter.checked = Some(s.ctrl_enter);
                 rows.extend([avatars, previews, enter]);
+                rows.push(row(455,"","Горячие клавиши","Поиск, переназначение и конфликты сочетаний"));
+                rows.push(row(456,"","Экспорт интерфейса","JSON: вид, ресурсы, клавиатура — без личных данных"));
+                rows.push(row(457,"","Импорт интерфейса","Предпросмотр и выбор применяемых настроек"));
+                if m.selected().is_some(){rows.push(row(458,"","Восстановить неотправленное","В текущем чате; также доступно через назначенное сочетание"));}
                 let mut minimize=row(416,"\u{e921}","Сворачивать в трей","Скрывать окно при нажатии «Свернуть»; Telegram остаётся подключённым");minimize.checked=Some(s.minimize_to_tray);rows.push(minimize);
                 let mut close=row(417,"\u{e8bb}","Закрывать в трей","Крестик скрывает окно; Выход из меню значка завершает приложение");close.checked=Some(s.close_to_tray);rows.push(close);
                 rows.extend([row(450,"","Локальный inbox","Ранее доступные сообщения и черновики, только чтение"),row(451,"","Папки сохранения","Предложение папки по типу файла или текущему чату"),row(452,"","Локальная статистика","Собственные отправки, загрузки и известный кэш"),row(453,"","Прикрепить ещё раз","Недавние явно выбранные вложения")]);
+                rows.push(row(454,"","Менеджер передач","Загрузки, сохранение, поиск и история текущего профиля"));
                 rows.push(row(414,"\u{e896}","Локальная автозагрузка",&self.autoload_label()));
                 if self.live_location_active(){rows.push(row(415,"\u{e707}","Остановить живую геопозицию",&self.live_location_label()));}
                 if m.ready {
@@ -168,11 +173,12 @@ impl App {
                     let mut hide = row(
                         407,
                         "\u{e72e}",
-                        "Режим стрима",
-                        "Скрыть превью, имена в списке чатов и баннеры",
+                        "Скрыть список и уведомления",
+                        "Открытая переписка и композер видны; отдельная стрим-сцена ниже",
                     );
                     hide.checked = Some(r.notices.stream);
                     rows.push(hide);
+                    if !m.bot{rows.extend([row(423,"","Отдельная стрим-сцена","Только явно разрешённый чат, отдельное окно без имён и медиа"),row(424,"","Вторая лента","Временное отдельное окно только чтения; текст и подписи"),row(425,"","Фильтр текущей ленты","Упоминания, ответы мне, закреплённые, файлы или ссылки")]);}
                     if !m.bot {
                         let mut banners = row(
                             406,
@@ -209,7 +215,7 @@ impl App {
                 let mut lock=row(408,"\u{e72e}","Локальный PIN",
                     if self.privacy.auto(){"Блокировать при запуске и Win+L"}else{"Блокировать при запуске и вручную"});
                 lock.checked=Some(self.privacy.enabled());rows.push(lock);
-                if self.privacy.enabled(){rows.push(row(409,"\u{e72e}","Заблокировать Hadal","Ctrl+Alt+L · скрыть переписку и уведомления"));}
+                if self.privacy.enabled(){rows.push(row(409,"\u{e72e}","Заблокировать Hadal",&format!("{} · скрыть переписку и уведомления",self.shortcut_label(crate::hotkey_data::Action::Lock))));}
                 rows.push(row(
                     403,
                     "\u{e74d}",
@@ -371,10 +377,15 @@ impl App {
             9 => self.close_settings(),
             119=>{self.close_settings();self.own_bot_info();},
             506=> self.update_action(),
+            455=>self.shortcut_settings(),
+            456=>self.prefs_export(),
+            457=>self.prefs_import(),
+            458=>{self.close_settings();self.restore_failed();},
             450=>{self.close_settings();self.offline_inbox();},
             451=>{self.close_settings();self.save_rules();},
             452=>{self.close_settings();self.local_file_stats();},
             453=>{self.close_settings();self.recent_attachments();},
+            454=>{self.close_settings();self.transfer_manager();},
             101 | 102 | 107 | 108 | 504 => {
                 self.close_settings();
                 self.account_action((id % 100) as u8);
@@ -418,6 +429,9 @@ impl App {
                 self.configure_read(None, Some(enabled));
             }
             406 | 407 | 418 | 419 | 420 | 421 | 422 => self.notice_pref(id, None),
+            423=>self.reading_safe_scene_toggle(),
+            424=>self.reading_aux_toggle(),
+            425=>self.reading_filter_menu(),
             408 => self.lock_configure(),
             409 => {self.close_settings();self.lock_app();},
             410 => self.toggle_draft_sync(),
@@ -432,25 +446,7 @@ impl App {
                 );
             }
             501 => self.show_settings(ACCOUNTS),
-            505 => self.alert(concat!(
-                "Ctrl+,    Настройки\n",
-                "Ctrl+M    Аккаунты\n",
-                "Ctrl+D    Оформление\n",
-                "Ctrl+J    Астра и MCP\n",
-                "Ctrl+K    Поиск чатов, Enter для Telegram\n",
-                "Ctrl+F    Сообщения · Ctrl+Shift+F везде\n",
-                "Ctrl+L    Папки и архив\n",
-                "Ctrl+T    Темы группы\n",
-                "Ctrl+O    Прикрепить файл\n",
-                "Ctrl+V    Вставить текст, файлы или изображение\n",
-                "Ctrl+R    Восстановить неотправленное\n",
-                "F5    Обновить чаты\n",
-                "\n",
-                "Ctrl + щелчок    Выделить сообщение\n",
-                "Ctrl+C    Скопировать выделенное\n",
-                "Delete    Удалить с подтверждением\n",
-                "Esc    Отмена или возврат",
-            )),
+            505 => self.shortcut_settings(),
             601..=604 | 700..=731 => self.astra_action(id - 600),
             _ => {}
         }

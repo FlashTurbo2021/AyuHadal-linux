@@ -78,7 +78,7 @@ impl App{
         else if s.id==0{"Геопозиция · ожидаю подтверждения".into()}
         else{
             let seconds=s.deadline.saturating_duration_since(Instant::now()).as_secs();
-            format!("Живая геопозиция · {}:{:02} · Ctrl+Alt+G — стоп",seconds/60,seconds%60)
+            format!("Живая геопозиция · {}:{:02} · {} — стоп (или меню)",seconds/60,seconds%60,self.shortcut_label(crate::hotkey_data::Action::LocationStop))
         }
     }
     unsafe fn location_title(&self){
@@ -96,7 +96,7 @@ impl App{
         let n=popup::show(self.hwnd,&[(1,"15 минут".into()),(2,"1 час".into()),(3,"8 часов".into())],g.s(g.side+50),g.s(g.h-BOTTOM-100));
         self.busy.set(self.locked.get());
         let period=match n{1=>900,2=>3600,3=>28800,_=>return};
-        let report=format!("Получатель: {title}\nРазрешить Hadal запросить местоположение Windows? После отдельного подтверждения координаты будут обновляться в этом чате примерно каждые 30 секунд в течение {} минут. Можно остановить через Ctrl+Alt+G, меню вложений или кликом по своему сообщению. При выходе, блокировке и ошибке передача прекращается. Геопозиция не записывается в локальный журнал.",period/60);
+        let report=format!("Получатель: {title}\nРазрешить Hadal запросить местоположение Windows? После отдельного подтверждения координаты будут обновляться в этом чате примерно каждые 30 секунд в течение {} минут. Можно остановить через меню вложений или кликом по своему сообщению. Назначенное сочетание: {}. При выходе, блокировке и ошибке передача прекращается. Геопозиция не записывается в локальный журнал.",period/60,self.shortcut_label(crate::hotkey_data::Action::LocationStop));
         if !self.approve("Поделиться живой геопозицией?",&report,"Запросить разрешение")||!self.location_permitted(chat,topic,&profile){return}
         // RequestAccessAsync must be called from this foreground UI thread.
         if RoInitialize(RO_INIT_SINGLETHREADED).is_err(){self.alert("Windows Location недоступна в этом сеансе.");return}

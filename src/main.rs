@@ -4,6 +4,7 @@ mod accounts;
 mod update_data;
 mod update_http;
 mod update_install;
+mod runtime_ownership;
 mod update_winfile;
 mod updater;
 mod reaction_sync;
@@ -57,6 +58,9 @@ mod emoji_art_data;
 mod file_ui;
 mod file_tools;
 mod file_tools_data;
+mod transfer_data;
+mod transfer_panel;
+mod document_preview;
 mod find;
 mod folder_edit;
 mod folders;
@@ -90,6 +94,9 @@ mod model;
 mod motion;
 mod navigation;
 mod nav_data;
+mod local_extras_data;
+mod local_extras;
+mod local_export;
 mod palette;
 mod history_scroll;
 mod network;
@@ -100,12 +107,20 @@ mod tray;
 mod tray_policy;
 mod options;
 mod paste;
+mod code_extras;
+mod code_extras_data;
 mod pictures;
 mod player;
 mod popup;
 mod profiles;
+mod hotkey_data;
+mod hotkey_ui;
+mod prefs_bundle;
+mod prefs_ui;
 mod privacy;
 mod reading;
+mod reading_extras;
+mod reading_extras_data;
 mod receipts;
 mod resume;
 mod rich;
@@ -170,6 +185,7 @@ const TYPE: usize = 102;
 const STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 
 struct App {
+    reading: RefCell<reading_extras::State>,
     updater: RefCell<updater::State>,
     account_ui: accounts::AccountUi,
     secret: RefCell<secret_chat::State>,
@@ -202,6 +218,7 @@ struct App {
     resume: RefCell<resume::Resume>,
     targets: RefCell<Vec<profiles::Target>>,
     mcp_scope:RefCell<mcp_state::Session>,
+    local_extras:RefCell<local_extras::State>,
     updating: Cell<bool>,
     loading: Cell<bool>,
     done: Cell<bool>,
@@ -258,8 +275,8 @@ unsafe extern "system" fn field_proc(
         let ptr=GetWindowLongPtrW(GetParent(hwnd),GWLP_USERDATA) as *const App;
         if !ptr.is_null(){let pos=if msg==WM_RBUTTONUP{let mut p=POINT{x:lp as i16 as i32,y:(lp>>16)as i16 as i32};ClientToScreen(hwnd,&mut p);((p.x as u16 as usize)|((p.y as u16 as usize)<<16))as isize}else{lp};(*ptr).editor_context(pos);return 0;}
     }
-    if id==TYPE&&msg==WM_IME_STARTCOMPOSITION{editor_art::composing(true);}
-    if id==TYPE&&matches!(msg,WM_IME_ENDCOMPOSITION|WM_KILLFOCUS){editor_art::composing(false);}
+    if msg==WM_IME_STARTCOMPOSITION{hotkey_ui::composition(hwnd,true);}
+    if matches!(msg,WM_IME_ENDCOMPOSITION|WM_KILLFOCUS|WM_NCDESTROY){hotkey_ui::composition(hwnd,false);}
     let result = DefSubclassProc(hwnd, msg, wp, lp);
     if id==TYPE&&matches!(msg,WM_PAINT|WM_PRINTCLIENT)&&GetWindowTextLengthW(hwnd)>0{
         let ptr=GetWindowLongPtrW(GetParent(hwnd),GWLP_USERDATA)as *const App;
@@ -513,6 +530,7 @@ impl App {
         }
         if self.picker_click(x, y) { return; }
         if self.contact_click(x,y) {return;}
+        if self.reading_filter_click(x,y){return;}
         if self.pinned_click(x,y){return;}
         self.discard_context();
         if x < g.side && self.model.borrow().find.active && !self.nav.open.get() && y >= 99 {
@@ -657,42 +675,31 @@ impl App {
 
     unsafe fn key(&self, key: u16, focus: HWND) -> bool {
         let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+        let shift = GetKeyState(VK_SHIFT as i32) < 0;
+        let alt = GetKeyState(VK_MENU as i32) < 0;
         if self.locked.get(){if key==VK_RETURN{self.unlock_app();}return true}
+        // IME candidate navigation and AltGr character entry belong to the
+        // native control, not to any user-configurable or legacy shortcut.
+        if editor_art::is_composing()||GetKeyState(VK_RMENU as i32)<0||GetKeyState(VK_LWIN as i32)<0||GetKeyState(VK_RWIN as i32)<0{return false}
+        if focus!=self.hwnd&&focus!=self.editor&&focus!=self.search&&focus!=self.picker_input(){return false}
         if accessibility::key(self,key,focus){return true;}
-        if ctrl&&GetKeyState(VK_MENU as i32)<0&&key==VK_K{self.command_palette("");return true;}
-        if key==VK_RETURN&&focus==self.search{let q=get_text(self.search);if let Some(q)=q.trim_start().strip_prefix('>'){self.command_palette(q.trim());return true;}}
-        if ctrl && GetKeyState(VK_MENU as i32)<0 && key==VK_L && self.privacy.enabled(){self.lock_app();return true;}
-        if ctrl&&GetKeyState(VK_MENU as i32)<0&&key==VK_G&&self.live_location_active(){self.live_location_stop();return true;}
-        if ctrl && GetKeyState(VK_MENU as i32)<0 && key==VK_C {self.call_menu();return true;}
-        if ctrl && GetKeyState(VK_MENU as i32)<0 && GetKeyState(VK_SHIFT as i32)<0 && key==VK_D && !self.panel.open(){self.dev_settings();return true;}
+        if key==VK_ESCAPE&&self.reading_escape(){return true;}
+        if let Some(handled)=self.shortcut_key(key,focus){return handled}
+        // Unmapped Alt/system combinations stay with USER32 (Alt+F4, menus).
+        if alt{return false}
+        if key==VK_RETURN&&!ctrl&&!shift&&!alt&&focus==self.search{let q=get_text(self.search);if let Some(q)=q.trim_start().strip_prefix('>'){self.command_palette(q.trim());return true;}}
         if self.contact_key(key,ctrl){return true;}
-        if ctrl && key == VK_L && GetKeyState(VK_SHIFT as i32) < 0 && !self.panel.open() && focus == self.editor {
-            self.toggle_link_preview();
-            return true;
-        }
         if self.social_key(key,focus){return true}
         if key == VK_ESCAPE && self.picker_open() { self.picker_close(); return true; }
-        if ctrl && key == VK_E && self.show_editor() { self.picker_toggle(); return true; }
         if self.picker_open() && focus==self.picker_input() {
-            if key==VK_RETURN{self.picker_search_commit();return true;}
+            if key==VK_RETURN&&!ctrl&&!shift&&!alt{self.picker_search_commit();return true;}
             return false;
-        }
-        if ctrl && key == VK_OEM_COMMA {
-            if self.panel.open() {
-                self.close_settings();
-            } else {
-                self.show_settings(settings::LOOK);
-            }
-            return true;
         }
         if self.panel.open() {
             match key {
                 VK_ESCAPE => self.close_settings(),
                 VK_UP | VK_DOWN | VK_TAB => self.panel_next(if key == VK_UP { -1 } else { 1 }),
                 VK_PRIOR | VK_NEXT => self.settings_scroll(if key == VK_PRIOR { 1 } else { -1 }),
-                VK_M if ctrl => self.show_settings(settings::ACCOUNTS),
-                VK_J if ctrl => self.show_settings(settings::ASTRA),
-                VK_D if ctrl => self.show_settings(settings::LOOK),
                 _ => {}
             }
             return true;
@@ -703,99 +710,24 @@ impl App {
             && self.nav_can_back()
             && !self.ui.borrow().bar()
             && self.ui.borrow().zoom.is_none()
-        {
-            self.jump_back();
-            return true;
-        }
-        if ctrl && focus==self.editor && GetKeyState(VK_SHIFT as i32)<0 && key==VK_M {
-            self.format_menu();
-            return true;
-        }
-        if ctrl && focus==self.editor && GetKeyState(VK_SHIFT as i32)<0 && matches!(key,VK_S|VK_C|VK_Q|VK_K|VK_P|VK_D) {
-            self.format_choice(match key { VK_S=>5,VK_C=>6,VK_Q=>8,VK_K=>9,VK_D=>11,_=>7 });
-            return true;
-        }
-        if ctrl && focus == self.editor && matches!(key, VK_B | VK_I | VK_U | VK_S) {
-            self.format_selection(key);
-            return true;
-        }
-        let alt=GetKeyState(VK_MENU as i32)<0;
-        if alt&&!ctrl&&key==VK_LEFT{self.jump_back();return true}
-        if alt&&!ctrl&&key==VK_RIGHT{self.jump_forward();return true}
-        if ctrl&&key==VK_END&&focus!=self.editor&&focus!=self.search{self.history_latest(true);return true}
-        if ctrl&&key==VK_HOME&&focus!=self.editor&&focus!=self.search{self.history_scroll_delta(2_000_000);return true}
-        if self.selection_key(key, ctrl) {
-            return true;
-        }
-        if ctrl
-            && key == VK_V
-            && (focus == self.editor || focus == self.hwnd)
-            && GetKeyState(VK_MENU as i32) >= 0
-            && self.paste_attachment()
-        {
-            return true;
-        }
+        {self.jump_back();return true;}
+        if self.selection_key(key, ctrl&&!shift&&!alt) {return true;}
+        if ctrl&&!shift&&!alt&&key==VK_V&&(focus==self.editor||focus==self.hwnd)&&self.paste_attachment(){return true}
         match key {
-            VK_G if ctrl && GetKeyState(VK_SHIFT as i32)<0 => self.group_menu(),
-            VK_L if ctrl => self.folder_menu(),
-            VK_T if ctrl && self.forum_active() => self.show_topics(!self.nav.open.get()),
             VK_ESCAPE if self.nav.open.get() => self.show_topics(false),
-            VK_RETURN if focus == self.search && self.nav.open.get() => self.choose_topic_row(0),
-            VK_K if ctrl => {
-                SetFocus(self.search);
-                SendMessageW(self.search, EM_SETSEL, 0, -1);
+            VK_RETURN if !ctrl&&!shift&&!alt&&focus==self.search&&self.nav.open.get()=>self.choose_topic_row(0),
+            VK_RETURN if !ctrl&&!shift&&!alt&&focus==self.search=>{
+                if self.model.borrow().find.active{self.result_click(0)}else{self.search_chats()}
             }
-            VK_D if ctrl => self.show_settings(settings::LOOK),
-            VK_M if ctrl => self.accounts(),
-            VK_J if ctrl => self.show_settings(settings::ASTRA),
-            VK_R if ctrl => self.restore_failed(),
-            VK_F5
-                if self
-                    .model
-                    .borrow()
-                    .selected()
-                    .is_some_and(|c| c.retry.is_some()) =>
-            {
-                self.retry_page();
-                self.redraw();
+            VK_ESCAPE if self.model.borrow().find.active=>{
+                self.model.borrow_mut().find.reset();SetWindowTextW(self.search,w!(""));self.left_redraw();
             }
-            VK_F5 => self.refresh(),
-            VK_RETURN if focus == self.search => {
-                if self.model.borrow().find.active {
-                    self.result_click(0)
-                } else {
-                    self.search_chats()
-                }
-            }
-            VK_F if ctrl => self.search_messages(GetKeyState(VK_SHIFT as i32) < 0),
-            VK_BACK if ctrl && focus != self.editor && focus != self.search => self.jump_back(),
-            VK_ESCAPE if self.model.borrow().find.active => {
-                self.model.borrow_mut().find.reset();
-                SetWindowTextW(self.search, w!(""));
-                self.left_redraw();
-            }
-            VK_RETURN if focus == self.editor => {
-                if GetKeyState(VK_SHIFT as i32) < 0 || (self.preferences.get().ctrl_enter && !ctrl)
-                {
-                    return false;
-                }
-                self.local_send()
-            }
-            VK_ESCAPE => {
-                SetWindowTextW(self.search, w!(""));
-                SetFocus(self.editor);
-            }
-            VK_TAB if self.model.borrow().can_write() => {
-                SetFocus(if focus == self.search {
-                    self.editor
-                } else {
-                    self.search
-                });
-            }
-            VK_PRIOR | VK_NEXT=>self.history_page_step(key==VK_PRIOR),
-            VK_HOME if focus!=self.editor&&focus!=self.search=>self.history_scroll_delta(2_000_000),
-            VK_END if focus!=self.editor&&focus!=self.search=>self.history_latest(true),
-            _ => return false,
+            VK_ESCAPE=>{SetWindowTextW(self.search,w!(""));SetFocus(self.editor);}
+            VK_TAB if !ctrl&&!alt&&self.model.borrow().can_write()=>{SetFocus(if focus==self.search{self.editor}else{self.search});}
+            VK_PRIOR|VK_NEXT if !ctrl&&!alt&&focus!=self.editor&&focus!=self.search=>self.history_page_step(key==VK_PRIOR),
+            VK_HOME if !ctrl&&!alt&&focus!=self.editor&&focus!=self.search=>self.history_scroll_delta(2_000_000),
+            VK_END if !ctrl&&!alt&&focus!=self.editor&&focus!=self.search=>self.history_latest(true),
+            _=>return false,
         }
         true
     }
@@ -881,13 +813,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_RBUTTONUP|WM_MOUSEWHEEL|WM_MOUSEMOVE|WM_LBUTTONUP|WM_LBUTTONDBLCLK|WM_COMMAND=>return 0,
             WM_DROPFILES=>{windows_sys::Win32::UI::Shell::DragFinish(wp as HANDLE);return 0},
             WM_SETFOCUS=>return 0,
-            WM_CLOSE=>{if a.checkpoint().is_ok(){a.resume.borrow_mut().loaded=false;DestroyWindow(hwnd);}return 0},
+            WM_CLOSE=>{if a.checkpoint().is_ok(){a.transfer_retire_snapshot();a.resume.borrow_mut().loaded=false;DestroyWindow(hwnd);}return 0},
             _=>{}
         }
     }
     match msg {
         WM_CLOSE => {
             if a.leave_ready() {
+                a.transfer_retire_snapshot();
                 a.resume.borrow_mut().loaded = false;
                 DestroyWindow(hwnd);
             }
@@ -1033,6 +966,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             a.relayout();
         }
         WM_TIMER if wp==stickers::PICKER_SEARCH_TIMER=>a.picker_search_commit(),
+        WM_TIMER if wp==timer_ids::READING_EXTRAS=>a.reading_tick(),
         WM_TIMER if wp==timer_ids::PINNED=>a.pins_tick(),
         WM_TIMER if wp==timer_ids::VIEWERS=>a.message_viewers_tick(),
         WM_TIMER if wp==draft_sync::TIMER=>a.draft_sync_tick(),
@@ -1089,7 +1023,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             GetCursorPos(&mut pt);
             ScreenToClient(hwnd, &mut pt);
             let (x, y) = (g.hit_unit(pt.x), g.hit_unit(pt.y));
-            let hit = if a.history_nav_hit(x,y)||a.call_control_hit(x,y)||a.update_button_hit(x,y)||a.pinned_hit(x,y){true}else if a.contact_is_open()&&(a.contact_overlay()||x>=g.side) {true} else if a.picker_contains(x,y) {true} else if a.panel.open() {
+            let hit = if a.reading_filter_hit(x,y)||a.history_nav_hit(x,y)||a.call_control_hit(x,y)||a.update_button_hit(x,y)||a.pinned_hit(x,y){true}else if a.contact_is_open()&&(a.contact_overlay()||x>=g.side) {true} else if a.picker_contains(x,y) {true} else if a.panel.open() {
                 a.settings_hit(x, y) != 0
             } else if a.nav_hit(x, y) {
                 true
@@ -1140,7 +1074,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_TIMER if wp==audio_ui::AUDIO_TIMER=>a.audio_tick(),
         WM_TIMER if wp==speech_ui::TIMER=>a.speech_tick(),
-        WM_TIMER if wp==autoload::TIMER=>{a.autoload_tick();a.reaction_refresh_tick();},
+        WM_TIMER if wp==autoload::TIMER=>{a.autoload_tick();a.reaction_refresh_tick();a.expire_export_batch();},
         WM_TIMER if wp==live_location::TIMER=>a.live_location_tick(),
         WM_TIMER if wp==record_ui::RECORD_TIMER=>a.record_tick(),
         WM_TIMER if wp == options::WALL_CLOCK => a.step(),
@@ -1230,6 +1164,7 @@ unsafe fn create() -> Result<Box<App>, u32> {
     }
     let geo = Geo::from_pixels(width, height, dpi);
     let app = Box::new(App {
+        reading: RefCell::default(),
         updater: RefCell::default(),
         contact_ui: RefCell::default(),
         checklist_state:RefCell::default(),
@@ -1262,6 +1197,7 @@ unsafe fn create() -> Result<Box<App>, u32> {
         resume: RefCell::default(),
         targets: RefCell::default(),
         mcp_scope:RefCell::default(),
+        local_extras:RefCell::default(),
         updating: Cell::new(false),
         loading: Cell::new(false),
         done: Cell::new(false),
@@ -1346,7 +1282,23 @@ fn main() {
         let updating_from = if arg == "--update-post" {std::env::args_os().nth(2)} else {None};
         if arg == "--update-post" && updating_from.is_none() {std::process::exit(2);}
         if !hidden&&updating_from.is_none()&&activate_existing_window(){return}
+        // Serialize ordinary startup against native installation/removal.
+        let startup_operation=if !hidden&&updating_from.is_none(){
+            let op=std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.to_owned())).ok_or_else(||"Не найден путь Hadal.".to_owned()).and_then(|p|runtime_ownership::Operation::acquire(&p));
+            match op{Ok(v)=>Some(v),Err(e)=>{MessageBoxW(null_mut(),accounts::wide(&e).as_ptr(),w!("Hadal"),MB_ICONWARNING);return}}
+        }else{None};
+        if !hidden&&updating_from.is_none(){
+            if std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.join(".hadal-installer-transaction.json"))).is_some_and(|p|std::fs::symlink_metadata(p).is_ok()){
+                MessageBoxW(null_mut(),w!("Обнаружена незавершённая установка. Запусти HadalInstaller и выбери «Восстановить»."),w!("Hadal"),MB_ICONWARNING);return
+            }
+        }
         if !hidden && updating_from.is_none() && !update_install::preflight(){return;}
+        // Separate profile-data deletion uses the same user-local guard. Keep
+        // it for the whole authenticated UI lifetime, including tray hiding.
+        let _profile_operation=if !hidden{
+            let op=std::env::var_os("LOCALAPPDATA").map(|p|std::path::PathBuf::from(p).join("Hadal")).ok_or_else(||"Не найдена папка профилей.".to_owned()).and_then(|p|runtime_ownership::Operation::acquire(&p));
+            match op{Ok(v)=>Some(v),Err(e)=>{MessageBoxW(null_mut(),accounts::wide(&e).as_ptr(),w!("Hadal"),MB_ICONWARNING);return}}
+        }else{None};
         let a = create().unwrap_or_else(|_| {
             if !hidden {
                 MessageBoxW(
@@ -1387,12 +1339,15 @@ fn main() {
             if let Some(stage)=updating_from.as_deref(){if update_install::post_start(stage).is_err(){DestroyWindow(a.hwnd);return;}if let Err(e)=update_install::repair_start_menu(){a.alert(&format!("Hadal обновлён, но ярлык в меню «Пуск» не создан: {e}"));}}
             a.update_start();
         }
+        drop(startup_operation);
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             // USER32 emits WM_SYSKEYDOWN for Alt combinations; keep Alt+F4
             // and other native system shortcuts outside application routing.
-            let nav_alt=msg.message==WM_SYSKEYDOWN&&GetKeyState(VK_MENU as i32)<0&&((GetKeyState(VK_CONTROL as i32)<0&&msg.wParam as u16==VK_K)||(GetKeyState(VK_CONTROL as i32)>=0&&matches!(msg.wParam as u16,VK_LEFT|VK_RIGHT)));
+            let nav_alt=msg.message==WM_SYSKEYDOWN&&a.shortcut_syskey(msg.wParam as u16,msg.hwnd);
+            if (msg.message==WM_KEYDOWN||nav_alt)&&(msg.lParam as usize&(1usize<<30))!=0&&a.shortcut_repeat_blocked(msg.wParam as u16,msg.hwnd){continue}
             if (msg.message == WM_KEYDOWN||nav_alt)
+                && !a.reading_aux_window(msg.hwnd)
                 && (a.gallery_key(msg.hwnd, msg.wParam as u16)
                     || a.key(msg.wParam as u16, msg.hwnd))
             {

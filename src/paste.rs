@@ -196,6 +196,7 @@ impl App {
         }
         self.remember_attachments(&uploads);
         self.ui.borrow_mut().uploads.extend(uploads);
+        if self.ui.borrow().uploads.iter().any(|u|u.temp.is_none()&&u.recent_lock.as_ref().is_some_and(|g|g.digest().is_none()&&!g.failed())){SetTimer(self.hwnd,crate::timer_ids::LOCAL_RECENT,200,None);}
         self.refresh_ui();
         SetFocus(self.editor);
         Ok(())
@@ -204,11 +205,11 @@ impl App {
         if self.busy.get() || !self.show_editor() || !self.ui.borrow().forward.is_empty() {
             return false;
         }
-        let chat = self.model.borrow().current_id();
+        let chat = self.model.borrow().current_id();let profile=self.profile();let topic=self.current_topic();
         self.busy.set(true);
         let data = read(self.hwnd);
-        self.busy.set(false);
-        if self.model.borrow().current_id() != chat || !self.show_editor() {
+        self.busy.set(self.locked.get());
+        if self.profile()!=profile||self.current_topic()!=topic||self.model.borrow().current_id() != chat || !self.show_editor() {
             return true;
         }
         let result = match data {

@@ -23,6 +23,7 @@ pub struct Session {
     crypto: CryptoMailbox,
     pub receiver: Receiver<Value>,
     thread: JoinHandle<()>,
+    retirement:std::sync::Arc<std::sync::Mutex<Option<crate::receipts::Book>>>,
 }
 impl Session {
     pub fn spawn(
@@ -34,6 +35,8 @@ impl Session {
         let (events, receiver) = mpsc::sync_channel::<Value>(512);
         let (crypto, crypto_worker) = crate::conference_crypto::channel();
         let profile = p.clone();
+        let retirement=std::sync::Arc::new(std::sync::Mutex::new(None));
+        let keep=retirement.clone();
         let thread = thread::Builder::new()
             .name("hadal-td".into())
             .spawn(move || {
@@ -48,6 +51,8 @@ impl Session {
                 if let Err(e) = connect(&p, commands, crypto_worker, &report) {
                     report(json!({"@type":"localError","text":e}));
                 }
+                // Last worker-owned Arc outlives all TDLib input reads.
+                drop(keep);
             })
             .map_err(|_| "Не удалось запустить поток Telegram.")?;
         Ok(Self {
@@ -56,6 +61,7 @@ impl Session {
             crypto,
             receiver,
             thread,
+            retirement,
         })
     }
     pub fn send(&self, v: Value) -> bool {
@@ -74,6 +80,12 @@ impl Session {
         drop(self.receiver);
         drop(self.sender);
         self.thread
+    }
+    /// TDLib can still be reading local input files after the UI disconnects.
+    /// Keep the exact Book leases/snapshots until the real session thread ends.
+    pub fn retire_with_uploads(self,book:crate::receipts::Book)->JoinHandle<()>{
+        *self.retirement.lock().unwrap_or_else(|e|e.into_inner())=Some(book);
+        self.retire()
     }
 }
 
@@ -393,6 +405,7 @@ pub(crate) fn memory_session() -> (Session, Receiver<Value>, SyncSender<Value>) 
         crypto,
         receiver,
         thread: thread::spawn(|| {}),
+        retirement:std::sync::Arc::new(std::sync::Mutex::new(None)),
     };
     (session, commands, events)
 }

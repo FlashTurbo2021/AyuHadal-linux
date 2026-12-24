@@ -38,6 +38,7 @@ pub struct Target {
 pub struct Settings {
     pub wallpaper: u8,
     pub ctrl_enter: bool,
+    pub hotkeys:crate::hotkey_data::Bindings,
     pub avatars: bool,
     pub thumbnails: bool,
     pub motion: bool,
@@ -52,6 +53,7 @@ impl Default for Settings {
         Self {
             wallpaper: 0,
             ctrl_enter: false,
+            hotkeys:Default::default(),
             avatars: true,
             thumbnails: true,
             motion: true,
@@ -218,6 +220,7 @@ fn decode_settings(bytes: &[u8]) -> Option<Settings> {
     Some(Settings {
         wallpaper,
         ctrl_enter: value["ctrl_enter"].as_bool().unwrap_or(false),
+        hotkeys:if value.get("hotkeys").is_none(){Default::default()}else{crate::hotkey_data::Bindings::parse(&value["hotkeys"],value["ctrl_enter"].as_bool().unwrap_or(false)).ok()?},
         avatars: value["avatars"].as_bool()?,
         thumbnails: value["thumbnails"].as_bool()?,
         motion: value["motion"].as_bool()?,
@@ -228,6 +231,7 @@ fn decode_settings(bytes: &[u8]) -> Option<Settings> {
 }
 
 fn encode_settings(s: Settings) -> Result<String> {
+    s.hotkeys.validate(s.ctrl_enter)?;
     if s.theme>2{return Err("Неизвестная тема оформления.".into())}
     if s.wallpaper > MAX_WALLPAPER {
         return Err("Неизвестный вариант обоев.".into());
@@ -235,7 +239,7 @@ fn encode_settings(s: Settings) -> Result<String> {
     Ok(json!({
         "version": 2,
         "wallpaper": s.wallpaper,
-        "ctrl_enter":s.ctrl_enter,"avatars": s.avatars,
+        "ctrl_enter":s.ctrl_enter,"hotkeys":s.hotkeys.json(),"avatars": s.avatars,
         "thumbnails": s.thumbnails,
         "motion": s.motion,"theme":s.theme,"wide_channel":s.wide_channel,"minimize_to_tray":s.minimize_to_tray,"close_to_tray":s.close_to_tray,
     })
@@ -244,7 +248,7 @@ fn encode_settings(s: Settings) -> Result<String> {
 
 /// One local preference file shared by all profiles, including demo mode.
 pub fn settings() -> Settings {
-    let bytes=root(false).ok().and_then(|base|read_small(&base.join(SETTINGS),4096).ok());
+    let bytes=root(false).ok().and_then(|base|read_small(&base.join(SETTINGS),16384).ok());
     let Some(bytes)=bytes else{return Settings::default()};
     let Some(settings)=decode_settings(&bytes)else{return Settings::default()};
     // Rewrite only a valid old record using the existing atomic safe-path
@@ -637,6 +641,15 @@ mod tests {
     const ID: &str = "0123456789abcdef0123456789abcdef";
 
     #[test]
+    fn keyboard_preferences_roundtrip_and_reject_conflict(){
+        let mut s=Settings::default();let action=crate::hotkey_data::Action::Palette;
+        s.hotkeys.0[action as usize]=crate::hotkey_data::CTRL|crate::hotkey_data::SHIFT|b'Y' as u16;
+        let encoded=encode_settings(s).unwrap();assert_eq!(decode_settings(encoded.as_bytes()),Some(s));
+        s.hotkeys.0[action as usize]=crate::hotkey_data::CTRL|b'K' as u16;
+        assert!(encode_settings(s).is_err());
+    }
+
+    #[test]
     fn settings_round_trip_without_profile_or_disk() {
         let defaults = Settings::default();
         assert_eq!(defaults.wallpaper, 0);
@@ -646,6 +659,7 @@ mod tests {
             let s = Settings {
                 wallpaper,
                 ctrl_enter: false,
+                hotkeys:Default::default(),
                 avatars: false,
                 thumbnails: true,
                 motion: false,theme:2,wide_channel:true,minimize_to_tray:true,close_to_tray:false,
@@ -869,3 +883,19 @@ pub fn mcp_payload_hash(route:&str,key:&str,question:bool,text:&str)->Result<Str
     let dir=std::env::temp_dir().join(format!("Hadal-mcp-test-{}",nonce().unwrap()));fs::create_dir(&dir).unwrap();let path=dir.join("synthetic.mcp.dpapi");let context="Hadal/test/mcp-synthetic";
     assert!(mcp_store_at(&path,context,None).unwrap().is_null());let initial=json!({"version":2,"reservation":"unknown"});mcp_store_at(&path,context,Some(&initial)).unwrap();assert_eq!(mcp_store_at(&path,context,None).unwrap(),initial);assert!(mcp_store_at(&path,"other-account",None).is_err());
     let final_=json!({"version":2,"reservation":"sent","id":123});mcp_store_at(&path,context,Some(&final_)).unwrap();assert_eq!(mcp_store_at(&path,context,None).unwrap(),final_);fs::write(&path,b"corrupted synthetic record").unwrap();assert!(mcp_store_at(&path,context,None).is_err());fs::remove_file(&path).unwrap();fs::remove_dir(&dir).unwrap();}}
+
+// Independent local-only snippet collection; DPAPI and account-scoped atomic replacement.
+pub fn snippet_store(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{
+    let (old,context)=target_location(p,me,data.is_some())?;
+    mcp_store_at(&old.with_extension("snippets.dpapi"),&format!("{context}/snippets/v1"),data)
+}
+
+pub fn local_extras(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{
+    let (old,context)=target_location(p,me,true)?;
+    mcp_store_at(&old.with_extension("local-extras.dpapi"),&format!("{context}/local-extras/v1"),data)
+}
+
+#[cfg(test)]mod local_extra_native_test{
+ use super::*;
+ #[test]fn local_metadata_dpapi_account_binding_roundtrip(){let dir=std::env::temp_dir().join(format!("Hadal-local-extra-{}",nonce().unwrap()));fs::create_dir(&dir).unwrap();let path=dir.join("extras.dpapi");let mut d=crate::local_extras_data::Data::default();assert!(d.set(9,crate::local_extras_data::Row{label:Some(crate::local_extras_data::Label::Project),note:"synthetic private note".into()}));let v=d.packet("p",42);mcp_store_at(&path,"Hadal/test/local-extra/p/42",Some(&v)).unwrap();let blob=fs::read(&path).unwrap();assert!(!blob.windows(b"synthetic private note".len()).any(|w|w==b"synthetic private note"));assert_eq!(mcp_store_at(&path,"Hadal/test/local-extra/p/42",None).unwrap(),v);assert!(mcp_store_at(&path,"Hadal/test/local-extra/p/43",None).is_err());fs::remove_file(path).unwrap();fs::remove_dir(dir).unwrap();}
+}

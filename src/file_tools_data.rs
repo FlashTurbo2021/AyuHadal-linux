@@ -12,7 +12,7 @@ pub struct Chat {pub title:String,pub observed:i64,pub read:i64,pub rows:Vec<Row
 #[derive(Clone,Default,Debug)]
 pub struct Stats {pub sends:u64,pub uploads:u64,pub downloads:u64,pub exports:u64}
 #[derive(Default,Debug)]
-pub struct State {pub recent:Vec<Recent>,pub chats:BTreeMap<i64,Chat>,pub rules:BTreeMap<String,String>,pub stats:Stats,pub last_download:Option<(i64,i64)>,pub last_sync:i64}
+pub struct State {pub recent:Vec<Recent>,pub chats:BTreeMap<i64,Chat>,pub rules:BTreeMap<String,String>,pub stats:Stats,pub last_download:Option<(i64,i64)>,pub last_sync:i64,pub transfer_history:Vec<crate::transfer_data::Row>}
 pub fn short(s:&str,n:usize)->String{s.chars().take(n).collect()}
 /// TDLib 1.8.72: approximate aggregate; unknown file types excluded.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -40,13 +40,13 @@ impl State{
   self.rules.retain(|k,v|v.len()<=32768&&(KINDS.iter().any(|(x,_)|x==k)||k.strip_prefix("chat:").and_then(|x|x.parse::<i64>().ok()).is_some()));
   while self.rules.len()>128{self.rules.pop_first();}
  }
- pub fn packet(&self)->Value{json!({"recent":self.recent.iter().map(|r|json!([r.path,r.name,r.size,r.stamp,r.at,r.digest])).collect::<Vec<_>>(),"cache":self.chats.iter().map(|(id,c)|json!([id,c.title,c.observed,c.read,c.rows.iter().map(|r|json!([r.id,r.date,r.out,r.text])).collect::<Vec<_>>()])).collect::<Vec<_>>(),"rules":self.rules,"stats":[self.stats.sends,self.stats.uploads,self.stats.downloads,self.stats.exports],"last_download":self.last_download,"last_sync":self.last_sync})}
+ pub fn packet(&self)->Value{json!({"recent":self.recent.iter().map(|r|json!([r.path,r.name,r.size,r.stamp,r.at,r.digest])).collect::<Vec<_>>(),"cache":self.chats.iter().map(|(id,c)|json!([id,c.title,c.observed,c.read,c.rows.iter().map(|r|json!([r.id,r.date,r.out,r.text])).collect::<Vec<_>>()])).collect::<Vec<_>>(),"rules":self.rules,"stats":[self.stats.sends,self.stats.uploads,self.stats.downloads,self.stats.exports],"last_download":self.last_download,"last_sync":self.last_sync,"transfer_history":self.transfer_history.iter().map(crate::transfer_data::Row::packet).collect::<Vec<_>>()})}
  pub fn load(v:&Value,now:i64)->Self{let mut s=Self::default();
   s.recent=v["recent"].as_array().into_iter().flatten().take(24).filter_map(|r|Some(Recent{path:r[0].as_str()?.into(),name:short(r[1].as_str()?,256),size:r[2].as_u64()?,stamp:r[3].as_u64()?,at:r[4].as_i64()?,digest:serde_json::from_value(r[5].clone()).ok()})).collect();
   s.chats=v["cache"].as_array().into_iter().flatten().take(48).filter_map(|c|Some((c[0].as_i64()?,Chat{title:short(c[1].as_str()?,180),observed:c[2].as_i64()?,read:c[3].as_i64()?,rows:c[4].as_array()?.iter().take(24).filter_map(|r|Some(Row{id:r[0].as_i64()?,date:r[1].as_i64()?,out:r[2].as_bool()?,text:short(r[3].as_str()?,2000)})).collect()}))).collect();
   s.rules=v["rules"].as_object().into_iter().flatten().take(128).filter_map(|(k,v)|Some((k.clone(),v.as_str()?.into()))).collect();
   let n=|i:usize|v["stats"][i].as_u64().unwrap_or(0);s.stats=Stats{sends:n(0),uploads:n(1),downloads:n(2),exports:n(3)};
-  s.last_download=v["last_download"][0].as_i64().zip(v["last_download"][1].as_i64());if s.last_download.is_some_and(|(id,msg)|id==0||msg<=0||crate::secret_data::is_secret(id)){s.last_download=None;}s.last_sync=v["last_sync"].as_i64().unwrap_or(0).min(now);s.prune(now);s}
+  s.last_download=v["last_download"][0].as_i64().zip(v["last_download"][1].as_i64());if s.last_download.is_some_and(|(id,msg)|id==0||msg<=0||crate::secret_data::is_secret(id)){s.last_download=None;}s.last_sync=v["last_sync"].as_i64().unwrap_or(0).min(now);s.transfer_history=crate::transfer_data::load(&v["transfer_history"]);s.prune(now);s}
  pub fn remember(&mut self,r:Recent){if self.recent.iter().any(|x|x.path.eq_ignore_ascii_case(&r.path)&&x.at>r.at){return}self.recent.retain(|x|!x.path.eq_ignore_ascii_case(&r.path));let now=r.at;self.recent.insert(0,r);self.prune(now);}
  pub fn observe(&mut self,id:i64,title:&str,read:i64,row:Row,now:i64){if id==0||crate::secret_data::is_secret(id){return}let c=self.chats.entry(id).or_default();c.title=short(title,180);c.observed=now;c.read=read.max(c.read);c.rows.retain(|x|x.id!=row.id);c.rows.push(row);self.last_sync=now;self.prune(now);}
  pub fn remove(&mut self,chat:i64,id:i64){if let Some(c)=self.chats.get_mut(&chat){c.rows.retain(|r|r.id!=id);}}

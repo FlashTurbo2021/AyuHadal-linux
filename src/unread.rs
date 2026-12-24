@@ -29,7 +29,7 @@ pub fn active_counts(chat:&Chat)->Counts{
 }
 pub unsafe fn draw(p:&Pen,m:&Model,a:&App,bottom:i32){
     let Some(c)=m.selected()else{return};
-    if m.stream||m.demo||m.bot||!m.ready||!a.ui.borrow().selected.is_empty()||!a.ui.borrow().forward.is_empty(){return}
+    if a.reading_filter_active_for(m)||m.stream||m.demo||m.bot||!m.ready||!a.ui.borrow().selected.is_empty()||!a.ui.borrow().forward.is_empty(){return}
     let counts=active_counts(c);
     let mut y=bottom-54-if a.history_jump_visible(){46}else{0};
     let x=p.g.w-68;
@@ -107,6 +107,7 @@ impl App{
         self.open_chat(None,Some(chat));self.redraw();true
     }
     pub fn unread_visible(&self,chat:i64,topic:i32,id:i64,stream:bool){
+        if self.reading_filter_active(){return}
         let matching=self.ui.borrow().unread_mark==Some((chat,topic,id));
         if !matching{return}
         self.ui.borrow_mut().unread_mark=None;

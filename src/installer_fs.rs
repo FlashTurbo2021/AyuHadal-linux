@@ -133,17 +133,19 @@ fn restore(root:&Path,stage:&Path,journal:&Journal)->Result<()>{
     remove_regular(&root.join(JOURNAL))?;Ok(())
 }
 pub fn recover(root:&Path,profile:&Path)->Result<()>{
+    let _operation=crate::runtime_ownership::Operation::acquire(root)?;
     target(&root.to_string_lossy(),profile)?;let _root=update_winfile::lock_dirs(root)?;target(&root.to_string_lossy(),profile)?;let f=open_read(&root.join(JOURNAL))?;let mut bytes=Vec::new();f.take(16385).read_to_end(&mut bytes).map_err(|e|err("Не удалось прочитать журнал установки",e))?;
     let journal=Journal::parse(&bytes).ok_or("Журнал незавершённой установки повреждён; файлы не изменены.")?;let parent=root.parent().ok_or("Некорректная папка")?;let stage=parent.join(&journal.stage);
     if !safe_stage(parent,&stage){return Err("Резервная папка отсутствует или небезопасна.".into())}
     {let _stage=update_winfile::lock_dirs(&stage)?;restore(root,&stage,&journal)?;}
     clean(&stage);Ok(())
 }
-#[derive(Debug)]pub struct Installed{pub root:PathBuf,pub version:Version,verified:BTreeMap<&'static str,[u8;32]>}
+#[derive(Debug)]pub struct Installed{pub root:PathBuf,pub version:Version,pub ownership_ready:bool,verified:BTreeMap<&'static str,[u8;32]>}
 pub fn install(root:PathBuf,profile:PathBuf,plan:Plan,rel:Release,progress:&AtomicU64,cancel:&AtomicBool,phase:&AtomicU8)->Result<Installed>{
     target(&root.to_string_lossy(),&profile)?;
     if plan.version().is_some_and(|v|v>rel.version){return Err("Установленная версия новее стабильного релиза. Понижение не выполняется.".into())}
     let parent=root.parent().ok_or("Некорректная папка установки")?;let _parents=ensure_parent(parent)?;
+    let _op=crate::runtime_ownership::Operation::acquire(&root)?;
     if inspect(&root)?!=plan{return Err("Папка изменилась после подтверждения. Выбери её повторно.".into())}
     let _root=if plan==Plan::Missing{Vec::new()}else{update_winfile::lock_dirs(&root)?};target(&root.to_string_lossy(),&profile)?;preflight_closed(&root,&plan)?;
     let mut stage=new_stage(parent)?;let _stage=update_winfile::lock_dirs(&stage.path)?;
@@ -176,7 +178,8 @@ pub fn install(root:PathBuf,profile:PathBuf,plan:Plan,rel:Release,progress:&Atom
     drop(_stage);
     let _installed_dirs=update_winfile::lock_dirs(&root)?;
     for name in FILES{if hash_file(&root.join(name))?!=verified[name]{return Err(format!("Установленный файл {name} изменился после публикации."))}}
-    Ok(Installed{root,version:rel.version,verified})
+    let ownership_ready=crate::runtime_ownership::publish(&root,&crate::runtime_ownership::Ownership{version:rel.version,hashes:verified.clone()}).is_ok();
+    Ok(Installed{root,version:rel.version,verified,ownership_ready})
 }
 
 /// Explicit post-install launch. Hold read/delete/write exclusion through

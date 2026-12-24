@@ -262,18 +262,20 @@ impl PlaybackJob{
 impl Drop for PlaybackJob{fn drop(&mut self){self.cancel.store(true,Ordering::Release);}}
 // Native progress dialog: receiver polled on its own HWND, conversion runs
 // in a cancellable worker. No app RefCell/Win32 UI is touched off-thread.
-struct Progress<T>{
+struct Progress<'a,T>{
     owner:*const App,
     recv:Receiver<Result<T,String>>,
     cancel:Arc<AtomicBool>,
     done:RefCell<Option<Result<T,String>>>,
+    title:String,
+    guard:&'a dyn Fn()->bool,
     text:String,
     start:Instant,
 }
 unsafe extern "system" fn progress_proc<T>(hwnd:HWND,msg:u32,wp:usize,lp:isize)->isize{
     if msg==WM_INITDIALOG{
-        let p=lp as *const Progress<T>;SetWindowLongPtrW(hwnd,GWLP_USERDATA,lp);if p.is_null(){EndDialog(hwnd,IDCANCEL as isize);return 1}
-        let p=&*p;SetWindowTextW(hwnd,w!("Hadal · Локальное видео"));
+        let p=lp as *const Progress<'_,T>;SetWindowLongPtrW(hwnd,GWLP_USERDATA,lp);if p.is_null(){EndDialog(hwnd,IDCANCEL as isize);return 1}
+        let p=&*p;SetWindowTextW(hwnd,accounts::wide(&p.title).as_ptr());
         let owner=GetWindow(hwnd,GW_OWNER);let mut bounds:RECT=zeroed();GetWindowRect(owner,&mut bounds);
         let dpi=GetDpiForWindow(owner).max(96) as i32;let s=|x:i32|x*dpi/96;
         let (width,height)=(s(430),s(180));SetWindowPos(hwnd,null_mut(),bounds.left+(bounds.right-bounds.left-width)/2,bounds.top+(bounds.bottom-bounds.top-height)/2,width,height,SWP_NOZORDER);
@@ -282,13 +284,13 @@ unsafe extern "system" fn progress_proc<T>(hwnd:HWND,msg:u32,wp:usize,lp:isize)-
         let button=CreateWindowExW(0,w!("BUTTON"),w!("Отмена"),WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_DEFPUSHBUTTON as u32,s(290),s(84),s(110),s(30),hwnd,IDCANCEL as HMENU,instance,null());
         if label.is_null()||button.is_null(){EndDialog(hwnd,IDCANCEL as isize);return 1}
         let font=GetStockObject(DEFAULT_GUI_FONT)as usize;SendMessageW(label,WM_SETFONT,font,1);SendMessageW(button,WM_SETFONT,font,1);
-        SetFocus(button);SetTimer(hwnd,crate::timer_ids::CODEC_PROGRESS,100,None);return 0;
+        SetFocus(button);if !(p.guard)()||SetTimer(hwnd,crate::timer_ids::CODEC_PROGRESS,100,None)==0{EndDialog(hwnd,IDCANCEL as isize);return 1}return 0;
     }
-    let p=GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Progress<T>;
+    let p=GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Progress<'_,T>;
     if p.is_null(){return 0}let p=&*p;
     match msg{
         WM_TIMER if wp==crate::timer_ids::CODEC_PROGRESS=>{
-            if (*p.owner).locked.get()||IsWindow((*p.owner).hwnd)==0 {
+            if (*p.owner).locked.get()||IsWindow((*p.owner).hwnd)==0||!(p.guard)() {
                 // Parent account lock or owner destruction invalidates the operation.
                 p.cancel.store(true,Ordering::Release);KillTimer(hwnd,crate::timer_ids::CODEC_PROGRESS);EndDialog(hwnd,IDCANCEL as isize);return 1;
             }
@@ -304,15 +306,18 @@ unsafe extern "system" fn progress_proc<T>(hwnd:HWND,msg:u32,wp:usize,lp:isize)-
     }
 }
 unsafe fn progress<T:Send+'static>(app:&App,text:&str,work:impl FnOnce(&AtomicBool)->Result<T,String>+Send+'static)->Result<T,String>{
+    progress_named(app,"Hadal · Локальное видео",text,&||true,work)
+}
+pub(crate) unsafe fn progress_named<T:Send+'static>(app:&App,title:&str,text:&str,guard:&dyn Fn()->bool,work:impl FnOnce(&AtomicBool)->Result<T,String>+Send+'static)->Result<T,String>{
     let (tx,recv)=mpsc::sync_channel(1);let cancel=Arc::new(AtomicBool::new(false));let c=cancel.clone();
-    thread::Builder::new().name("Hadal video conversion".into()).spawn(move||{let value=work(&c);let _=tx.send(value);}).map_err(|_|"Не удалось запустить кодек.")?;
-    let p=Progress{owner:app,recv,cancel,done:RefCell::new(None),text:text.into(),start:Instant::now()};
+    thread::Builder::new().name("Hadal local operation".into()).spawn(move||{let value=work(&c);let _=tx.send(value);}).map_err(|_|"Не удалось запустить кодек.")?;
+    let p=Progress{owner:app,recv,cancel,done:RefCell::new(None),title:title.into(),guard,text:text.into(),start:Instant::now()};
     let template=[(WS_POPUP|WS_CAPTION|WS_SYSMENU|WS_CLIPCHILDREN|DS_MODALFRAME as u32),0,0,0,0,0];
     let enabled=IsWindowEnabled(app.hwnd)!=0;app.busy.set(true);
-    let n=DialogBoxIndirectParamW(GetModuleHandleW(null()),template.as_ptr().cast(),app.hwnd,Some(progress_proc::<T>),(&p as *const Progress<T>)as isize);
+    let n=DialogBoxIndirectParamW(GetModuleHandleW(null()),template.as_ptr().cast(),app.hwnd,Some(progress_proc::<T>),(&p as *const Progress<'_,T>)as isize);
     p.cancel.store(true,Ordering::Release);app.busy.set(app.locked.get());
     if enabled&&IsWindow(app.hwnd)!=0&&IsWindowEnabled(app.hwnd)==0{EnableWindow(app.hwnd,1);}
-    if n==IDOK as isize{p.done.into_inner().unwrap_or_else(||Err("Кодек не вернул результат.".into()))}else{Err("Подготовка видео отменена; файл не изменён.".into())}
+    if n==IDOK as isize{p.done.into_inner().unwrap_or_else(||Err("Кодек не вернул результат.".into()))}else{Err("Локальная операция отменена; файл не изменён.".into())}
 }
 struct Preview<'a>{
     owner:*const App,

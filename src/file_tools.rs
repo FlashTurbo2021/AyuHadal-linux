@@ -5,22 +5,54 @@ use crate::file_tools_data::{self as data,Recent,Row};
 use std::{path::Path,os::windows::{fs::{MetadataExt,OpenOptionsExt},io::AsRawHandle},fs,io::Read,sync::{Arc,mpsc,atomic::{AtomicBool,Ordering}}};
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW,FILE_FLAG_OPEN_REPARSE_POINT,FILE_ATTRIBUTE_REPARSE_POINT,FILE_SHARE_READ,GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
 #[derive(Default)]
-pub struct State {pub data:data::State,pub snapshots:Vec<(Recent,interaction::Upload)>,stats_request:Option<StatsRequest>,captures:Vec<Capture>,repeat:Option<Repeat>}
+pub struct State {pub data:data::State,pub snapshots:Vec<(Recent,interaction::Upload)>,stats_request:Option<StatsRequest>,captures:Vec<Capture>,repeat:Option<Repeat>,draft_check:Option<DraftCheck>}
+struct DraftCheck{scope:(String,i64,i32),cancel:Arc<AtomicBool>,rx:mpsc::Receiver<Result<Vec<(String,[u8;32],Arc<LockedFile>)>,String>>}
+impl Drop for DraftCheck{fn drop(&mut self){self.cancel.store(true,Ordering::Release);}}
 struct Capture{scope:(String,i64),cancel:Arc<AtomicBool>,rx:mpsc::Receiver<(Recent,Option<interaction::Upload>)>}
 impl Drop for Capture{fn drop(&mut self){self.cancel.store(true,Ordering::Relaxed)}}
 struct Repeat{scope:(String,i64),chat:i64,topic:i32,cancel:Arc<AtomicBool>,rx:mpsc::Receiver<Result<(Recent,Arc<LockedFile>,Option<interaction::Upload>),String>>}
 impl Drop for Repeat{fn drop(&mut self){self.cancel.store(true,Ordering::Relaxed)}}
 /// Hold the file and every ancestor without delete sharing; file itself has
 /// no write sharing. The same ordinary path remains stable through Book ack.
-pub struct LockedFile{path:String,file:fs::File,_dirs:Vec<fs::File>}
+pub struct LockedFile{path:String,file:fs::File,_dirs:Vec<fs::File>,digest:std::sync::OnceLock<[u8;32]>,failed:AtomicBool,size:u64}
 impl LockedFile{
  fn identity(file:&fs::File)->Option<(u32,u32,u32)>{let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};if unsafe{GetFileInformationByHandle(file.as_raw_handle().cast(),&mut info)}==0{return None}Some((info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow))}
  pub fn matches_path(&self,path:&str)->bool{if self.path!=path{return false}let Some(id)=Self::identity(&self.file)else{return false};Self::open(path).and_then(|other|Self::identity(&other.file))==Some(id)}
- fn open(path:&str)->Option<Self>{if !local(path){return None}let p=Path::new(path);let dirs=update_winfile::lock_dirs(p.parent()?).ok()?;
+ pub fn open(path:&str)->Option<Self>{if !local(path){return None}let p=Path::new(path);let dirs=update_winfile::lock_dirs(p.parent()?).ok()?;
   let file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p).ok()?;
   let m=file.metadata().ok()?;if !m.is_file()||m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT!=0||m.len()==0{return None}
-  Some(Self{path:path.into(),file,_dirs:dirs})}
- fn hash(&self,cancel:&AtomicBool)->Result<[u8;32],String>{struct Reader<'a>{file:&'a fs::File,cancel:&'a AtomicBool}impl Read for Reader<'_>{fn read(&mut self,buf:&mut[u8])->std::io::Result<usize>{if self.cancel.load(Ordering::Relaxed){return Err(std::io::Error::other("Отменено"))}self.file.read(buf)}}update_winfile::sha256(&mut Reader{file:&self.file,cancel})}
+  Some(Self{path:path.into(),file,_dirs:dirs,digest:std::sync::OnceLock::new(),failed:AtomicBool::new(false),size:m.len()})}
+ pub fn digest(&self)->Option<[u8;32]>{self.digest.get().copied()}
+ pub fn failed(&self)->bool{self.failed.load(Ordering::Acquire)}
+ pub fn len(&self)->u64{self.size}
+ pub fn hash(&self,cancel:&AtomicBool)->Result<[u8;32],String>{self.hash_impl(||cancel.load(Ordering::Relaxed))}
+ fn hash_impl(&self,cancel:impl Fn()->bool)->Result<[u8;32],String>{
+  if let Some(d)=self.digest(){return Ok(d)}
+  // Use positional reads: recent and ordinary draft hashing may share the
+  // same locked handle. Never race their file cursor.
+  struct Reader<'a,F>{file:&'a fs::File,cancel:F,at:u64}
+  impl<F:Fn()->bool> Read for Reader<'_,F>{fn read(&mut self,buf:&mut[u8])->std::io::Result<usize>{
+   use std::os::windows::fs::FileExt;
+   if (self.cancel)(){return Err(std::io::Error::other("Отменено"))}
+   let n=self.file.seek_read(buf,self.at)?;self.at+=n as u64;Ok(n)
+  }}
+  let d=update_winfile::sha256(&mut Reader{file:&self.file,cancel,at:0})?;
+  let _=self.digest.set(d);Ok(d)
+ }
+ /// One bounded worker for selected ordinary files. A weak job never keeps a
+ /// discarded draft alive, and checks ownership between every read.
+ pub fn capture(path:&str,needs_digest:bool)->Result<Arc<Self>,String>{
+  let guard=Arc::new(Self::open(path).ok_or("Файл недоступен, изменяется или путь небезопасен. Выбери обычный локальный файл.")?);
+  if needs_digest{
+   static JOBS:std::sync::OnceLock<Option<mpsc::SyncSender<std::sync::Weak<LockedFile>>>>=std::sync::OnceLock::new();
+   let queue=JOBS.get_or_init(||{let(tx,rx)=mpsc::sync_channel::<std::sync::Weak<LockedFile>>(128);
+    std::thread::Builder::new().name("hadal-attachment-digest".into()).spawn(move||{
+     while let Ok(weak)=rx.recv(){if let Some(file)=weak.upgrade(){if file.hash_impl(||Arc::strong_count(&file)==1).is_err()&&Arc::strong_count(&file)>1{file.failed.store(true,Ordering::Release);}}}
+    }).ok().map(|_|tx)
+   }).as_ref().ok_or("Не удалось начать проверку вложений.")?;
+   queue.try_send(Arc::downgrade(&guard)).map_err(|_|"Очередь проверки вложений заполнена. Повтори действие.")?;
+  }Ok(guard)
+ }
 }
 
 struct StatsRequest{nonce:u64,scope:(String,i64),started:std::time::Instant,body:String,result:Option<Option<data::Storage>>}
@@ -39,6 +71,45 @@ pub fn fingerprint(path:&str)->Option<(u64,u64)>{
 fn directory(path:&str)->bool{local(path)&&update_winfile::lock_dirs(Path::new(path)).is_ok()}
 fn stamp(t:i64)->String{if t<=0{return "—".into()}live::day(t).map(|(y,m,d)|format!("{d:02}.{m:02}.{y} {}",live::time(t))).unwrap_or_else(||"—".into())}
 impl App{
+ fn attachment_scope(&self)->Option<(String,i64,i32)>{
+  if self.locked.get()||!self.show_editor(){return None}
+  let chat=self.model.borrow().current_id()?;let profile=self.profile().map(|p|p.id).unwrap_or_else(||"demo".into());
+  Some((profile,chat,self.current_topic()))
+ }
+ pub unsafe fn verify_restored_attachments(&self){
+  let Some(scope)=self.attachment_scope()else{return};
+  if self.resume.borrow().file_tools.draft_check.is_some(){self.alert("Проверка вложений уже выполняется.");return}
+  let selected={let ui=self.ui.borrow();ui.uploads.iter().filter(|f|f.recent_lock.is_none()).map(|f|(f.path.clone(),f.recent_digest)).collect::<Vec<_>>()};
+  if selected.is_empty(){return}
+  if selected.iter().any(|(_,d)|d.is_none()){self.alert("В одном из старых вложений нет SHA-256. Удали его из черновика и выбери файл заново явно.");return}
+  let (tx,rx)=mpsc::sync_channel(1);let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();
+  if std::thread::Builder::new().name("hadal-draft-verify".into()).spawn(move||{
+   let result=(||{let mut checked=Vec::new();for(path,digest) in selected{
+    let expected=digest.ok_or("Не сохранён SHA-256")?;let lock=Arc::new(LockedFile::open(&path).ok_or("Файл недоступен или изменён.")?);
+    if lock.hash(&stop)?!=expected{return Err("Содержимое вложения изменилось. Удали его из черновика и выбери заново.".into())}
+    checked.push((path,expected,lock));
+   }Ok(checked)})();let _=tx.send(result);
+  }).is_err(){self.alert("Не удалось начать проверку.");return}
+  self.resume.borrow_mut().file_tools.draft_check=Some(DraftCheck{scope,cancel,rx});
+  if SetTimer(self.hwnd,crate::timer_ids::LOCAL_RECENT,200,None)==0{self.resume.borrow_mut().file_tools.draft_check=None;self.alert("Не удалось запустить проверку.");return}
+  self.redraw();
+ }
+ unsafe fn draft_check_tick(&self){
+  let scope=self.attachment_scope();let result={
+   let mut r=self.resume.borrow_mut();let f=&mut r.file_tools;
+   if f.draft_check.as_ref().is_some_and(|q|scope.as_ref()!=Some(&q.scope)){f.draft_check=None;}
+   let value=f.draft_check.as_ref().and_then(|q|match q.rx.try_recv(){Ok(v)=>Some(v),Err(mpsc::TryRecvError::Empty)=>None,Err(mpsc::TryRecvError::Disconnected)=>Some(Err("Проверка прервана.".into()))});
+   if value.is_some(){f.draft_check=None;}
+   value
+  };
+  if let Some(result)=result{match result{
+   Ok(checked)=>{let mut ui=self.ui.borrow_mut();
+    if checked.iter().all(|(p,d,_)|ui.uploads.iter().any(|f|f.path==*p&&f.recent_digest==Some(*d)&&f.recent_lock.is_none())){
+     for (p,d,guard) in checked{for f in ui.uploads.iter_mut().filter(|f|f.path==p&&f.recent_digest==Some(d)&&f.recent_lock.is_none()){f.recent_lock=Some(guard.clone());}}
+    }drop(ui);self.refresh_ui();
+   },Err(e)=>self.alert(&e)
+  }}
+ }
  fn file_scope(&self)->Option<(String,i64)>{
   let m=self.model.borrow();if self.locked.get()||!m.ready||m.demo||m.bot||m.stream||m.me==0||!self.resume.borrow().loaded{return None}Some((self.profile()?.id,m.me))
  }
@@ -52,7 +123,7 @@ impl App{
   let now=date_ui::now();let mut selected=Vec::new();
   // Capture the actual ordinary file handle at explicit selection, before
   // leaving the UI path; hashing itself takes place only in the worker.
-  for f in uploads.iter().take(24){if let Some(lock)=LockedFile::open(&f.path){let Ok(m)=lock.file.metadata()else{continue};
+  for f in uploads.iter().take(24){if let Some(lock)=f.recent_lock.clone(){let Ok(m)=lock.file.metadata()else{continue};
    if f.temp.is_some()&&m.len()>32*1024*1024{continue}
    selected.push((Recent{path:f.path.clone(),name:f.name.clone(),size:m.len(),stamp:m.last_write_time(),at:now,digest:None},lock,f.temp.as_ref().map(|_|f.clone())));
   }}
@@ -97,6 +168,7 @@ impl App{
   if SetTimer(self.hwnd,crate::timer_ids::LOCAL_RECENT,200,None)==0{self.resume.borrow_mut().file_tools.repeat=None;self.alert("Не удалось запустить проверку файла.");}
  }
  pub unsafe fn local_recent_tick(&self){
+  if !self.busy.get(){self.draft_check_tick();}
   let scope=self.file_scope();let mut captured=Vec::new();
   {let mut r=self.resume.borrow_mut();let f=&mut r.file_tools;
    f.captures.retain(|job|{if scope.as_ref()!=Some(&job.scope){return false}
@@ -109,8 +181,9 @@ impl App{
   if f.repeat.as_ref().is_some_and(|q|scope.as_ref()!=Some(&q.scope)||current!=Some(q.chat)||topic!=q.topic){f.repeat=None;}
   let result=if !self.busy.get(){f.repeat.as_ref().and_then(|q|match q.rx.try_recv(){Ok(v)=>Some(v),Err(mpsc::TryRecvError::Empty)=>None,Err(mpsc::TryRecvError::Disconnected)=>Some(Err("Проверка файла не завершена.".into()))})}else{None};
   if result.is_some(){f.repeat=None}
-  if f.repeat.is_none()&&f.captures.is_empty(){KillTimer(self.hwnd,crate::timer_ids::LOCAL_RECENT);}
-  drop(r);
+  let hashing=self.ui.borrow().uploads.iter().any(|u|u.temp.is_none()&&u.recent_lock.as_ref().is_some_and(|g|g.digest().is_none()&&!g.failed()));
+  if f.repeat.is_none()&&f.captures.is_empty()&&f.draft_check.is_none()&&!hashing{KillTimer(self.hwnd,crate::timer_ids::LOCAL_RECENT);}
+  drop(r);self.redraw();
   if let Some(result)=result{if !self.show_editor()||!current.is_some_and(|c|self.file_tools_allowed(c))||self.ui.borrow().edit.is_some()||self.ui.borrow().recording.is_some(){return}
    match result.and_then(|(r,lock,temp)|{
     let checked=self.prepare_upload(r.path.clone(),temp.as_ref().and_then(|f|f.temp.clone()))?;

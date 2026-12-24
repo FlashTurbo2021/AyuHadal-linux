@@ -31,6 +31,7 @@ pub const UPDATE:usize=925;
 pub const TRAY:usize=926;
 pub const LOCAL_STATS:usize=927;
 pub const LOCAL_RECENT:usize=928;
+pub const READING_EXTRAS:usize=929;
 pub const READER_MEDIA_WINDOW:usize=981;
 pub const CHECKLIST_WINDOW:usize=982;
 pub const POLL_VOTERS_WINDOW:usize=983;

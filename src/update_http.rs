@@ -77,6 +77,15 @@ pub fn latest(current:Version)->Result<Option<Release>,String>{
     let v=serde_json::from_slice(&bytes).map_err(|_|"Некорректные данные GitHub")?;
     update_data::latest(&v,current).map_err(str::to_owned)
 }
+pub fn exact(version:Version)->Result<Release,String>{
+    let now=Instant::now();
+    let r=get("api.github.com",&format!("/repos/{REPOSITORY}/releases/tags/{}",version.tag()),true)?;
+    if r.request.status()?!=200{return Err("Официальный релиз установленной версии недоступен.".into())}
+    let mut bytes=Vec::new();body(&r,&mut bytes,2*1024*1024,false,now,&AtomicU64::new(0),&AtomicBool::new(false),Duration::from_secs(60))?;
+    let v=serde_json::from_slice(&bytes).map_err(|_|"Некорректные данные GitHub")?;
+    let rel=update_data::latest(&v,Version([0,0,0,0])).map_err(str::to_owned)?.ok_or("Некорректный релиз")?;
+    if rel.version!=version{return Err("GitHub вернул другую версию.".into())}Ok(rel)
+}
 pub fn download(rel:&Release,out:&mut dyn Write,progress:&AtomicU64,cancel:&AtomicBool)->Result<(),String>{
     let start=Instant::now();
     let url=rel.download_url();

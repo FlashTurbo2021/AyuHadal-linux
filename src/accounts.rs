@@ -68,6 +68,8 @@ impl App {
     }
 
     pub fn disconnect(&self) {
+        unsafe{self.reading_reset();}
+        self.local_extras.borrow_mut().clear();
         self.story_reset();self.reader_media_disconnect();self.poll_voters_reset();self.checklist_reset();self.article_map_reset();
         self.live_location_retire();
         unsafe{self.secret_reset();}
@@ -77,6 +79,7 @@ impl App {
         self.stickers.borrow_mut().reset_session();
         self.contact_ui.replace(Default::default());
         unsafe{KillTimer(self.hwnd,contacts::TIMER);}
+        self.transfer_retire_snapshot();
         if self.resume.borrow().loaded {
             let _ = unsafe { self.checkpoint() };
         }
@@ -91,9 +94,9 @@ impl App {
         self.loading.set(false);
         self.targets.borrow_mut().clear();
         self.mcp_scope.replace(Default::default());
-        *self.book.borrow_mut() = Default::default();
-        if let Some(old) = old {
-            self.retiring.replace(Some(old.retire()));
+        let book=std::mem::take(&mut *self.book.borrow_mut());
+        if let Some(old)=old{
+            self.retiring.replace(Some(old.retire_with_uploads(book)));
         }
     }
     pub fn show_editor(&self) -> bool {
@@ -135,6 +138,7 @@ impl App {
         self.input_visible();
     }
     pub unsafe fn reset_model(&self, label: &str, bot: bool, demo: bool) {
+        self.local_extras.borrow_mut().clear();
         self.nav_reset();self.show_topics(false);
         self.loading.set(false);
         self.done.set(false);

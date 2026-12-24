@@ -1,0 +1,128 @@
+//! Portable preference packet: explicit field allowlist, never a serialized
+//! profile, session or account. Import validation is all-or-nothing.
+use serde_json::{json,Value};
+use crate::hotkey_data::Bindings;
+pub const MAX_BYTES:usize=16*1024;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct View{pub wallpaper:u8,pub theme:u8,pub wide_channel:bool,pub minimize_to_tray:bool,pub close_to_tray:bool}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Resource{pub avatars:bool,pub thumbnails:bool,pub motion:bool}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Keyboard{pub ctrl_enter:bool,pub hotkeys:Bindings}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Bundle{pub view:View,pub resource:Resource,pub keyboard:Keyboard}
+// serde_json's Value parser accepts duplicate object members. The portable
+// allowlist requires exactly one meaning for each field, including nested
+// shortcut keys. Run this bounded lexical walk only after JSON syntax is
+// validated; it rejects duplicate decoded names (including escaped names).
+fn unique_keys(bytes:&[u8])->Result<(),String>{
+    use std::collections::BTreeSet;
+    let mut stack:Vec<Option<BTreeSet<String>>>=vec![];
+    let mut i=0;
+    while i<bytes.len(){
+        match bytes[i]{
+            b'{' => stack.push(Some(BTreeSet::new())),
+            b'[' => stack.push(None),
+            b'}'|b']'=>{stack.pop();}
+            b'"'=>{
+                let begin=i;i+=1;
+                while i<bytes.len()&&bytes[i]!=b'"'{if bytes[i]==b'\\'{i+=1;}i+=1;}
+                if i==bytes.len(){return Err("Незакрытая строка в JSON.".into())}
+                let mut k=i+1;while k<bytes.len()&&bytes[k].is_ascii_whitespace(){k+=1}
+                if bytes.get(k)==Some(&b':'){
+                    let name:String=serde_json::from_slice(&bytes[begin..=i]).map_err(|_|"Некорректный ключ.")?;
+                    let set=stack.last_mut().and_then(Option::as_mut).ok_or("Некорректная структура JSON.")?;
+                    if !set.insert(name){return Err("Повторяющееся поле в пакете JSON.".into())}
+                }
+            }
+            _=>{}
+        }
+        i+=1;
+    }
+    Ok(())
+}
+#[derive(Clone,Copy)]
+pub struct Selection{pub view:[bool;5],pub resource:[bool;3],pub keyboard:bool}
+impl Default for Selection{fn default()->Self{Self{view:[true;5],resource:[true;3],keyboard:true}}}
+impl Selection{
+    pub fn any(&self)->bool{self.view.iter().any(|v|*v)||self.resource.iter().any(|v|*v)||self.keyboard}
+    pub fn selected(&self,group:usize,field:usize)->bool{match group{0=>self.view[field],1=>self.resource[field],_=>self.keyboard}}
+    pub fn group_mark(&self,group:usize)->&'static str{
+        let (yes,total)=match group{0=>(self.view.iter().filter(|v|**v).count(),5),1=>(self.resource.iter().filter(|v|**v).count(),3),_=>(usize::from(self.keyboard),1)};
+        if yes==total{"✓"}else if yes==0{"○"}else{"◐"}
+    }
+    pub fn toggle_group(&mut self,group:usize){let value=self.group_mark(group)!="✓";match group{0=>self.view.fill(value),1=>self.resource.fill(value),_=>self.keyboard=value}}
+    pub fn toggle_field(&mut self,group:usize,field:usize){match group{0=>self.view[field]=!self.view[field],1=>self.resource[field]=!self.resource[field],_=>{}}}
+}
+
+fn exact(v:&Value,keys:&[&str])->Result<(),String>{
+    let m=v.as_object().ok_or("Нужен объект JSON.")?;
+    if m.len()!=keys.len()||keys.iter().any(|k|!m.contains_key(*k)){return Err("Пакет содержит неизвестные или отсутствующие поля.".into())}
+    Ok(())
+}
+fn opt(v:&Value,k:&str)->Result<bool,String>{v[k].as_bool().ok_or_else(||format!("Некорректный параметр {k}."))}
+fn enum8(v:&Value,k:&str,max:u8)->Result<u8,String>{v[k].as_u64().filter(|&n|n<=max as u64).map(|n|n as u8).ok_or_else(||format!("Некорректный параметр {k}."))}
+impl Bundle{
+    pub fn select(mut self,incoming:Self,selection:Selection)->Self{
+        if selection.view[0]{self.view.wallpaper=incoming.view.wallpaper;}
+        if selection.view[1]{self.view.theme=incoming.view.theme;}
+        if selection.view[2]{self.view.wide_channel=incoming.view.wide_channel;}
+        if selection.view[3]{self.view.minimize_to_tray=incoming.view.minimize_to_tray;}
+        if selection.view[4]{self.view.close_to_tray=incoming.view.close_to_tray;}
+        if selection.resource[0]{self.resource.avatars=incoming.resource.avatars;}
+        if selection.resource[1]{self.resource.thumbnails=incoming.resource.thumbnails;}
+        if selection.resource[2]{self.resource.motion=incoming.resource.motion;}
+        // Send-mode and complete keyboard map are one validated group,
+        // preventing partial imports from creating a hidden local conflict.
+        if selection.keyboard{self.keyboard=incoming.keyboard;}
+        self
+    }
+    pub fn value(&self)->Value{
+        json!({"format":"hadal-ui-preferences","version":1,
+            "view":{"wallpaper":self.view.wallpaper,"theme":self.view.theme,"wide_channel":self.view.wide_channel,"minimize_to_tray":self.view.minimize_to_tray,"close_to_tray":self.view.close_to_tray},
+            "resource":{"avatars":self.resource.avatars,"thumbnails":self.resource.thumbnails,"motion":self.resource.motion},
+            "keyboard":{"ctrl_enter":self.keyboard.ctrl_enter,"hotkeys":self.keyboard.hotkeys.json()}})
+    }
+    pub fn bytes(&self)->Result<Vec<u8>,String>{self.keyboard.hotkeys.validate(self.keyboard.ctrl_enter)?;let result=serde_json::to_vec_pretty(&self.value()).map_err(|_|"Не удалось создать пакет.")?;if result.len()>MAX_BYTES{return Err("Пакет слишком большой.".into())}Ok(result)}
+    pub fn parse(bytes:&[u8])->Result<Self,String>{
+        if bytes.is_empty()||bytes.len()>MAX_BYTES{return Err("Пакет слишком большой или пуст.".into())}
+        let v:Value=serde_json::from_slice(bytes).map_err(|_|"Файл — не корректный JSON.")?;
+        unique_keys(bytes)?;
+        exact(&v,&["format","version","view","resource","keyboard"])?;
+        if v["format"]!="hadal-ui-preferences"||v["version"]!=1{return Err("Неизвестная версия пакета Hadal.".into())}
+        let w=&v["view"];let r=&v["resource"];let k=&v["keyboard"];
+        exact(w,&["wallpaper","theme","wide_channel","minimize_to_tray","close_to_tray"])?;
+        exact(r,&["avatars","thumbnails","motion"])?;
+        exact(k,&["ctrl_enter","hotkeys"])?;
+        let ctrl_enter=opt(k,"ctrl_enter")?;
+        Ok(Self{view:View{wallpaper:enum8(w,"wallpaper",2)?,theme:enum8(w,"theme",2)?,wide_channel:opt(w,"wide_channel")?,minimize_to_tray:opt(w,"minimize_to_tray")?,close_to_tray:opt(w,"close_to_tray")?},
+            resource:Resource{avatars:opt(r,"avatars")?,thumbnails:opt(r,"thumbnails")?,motion:opt(r,"motion")?},
+            keyboard:Keyboard{ctrl_enter,hotkeys:Bindings::parse(&k["hotkeys"],ctrl_enter)?}})
+    }
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    fn fixture()->Bundle{Bundle{view:View{wallpaper:2,theme:1,wide_channel:true,minimize_to_tray:false,close_to_tray:true},resource:Resource{avatars:false,thumbnails:false,motion:false},keyboard:Keyboard{ctrl_enter:true,hotkeys:Bindings::default()}}}
+    #[test]fn selected_fields_do_not_touch_other_groups(){
+        let old=fixture();let mut new=old;new.view.theme=2;new.view.wallpaper=1;new.resource.motion=true;new.keyboard.ctrl_enter=false;
+        let mut selection=Selection{view:[false;5],resource:[false;3],keyboard:false};
+        selection.toggle_field(0,1);assert_eq!(selection.group_mark(0),"◐");
+        let merged=old.select(new,selection);
+        assert_eq!(merged.view.theme,2);assert_eq!(merged.view.wallpaper,old.view.wallpaper);assert_eq!(merged.resource,old.resource);assert_eq!(merged.keyboard,old.keyboard);
+        selection.toggle_group(0);selection.toggle_group(1);selection.toggle_group(2);assert_eq!(old.select(new,selection),new);
+    }
+    #[test]fn packet_round_trip_strict_allowlist(){
+        let p=fixture();assert_eq!(Bundle::parse(&p.bytes().unwrap()).unwrap(),p);
+        for key in ["profile","token","dpapi","chats","session","mcp","stream","secrets"]{let mut bad=p.value();bad[key]=json!("private");assert!(Bundle::parse(&serde_json::to_vec(&bad).unwrap()).is_err());}
+        let mut bad=p.value();bad["resource"]["limits"]=json!([1,2,3]);assert!(Bundle::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
+        let mut bad=p.value();bad["keyboard"]["hotkeys"]["secret"]=json!(42);assert!(Bundle::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
+    }
+    #[test]fn rejects_invalid_types_and_conflicts(){
+        let mut bad=fixture().value();bad["view"]["wallpaper"]=json!(999);assert!(Bundle::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
+        let mut bad=fixture().value();bad["keyboard"]["hotkeys"]["search_global"]=json!(crate::hotkey_data::CTRL|b'K' as u16);assert!(Bundle::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
+        assert!(Bundle::parse(&vec![b' ';MAX_BYTES+1]).is_err());
+        let valid=String::from_utf8(fixture().bytes().unwrap()).unwrap();
+        let duplicate=valid.replacen("\"version\": 1", "\"version\": 1, \"vers\\u0069on\": 1", 1);
+        assert!(Bundle::parse(duplicate.as_bytes()).is_err());
+    }
+}

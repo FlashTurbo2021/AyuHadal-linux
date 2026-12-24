@@ -87,12 +87,13 @@ pub unsafe fn sidebar(p: &Pen, m: &Model, t: &Theme, app: &App) {
     } else {
         m.query.is_empty()
     };
+    let search_hint=app.shortcut_label(crate::hotkey_data::Action::SearchChats);
     p.text(
         s - 76,
         57,
         51,
         39,
-        if empty { "Ctrl+K" } else { "\u{e711}" },
+        if empty { &search_hint } else { "\u{e711}" },
         if empty { SMALL } else { TINY_ICON },
         t.soft,
         DT_CENTER,
@@ -355,7 +356,7 @@ unsafe fn header(p: &Pen, m: &Model, t: &Theme, app: &App) {
     p.fill(s, 0, g.w - s + 2, HEAD, t.base);
     p.fill(s, HEAD - 1, g.w - s + 2, 1, t.line);
     if let Some(chat) = m.selected() {
-        let nav_room=if app.history_header_available(m){38}else{0};
+        let nav_room=(if app.history_header_available(m){38}else{0})+(if app.reading_filter_button(m){38}else{0});
         avatar(p, app, m, m.active, [s + 21, 16, 42], t.base);
         p.text(
             s + 76,
@@ -387,6 +388,7 @@ unsafe fn header(p: &Pen, m: &Model, t: &Theme, app: &App) {
             format!("От имени: {name}")
         });
         app.history_header_draw(p,m,t);
+        app.reading_filter_button_draw(p,m,t);
         if let Some(scope)=&chat.forum.scope{
             p.text(s+76,36,(g.w-s-211-nav_room).max(20),22,&scope.title,SUB,t.secondary,0);
             p.text(g.w-115,18,96,38,if scope.saved{"Источники"}else{"← Назад"},BOLD,t.ink,DT_CENTER);
@@ -478,10 +480,13 @@ pub unsafe fn draw(
         return 0;
     }
     let mut pos = offset;
-    let history_top=HEAD+app.pinned_height(m);
+    let filter_top=HEAD+app.pinned_height(m);
+    let filter_h=app.reading_filter_height(m);
+    let history_top=filter_top+filter_h;
     if RectVisible(
         p.dc,&g.rect(g.side,HEAD,g.w-g.side,app.pinned_height(m)),
     )!=0{app.draw_pinned(p,m,&t);}
+    if filter_h>0&&RectVisible(p.dc,&g.rect(g.side,filter_top,g.w-g.side,filter_h))!=0{app.reading_filter_draw(p,m,&t);}
     if RectVisible(
         p.dc,
         &g.rect(g.side, history_top, g.w - g.side, g.h - history_top - BOTTOM),
@@ -564,7 +569,7 @@ unsafe fn topic_sidebar(p: &Pen, m: &Model, t: &Theme, app: &App) {
             y,
             width,
             TOPIC_ROW,
-            &topic.name,
+            if m.stream{"Тема"}else{&topic.name},
             if active { NAME } else { BODY },
             t.ink,
             0,

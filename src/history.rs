@@ -650,7 +650,8 @@ unsafe fn draw_ghost(p:&Pen,a:&App,m:&Model,t:&Theme,msg:&Message,time:&str,row:
 pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i32 {
     let g = p.g;
     let dc = p.dc;
-    let viewport_top=HEAD+a.pinned_height(m);
+    let filter=a.reading_filter_active_for(m);
+    let viewport_top=HEAD+a.pinned_height(m)+a.reading_filter_height(m);
     a.ui.borrow_mut().clear_hits();
     let Some(chat) = m.selected() else {a.nav.scroll.borrow_mut().clear();return 0 };
     let bar = (if a.ui.borrow().bar() { 48 } else { 0 }) + a.sender_strip();
@@ -680,13 +681,14 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
     let mut previous = None;
     let mut previous_day: Option<Day> = None;
     let sponsored = chat
-        .sponsored.as_ref().filter(|_|chat.forum.scope.is_none())
+        .sponsored.as_ref().filter(|_|!filter&&chat.forum.scope.is_none())
         .map(|(_, text)| (&ad, "", text.as_str()));
-    let ghosts=if !m.stream&&!a.locked.get()&&!m.bot&&!m.demo{a.resume.borrow().dev_archive.deleted_lines(chat,m.me)}else{Vec::new()};
+    let ghosts=if !filter&&!m.stream&&!a.locked.get()&&!m.bot&&!m.demo{a.resume.borrow().dev_archive.deleted_lines(chat,m.me)}else{Vec::new()};
     let mut merged=chat.recent.iter().chain(ghosts.iter()).collect::<Vec<_>>();
     merged.sort_by_key(|l|std::cmp::Reverse((l.data.date,l.data.id)));
+    if filter{merged.retain(|l|a.reading_filter_matches(m,&l.data));}
     let rows=merged.iter().map(|l|(&l.data,l.time.as_str(),l.body.as_str()));
-    let first_unread = chat.divider.and_then(|boundary| {
+    let first_unread = chat.divider.filter(|_|!filter).and_then(|boundary| {
         chat.recent
             .iter()
             .find(|r| {
@@ -775,6 +777,12 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         });
         let text=if msg.card.is_some(){""}else{special_text.as_deref().unwrap_or_else(||item.map_or(body,|media|media.caption.as_str()))};
 
+        // Projection only changes the painted text/entity offsets, never the message.
+        let projected=if !msg.local_deleted&&!msg.restricted&&!m.stream&&!crate::rich_layout::has_spoiler(&msg.format)&&!a.code_expanded(msg)&&msg.format["text"].as_str()==Some(text){
+            crate::code_extras_data::collapse(&msg.format)
+        }else{None};
+        let text=projected.as_ref().and_then(|f|f["text"].as_str()).unwrap_or(text);
+        let layout_format=projected.as_ref().unwrap_or(&msg.format);
         // Hash geometry inputs only. Read ticks and selection are painted live.
         let mut hash = DefaultHasher::new();
         (
@@ -832,7 +840,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
                 max_w - 30
             }.max(1);
             SelectObject(dc, p.fonts.0[BODY]);
-            let layout = (!text.is_empty() && !large_visual).then(|| crate::rich_layout::Layout::new(dc,text,&msg.format,g.s(wrap),g.dpi,&revealed,msg.restricted,msg.protected));
+            let layout = (!text.is_empty() && !large_visual).then(|| crate::rich_layout::Layout::new(dc,text,layout_format,g.s(wrap),g.dpi,&revealed,msg.restricted,msg.protected));
             let tw=if large_visual{(max_w-30).min(130)}else{layout.as_ref().map_or(0,|l|((l.width*96+g.dpi-1)/g.dpi).min(wrap))};
             let th=if large_visual{if msg.format["dice"].is_object(){112}else{84}}else if text.is_empty() && (item.is_some()||msg.card.is_some()){0}else{layout.as_ref().map_or(20,|l|((l.height*96+g.dpi-1)/g.dpi).max(20))};
             let header=(if named{24}else{0})+(if forward_label.is_some(){22}else{0});
@@ -1208,6 +1216,8 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
                 "Ошибка"
             } else if chat.loading {
                 "Загрузка…"
+            } else if filter {
+                "Нет совпадений"
             } else if chat.recent.is_empty() {
                 "Нет сообщений"
             } else {

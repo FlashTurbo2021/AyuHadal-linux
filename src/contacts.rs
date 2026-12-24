@@ -13,7 +13,7 @@ pub const TIMER: usize = crate::timer_ids::CONTACT;
 enum Page { Chat(i64), User(i64), Own, Contacts, Messages(i64, &'static str), Members(i64), Privacy(&'static str), PrivacyEdit(&'static str,&'static str,Option<usize>), Server, Scope(&'static str), Blocked(bool), Photos(i64), Photo(i64,i64), Sound(SoundTarget), Reaction, EmojiStatus, Report(i64) }
 #[derive(Clone)]
 enum Action {
-    None, Detail(String), Search, User(i64), ContactSearch, Write(i64), Add(i64), Remove(i64),
+    None, LocalLabel(i64), LocalNote(i64), Detail(String), Search, User(i64), ContactSearch, Write(i64), Add(i64), Remove(i64),
     List(i64, &'static str), Members(i64), More, Jump(i64,i64), Pin, Mute, Block, BlockChat(i64),
     Name, Bio, Username, Avatar, Privacy(&'static str), PrivacyChoice(&'static str), PrivacyEdit(&'static str,Option<usize>), ExceptionMember(i64,bool), ExceptionSearch, ChatIdentity(i64), VoiceCall(i64),
     Server, Scope(&'static str), ScopeMute, ScopeBool(&'static str), DefaultTtl, ChatTtl, MuteDefault,
@@ -236,6 +236,7 @@ impl App {
     pub unsafe fn open_chat_profile(&self,id:i64){if id!=0 && self.contact_allowed(){self.contact_open(Page::Chat(id),false);}}
     unsafe fn contact_open(&self,page:Page,push:bool){
         if !self.contact_allowed(){return;}
+        if matches!(page,Page::Chat(_)){self.local_extras_load();}
         {
             let mut s=self.contact_ui.borrow_mut();
             if push {if let Some(old)=s.snapshot(){if s.back.len()>=8{s.back.remove(0);}s.back.push(old);}}else{s.back.clear();}
@@ -467,6 +468,7 @@ impl App {
                     if !s.full.is_null(){r.push(row(if (if is_chat{&s.chat["block_list"]}else{&s.full["block_list"]})["@type"]!="blockListMain"{"Заблокировать"}else{"Разблокировать"},"В Telegram",Action::Block));}
                 }
                 if is_chat&&!s.chat.is_null(){
+                    if let Some(local)=self.local_extra_row(m,id){r.push(row("Локальная метка",local.label.map_or("Без метки",|l|l.title()),Action::LocalLabel(id)));r.push(row("Локальная заметка",if local.note.is_empty(){"Добавить · только на этом устройстве".to_owned()}else{local.note},Action::LocalNote(id)));}
                     let group=matches!(s.chat["type"]["@type"].as_str(),Some("chatTypeSupergroup"|"chatTypeBasicGroup"));
                     if group&&(number(&s.chat["video_chat"]["group_call_id"])>0||group_data::status_allows(&s.group_meta["status"],"can_manage_video_chats")){r.push(row("Голосовой / видеочат","Открыть комнату Telegram",Action::GroupCall(id)));}
                     if s.chat["type"]["@type"]!="chatTypeSecret"{r.push(row("Истории","Доступные истории Telegram",Action::Stories(id)));}
@@ -710,7 +712,7 @@ impl App {
         let (page,chat,user,full,scope)={let s=self.contact_ui.borrow();if s.pending{return;}(s.page,s.chat.clone(),s.user.clone(),s.full.clone(),s.scope.clone())};
         let id=number(&chat["id"]);let uid=number(&user["id"]);
         match a{
-            Action::None=>{}, Action::Detail(detail)=>self.alert(&detail),
+            Action::None=>{}, Action::LocalLabel(id)=>self.local_label_edit(id),Action::LocalNote(id)=>self.local_note_edit(id), Action::Detail(detail)=>self.alert(&detail),
             Action::User(i)=>self.contact_open(Page::User(i),true),
             Action::List(i,f)=>self.contact_open(Page::Messages(i,f),true),
             Action::Members(i)=>self.contact_open(Page::Members(i),true),
@@ -773,13 +775,12 @@ impl App {
         }
         self.redraw();
     }
-    pub unsafe fn contact_key(&self,key:u16,ctrl:bool)->bool{
-        if ctrl&&key==VK_N&&!self.panel.open()&&self.contact_allowed(){self.open_contacts();return true;}
+    pub unsafe fn contact_key(&self,key:u16,_ctrl:bool)->bool{
         if !self.contact_is_open(){return false;}
         if self.model.borrow().stream{self.contact_close();return false;}
         let page=self.contact_ui.borrow().page;if page==Some(Page::EmojiStatus)&&self.extra_status_key(key){return true}
         if matches!(self.contact_ui.borrow().page,Some(Page::Photo(..)))&&matches!(key,VK_LEFT|VK_RIGHT){let page=self.contact_ui.borrow().page;self.extra_action(Action::PhotoStep(if key==VK_LEFT{-1}else{1}),page);return true}
-        match key{VK_ESCAPE=>self.contact_back(),VK_UP|VK_PRIOR=>{self.contact_wheel(self.geo.get().side,120);},VK_DOWN|VK_NEXT=>{self.contact_wheel(self.geo.get().side,-120);},VK_OEM_COMMA if ctrl=>{self.contact_close();return false;},_=>{}}
+        match key{VK_ESCAPE=>self.contact_back(),VK_UP|VK_PRIOR=>{self.contact_wheel(self.geo.get().side,120);},VK_DOWN|VK_NEXT=>{self.contact_wheel(self.geo.get().side,-120);},_=>{}}
         true
     }
     pub unsafe fn contact_draft_changed(&self){

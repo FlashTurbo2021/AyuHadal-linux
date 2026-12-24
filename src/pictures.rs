@@ -143,7 +143,7 @@ pub(crate) fn local_bytes_bounded(path: &str,max:u64) -> Option<Vec<u8>> {
 }
 
 // Minimal WIC ABI from wincodec.h. Each pointer owns one COM reference and
-// stays on the MTA thread. The only accepted decoders are built-in bitmap codecs.
+// stays on its current COM apartment thread. Only built-in bitmap codecs are accepted.
 mod wic {
     use super::*;
     type Raw = *mut c_void;
@@ -159,10 +159,10 @@ mod wic {
             out: *mut Raw,
         ) -> i32;
     }
-    struct Apartment;
+    struct Apartment(bool);
     impl Drop for Apartment {
         fn drop(&mut self) {
-            unsafe { CoUninitialize() }
+            if self.0 { unsafe { CoUninitialize() } }
         }
     }
     struct Object(Raw);
@@ -224,10 +224,12 @@ mod wic {
             return None;
         };
         unsafe {
-            if CoInitializeEx(null_mut(), 0) < 0 {
-                return None;
-            }
-            let _apartment = Apartment;
+            let hr = CoInitializeEx(null_mut(), 0);
+            // RPC_E_CHANGED_MODE means this thread is already initialized in
+            // another valid apartment (e.g. STA for the native UI). Use it,
+            // without balancing an unsuccessful initialization call.
+            if hr < 0 && hr as u32 != 0x80010106 { return None; }
+            let _apartment = Apartment(hr >= 0);
             let stream = SHCreateMemStream(bytes.as_ptr(), bytes.len() as u32);
             if stream.is_null() {
                 return None;
@@ -456,6 +458,7 @@ struct Key {
     path: String,
     target: Target,
     memory:Option<Arc<str>>,
+    attachment:Option<std::sync::Weak<crate::file_tools::LockedFile>>,
 }
 struct Entry {
     key: Arc<Key>,
@@ -487,7 +490,11 @@ impl Worker {
                     if !live.load(Ordering::Acquire) {
                         break;
                     }
-                    let mut pixels = bounded_decode_source(key.path.clone(), Some(key.target),key.memory.clone());
+                    let lease=key.attachment.as_ref().and_then(|g|g.upgrade());
+                    let mut pixels=if key.attachment.is_none()||lease.as_ref().is_some_and(|g|g.matches_path(&key.path)){
+                        bounded_decode_source(key.path.clone(),Some(key.target),key.memory.clone())
+                    }else{None};
+                    drop(lease);
                     if let Some(frame) = &mut pixels {
                         let max_radius = frame.w.min(frame.h) / 2;
                         frame.round(match key.target.shape {
@@ -541,7 +548,7 @@ impl Cache {
     pub unsafe fn paint_bg(
         &mut self, hwnd: HWND, dc: HDC, path: &str, rect: RECT, shape: Shape,
         background: Option<u32>,
-    ) -> bool { self.paint_source(hwnd,dc,path,rect,shape,background,None) }
+    ) -> bool { self.paint_source(hwnd,dc,path,rect,shape,background,None,None) }
     pub unsafe fn paint_memory(&mut self,hwnd:HWND,dc:HDC,key:&str,data:&str,rect:RECT)->bool{
         self.paint_memory_shape(hwnd,dc,key,data,rect,Shape::Image(0))
     }
@@ -551,9 +558,12 @@ impl Cache {
     /// Archive rendering shares existing immutable source bytes with the
     /// bounded decoder; it never duplicates a full image on each paint.
     pub unsafe fn paint_memory_arc(&mut self,hwnd:HWND,dc:HDC,key:&str,data:&Arc<str>,rect:RECT,shape:Shape)->bool{
-        if !key.starts_with("dev-archive:")||data.is_empty()||data.len()>crate::archive_data::MAX_IMAGE_B64{return false}self.paint_source(hwnd,dc,key,rect,shape,None,Some(data))
+        if !key.starts_with("dev-archive:")||data.is_empty()||data.len()>crate::archive_data::MAX_IMAGE_B64{return false}self.paint_source(hwnd,dc,key,rect,shape,None,Some(data),None)
     }
-    unsafe fn paint_source(&mut self,hwnd:HWND,dc:HDC,path:&str,rect:RECT,shape:Shape,background:Option<u32>,memory:Option<&Arc<str>>)->bool{
+    pub unsafe fn paint_locked(&mut self,hwnd:HWND,dc:HDC,path:&str,rect:RECT,shape:Shape,guard:&Arc<crate::file_tools::LockedFile>)->bool{
+        self.paint_source(hwnd,dc,path,rect,shape,None,None,Some(guard))
+    }
+    unsafe fn paint_source(&mut self,hwnd:HWND,dc:HDC,path:&str,rect:RECT,shape:Shape,background:Option<u32>,memory:Option<&Arc<str>>,attachment:Option<&Arc<crate::file_tools::LockedFile>>)->bool{
         let w = rect.right.saturating_sub(rect.left);
         let h = rect.bottom.saturating_sub(rect.top);
         if hwnd.is_null()
@@ -580,7 +590,7 @@ impl Cache {
                 Shape::Avatar => Shape::Avatar,
             },
         };
-        let same=|k:&Key|k.target==target&&k.path==path&&match(k.memory.as_ref(),memory){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b)||a.as_ref()==b.as_ref(),_=>false};
+        let same=|k:&Key|k.target==target&&k.path==path&&match(k.attachment.as_ref(),attachment){(None,None)=>true,(Some(a),Some(b))=>a.ptr_eq(&Arc::downgrade(b)),_=>false}&&match(k.memory.as_ref(),memory){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b)||a.as_ref()==b.as_ref(),_=>false};
         if let Some(i) = self.items.iter().position(|row| same(&row.key)) {
             let row = self.items.remove(i).unwrap();
             if let Some(image) = &row.bitmap {
@@ -609,6 +619,7 @@ impl Cache {
                 path: path.into(),
                 target,
                 memory:memory.cloned(),
+                attachment:attachment.map(Arc::downgrade),
             });
             if worker
                 .requests
@@ -907,4 +918,12 @@ pub(crate) fn secret_photo(mut path:String)->Option<Receiver<Option<SecretFrame>
 pub(crate) fn secret_photo_bytes(mut bytes:Vec<u8>)->Option<Receiver<Option<SecretFrame>>>{
     if bytes.len() as u64>10*1024*1024||SECRET_PHOTO_ACTIVE.swap(true,Ordering::AcqRel){wipe_secret_bytes(&mut bytes);return None}
     let (tx,rx)=sync_channel(1);thread::spawn(move||{let frame=decode_secret_photo(bytes);let _=tx.send(frame);SECRET_PHOTO_ACTIVE.store(false,Ordering::Release);});Some(rx)
+}
+
+
+// Small, ordinary Telegram minithumbnails already carried in a message.
+// Isolated from the shared photo cache; ownership ends with auxiliary row.
+pub(crate) fn reading_minithumbnail(bytes:&[u8])->Option<SecretFrame>{
+    if bytes.len()>16*1024||!crate::archive_data::image_bytes_valid(bytes){return None}
+    wic::decode(bytes,Some(Target{size:(100,100),shape:Shape::Image(0)})).map(SecretFrame)
 }

@@ -130,6 +130,8 @@ impl App {
     }
     pub unsafe fn lock_app(&self){
         if !self.privacy.enabled()||self.locked.replace(true){return}
+        self.reading_reset();
+        self.local_extras.borrow_mut().clear();
         // Pause interaction and retain the current editor/scroll position. Modal
         // windows are closed before the first unlock attempt.
         self.busy.set(true);

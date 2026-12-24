@@ -11,7 +11,9 @@ static NEXT:AtomicU64=AtomicU64::new(1);
 #[derive(Clone,Debug)]
 pub enum Purpose {
     Copy,
+    Export(crate::local_export::Plan),
     CopyPreview,
+    CodeBlock{index:usize,fingerprint:u64,query:Option<String>},
     Delete{x:i32,y:i32},
     DeleteCommit{revoke:bool},
     Forward,
@@ -25,6 +27,7 @@ pub struct Verified {
     pub copy:bool,
     pub copy_secret:bool,
     pub text:Option<String>,
+    export:Option<crate::local_export::Row>,
     protected:bool,
 }
 pub struct Batch {
@@ -53,7 +56,8 @@ impl App {
         let Some(chat)=chat else{return;};
         let topic=self.current_topic();let target=self.current_topic_target();
         if self.locked.get(){return}
-        let forbidden=matches!(purpose,Purpose::Copy|Purpose::CopyPreview|Purpose::Forward|Purpose::CommitForward{..}) &&
+        if let Purpose::Export(plan)=&purpose{if !self.export_plan_current(plan,chat,&ids){return}}
+        let forbidden=matches!(purpose,Purpose::Copy|Purpose::CopyPreview|Purpose::Export(_)|Purpose::CodeBlock{..}|Purpose::Forward|Purpose::CommitForward{..}) &&
             (self.model.borrow().stream || self.model.borrow().selected().is_none_or(|c|c.private));
         if forbidden{self.alert("Содержимое защищено или включён безопасный режим.");return}
         let mut ui=self.ui.borrow_mut();
@@ -72,7 +76,7 @@ impl App {
     }
 
     fn batch_current(&self,b:&Batch)->bool{
-        self.model.borrow().current_id()==Some(b.chat) && self.current_topic()==b.topic && self.current_topic_target()==b.target && !self.busy.get() && !self.locked.get()
+        self.model.borrow().current_id()==Some(b.chat) && self.current_topic()==b.topic && self.current_topic_target()==b.target && !self.busy.get() && !self.locked.get() && b.started.elapsed()<Duration::from_secs(30) && match &b.purpose{Purpose::Export(plan)=>self.export_plan_current(plan,b.chat,&b.ids),_=>true}
     }
 
     /// Reject the whole operation if any row/rights response is missing.
@@ -82,14 +86,20 @@ impl App {
             let Some(msg)=dialogs::message(raw).filter(|m|m.id==id && m.chat_id==b.chat && !m.pending && !m.failed)else{return false};
             if !crate::text_data::in_topic(&b.target,raw){return false}
             let protected=msg.protected || msg.restricted;
-            let text=if !protected {match b.purpose{Purpose::Copy=>interaction::copy_text(&msg),Purpose::CopyPreview=>Some(crate::notice_data::safe_text(&crate::rich::preview_message(&msg),320)),_=>None}}else{None};
-            b.rows.insert(id,Verified{protected,text,..Default::default()});
+            let text=if !protected {match b.purpose{Purpose::Copy=>interaction::copy_text(&msg),Purpose::CodeBlock{index,fingerprint,..} if crate::rich_semantics::fingerprint(&msg.format)==fingerprint=>crate::code_extras_data::block_text(&msg.format,index).map(str::to_owned),Purpose::CopyPreview=>Some(crate::notice_data::safe_text(&crate::rich::preview_message(&msg),320)),_=>None}}else{None};
+            let export=if matches!(b.purpose,Purpose::Export(_)){let Some(row)=crate::local_export::Row::from_raw(raw,&msg)else{return false};Some(row)}else{None};
+            b.rows.insert(id,Verified{protected,text,export,..Default::default()});
         }
         b.awaiting=b.ids.iter().copied().collect();
         true
     }
 
+    pub unsafe fn expire_export_batch(&self){let pending={let ui=self.ui.borrow();ui.batch.as_ref().and_then(|b|if let Purpose::Export(plan)=&b.purpose{Some((b.token,b.chat,b.topic,b.ids.clone(),plan.clone(),b.started.elapsed()>=Duration::from_secs(30)))}else{None})};if let Some((token,chat,topic,ids,plan,expired))=pending{let invalid=expired||self.current_topic()!=topic||!self.export_plan_current(&plan,chat,&ids);if invalid&&self.ui.borrow().batch.as_ref().is_some_and(|b|b.token==token){self.ui.borrow_mut().batch=None;drop(plan);if !self.locked.get()&&!self.busy.get(){self.alert("Telegram не подтвердил неизменный доступ к выборке. Файл не создан.");}}}}
     pub unsafe fn batch_update(&self,v:&Value){
+        if matches!(v["@type"].as_str(),Some("updateSupergroup"|"updateBasicGroup"|"updateChatHasProtectedContent"|"updateChatMessageAutoDeleteTime")){
+            let denied={let ui=self.ui.borrow();ui.batch.as_ref().is_some_and(|b|matches!(b.purpose,Purpose::Export(_))&&self.resume.borrow().dev_archive.policy.denied(b.chat))};
+            if denied{self.ui.borrow_mut().batch=None;if !self.busy.get(){self.alert("Право на экспорт отозвано. Файл не создан.");}}
+        }
         let chat=live::number(&v["chat_id"]);
         if self.model.borrow().current_id()!=Some(chat){return}
         let ty=v["@type"].as_str().unwrap_or_default();
@@ -106,11 +116,11 @@ impl App {
                 ui.forward.clear();ui.route=None;
             }
             if ui.batch.as_ref().is_some_and(|b|b.ids.iter().any(|i|ids.contains(i))){ui.batch=None;}
-        }else if matches!(ty,"updateMessageContent"|"updateChatHasProtectedContent"){
+        }else if matches!(ty,"updateMessageContent"|"updateMessageEdited"|"updateChatHasProtectedContent"|"updateChatMessageAutoDeleteTime"){
             let id=live::number(&v["message_id"]);
             if ty=="updateChatHasProtectedContent"{ui.batch_verified.clear();}
             else{ui.batch_verified.remove(&id);}
-            if ui.batch.as_ref().is_some_and(|b|ty=="updateChatHasProtectedContent" || b.ids.contains(&id)){ui.batch=None;}
+            if ui.batch.as_ref().is_some_and(|b|matches!(ty,"updateChatHasProtectedContent"|"updateChatMessageAutoDeleteTime") || b.ids.contains(&id)){ui.batch=None;}
         }
         let cancelled=was_pending&&ui.batch.is_none();
         drop(ui);
@@ -121,7 +131,7 @@ impl App {
         let ex=&v["@extra"];
         let op=ex["op"].as_str().unwrap_or_default();
         if op=="batch_forward_send"{self.batch_forward_result(v);return true;}
-        if !matches!(op,"batch_verify"|"batch_props"){return false}
+        if !matches!(op,"batch_verify"|"batch_props"|"batch_export_chat"|"batch_export_group"){return false}
         let token=ex["token"].as_u64().unwrap_or_default();
         let b={
             let mut ui=self.ui.borrow_mut();
@@ -130,6 +140,14 @@ impl App {
         };
         let mut b=b;
         if !self.batch_current(&b){return true;}
+        if matches!(op,"batch_export_chat"|"batch_export_group"){
+            let Purpose::Export(mut plan)=b.purpose.clone()else{return true};
+            if op=="batch_export_chat"{
+                let Some(group)=crate::local_extras_data::export_chat(v,b.chat)else{self.alert("Права на экспорт изменились; ничего не сохранено.");return true};plan.title=v["title"].as_str().unwrap_or_default().to_owned();plan.group=group;b.purpose=Purpose::Export(plan.clone());
+                if let Some((large,id))=group{let req=if large{json!({"@type":"getSupergroup","supergroup_id":id})}else{json!({"@type":"getBasicGroup","basic_group_id":id})};let mut req=req;req["@extra"]=json!({"op":"batch_export_group","token":b.token,"chat":b.chat});self.ui.borrow_mut().batch=Some(b);if !self.send(req){self.ui.borrow_mut().batch=None;self.alert("Права группы не подтверждены.");}return true;}
+            }else if !plan.group.is_some_and(|g|crate::local_extras_data::export_group(v,g)){self.alert("Доступ к группе больше не подтверждён.");return true}
+            let Some(rows)=b.ids.iter().map(|id|b.rows.get(id)?.export.clone()).collect::<Option<Vec<_>>>()else{return true};self.finish_export(&plan,b.chat,&b.ids,b.topic,rows);return true;
+        }
         if op=="batch_verify"{
             if !Self::verify_rows(&mut b,v){
                 self.alert("Одно из выбранных сообщений недоступно или изменилось. Действие отменено.");return true;
@@ -154,7 +172,7 @@ impl App {
         row.forward=!row.protected && v["can_be_forwarded"]==true;
         row.copy=!row.protected && v["can_be_copied"]==true;
         row.copy_secret=!row.protected && v["can_be_copied_to_secret_chat"]==true;
-        if row.protected || v["can_be_saved"]!=true{row.text=None;}
+        if row.protected || v["can_be_saved"]!=true{row.text=None;row.export=None;}
         if b.awaiting.is_empty(){self.finish_batch(b);}else{self.ui.borrow_mut().batch=Some(b);}
         true
     }
@@ -163,6 +181,13 @@ impl App {
         if !self.batch_current(&b){return}
         let private=self.model.borrow().stream || self.model.borrow().selected().is_none_or(|c|c.private);
         match b.purpose.clone(){
+            Purpose::Export(_)=>{if private||b.rows.values().any(|r|r.export.is_none()){self.alert("Экспорт запрещён для одного из выбранных сообщений.");return}let req=json!({"@type":"getChat","chat_id":b.chat,"@extra":{"op":"batch_export_chat","token":b.token,"chat":b.chat}});self.ui.borrow_mut().batch=Some(b);if !self.send(req){self.ui.borrow_mut().batch=None;self.alert("Права чата не подтверждены.");}},
+            Purpose::CodeBlock{fingerprint,query,..}=>{
+                if private||b.ids.len()!=1{return}
+                let id=b.ids[0];
+                let Some(text)=b.rows.get(&id).filter(|v|v.copy&&!v.protected).and_then(|v|v.text.as_deref())else{self.alert("Нет подтверждённого доступа к блоку.");return};
+                self.code_block_result(text,query.as_deref(),b.chat,id,fingerprint);
+            }
             Purpose::Copy|Purpose::CopyPreview=>{
                 if private {self.alert("Копирование запрещено.");return}
                 let texts=b.ids.iter().map(|id|b.rows.get(id)?.text.clone()).collect::<Option<Vec<_>>>();

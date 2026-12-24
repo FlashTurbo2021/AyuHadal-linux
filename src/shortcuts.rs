@@ -155,6 +155,30 @@ pub fn ensure_start_menu(root:&Path)->Result<PathBuf>{let _com=Com::init()?;let 
 /// Current-user desktop link. Only call following explicit installer choice.
 pub fn ensure_desktop(root:&Path)->Result<PathBuf>{let _com=Com::init()?;let folder=known(&FOLDERID_Desktop)?;ensure_in(&folder,root)}
 
+fn remove_in(folder:&Path,root:&Path)->Result<usize>{
+    use windows_sys::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO,FileDispositionInfo};
+    use windows::Win32::UI::Shell::SHCNE_DELETE;
+    let _folder=lock_known(folder)?;let mut removed=0;
+    for i in 1..=99{
+        let path=folder.join(if i==1{"Hadal.lnk".into()}else{format!("Hadal ({i}).lnk")});
+        if !metadata(&path)?.is_some_and(|m|ordinary_file(&m)){continue}
+        let Ok((info,hash))=inspect(&path)else{continue};
+        // Only explicitly managed, unchanged target/working/icon/args/hotkey
+        // links belong to the selected installation. Legacy manual links stay.
+        let owned_target=|p:&Path|p.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("Hadal.exe"))&&p.parent().is_some_and(|d|same_path(d,root));
+        if info.description!=MARKER||!owned_target(&info.target)||!owned_target(&info.icon)||!same_path(&info.working,root)||info.icon_index!=0||!info.args.is_empty()||info.hotkey!=0{continue}
+        let mut f=read_file(&path,true)?;
+        if crate::update_winfile::sha256(&mut f)?!=hash{continue}
+        let info=FILE_DISPOSITION_INFO{DeleteFile:1};
+        if unsafe{SetFileInformationByHandle(f.as_raw_handle()as HANDLE,FileDispositionInfo,(&info as *const FILE_DISPOSITION_INFO).cast(),std::mem::size_of::<FILE_DISPOSITION_INFO>()as u32)}==0{return Err(err("Не удалось удалить проверенный ярлык",io::Error::last_os_error()))}
+        drop(f);removed+=1;
+        let p=pw(&path);unsafe{SHChangeNotify(SHCNE_DELETE,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,Some(p.as_ptr().cast()),None);}
+    }Ok(removed)
+}
+pub fn remove_managed(root:&Path)->Result<usize>{let _com=Com::init()?;let mut n=0;let mut failure=Vec::new();for id in [&FOLDERID_Programs,&FOLDERID_Desktop]{match known(id).and_then(|p|remove_in(&p,root)){Ok(v)=>n+=v,Err(e)=>failure.push(e)}}
+ if failure.is_empty(){Ok(n)}else{Err(format!("Удалено {n}; {}",failure.join("; ")))}
+}
+
 #[cfg(test)]mod native_tests{
     use super::*;
     struct TestDir(PathBuf);
@@ -177,5 +201,8 @@ pub fn ensure_desktop(root:&Path)->Result<PathBuf>{let _com=Com::init()?;let fol
         // same product resource) with the same shortcut name must be preserved.
         let unrelated=root.join("Other.exe");fs::copy(&source,&unrelated).unwrap();let occupied=other_folder.join("Hadal.lnk");write_link(&occupied,&unrelated,&root).unwrap();let original=fs::read(&occupied).unwrap();
         let alt=ensure_in(&other_folder,&root).unwrap();assert_eq!(alt,other_folder.join("Hadal (2).lnk"));assert_eq!(fs::read(&occupied).unwrap(),original);assert!(inspect(&alt).unwrap().0.healthy(&target,&root));assert_eq!(ensure_in(&other_folder,&root).unwrap(),alt);assert_eq!(fs::read_dir(&other_folder).unwrap().count(),2);
+        assert_eq!(remove_in(&other_folder,&root).unwrap(),1);
+        assert!(!alt.exists());assert_eq!(fs::read(&occupied).unwrap(),original);
+        assert_eq!(remove_in(&folder,&root).unwrap(),1);assert!(!p.exists());
     }
 }

@@ -53,10 +53,10 @@ impl App {
         if !self.model.borrow().can_write(){
             self.alert("В этом чате запрещены вложения.");return;
         }
-        let chat = self.model.borrow().current_id();
+        let chat = self.model.borrow().current_id();let profile=self.profile();let topic=self.current_topic();
         self.busy.set(true);
         let answer = file_ui::pick(self.hwnd);
-        self.busy.set(false);
+        self.busy.set(self.locked.get());
         let path = match answer {
             Ok(Some(path)) => path,
             Err(e) => {
@@ -65,9 +65,7 @@ impl App {
             }
             _ => return,
         };
-        if self.model.borrow().current_id() != chat {
-            return;
-        }
+        if self.locked.get()||!self.show_editor()||self.profile()!=profile||self.current_topic()!=topic||self.model.borrow().current_id() != chat {return;}
         self.add_paths(path);
     }
     pub fn prepare_upload(
@@ -79,6 +77,7 @@ impl App {
         let m=self.model.borrow();
         let p=Path::new(&path);
         if !p.is_absolute()||path.starts_with(r"\\")||path.starts_with("//"){return Err("Выбери локальный файл.".into())}
+        let lock=crate::file_tools::LockedFile::capture(&path,temp.is_none())?;
         let meta=p.metadata().map_err(|_|"Не удалось прочитать файл.")?;
         if !meta.is_file()||meta.len()==0{return Err("Выбери непустой файл.".into())}
         let name=p.file_name().unwrap_or_default().to_string_lossy().to_string();
@@ -108,7 +107,7 @@ impl App {
         let can_photo=kind!=Kind::Document&&m.can_media(kind);
         let can_convert=crate::media_input::video_demuxer(&path).is_some()&&temp.is_none()&&m.can_media(Kind::Video);
         if !can_photo&&!can_convert&&!m.can_media(Kind::Document){return Err("Этот тип вложения запрещён в чате.".into())}
-        Ok(Upload{path,name,photo:can_photo,can_photo,temp,kind,info,spoiler:false,strip_metadata:false,conversion:None,recent_lock:None,recent_digest:None})
+        Ok(Upload{path,name,photo:can_photo,can_photo,temp,kind,info,spoiler:false,strip_metadata:false,conversion:None,recent_lock:Some(lock),recent_digest:None})
     }
     pub unsafe fn submit(&self) {
         if self.locked.get() || self.busy.get()
@@ -119,6 +118,7 @@ impl App {
             return;
         }
         let body = get_text(self.editor);
+        if body.trim()=="/snippet"&&self.ui.borrow().edit.is_none(){self.snippet_menu(true);return}
 
         let (edit, uploads, reply) = {
             let ui = self.ui.borrow();
@@ -138,6 +138,7 @@ impl App {
         let demo = self.model.borrow().demo;
         let chat = self.model.borrow().current_id().unwrap_or(0);
         for file in &uploads {
+            if let Err(e)=file.verify_bytes(){self.alert(&e);return}
             if !self.model.borrow().can_media(file.actual_kind()) {
                 self.alert("Отправка этого типа медиа в чате запрещена.");
                 return;
@@ -292,7 +293,8 @@ impl App {
 }
 impl App {
     pub unsafe fn files_menu(&self, x: i32, y: i32) {
-        let ui = self.ui.borrow();
+        let scope=(self.profile(),self.model.borrow().current_id(),self.current_topic());
+        let ui = self.ui.borrow();let originals=ui.uploads.clone();
         let mut items = vec![(
             1,
             if ui.split_files {
@@ -302,6 +304,7 @@ impl App {
             }
             .into(),
         )];
+        if ui.uploads.iter().any(|f|f.recent_lock.is_none()){items.push((2,"Проверить восстановленные вложения…".into()));}
         for (i,file) in ui.uploads.iter().enumerate(){
             let name=file.name.chars().take(24).collect::<String>();
             items.push((10+8*i,format!("Удалить · {name}")));
@@ -311,7 +314,7 @@ impl App {
             if file.actual_kind().spoiler(){
                 items.push((12+8*i,format!("{} · {name}",if file.spoiler{"Убрать спойлер"}else{"Скрыть спойлером"})));
             }
-            if crate::media_input::video_demuxer(&file.path).is_some() && self.model.borrow().can_media(crate::media_input::Kind::Video) && file.temp.is_none(){
+            if file.recent_lock.is_some() && crate::media_input::video_demuxer(&file.path).is_some() && self.model.borrow().can_media(crate::media_input::Kind::Video) && file.temp.is_none(){
                 for (offset,q) in [(14,crate::media_input::VideoQuality::Compact),(15,crate::media_input::VideoQuality::Balanced),(16,crate::media_input::VideoQuality::High)]{
                     items.push((offset+8*i,format!("{} MP4 · {}p · {name}",if file.conversion==Some(q){"✓"}else{"Подготовить"},q.key())));
                 }
@@ -325,8 +328,11 @@ impl App {
         let g = self.geo.get();
         self.busy.set(true);
         let n = popup::show(self.hwnd, &items, g.s(x), g.s(y));
-        self.busy.set(false);
+        self.busy.set(self.locked.get());
+        if self.locked.get()||scope!=(self.profile(),self.model.borrow().current_id(),self.current_topic()){return}
         let mut ui = self.ui.borrow_mut();
+        if ui.uploads.len()!=originals.len()||ui.uploads.iter().zip(&originals).any(|(a,b)|!a.same_selection(b)){return}
+        if n == 2 {drop(ui);self.verify_restored_attachments();return;}
         if n == 1 {
             ui.split_files = !ui.split_files;
         }
@@ -344,7 +350,7 @@ impl App {
                     3=>{let f=&mut ui.uploads[i];f.strip_metadata=!f.strip_metadata;}
                     4..=6=>{
                         let f=&mut ui.uploads[i];let q=match (n-10)%8{4=>crate::media_input::VideoQuality::Compact,5=>crate::media_input::VideoQuality::Balanced,_=>crate::media_input::VideoQuality::High};
-                        if f.temp.is_none()&&crate::media_input::video_demuxer(&f.path).is_some()&&self.model.borrow().can_media(crate::media_input::Kind::Video){f.conversion=Some(q);f.photo=false;f.strip_metadata=false;}
+                        if f.recent_lock.is_some()&&f.temp.is_none()&&crate::media_input::video_demuxer(&f.path).is_some()&&self.model.borrow().can_media(crate::media_input::Kind::Video){f.conversion=Some(q);f.photo=false;f.strip_metadata=false;}
                     }
                     7=>{let f=&mut ui.uploads[i];f.conversion=None;f.photo=false;f.spoiler=false;}
                     _=>{}
@@ -361,12 +367,11 @@ impl App {
         body: &str,
         reply: Option<i64>,
     ) -> Result<(), String> {
+        let original_files=files;
         let mut prepared=files.to_vec();
         let original_profile=self.profile();let original_topic=self.current_topic();
         for f in &mut prepared{
-            if f.recent_digest.is_some()&&!f.recent_lock.as_ref().is_some_and(|lock|lock.matches_path(&f.path)){
-                return Err("Повторное вложение восстановлено без проверки файла. Удали его из черновика и выбери «Прикрепить ещё раз» заново.".into())
-            }
+            f.verify_bytes()?;
             if let Some(q)=f.conversion{
                 if f.temp.is_some()||self.locked.get()||!self.model.borrow().can_media(crate::media_input::Kind::Video){return Err("Подготовка видео недоступна.".into())}
                 let video=crate::tgs::codec::prepare(self,&f.path,q)?;
@@ -375,14 +380,14 @@ impl App {
                 }
                 f.path=video.file.0.to_str().ok_or("Недопустимый путь.")?.to_owned();
                 f.name=format!("{}.mp4",Path::new(&f.name).file_stem().and_then(|s|s.to_str()).unwrap_or("video"));
-                f.info=video.info;f.temp=Some(video.file);f.kind=crate::media_input::Kind::Video;f.can_photo=true;f.photo=true;f.conversion=None;f.recent_lock=None;f.recent_digest=None;
+                f.info=video.info;f.temp=Some(video.file);f.kind=crate::media_input::Kind::Video;f.can_photo=true;f.photo=true;f.conversion=None;f.recent_lock=Some(crate::file_tools::LockedFile::capture(&f.path,false)?);f.recent_digest=None;
             }
             if f.strip_metadata{
                 if !std::fs::metadata(&f.path).is_ok_and(|m|m.len()<=32*1024*1024){return Err("Изображение слишком большое для очистки метаданных.".into())}
                 let bytes=std::fs::read(&f.path).map_err(|_|"Не удалось прочитать изображение.")?;
                 let cleaned=crate::media_input::strip_metadata(&bytes).ok_or("Не удалось безопасно удалить метаданные; файл не отправлен.")?;
                 let temp=crate::paste::snapshot_named(&cleaned,&f.name)?;
-                f.path=temp.0.to_str().ok_or("Недопустимый путь.")?.to_owned();f.temp=Some(temp);f.strip_metadata=false;f.recent_lock=None;f.recent_digest=None;
+                f.path=temp.0.to_str().ok_or("Недопустимый путь.")?.to_owned();f.temp=Some(temp);f.strip_metadata=false;f.recent_lock=Some(crate::file_tools::LockedFile::capture(&f.path,false)?);f.recent_digest=None;
             }
         }
         let files=&prepared;
@@ -393,7 +398,9 @@ impl App {
         let split = self.ui.borrow().split_files;
         let mut start = 0;
         while start < files.len() {
-            if self.model.borrow().current_id()!=Some(chat)||self.current_topic()!=topic{return Err("Чат или тема изменились.".into())}
+            if self.locked.get()||self.profile()!=original_profile||self.model.borrow().current_id()!=Some(chat)||self.current_topic()!=topic{return Err("Профиль, чат или тема изменились.".into())}
+            {let ui=self.ui.borrow();let expected=&original_files[start..];
+             if ui.uploads.len()!=expected.len()||ui.uploads.iter().zip(expected).any(|(a,b)|!a.same_selection(b)||a.photo!=b.photo||a.spoiler!=b.spoiler||a.strip_metadata!=b.strip_metadata||a.conversion!=b.conversion){return Err("Список вложений изменился. Проверь черновик и повтори отправку.".into())}}
             if !self.send_mode_valid(){return Err("Время запланированной отправки прошло.".into())}
             if start==0&&body.encode_utf16().count()>self.text_limits().caption{return Err("Лимит подписи изменился.".into())}
             let kind=files[start].actual_kind();

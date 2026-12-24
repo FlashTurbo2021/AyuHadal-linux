@@ -58,7 +58,7 @@ unsafe extern "system" fn banner_proc(hwnd:HWND,msg:u32,_wp:usize,lp:isize,id:us
 impl App {
     fn notice_allowed(&self)->bool{let Ok(m)=self.model.try_borrow()else{return false};let Ok(r)=self.resume.try_borrow()else{return false};!self.locked.get()&&!self.banner.session_locked.get()&&m.ready&&!m.bot&&!m.stream&&!m.demo&&r.loaded&&r.notices.active()&&self.profile().is_some()}
     pub unsafe fn sync_notices(&self){
-        self.hide_notice();let r=self.resume.borrow();let mut m=self.model.borrow_mut();m.stream=r.notices.stream;let stream=m.stream;
+        self.hide_notice();let r=self.resume.borrow();let mut m=self.model.borrow_mut();m.stream=r.notices.stream||self.reading_scene_active();let stream=m.stream;
         if stream{if let Ok(mut ui)=self.ui.try_borrow_mut(){ui.revealed.clear();ui.media_revealed.clear();}}
         let on=!m.bot&&m.ready&&r.notices.active()&&!stream&&!self.locked.get()&&!self.banner.session_locked.get();
         if !m.bot&&m.ready{self.send(json!({"@type":"setOption","name":"notification_group_count_max","value":{"@type":"optionValueInteger","value":if on{10}else{0}}}));}

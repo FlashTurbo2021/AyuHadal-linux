@@ -31,7 +31,9 @@ fn key(v: &Value) -> (i64, i32) {
     (number(&v["chat"]), number(&v["topic"]) as i32)
 }
 pub fn pack(f: &Upload) -> Result<Value, String> {
-    let mut data = json!({"recent_digest":f.recent_digest,"name":f.name,"path":f.path,"photo":f.photo,"can":f.can_photo,"kind":f.kind.key(),"info":f.info.json(),"spoiler":f.spoiler,"strip_metadata":f.strip_metadata,"conversion":f.conversion.map(|q|q.key())});
+    let digest=f.recent_digest.or_else(||f.recent_lock.as_ref().and_then(|g|g.digest()));
+    if f.temp.is_none()&&f.recent_lock.is_some()&&digest.is_none(){return Err(if f.recent_lock.as_ref().is_some_and(|g|g.failed()){"SHA-256 вложения недоступен. Удали вложение и выбери его заново."}else{"Идёт SHA-256 вложения; дождись завершения проверки перед сменой чата или выходом."}.into())}
+    let mut data = json!({"recent_digest":digest,"name":f.name,"path":f.path,"photo":f.photo,"can":f.can_photo,"kind":f.kind.key(),"info":f.info.json(),"spoiler":f.spoiler,"strip_metadata":f.strip_metadata,"conversion":f.conversion.map(|q|q.key())});
     if let Some(t) = &f.temp {
         use std::fmt::Write;
         if !std::fs::metadata(&t.0).is_ok_and(|m|m.len()<=32*1024*1024){return Err("Временное вложение слишком большое для черновика.".into())}
@@ -63,8 +65,17 @@ fn unpack(v: &Value) -> Option<Upload> {
     } else {
         v["path"].as_str()?.to_owned()
     };
+    // A persisted inline snapshot contains its actual bytes (not a pointer to
+    // someone else's file). Recreate and lock it; ordinary paths await explicit
+    // SHA-256 revalidation. No file reads merely for restoring an external path.
+    let digest=serde_json::from_value::<[u8;32]>(v["recent_digest"].clone()).ok();
+    let recent_lock=if temp.is_some(){
+        let guard=crate::file_tools::LockedFile::capture(&path,false).ok()?;
+        if let Some(expected)=digest{if guard.hash(&std::sync::atomic::AtomicBool::new(false)).ok()!=Some(expected){return None}}
+        Some(guard)
+    }else{None};
     Some(Upload {
-        recent_lock:None,recent_digest:serde_json::from_value(v["recent_digest"].clone()).ok(),
+        recent_lock,recent_digest:digest,
         path,
         temp,
         name: v["name"].as_str()?.into(),
@@ -181,6 +192,7 @@ impl App {
         }
         self.stash()?;
         let book = self.book.borrow().checkpoint()?;
+        let active_transfers=self.transfer_snapshot_rows();
         let mut r = self.resume.borrow_mut();
         let mut recover = r.recover.clone();
         recover.extend(book["rows"].as_array().into_iter().flatten().cloned());
@@ -211,6 +223,10 @@ impl App {
         state["dev_archive"]=r.dev_archive.packet();
         r.file_tools.data.prune(date_ui::now());
         state["file_tools"]=r.file_tools.data.packet();
+        // On process loss, do not silently claim in-flight transfer success.
+        let mut history=r.file_tools.data.transfer_history.clone();
+        for mut row in active_transfers{row.phase=crate::transfer_data::Phase::Unknown;row.path.clear();crate::transfer_data::insert(&mut history,row);}
+        state["file_tools"]["transfer_history"]=json!(history.iter().map(crate::transfer_data::Row::packet).collect::<Vec<_>>());
         state["nav_views"]=self.nav_views_packet();
         // Preserve legacy data on a failed migration without making the
         // new cache a prerequisite for saving drafts.
@@ -300,7 +316,7 @@ impl App {
             self.alert("Не удалось открыть или перенести историю бота. Старый файл оставлен; вход и черновики не затронуты.");
         }
         if unknown > 0 {
-            self.alert(&format!("Без подтверждения осталось сообщений: {unknown}. Автоповтора нет. Проверь переписку. Ctrl+R в исходном чате вернёт сообщение в поле ввода."));
+            self.alert(&format!("Без подтверждения осталось сообщений: {unknown}. Автоповтора нет. Проверь переписку. В исходном чате: «Данные и чтение → Восстановить неотправленное» или сочетание {}.",self.shortcut_label(crate::hotkey_data::Action::RestoreFailed)));
         }
     }
     pub fn pump_bot_restore(&self) {
@@ -398,6 +414,8 @@ impl App {
                 return false;
             }
         }
+        let transfers=self.transfer_pending_count();
+        if transfers>0&&!self.approve("Незавершённые передачи",&format!("Активных передач: {transfers}. При выходе или смене профиля задачи не переносятся; неподтверждённые результаты сохраняются как «неизвестно». Локальное сохранение может быть отменено. Продолжить?"),"Продолжить"){return false;}
         if self.checkpoint().is_err() {
             self.alert("Не удалось сохранить данные. Переход отменён.");
             return false;
