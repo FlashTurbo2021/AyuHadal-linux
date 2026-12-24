@@ -1,0 +1,1 @@
+Vendored qrcodegen 1.8.0 (Project Nayuki, MIT). Original crates.io package SHA-256: `4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142`. Only the documentation examples are marked `ignore` because the library is included as a nested source module instead of an external crate. The encoder logic is unchanged.

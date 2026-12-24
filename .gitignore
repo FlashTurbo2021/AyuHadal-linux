@@ -1,0 +1,22 @@
+# Build output, temporary release packages and local private data
+/target/
+**/target/
+/outputs/
+*.zip
+*.log
+*.pdb
+*.ilk
+.env
+.env.*
+*.session
+*.sqlite
+*.sqlite3
+*.db
+*.key
+*.pem
+.codex/
+.agents/
+.aws/
+.idea/
+.vscode/
+__pycache__/

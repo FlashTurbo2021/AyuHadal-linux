@@ -1,0 +1,823 @@
+//! Hadal profiles. Only opaque IDs become path components. The TDLib key is
+//! generated before the profile is published, then only ever read from DPAPI.
+use serde_json::{json, Value};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Read, Write},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Component, Path, PathBuf, Prefix},
+    ptr::{null, null_mut},
+    sync::atomic::{compiler_fence, Ordering},
+};
+use windows_sys::Win32::{
+    Foundation::LocalFree,
+    Security::Cryptography::*,
+    Storage::FileSystem::{
+        MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    },
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub bot: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub alias: String,
+    pub chat: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub wallpaper: u8,
+    pub ctrl_enter: bool,
+    pub avatars: bool,
+    pub thumbnails: bool,
+    pub motion: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            wallpaper: 1,
+            ctrl_enter: false,
+            avatars: true,
+            thumbnails: true,
+            motion: true,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, String>;
+const UNSAFE_PATH: &str = "Недопустимый путь профиля Hadal.";
+const PROFILE_ERROR: &str = "Не удалось прочитать профиль Hadal.";
+const IO_ERROR: &str = "Не удалось сохранить данные профиля Hadal.";
+const KEY_ERROR: &str = "Ключ базы недоступен. Проверьте профиль и учётную запись Windows.";
+const ACTIVE: &str = "active-profile";
+const SETTINGS: &str = "settings.json";
+const MAX_WALLPAPER: u8 = 2;
+const TARGET_ERROR: &str = "Не удалось открыть список адресатов Астры.";
+const MAX_TARGETS: usize = 32;
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn label(name: &str) -> Result<&str> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.chars().count() > 64
+        || name.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return Err("Введите название профиля длиной от 1 до 64 символов.".into());
+    }
+    Ok(name)
+}
+
+fn decode(id: &str, bytes: &[u8]) -> Result<Profile> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|_| PROFILE_ERROR)?;
+    if !valid_id(id) || v["id"].as_str() != Some(id) || v["version"].as_u64() != Some(1) {
+        return Err(PROFILE_ERROR.into());
+    }
+    Ok(Profile {
+        id: id.into(),
+        name: label(v["name"].as_str().ok_or(PROFILE_ERROR)?)?.into(),
+        bot: v["bot"].as_bool().ok_or(PROFILE_ERROR)?,
+    })
+}
+
+fn is_local(path: &Path) -> bool {
+    let mut parts = path.components();
+    matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        && matches!(parts.next(), Some(Component::RootDir))
+        && parts.all(|p| matches!(p, Component::Normal(_)))
+}
+
+fn folder(path: PathBuf, create: bool) -> Result<PathBuf> {
+    if create {
+        match fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(IO_ERROR.into()),
+        }
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(m) if m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => Ok(path),
+        Err(e) if !create && e.kind() == ErrorKind::NotFound => Ok(path),
+        _ => Err(UNSAFE_PATH.into()),
+    }
+}
+
+fn root(create: bool) -> Result<PathBuf> {
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(UNSAFE_PATH)?);
+    if !is_local(&local) {
+        return Err(UNSAFE_PATH.into());
+    }
+    folder(folder(local, false)?.join("Hadal"), create)
+}
+
+fn read_small(path: &Path, max: usize) -> Result<Vec<u8>> {
+    // Do not dereference a substituted link while opening a file.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|_| PROFILE_ERROR)?;
+    let m = file.metadata().map_err(|_| PROFILE_ERROR)?;
+    if !m.is_file()
+        || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || m.len() > max as u64
+    {
+        return Err(PROFILE_ERROR.into());
+    }
+    let mut out = Vec::with_capacity(m.len() as usize);
+    file.take(max as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|_| PROFILE_ERROR)?;
+    if out.len() > max {
+        return Err(PROFILE_ERROR.into());
+    }
+    Ok(out)
+}
+
+fn random(data: &mut [u8]) -> Result<()> {
+    let status = unsafe {
+        BCryptGenRandom(
+            null_mut(),
+            data.as_mut_ptr(),
+            data.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err("Windows не удалось создать случайные данные.".into());
+    }
+    Ok(())
+}
+
+fn nonce() -> Result<String> {
+    let mut bytes = [0; 16];
+    random(&mut bytes)?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temp = path.with_file_name(format!("{}.tmp", nonce()?));
+    let mut file = File::create_new(&temp).map_err(|_| IO_ERROR)?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    // Profile identity and database encryption keys are never replaced.
+    let mut flags = MOVEFILE_WRITE_THROUGH;
+    if path.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
+        s == ACTIVE
+            || s == SETTINGS
+            || s == "autoload.json"
+            || s.ends_with(".targets.dpapi")
+            || s.ends_with(".resume.dpapi")
+            || s.ends_with(".bot-history.dpapi")
+            || s.ends_with(".live-cleanup.dpapi")
+            || s.ends_with(".qr-proxy-restore.dpapi")
+            || s.ends_with(".secret-media-cleanup.dpapi")
+    }) {
+        flags |= MOVEFILE_REPLACE_EXISTING;
+    }
+    if result.is_err()
+        || unsafe { MoveFileExW(wide(&temp).as_ptr(), wide(path).as_ptr(), flags) } == 0
+    {
+        let _ = fs::remove_file(temp);
+        return Err(IO_ERROR.into());
+    }
+    Ok(())
+}
+
+fn decode_settings(bytes: &[u8]) -> Option<Settings> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let wallpaper = u8::try_from(value["wallpaper"].as_u64()?).ok()?;
+    if value["version"].as_u64()? != 1 || wallpaper > MAX_WALLPAPER {
+        return None;
+    }
+    Some(Settings {
+        wallpaper,
+        ctrl_enter: value["ctrl_enter"].as_bool().unwrap_or(false),
+        avatars: value["avatars"].as_bool()?,
+        thumbnails: value["thumbnails"].as_bool()?,
+        motion: value["motion"].as_bool()?,
+    })
+}
+
+fn encode_settings(s: Settings) -> Result<String> {
+    if s.wallpaper > MAX_WALLPAPER {
+        return Err("Неизвестный вариант обоев.".into());
+    }
+    Ok(json!({
+        "version": 1,
+        "wallpaper": s.wallpaper,
+        "ctrl_enter":s.ctrl_enter,"avatars": s.avatars,
+        "thumbnails": s.thumbnails,
+        "motion": s.motion,
+    })
+    .to_string())
+}
+
+/// One local preference file shared by all profiles, including demo mode.
+pub fn settings() -> Settings {
+    root(false)
+        .ok()
+        .and_then(|base| read_small(&base.join(SETTINGS), 4096).ok())
+        .and_then(|bytes| decode_settings(&bytes))
+        .unwrap_or_default()
+}
+
+pub fn save_settings(s: Settings) -> Result<()> {
+    let json = encode_settings(s)?;
+    let path = root(true)?.join(SETTINGS);
+    match fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        _ => return Err(UNSAFE_PATH.into()),
+    }
+    publish(&path, json.as_bytes()).map_err(|_| "Не удалось сохранить настройки Hadal.".into())
+}
+
+/// Temporary crash-safe escrow only for the explicit QR -> phone restart.
+/// TDLib owns regular proxy storage; this DPAPI file prevents losing configured
+/// credentials if the app stops between destroying the unauthenticated TDLib
+/// session and restoring its proxy list. A null record removes all secrets.
+pub fn qr_proxy_backup(p:&Profile,data:Option<&Value>)->Result<Value>{
+    if p.bot{return Err(PROFILE_ERROR.into())}let base=verify(p)?;
+    let context=format!("Hadal/qr-proxy-restore/v1/{}",p.id);let path=base.join(format!("{}.qr-proxy-restore.dpapi",p.id));
+    if let Some(data)=data{let mut bytes=serde_json::to_vec(data).map_err(|_|IO_ERROR)?;if bytes.len()>4*1024*1024{wipe(&mut bytes);return Err(IO_ERROR.into())}let encrypted=dpapi(&bytes,&context,true);wipe(&mut bytes);publish(&path,encrypted?.bytes())?;return Ok(Value::Null)}
+    match fs::symlink_metadata(&path){Err(e)if e.kind()==ErrorKind::NotFound=>return Ok(Value::Null),Err(_)=>return Err(PROFILE_ERROR.into()),Ok(_)=>{}}
+    let bytes=read_small(&path,4*1024*1024+65536)?;let clear=dpapi(&bytes,&context,false)?;serde_json::from_slice(clear.bytes()).map_err(|_|PROFILE_ERROR.into())
+}
+
+pub fn live_cleanup(p:&Profile,data:Option<&Value>)->Result<Value>{
+    if p.bot||!valid_id(&p.id){return Err(PROFILE_ERROR.into())}
+    let context=format!("Hadal/live-cleanup/v1/{}",p.id);
+    let path=root(data.is_some())?.join(format!("{}.live-cleanup.dpapi",p.id));
+    if let Some(data)=data{
+        let mut bytes=serde_json::to_vec(data).map_err(|_|IO_ERROR)?;
+        if bytes.len()>4096{return Err(IO_ERROR.into())}
+        let encrypted=dpapi(&bytes,&context,true);wipe(&mut bytes);
+        publish(&path,encrypted?.bytes())?;return Ok(Value::Null)
+    }
+    if !path.try_exists().map_err(|_|IO_ERROR)?{return Ok(Value::Null)}
+    let bytes=read_small(&path,8192)?;let clear=dpapi(&bytes,&context,false)?;
+    serde_json::from_slice(clear.bytes()).map_err(|_|PROFILE_ERROR.into())
+}
+
+pub fn autoload_policy()->crate::autoload_data::Policy{
+    root(false).ok().and_then(|base|read_small(&base.join("autoload.json"),64*1024).ok())
+        .and_then(|b|serde_json::from_slice::<Value>(&b).ok()).and_then(|v|crate::autoload_data::Policy::parse(&v)).unwrap_or_default()
+}
+pub fn save_autoload_policy(policy:&crate::autoload_data::Policy)->Result<()>{
+    let path=root(true)?.join("autoload.json");
+    match fs::symlink_metadata(&path){
+        Ok(m) if m.is_file()&&m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT==0=>{},
+        Err(e) if e.kind()==ErrorKind::NotFound=>{},
+        _=>return Err(UNSAFE_PATH.into()),
+    }
+    publish(&path,policy.json().to_string().as_bytes())
+}
+
+fn load(base: &Path, id: &str) -> Result<Profile> {
+    if !valid_id(id) {
+        return Err(UNSAFE_PATH.into());
+    }
+    let records = folder(base.join("profiles"), false)?;
+    decode(id, &read_small(&records.join(format!("{id}.json")), 2048)?)
+}
+
+pub fn list() -> Result<Vec<Profile>> {
+    let base = root(false)?;
+    let dir = folder(base.join("profiles"), false)?;
+    let files = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(PROFILE_ERROR.into()),
+    };
+    let mut profiles = Vec::new();
+    for entry in files {
+        let name = entry.map_err(|_| PROFILE_ERROR)?.file_name();
+        if let Some(id) = name
+            .to_str()
+            .and_then(|s| s.strip_suffix(".json"))
+            .filter(|id| valid_id(id))
+        {
+            profiles.push(load(&base, id)?);
+        }
+    }
+    profiles.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+    Ok(profiles)
+}
+
+fn wipe(bytes: &mut [u8]) {
+    for b in bytes {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+// DPAPI uses the current Windows user. Each type of record has a distinct context.
+struct ProtectedBuffer(CRYPT_INTEGER_BLOB);
+impl ProtectedBuffer {
+    fn bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.0.pbData, self.0.cbData as usize) }
+    }
+}
+impl Drop for ProtectedBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            wipe(std::slice::from_raw_parts_mut(
+                self.0.pbData,
+                self.0.cbData as usize,
+            ));
+            LocalFree(self.0.pbData.cast());
+        }
+    }
+}
+
+fn dpapi(input: &[u8], context: &str, protect: bool) -> Result<ProtectedBuffer> {
+    let blob = |bytes: &[u8]| CRYPT_INTEGER_BLOB {
+        cbData: bytes.len() as u32,
+        pbData: bytes.as_ptr().cast_mut(),
+    };
+    let source = blob(input);
+    let entropy = blob(context.as_bytes());
+    let mut out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: null_mut(),
+    };
+    let ok = unsafe {
+        if protect {
+            CryptProtectData(
+                &source,
+                null(),
+                &entropy,
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        } else {
+            CryptUnprotectData(
+                &source,
+                null_mut(),
+                &entropy,
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        }
+    };
+    if ok == 0 || out.pbData.is_null() {
+        return Err(KEY_ERROR.into());
+    }
+    Ok(ProtectedBuffer(out))
+}
+
+pub fn create(name: &str, bot: bool) -> Result<Profile> {
+    let name = label(name)?;
+    let p = Profile {
+        id: nonce()?,
+        name: name.into(),
+        bot,
+    };
+    let base = root(true)?;
+    let records = folder(base.join("profiles"), true)?;
+    let keys = folder(base.join("keys"), true)?;
+    let sessions = folder(base.join("sessions"), true)?;
+    // Reserve a new path exclusively, including when a previous profile is incomplete.
+    fs::create_dir(sessions.join(&p.id)).map_err(|_| IO_ERROR)?;
+    let mut raw = [0u8; 32];
+    let envelope = random(&mut raw).and_then(|_| dpapi(&raw, &p.id, true));
+    wipe(&mut raw);
+    let envelope = envelope?;
+    let key_file = keys.join(format!("{}.dpapi", p.id));
+    publish(&key_file, envelope.bytes())?;
+    let record = json!({"version":1,"id":p.id,"name":p.name,"bot":bot});
+    publish(
+        &records.join(format!("{}.json", p.id)),
+        record.to_string().as_bytes(),
+    )?;
+    Ok(p)
+}
+
+fn verify(p: &Profile) -> Result<PathBuf> {
+    let base = root(false)?;
+    if load(&base, &p.id)? != *p {
+        return Err(PROFILE_ERROR.into());
+    }
+    Ok(base)
+}
+
+pub fn directories(p: &Profile) -> Result<(String, String)> {
+    let base = verify(p)?;
+    let profiles = folder(base.join("sessions"), true)?;
+    let session = folder(profiles.join(&p.id), true)?;
+    let dir = |name: &str| {
+        folder(session.join(name), true)?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| UNSAFE_PATH.to_string())
+    };
+    Ok((dir("database")?, dir("files")?))
+}
+
+fn base64(key: &[u8]) -> Result<String> {
+    if key.len() != 32 {
+        return Err(KEY_ERROR.into());
+    }
+    let mut len = 45;
+    let mut encoded = vec![0u8; 45];
+    let ok = unsafe {
+        CryptBinaryToStringA(
+            key.as_ptr(),
+            32,
+            CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+            encoded.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    if ok == 0 || len != 44 || encoded[43] != b'=' || !encoded.is_ascii() {
+        wipe(&mut encoded);
+        return Err(KEY_ERROR.into());
+    }
+    encoded.truncate(44);
+    String::from_utf8(encoded).map_err(|_| KEY_ERROR.into())
+}
+
+/// Never create a replacement key for an existing database, even if its DPAPI
+/// file is missing or unreadable. The caller owns the returned secret string.
+pub fn database_key(p: &Profile) -> Result<String> {
+    let base = verify(p)?;
+    let keys = folder(base.join("keys"), false)?;
+    let envelope =
+        read_small(&keys.join(format!("{}.dpapi", p.id)), 16 * 1024).map_err(|_| KEY_ERROR)?;
+    let raw = dpapi(&envelope, &p.id, false)?;
+    base64(raw.bytes())
+}
+
+pub fn active() -> Option<String> {
+    let base = root(false).ok()?;
+    let id = String::from_utf8(read_small(&base.join(ACTIVE), 32).ok()?).ok()?;
+    load(&base, &id).ok().map(|p| p.id)
+}
+
+pub fn set_active(id: &str) -> Result<()> {
+    let base = root(false)?;
+    load(&base, id)?;
+    publish(&base.join(ACTIVE), id.as_bytes())
+}
+
+pub fn clear_active() {
+    if let Ok(base) = root(false) {
+        let marker = base.join(ACTIVE);
+        if read_small(&marker, 32).is_ok() {
+            let _ = fs::remove_file(marker);
+        }
+    }
+}
+
+fn check_targets(items: &[Target]) -> Result<()> {
+    if items.len() > MAX_TARGETS {
+        return Err("Можно добавить до 32 адресатов.".into());
+    }
+    let mut names = std::collections::HashSet::with_capacity(items.len());
+    let mut chats = std::collections::HashSet::with_capacity(items.len());
+    for item in items {
+        let alias = item.alias.as_str();
+        if alias.is_empty()
+            || alias.trim() != alias
+            || alias.chars().count() > 48
+            || alias.chars().any(|c| {
+                c.is_control()
+                    || matches!(c,
+                '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}')
+            })
+        {
+            return Err("Имя адресата должно содержать от 1 до 48 символов без управляющих знаков и пробелов по краям.".into());
+        }
+        let name = alias.to_lowercase();
+        if matches!(name.as_str(), "saved" | "current") {
+            return Err("Имена saved и current зарезервированы.".into());
+        }
+        if !names.insert(name) {
+            return Err("У каждого адресата должно быть уникальное имя.".into());
+        }
+        if item.chat == 0 || !chats.insert(item.chat) {
+            return Err("Укажите разные ненулевые ID чатов.".into());
+        }
+    }
+    Ok(())
+}
+
+// Version 1 is bound by the DPAPI context. The envelope contains just the
+// count, followed by (UTF-8 byte length, alias, signed little-endian chat ID).
+// A 48-character alias takes at most 192 UTF-8 bytes.
+fn encode_targets(items: &[Target]) -> Result<Vec<u8>> {
+    check_targets(items)?;
+    let size = items.iter().map(|t| t.alias.len() + 9).sum::<usize>();
+    let mut out = Vec::with_capacity(1 + size);
+    out.push(items.len() as u8);
+    for item in items {
+        out.push(item.alias.len() as u8);
+        out.extend_from_slice(item.alias.as_bytes());
+        out.extend(item.chat.to_le_bytes());
+    }
+    Ok(out)
+}
+
+fn decode_targets(bytes: &[u8]) -> Result<Vec<Target>> {
+    let (&count, mut tail) = bytes.split_first().ok_or(TARGET_ERROR)?;
+    if count as usize > MAX_TARGETS {
+        return Err(TARGET_ERROR.into());
+    }
+    let mut items = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let (&len, rest) = tail.split_first().ok_or(TARGET_ERROR)?;
+        let (name, rest) = rest.split_at_checked(len as usize).ok_or(TARGET_ERROR)?;
+        let (id, rest) = rest.split_first_chunk::<8>().ok_or(TARGET_ERROR)?;
+        items.push(Target {
+            alias: std::str::from_utf8(name).map_err(|_| TARGET_ERROR)?.into(),
+            chat: i64::from_le_bytes(*id),
+        });
+        tail = rest;
+    }
+    if !tail.is_empty() {
+        return Err(TARGET_ERROR.into());
+    }
+    check_targets(&items)?;
+    Ok(items)
+}
+
+// Separate accounts even if the same local profile later signs in as someone
+// else. The filename is an opaque lookup value and contains no Telegram ID.
+fn target_location(p: &Profile, me: i64, create: bool) -> Result<(PathBuf, String)> {
+    if me <= 0 {
+        return Err("Проверьте вход в Telegram перед настройкой адресатов.".into());
+    }
+    let base = verify(p)?;
+    let context = format!("Hadal/Astra/targets/v1/{}/{me}", p.id);
+    let mut digest = [0u8; 32];
+    let status = unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            null(),
+            0,
+            context.as_ptr(),
+            context.len() as u32,
+            digest.as_mut_ptr(),
+            32,
+        )
+    };
+    if status < 0 {
+        return Err(TARGET_ERROR.into());
+    }
+    let dir = folder(base.join("targets"), create)?;
+    let file = format!(
+        "{:032x}.targets.dpapi",
+        u128::from_be_bytes(digest[..16].try_into().unwrap())
+    );
+    Ok((dir.join(file), context))
+}
+
+pub fn targets(p: &Profile, me: i64) -> Result<Vec<Target>> {
+    let (path, context) = target_location(p, me, false)?;
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(TARGET_ERROR.into()),
+        Ok(_) => {}
+    }
+    let envelope = read_small(&path, 16 * 1024).map_err(|_| TARGET_ERROR)?;
+    let data = dpapi(&envelope, &context, false).map_err(|_| TARGET_ERROR)?;
+    decode_targets(data.bytes())
+}
+
+pub fn save_targets(p: &Profile, me: i64, items: &[Target]) -> Result<()> {
+    let (path, context) = target_location(p, me, true)?;
+    let mut data = encode_targets(items)?;
+    let protected = dpapi(&data, &context, true);
+    wipe(&mut data);
+    let envelope = protected.map_err(|_| TARGET_ERROR)?;
+    publish(&path, envelope.bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn settings_round_trip_without_profile_or_disk() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.wallpaper, 1);
+        assert!(defaults.avatars && defaults.thumbnails && defaults.motion);
+        for wallpaper in 0..=MAX_WALLPAPER {
+            let s = Settings {
+                wallpaper,
+                ctrl_enter: false,
+                avatars: false,
+                thumbnails: true,
+                motion: false,
+            };
+            assert_eq!(
+                decode_settings(encode_settings(s).unwrap().as_bytes()),
+                Some(s)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_settings_fall_back_to_defaults() {
+        let defaults = Settings::default();
+        assert!(encode_settings(Settings {
+            wallpaper: 3,
+            ..defaults
+        })
+        .is_err());
+        for raw in [
+            "{",
+            "{}",
+            "null",
+            r#"{"version":1,"wallpaper":256,"avatars":true,"thumbnails":false,"motion":false}"#,
+            r#"{"version":1,"wallpaper":0,"avatars":1,"thumbnails":false,"motion":false}"#,
+            r#"{"version":2,"wallpaper":2,"avatars":true,"thumbnails":false,"motion":false}"#,
+        ] {
+            assert_eq!(
+                decode_settings(raw.as_bytes()).unwrap_or_default(),
+                defaults
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_nonlocal_paths_and_unsafe_ids() {
+        assert!(is_local(Path::new(r"C:\Users\Example\AppData\Local")));
+        for path in [
+            r"\\example\share",
+            r"C:\a\..\b",
+            r"\tmp",
+            r"C:relative",
+            r"\\?\C:\temp",
+        ] {
+            assert!(!is_local(Path::new(path)));
+        }
+        assert!(valid_id(ID));
+        for bad in [
+            "..",
+            r"c:\foo",
+            r"..\a",
+            "",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
+        ] {
+            assert!(!valid_id(bad));
+        }
+    }
+    #[test]
+    fn records_are_bound_to_their_file_name() {
+        let record = json!({"version":1,"id":ID,"name":"  Работа  ","bot":true}).to_string();
+        let p = decode(ID, record.as_bytes()).unwrap();
+        assert!(p.bot);
+        assert_eq!(p.name, "Работа");
+        assert!(decode(&"a".repeat(32), record.as_bytes()).is_err());
+        assert!(decode(ID, b"{}").is_err());
+        for bad in [" ", "a\nb", "a\u{202e}b", &"x".repeat(65)] {
+            assert!(label(bad).is_err());
+        }
+    }
+    #[test]
+    fn standard_padded_base64() {
+        assert_eq!(base64(&[0; 32]).unwrap(), format!("{}=", "A".repeat(43)));
+        assert_eq!(base64(&[255; 32]).unwrap(), format!("{}8=", "/".repeat(42)));
+        assert!(base64(&[0; 31]).is_err());
+    }
+
+    fn recipient(alias: &str, chat: i64) -> Target {
+        Target {
+            alias: alias.into(),
+            chat,
+        }
+    }
+
+    #[test]
+    fn recipient_list_preserves_order_and_signed_ids() {
+        let items = [
+            recipient("Личная беседа", 7),
+            recipient("Канал", -1000123456789),
+        ];
+        let raw = encode_targets(&items).unwrap();
+        assert_eq!(decode_targets(&raw).unwrap(), items);
+        assert_eq!(decode_targets(&encode_targets(&[]).unwrap()).unwrap(), []);
+        for i in 0..raw.len() {
+            assert!(decode_targets(&raw[..i]).is_err());
+        }
+        assert!(decode_targets(&[0, 1]).is_err());
+        assert!(decode_targets(&[33]).is_err());
+    }
+
+    #[test]
+    fn invalid_or_duplicate_recipients_are_rejected() {
+        for bad in [
+            "",
+            "  ",
+            "Current",
+            "sAvEd",
+            "два\nслова",
+            "\u{200b}",
+            "x\u{202e}",
+            &"я".repeat(49),
+        ] {
+            assert!(check_targets(&[recipient(bad, 5)]).is_err());
+        }
+        assert!(check_targets(&[recipient("А", 0)]).is_err());
+        assert!(check_targets(&[recipient("Чат", 7), recipient("чАТ", 8)]).is_err());
+        assert!(check_targets(&[recipient("Чат", 7), recipient("Канал", 7)]).is_err());
+        let full: Vec<_> = (1..=33)
+            .map(|id| recipient(&format!("Чат {id}"), id))
+            .collect();
+        assert!(check_targets(&full[..32]).is_ok());
+        assert!(check_targets(&full).is_err());
+        assert!(check_targets(&[recipient(&"я".repeat(48), -1)]).is_ok());
+    }
+}
+
+pub fn resume(p: &Profile, me: i64, data: Option<&Value>) -> Result<Value> {
+    let (path, context) = target_location(p, me, true)?;
+    let path = path.with_extension("resume.dpapi");
+    let context = format!("{context}/resume/v1");
+    if let Some(v) = data {
+        let mut bytes = serde_json::to_vec(v).map_err(|_| IO_ERROR)?;
+        if bytes.len() > 128 * 1024 * 1024 {
+            return Err(IO_ERROR.into());
+        }
+        let result = dpapi(&bytes, &context, true);
+        wipe(&mut bytes);
+        publish(&path, result?.bytes())?;
+        return Ok(Value::Null);
+    }
+    if !path.try_exists().map_err(|_| IO_ERROR)? {
+        return Ok(Value::Null);
+    }
+    let blob = read_small(&path, 129 * 1024 * 1024)?;
+    serde_json::from_slice(dpapi(&blob, &context, false)?.bytes()).map_err(|_| PROFILE_ERROR.into())
+}
+
+// The bot history has its own DPAPI scope, account binding and bounded file.
+// An empty snapshot also serves as a migration/logout marker (legacy history
+// from resume.dpapi must not come back after clearing this file).
+pub fn bot_history(p: &Profile, me: i64, data: Option<&Value>) -> Result<Option<Value>> {
+    if !p.bot {
+        return Err(PROFILE_ERROR.into());
+    }
+    let (path, context) = target_location(p, me, data.is_some())?;
+    let path = path.with_extension("bot-history.dpapi");
+    let context = format!("{context}/bot-history/v1");
+    const MAX: usize = 4 * 1024 * 1024 + 128;
+    if let Some(v) = data {
+        let mut bytes = serde_json::to_vec(v).map_err(|_| IO_ERROR)?;
+        if bytes.len() > MAX {
+            return Err(IO_ERROR.into());
+        }
+        let result = dpapi(&bytes, &context, true);
+        wipe(&mut bytes);
+        publish(&path, result?.bytes())?;
+        return Ok(None);
+    }
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(PROFILE_ERROR.into()),
+        Ok(_) => {}
+    }
+    let blob = read_small(&path, MAX + 65536)?;
+    let plain = dpapi(&blob, &context, false)?;
+    if plain.bytes().len() > MAX {
+        return Err(PROFILE_ERROR.into());
+    }
+    let v: Value = serde_json::from_slice(plain.bytes()).map_err(|_| PROFILE_ERROR)?;
+    if v["version"] != 1 || !v["rows"].is_array() {
+        return Err(PROFILE_ERROR.into());
+    }
+    Ok(Some(v))
+}
+
+/// Metadata-only encrypted cleanup journal. Never stores file paths or content.
+pub fn secret_media_cleanup(p:&Profile,data:Option<&Value>)->Result<Value>{
+    if p.bot{return Err(PROFILE_ERROR.into())}let base=verify(p)?;
+    let path=base.join(format!("{}.secret-media-cleanup.dpapi",p.id));let context=format!("Hadal/secret-media-cleanup/v1/{}",p.id);
+    if let Some(data)=data{let mut b=serde_json::to_vec(data).map_err(|_|IO_ERROR)?;if b.len()>8192{wipe(&mut b);return Err(IO_ERROR.into())}let enc=dpapi(&b,&context,true);wipe(&mut b);publish(&path,enc?.bytes())?;return Ok(Value::Null)}
+    match fs::symlink_metadata(&path){Err(e)if e.kind()==ErrorKind::NotFound=>return Ok(Value::Null),Err(_)=>return Err(PROFILE_ERROR.into()),Ok(_)=>{}}
+    let b=read_small(&path,16384)?;let c=dpapi(&b,&context,false)?;serde_json::from_slice(c.bytes()).map_err(|_|PROFILE_ERROR.into())
+}

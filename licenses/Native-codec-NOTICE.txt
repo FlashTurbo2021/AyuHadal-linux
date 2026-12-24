@@ -1,0 +1,17 @@
+Hadal native FFmpeg helper
+========================
+FFmpeg 7.1.2 (https://ffmpeg.org/releases/ffmpeg-7.1.2.tar.xz)
+libvpx 1.15.2 (https://github.com/webmproject/libvpx/archive/refs/tags/v1.15.2.tar.gz)
+x264 stable source snapshot (https://code.videolan.org/videolan/x264/-/archive/stable/x264-stable.tar.gz)
+
+This separate executable was built with MinGW-w64 and NASM, GPL enabled,
+only local file/pipe protocols, no network/auto-detected dependencies.
+It is distributed under the applicable GNU GPL version 2 or later.
+See FFmpeg-GPLv2.txt and FFmpeg-LICENSE.md, x264-COPYING.txt,
+libvpx-LICENSE.txt and libvpx-PATENTS.txt. The complete corresponding
+upstream source archives with SHA256SUMS and the build-win64.sh build
+script are included in Hadal-Source/vendor/native-codec-source/.
+The source snapshot itself is pinned by archive checksum, independent
+of future changes to the upstream stable branch URL.
+
+No Gyan binaries are distributed; this is a purpose-built native helper.

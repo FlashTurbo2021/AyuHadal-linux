@@ -1,0 +1,223 @@
+//! Composer, contextual actions and selection strip, in logical window units.
+use crate::{gdi::*, model::*, view::Theme, App};
+use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_LEFT};
+
+const CLOSE: &str = "\u{e711}";
+const ATTACH: &str = "\u{e723}";
+const FORWARD: &str = "\u{e72a}";
+
+fn excerpt(row: Option<&Line>) -> String {
+    let Some(row)=row else{return "Сообщение недоступно".into()};
+    let msg=&row.data;
+    let body=msg.attachment.as_ref().map(|f|f.caption.as_str()).filter(|s|!s.trim().is_empty()).unwrap_or(&msg.text);
+    if crate::rich_layout::has_spoiler(&msg.format) {
+        return crate::rich::preview_message(msg).trim_start().lines().next().unwrap_or("Сообщение").into();
+    }
+    body.trim_start().lines().next().unwrap_or("Сообщение").into()
+}
+
+unsafe fn bar(p: &Pen, m: &Model, t: &Theme, ui: &crate::interaction::State, a: &App) {
+    let g = p.g;
+    let y = g.h - BOTTOM - g.extra - 48;
+    if let Some(r)=&ui.recording{r.paint(p,t,y);return;}
+    let mut toggle = None;
+    let title;
+    let names;
+    let excerpt_text;
+    let (icon, heading, detail) = if !ui.forward.is_empty() {
+        title = format!("Переслать · {}", ui.forward.len());
+        (FORWARD, title.as_str(), "Выбери чат слева")
+    } else if let Some(upload) = ui.uploads.last().filter(|_| ui.edit.is_none()) {
+        if ui.uploads.iter().any(|f|f.can_photo||crate::media_input::video_demuxer(&f.path).is_some()){toggle=Some("Качество ▾");}
+        let kind=upload.actual_kind();
+        let icon=if kind==crate::media_input::Kind::Photo{"\u{e91b}"}else{ATTACH};
+        if ui.uploads.len() > 1 {
+            title = format!(
+                "{} · {} ▾",
+                if ui.split_files {
+                    "Раздельно"
+                } else {
+                    "Вложения"
+                },
+                ui.uploads.len()
+            );
+            names = ui
+                .uploads
+                .iter()
+                .rev()
+                .take(6)
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>()
+                .join("  ·  ");
+            (ATTACH, title.as_str(), names.as_str())
+        } else {
+            let bytes=std::fs::metadata(&upload.path).map(|m|m.len()).unwrap_or_default();
+            names=format!("{} · {:.1} МБ{}{}{}",upload.name,bytes as f64/1048576.,if upload.spoiler&&kind.spoiler(){" · спойлер"}else{""},if upload.strip_metadata{" · без EXIF"}else{""},upload.conversion.map(|q|format!(" → MP4 {}p",q.key())).unwrap_or_default());
+            (icon,kind.label(),names.as_str())
+        }
+    } else if let Some(edit) = &ui.edit {
+        let text = if edit.sending {
+            "Сохраняю изменения…"
+        } else if edit.caption {
+            "Изменение подписи"
+        } else {
+            "Изменение сообщения"
+        };
+        excerpt_text=excerpt(m.row(edit.id));
+        ("\u{e70f}", text, excerpt_text.as_str())
+    } else if let Some(id) = ui.reply {
+        let row = m.row(id);
+        let by = row.map(|r| m.author(&r.data));
+        let heading = if let Some(name) = by {
+            title = format!("Ответ · {name}");
+            &title
+        } else {
+            "Ответ"
+        };
+        excerpt_text=if crate::quote_ui::valid_draft_quote(m,ui,id){
+            ui.format["reply_quote"]["quote"]["text"]["text"].as_str().map(str::to_owned).unwrap_or_else(||excerpt(row))
+        }else{"Цитата недоступна".into()};
+        ("\u{e97a}", heading, excerpt_text.as_str())
+    } else {
+        return;
+    };
+    p.fill(g.side, y, g.w - g.side + 2, 48, t.base);
+    p.fill(g.side, y, g.w - g.side + 2, 1, t.line);
+    let x = g.side + 69;
+    let width = g.w - x - if toggle.is_some() { 170 } else { 64 };
+    let thumb = ui.edit.is_none()
+        && ui.uploads.last().is_some_and(|u| {
+            u.kind==crate::media_input::Kind::Photo
+                && ui.forward.is_empty()
+                && a.preview(
+                    p,
+                    &crate::media::File {
+                        path: u.path.clone(),
+                        ..Default::default()
+                    },
+                    [g.side + 27, y + 6, 36, 36],
+                    7,
+                )
+        });
+    if !thumb {
+        p.text(g.side + 21, y, 48, 48, icon, ICON, t.secondary, DT_CENTER);
+    }
+    p.text(x, y + 4, width, 20, heading, BOLD, t.ink, DT_LEFT);
+    p.text(x, y + 24, width, 20, detail, SUB, t.secondary, DT_LEFT);
+    if let Some(label) = toggle {
+        p.pill(g.w - 162, y + 9, 104, 30, 10, t.picked, t.base);
+        p.text(g.w - 158, y + 9, 70, 30, label, SUB, t.ink, DT_CENTER);
+        p.text(
+            g.w - 90,
+            y + 9,
+            28,
+            30,
+            "\u{e8ab}",
+            TINY_ICON,
+            t.secondary,
+            DT_CENTER,
+        );
+    }
+    p.text(g.w - 58, y, 58, 48, CLOSE, TINY_ICON, t.ink, DT_CENTER);
+}
+
+/// Keep the link control out of the empty composer. The shortcut is always
+/// available; a visible link or an explicitly disabled preview reveals it.
+pub unsafe fn link_control_visible(a:&App,ui:&crate::interaction::State)->bool {
+    if !ui.uploads.is_empty() || ui.edit.as_ref().is_some_and(|e|e.caption) {return false}
+    let fmt=if ui.edit.is_some(){&ui.editing}else{&ui.format};
+    if crate::articles::preview_options(fmt,false)["is_disabled"]==true {return true}
+    if fmt["entities"].as_array().is_some_and(|entities|entities.iter().any(|e| e["type"]["@type"]=="textEntityTypeTextUrl" || e["type"]["@type"]=="textEntityTypeUrl")){return true}
+    if windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(a.editor)==0{return false}
+    let text=crate::get_text(a.editor);
+    text.contains("://")||text.contains("www.")||text.contains("t.me/")
+}
+
+pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, a: &App) {
+    let p = &Pen {
+        underlay: None,
+        ..*p
+    };
+    let g = p.g;
+    let y = g.h - BOTTOM - g.extra;
+    let s = g.side;
+    let ui = a.ui.borrow();
+    p.fill(s, y, g.w - s + 2, BOTTOM + g.extra + 2, t.base);
+    p.fill(s, y, g.w - s + 2, 1, t.line);
+    if ui.bar() {
+        bar(p, m, t, &ui, a);
+    }
+    if let Some(label)=a.sender_label(m) {
+        let sy=y-if ui.bar(){48}else{0}-26;
+        p.fill(s,sy,g.w-s+2,26,t.base);
+        p.fill(s,sy,g.w-s+2,1,t.line);
+        p.text(s+16,sy,g.w-s-32,26,&label,SUB,t.ink,DT_LEFT);
+    }
+    if !ui.selected.is_empty() {
+        let label = format!("Выбрано {}", ui.selected.len());
+        let start = g.w - 16 - 4 * 48;
+        p.text(
+            s + 24,
+            y,
+            start - s - 32,
+            BOTTOM,
+            &label,
+            NAME,
+            t.ink,
+            DT_LEFT,
+        );
+        for (i, glyph) in ["\u{e8c8}", FORWARD, "\u{e74d}", CLOSE].iter().enumerate() {
+            let x = start + 48 * i as i32;
+            let color = if i == 2 { 0xff9292 } else { t.ink };
+            p.pill(x + 4, y + 6, 40, 40, 10, t.field, t.base);
+            p.text(x, y, 48, BOTTOM, glyph, ICON, color, DT_CENTER);
+        }
+        return;
+    }
+    if !m.can_write() {
+        p.text(
+            s + 20,
+            y,
+            g.w - s - 40,
+            BOTTOM,
+            m.reason(),
+            SUB,
+            t.soft,
+            DT_CENTER,
+        );
+        return;
+    }
+    // One flat full-width surface, without a second field capsule or a large
+    // detached send button. Native editor and chrome use the same background.
+    let controls=crate::composer_geometry::Composer::new(g.w,g.h,g.side,g.extra);
+    let [x,y,w,h]=controls.attach;
+    p.text(x,y,w,h,ATTACH,ICON,t.secondary,DT_CENTER);
+    if link_control_visible(a,&ui) {
+        let fmt = if ui.edit.is_some() { &ui.editing } else { &ui.format };
+        let enabled = crate::articles::preview_options(fmt, false)["is_disabled"] != true;
+        let color = if enabled { t.secondary } else { 0x686868 };
+        // A compact link toggle, not permanent explanatory text above the field.
+        let [x,y,w,h]=controls.preview;
+        p.text(x,y,w,h,"\u{e71b}",TINY_ICON,color,DT_CENTER);
+        if !enabled {
+            p.fill(g.w - 110, y + 29, 16, 1, color);
+        }
+    } else if a.inline_input_ready(){
+        let [x,y,w,h]=controls.preview;
+        p.text(x,y,w,h,"@",BOLD,t.accent,DT_CENTER);
+    } else if a.reply_keyboard_available(){
+        let [x,y,w,h]=controls.preview;
+        p.text(x,y,w,h,"",ICON,t.secondary,DT_CENTER);
+    }
+    let [x,y,w,h]=controls.emoji;
+    p.text(x,y,w,h,"\u{e899}",ICON,
+        if a.picker_open() { t.ink } else { t.secondary }, DT_CENTER);
+    let active = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(a.editor) > 0
+        || !ui.uploads.is_empty() || ui.edit.is_some();
+    if let Some((count,over))=a.input_counter(!ui.uploads.is_empty()||ui.edit.as_ref().is_some_and(|e|e.caption)){
+        p.text(g.w-111,g.h-51,72,16,&count,SMALL,if over{0xff9292}else{t.secondary},DT_CENTER);
+    }
+    let glyph = if ui.edit.is_some() { "\u{e73e}" } else { "\u{e724}" };
+    let [x,y,w,h]=controls.send;
+    p.text(x,y,w,h,glyph,ICON,if active {t.accent} else {0x686868},DT_CENTER);
+}

@@ -1,0 +1,1333 @@
+#![windows_subsystem = "windows"]
+//! Hadal • native desktop client for Telegram.
+mod accounts;
+mod account_data;
+mod calls;
+mod calls_worker;
+mod calls_data;
+mod conference_crypto;
+mod call_devices;
+mod contacts;
+mod actions;
+mod appearance;
+mod articles;
+mod checklist;
+mod checklist_data;
+mod poll_voters;
+mod poll_voters_data;
+mod story;
+mod story_data;
+mod native_reader_media;
+mod reader_media_data;
+mod astra;
+mod bridge;
+mod bot_social;
+mod bot_social_data;
+mod clip_png;
+mod compose_view;
+mod composer_geometry;
+mod composer;
+mod config;
+mod credentials;
+mod demo;
+mod date_data;
+mod date_ui;
+mod draft_data;
+mod draft_sync;
+mod timer_ids;
+mod dev_archive;
+mod editor_art;
+mod archive_data;
+mod miniapp;
+mod fix_data;
+mod spoiler;
+mod spoiler_data;
+mod dialogs;
+mod emoji_art;
+mod emoji_art_data;
+mod file_ui;
+mod find;
+mod folder_edit;
+mod folders;
+mod gallery;
+mod gdi;
+mod group_data;
+mod group_ui;
+mod history;
+mod history_logic;
+mod inbox;
+mod interaction;
+mod links;
+mod live;
+mod mcp;
+mod media;
+mod autoload;
+mod autoload_data;
+mod media_input;
+mod audio_ui;
+mod speech_ui;
+mod record_ui;
+mod video_circle;
+mod gif_player;
+mod media_card;
+mod live_location;
+mod live_location_data;
+mod modal;
+mod model;
+mod motion;
+mod navigation;
+mod network;
+mod notice;
+mod options;
+mod paste;
+mod pictures;
+mod player;
+mod popup;
+mod profiles;
+mod privacy;
+mod reading;
+mod receipts;
+mod resume;
+mod rich;
+mod rich_layout;
+mod rich_semantics;
+mod route;
+mod selection;
+mod service_messages;
+mod settings;
+mod social;
+mod sticker_data;
+mod stickers;
+mod picker_layout;
+mod td;
+mod text_data;
+mod text_ui;
+mod message_viewers;
+mod pinned_ui;
+mod saved_tags;
+mod quote_ui;
+mod history_dates;
+mod tgs;
+mod tgs_data;
+mod tgs_worker;
+mod topics;
+mod transfers;
+mod unread;
+mod view;
+mod wall;
+mod welcome;
+mod secret_chat;
+mod secret_data;
+
+use gdi::*;
+use model::*;
+use std::{
+    cell::{Cell, RefCell},
+    mem::zeroed,
+    ptr::{null, null_mut},
+};
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetLocalTime},
+        UI::{
+            Controls::{EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETMARGINS, EM_SETSEL},
+            HiDpi::*,
+            Input::KeyboardAndMouse::*,
+            Shell::{DefSubclassProc, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
+    },
+};
+
+const RESIZE_INPUT: u32 = WM_APP + 188;
+const IPC_MESSAGE: u32 = WM_APP + 130;
+const FIND: usize = 101;
+const TYPE: usize = 102;
+const STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+
+struct App {
+    account_ui: accounts::AccountUi,
+    secret: RefCell<secret_chat::State>,
+    calls: RefCell<calls::State>,
+    contact_ui: RefCell<contacts::State>,
+    checklist_state:RefCell<checklist::State>,
+    poll_voters_state:RefCell<poll_voters::State>,
+    story_state:RefCell<story::State>,
+    reader_media_state:RefCell<native_reader_media::State>,
+    article_map:RefCell<Option<articles::MapRequest>>,
+    miniapp: RefCell<miniapp::State>,
+    banner: notice::Banner,
+    nav: navigation::Nav,
+    gallery: gallery::Gallery,
+    panel: settings::Panel,
+    preferences: Cell<profiles::Settings>,
+    ui: RefCell<interaction::State>,
+    files: RefCell<transfers::Files>,
+    live_location:RefCell<live_location::State>,
+    stickers: RefCell<stickers::State>,
+    session: RefCell<Option<network::Session>>,
+    retiring: RefCell<Option<std::thread::JoinHandle<()>>>,
+    endpoint: RefCell<Option<std::sync::mpsc::Receiver<bridge::Pending>>>,
+    login: Cell<&'static str>,
+    busy: Cell<bool>,
+    locked: Cell<bool>,
+    privacy: privacy::State,
+    typing: Cell<Option<std::time::Instant>>,
+    book: RefCell<receipts::Book>,
+    resume: RefCell<resume::Resume>,
+    targets: RefCell<Vec<profiles::Target>>,
+    updating: Cell<bool>,
+    loading: Cell<bool>,
+    done: Cell<bool>,
+    hwnd: HWND,
+    search: HWND,
+    editor: HWND,
+    model: RefCell<Model>,
+    geo: Cell<Geo>,
+    fonts: RefCell<Fonts>,
+    scroll: Cell<i32>,
+    active: Cell<bool>,
+    bench_motion: Cell<bool>,
+    clock: RefCell<motion::Clock>,
+    frame: RefCell<motion::Frame>,
+}
+
+unsafe fn get_text(hwnd: HWND) -> String {
+    if rich::is_rich_editor(hwnd){
+        use windows::Win32::UI::Controls::RichEdit::*;
+        let req=GETTEXTLENGTHEX{flags:GTL_PRECISE|GTL_NUMCHARS|GTL_USECRLF,codepage:1200};
+        let len=SendMessageW(hwnd,EM_GETTEXTLENGTHEX,(&req as *const GETTEXTLENGTHEX)as usize,0).max(0)as usize;
+        let mut buf=vec![0u16;len.min(text_data::EDITOR_LIMIT.saturating_mul(2)).saturating_add(1)];
+        let req=GETTEXTEX{cb:(buf.len()*2)as u32,flags:GT_USECRLF,codepage:1200,..Default::default()};
+        let copied=SendMessageW(hwnd,EM_GETTEXTEX,(&req as *const GETTEXTEX)as usize,buf.as_mut_ptr()as isize).max(0)as usize;
+        return fix_data::normalize_editor(&String::from_utf16_lossy(&buf[..copied.min(buf.len().saturating_sub(1))]));
+    }
+    let len=GetWindowTextLengthW(hwnd).max(0)as usize;
+    let mut buf=vec![0u16;len.min(text_data::EDITOR_LIMIT.saturating_mul(2)).saturating_add(1)];
+    let copied=GetWindowTextW(hwnd,buf.as_mut_ptr(),buf.len()as i32).max(0)as usize;
+    fix_data::normalize_editor(&String::from_utf16_lossy(&buf[..copied.min(buf.len().saturating_sub(1))]))
+}
+
+/// RichEdit counts CR as one code unit; fallback EDIT has CRLF pairs.
+unsafe fn editor_end(hwnd:HWND){let n=if rich::is_rich_editor(hwnd){get_text(hwnd).encode_utf16().count()}else{GetWindowTextLengthW(hwnd).max(0)as usize};SendMessageW(hwnd,EM_SETSEL,n,n as isize);}
+
+// Native EDIT draws its cue in the system gray. Restore readable contrast
+// on the dark surface. Input, text selection and IME remain native.
+unsafe extern "system" fn field_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: usize,
+    lp: isize,
+    id: usize,
+    hint: usize,
+) -> isize {
+    if msg == WM_PASTE && id == TYPE && GetFocus() == hwnd {
+        let ptr = GetWindowLongPtrW(GetParent(hwnd), GWLP_USERDATA) as *const App;
+        if !ptr.is_null() && (*ptr).paste_attachment() {
+            return 0;
+        }
+    }
+    if matches!(msg,WM_CONTEXTMENU|WM_RBUTTONUP) && id==TYPE {
+        let ptr=GetWindowLongPtrW(GetParent(hwnd),GWLP_USERDATA) as *const App;
+        if !ptr.is_null(){let pos=if msg==WM_RBUTTONUP{let mut p=POINT{x:lp as i16 as i32,y:(lp>>16)as i16 as i32};ClientToScreen(hwnd,&mut p);((p.x as u16 as usize)|((p.y as u16 as usize)<<16))as isize}else{lp};(*ptr).editor_context(pos);return 0;}
+    }
+    if id==TYPE&&msg==WM_IME_STARTCOMPOSITION{editor_art::composing(true);}
+    if id==TYPE&&matches!(msg,WM_IME_ENDCOMPOSITION|WM_KILLFOCUS){editor_art::composing(false);}
+    let result = DefSubclassProc(hwnd, msg, wp, lp);
+    if id==TYPE&&matches!(msg,WM_PAINT|WM_PRINTCLIENT)&&GetWindowTextLengthW(hwnd)>0{
+        let ptr=GetWindowLongPtrW(GetParent(hwnd),GWLP_USERDATA)as *const App;
+        if !ptr.is_null(){let own=msg==WM_PAINT;let dc=if own{GetDC(hwnd)}else{wp as HDC};if !dc.is_null(){if own{HideCaret(hwnd);}editor_art::draw(hwnd,dc,&*ptr);if own{ShowCaret(hwnd);ReleaseDC(hwnd,dc);}}}
+    }
+    if id==TYPE&&matches!(msg,WM_CHAR|WM_KEYUP|WM_LBUTTONUP|WM_MOUSEWHEEL|WM_IME_ENDCOMPOSITION|WM_SETFOCUS|WM_KILLFOCUS){InvalidateRect(hwnd,null(),0);}
+    if matches!(msg, WM_PRINTCLIENT | WM_PAINT) && GetWindowTextLengthW(hwnd) == 0 {
+        let ptr = GetWindowLongPtrW(GetParent(hwnd), GWLP_USERDATA) as *const App;
+        if !ptr.is_null() {
+            let a = &*ptr;
+            let t = view::theme();
+            let own = msg == WM_PAINT && wp == 0;
+            let dc = if own { GetDC(hwnd) } else { wp as HDC };
+            if dc.is_null() {
+                return result;
+            }
+            let saved = SaveDC(dc);
+            let mut r = client(hwnd);
+            if own {
+                HideCaret(hwnd);
+            }
+            SetDCBrushColor(dc, rgb(if id==TYPE { t.base } else { t.field }));
+            FillRect(dc, &r, GetStockObject(DC_BRUSH));
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, rgb(t.soft));
+            SelectObject(dc, a.fonts.borrow().0[BODY]);
+            DrawTextW(
+                dc,
+                if id == FIND && a.nav.open.get() {
+                    w!("Поиск по темам")
+                } else {
+                    hint as *const u16
+                },
+                -1,
+                &mut r,
+                DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            RestoreDC(dc, saved);
+            if own {
+                ShowCaret(hwnd);
+                ReleaseDC(hwnd, dc);
+            }
+        }
+    }
+    result
+}
+
+unsafe fn edit(parent: HWND, id: usize, label: *const u16, max: usize) -> HWND {
+    static RICH:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    let mut rich=id==TYPE&&*RICH.get_or_init(||!windows_sys::Win32::System::LibraryLoader::LoadLibraryExW(w!("Msftedit.dll"),null_mut(),windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32).is_null());
+    let create=|class| CreateWindowExW(
+        0,
+        class,
+        null(),
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | if id == TYPE {
+                WS_VSCROLL | (ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | ES_NOHIDESEL) as u32
+            } else {
+                ES_AUTOHSCROLL as u32
+            },
+        0,
+        0,
+        1,
+        1,
+        parent,
+        id as HMENU,
+        GetModuleHandleW(null()),
+        null(),
+    );
+    let mut field=create(if rich{w!("RICHEDIT50W")}else{w!("EDIT")});
+    if field.is_null()&&rich{rich=false;field=create(w!("EDIT"));}
+    if !field.is_null() {
+        SendMessageW(field, EM_SETLIMITTEXT, max, 0);
+        if rich {
+            use windows::Win32::UI::Controls::RichEdit::*;
+            SendMessageW(field,EM_EXLIMITTEXT,0,max as isize);
+            SendMessageW(field,EM_SETEVENTMASK,0,ENM_CHANGE as isize);
+            SendMessageW(field,EM_HIDESELECTION,0,0);
+            SendMessageW(field,EM_SETTYPOGRAPHYOPTIONS,TO_ADVANCEDTYPOGRAPHY as usize,TO_ADVANCEDTYPOGRAPHY as isize);
+            SendMessageW(field,EM_SETBKGNDCOLOR,0,rgb(view::theme().base) as isize);
+            SendMessageW(field,EM_SETTEXTMODE,TM_RICHTEXT.0 as usize,0);
+        }
+        SendMessageW(
+            field,
+            EM_SETMARGINS,
+            (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize,
+            0,
+        );
+        SendMessageW(field, EM_SETCUEBANNER, 1, label as isize);
+        SetWindowSubclass(field, Some(field_proc), id, label as usize);
+    }
+    field
+}
+
+unsafe fn client(hwnd: HWND) -> RECT {
+    let mut rc = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    rc
+}
+
+impl App {
+    unsafe fn relayout(&self) {
+        let r = client(self.hwnd);
+        if r.bottom == 0 || r.right == 0 {
+            return;
+        }
+        let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
+        let mut g = Geo::from_pixels(r.right, r.bottom, dpi);
+        g.extra = self.geo.get().extra;
+        PostMessageW(self.hwnd, RESIZE_INPUT, 0, 0);
+        self.geo.set(g);
+        self.model.borrow_mut().clamp_scroll(g.h);
+        for (window, rect) in [(self.search, g.search()), (self.editor, g.editor())] {
+            MoveWindow(
+                window,
+                rect.left,
+                rect.top,
+                (rect.right - rect.left).max(1),
+                rect.bottom - rect.top,
+                1,
+            );
+        }
+        self.picker_layout_search();
+        InvalidateRect(self.hwnd, null(), 0);
+    }
+    unsafe fn update_fonts(&self) {
+        let new = Fonts::new(GetDpiForWindow(self.hwnd).max(96) as i32);
+        SendMessageW(self.editor, WM_SETFONT, new.0[BODY] as usize, 1);
+        SendMessageW(self.search, WM_SETFONT, new.0[BODY] as usize, 1);
+        self.fonts.replace(new);
+        self.picker_update_font();
+        self.apply_editor_format();
+    }
+    unsafe fn select(&self, idx: usize) {
+        if !self.ui.borrow().forward.is_empty() {
+            self.forward_to(idx);
+            return;
+        }
+        self.show_topics(false);
+        if self.ui.borrow().edit.as_ref().is_some_and(|e| e.sending) {
+            return;
+        }
+        if let Err(e) = self.stash() {
+            self.alert(&e);
+            return;
+        }
+        let draft = self
+            .ui
+            .borrow()
+            .edit
+            .as_ref()
+            .map(|e| e.draft.clone())
+            .unwrap_or_else(|| get_text(self.editor));
+        // Local draft is authoritative during navigation; the remote timer
+        // never applies a different chat draft while switching.
+        self.reset_interaction();
+        let mut m = self.model.borrow_mut();
+        let old = m.current_id();
+        let selected = m.active;
+        if selected != idx && m.chats[idx].position.is_none() {
+            m.chats[idx].highlight = 0;
+        }
+        if selected != idx {
+            if let Some(chat) = m.chats.get_mut(selected) {
+                chat.position = if self.scroll.get() > 0 {
+                    chat.visible.get()
+                } else {
+                    None
+                };
+                let count = chat.recent.len().saturating_sub(3);
+                chat.recent.drain(..count);
+                chat.loading = false;
+                chat.newer = false;
+            }
+        }
+        m.choose(idx, draft);
+        let new = m.current_id();
+        m.clamp_scroll(self.geo.get().h);
+        let text: Vec<u16> = m.chats[idx].draft.encode_utf16().chain([0]).collect();
+        drop(m);
+        self.scroll.set(0);
+        self.update_input(&text);
+        self.recall();
+        let _ = self.checkpoint();
+        self.sync_draft_later();
+        if !self.model.borrow().demo {
+            self.open_chat(old, new);
+        }
+        if self.forum_active() {
+            self.show_topics(true);
+        }
+        self.sync_motion();
+        if self.model.borrow().can_write() {
+            SetFocus(self.editor);
+        }
+        editor_end(self.editor);
+        InvalidateRect(self.hwnd, null(), 0);
+    }
+    unsafe fn local_send(&self) {
+        self.submit();
+    }
+    unsafe fn left_redraw(&self) {
+        let g = self.geo.get();
+        InvalidateRect(self.hwnd, &g.rect(0, 0, g.side, g.h), 0);
+    }
+    unsafe fn search_changed(&self) {
+        let query = get_text(self.search).trim().to_lowercase();
+        if self.nav.open.get() {
+            self.nav.query.replace(query);
+            self.nav.first.set(0);
+            self.left_redraw();
+            return;
+        }
+        let mut m = self.model.borrow_mut();
+        m.find.reset();
+        m.query = query;
+        m.folders.restore_first=None;
+        m.first = 0;
+        drop(m);
+        self.left_redraw();
+    }
+    unsafe fn click(&self, x: i32, y: i32) {
+        let g = self.geo.get();
+        if self.busy.get() {
+            return;
+        }
+        if self.call_control_hit(x,y){self.call_menu();return;}
+        if self.panel.open() {
+            self.settings_click(self.settings_hit(x, y));
+            return;
+        }
+        if self.picker_click(x, y) { return; }
+        if self.contact_click(x,y) {return;}
+        if self.pinned_click(x,y){return;}
+        self.discard_context();
+        if x < g.side && self.model.borrow().find.active && !self.nav.open.get() && y >= 99 {
+            if y >= TOP {
+                self.result_click(((y - TOP) / ROW) as usize);
+            } else {
+                self.find_more();
+            }
+            return;
+        }
+        let pin_h=self.pinned_height(&self.model.borrow());
+        if x >= g.side
+            && (HEAD + pin_h + 6..HEAD + pin_h + 44).contains(&y)
+            && self
+                .model
+                .borrow()
+                .selected()
+                .is_some_and(|c| c.retry.is_some() && !c.loading)
+        {
+            self.retry_page();
+            self.redraw();
+            return;
+        }
+        if x < g.side && y >= TOP && !self.nav.open.get() {
+            let action = {
+                let m = self.model.borrow();
+                m.ready
+                    && !m.bot
+                    && !m.find.active
+                    && (m.only_unread || !m.query.is_empty())
+                    && y >= m.more_y(g.h)
+            };
+            if action {
+                if x > g.side / 2 && !self.model.borrow().query.is_empty() {
+                    self.search_chats()
+                } else {
+                    self.load_chats(false);
+                }
+                return;
+            }
+        }
+        if x>=g.w-115 && y<HEAD && self.model.borrow().selected().is_some_and(|c|c.forum.scope.is_some()){
+            self.scope_back();return;
+        }
+        if x>=g.side && y<HEAD && (g.w-151..g.w-121).contains(&x) && self.model.borrow().selected().is_some() {
+            self.group_menu();return;
+        }
+        if x>=g.side && self.sender_strip()>0 {
+            let bottom=g.h-BOTTOM-g.extra-if self.ui.borrow().bar(){48}else{0};
+            if (bottom-26..bottom).contains(&y){self.sender_menu();return;}
+        }
+        if self.nav_click(x, y) {
+            return;
+        }
+        if x < g.side {
+            if y >= TOP {
+                let m = self.model.borrow();
+                let idx = m.filtered().nth(m.first + ((y - TOP) / ROW) as usize);
+                drop(m);
+                if let Some(i) = idx {
+                    let forwarding=!self.ui.borrow().forward.is_empty();
+                    self.select(i);
+                    if !forwarding && self.model.borrow().selected().is_some_and(|c|c.forum.scope.is_some()) {self.switch_topic(0);}
+                }
+            } else if (99..139).contains(&y) && (10..237).contains(&x) {
+                let mut m = self.model.borrow_mut();
+                m.only_unread = x >= 66;
+                m.first = 0;
+                drop(m);
+                self.left_redraw();
+            } else if (57..96).contains(&y) {
+                if x > g.side - 72 {
+                    SetWindowTextW(self.search, w!(""));
+                }
+                SetFocus(self.search);
+            } else if settings::gear(g, x, y) {
+                self.show_settings(settings::LOOK);
+            }
+        } else if y < HEAD {
+        } else if self.model.borrow().selected().is_none() {
+            let action = {
+                let m = self.model.borrow();
+                welcome::action(g, x, y, !m.profile.is_empty(), m.ready, self.account_ui.qr_active())
+            };
+            self.account_action(action);
+        } else if !self.history_click(x, y)
+            && self.model.borrow().can_write()
+            && (g.h - 48..g.h - 4).contains(&y)
+        {
+            if (g.w - 44..g.w - 4).contains(&x) {
+                self.local_send();
+            } else if x < g.w - 84 {
+                SetFocus(self.editor);
+            }
+        }
+    }
+    unsafe fn wheel(&self, x: i32, delta: i32) {
+        let g = self.geo.get();
+        if self.panel.open() {
+            self.settings_scroll(delta);
+            return;
+        }
+        if x < g.side {
+            if self.nav.open.get() {
+                self.topic_scroll(delta);
+                return;
+            }
+            let mut m = self.model.borrow_mut();
+            if m.find.active {
+                let f = &mut m.find;
+                let limit = f
+                    .rows
+                    .len()
+                    .saturating_sub(((g.h - TOP) / ROW).max(1) as usize);
+                f.first = ((f.first as i32 - delta.signum()).max(0) as usize).min(limit);
+                let more = delta < 0 && f.first == limit;
+                drop(m);
+                if more {
+                    self.find_more();
+                }
+                self.left_redraw();
+                return;
+            }
+            let old = m.first;
+            m.folders.restore_first=None;
+            m.first = (old as i32 - delta.signum()).max(0) as usize;
+            m.clamp_scroll(g.h);
+            let more = !m.demo
+                && m.ready
+                && !m.bot
+                && delta < 0
+                && m.first + ((g.h - TOP) / ROW).max(1) as usize >= m.filtered().count();
+            if old != m.first {
+                self.left_redraw();
+            }
+            drop(m);
+            if more {
+                self.load_chats(false);
+            }
+        } else {
+            if self.model.borrow().selected().is_none() {
+                return;
+            }
+            let old = self.scroll.get();
+            self.scroll.set((old + delta).clamp(0, 2000000));
+            if delta > 0 {
+                self.load_older();
+            } else {
+                self.load_newer();
+            }
+            if self.scroll.get() == 0 {
+                self.viewed();
+            }
+            if old != self.scroll.get() {
+                InvalidateRect(
+                    self.hwnd,
+                    &g.rect(g.side, HEAD, g.w - g.side, g.h - HEAD - BOTTOM - g.extra),
+                    0,
+                );
+            }
+        }
+    }
+    unsafe fn key(&self, key: u16, focus: HWND) -> bool {
+        let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+        if self.locked.get(){if key==VK_RETURN{self.unlock_app();}return true}
+        if ctrl && GetKeyState(VK_MENU as i32)<0 && key==VK_L && self.privacy.enabled(){self.lock_app();return true;}
+        if ctrl&&GetKeyState(VK_MENU as i32)<0&&key==VK_G&&self.live_location_active(){self.live_location_stop();return true;}
+        if ctrl && GetKeyState(VK_MENU as i32)<0 && key==VK_C {self.call_menu();return true;}
+        if ctrl && GetKeyState(VK_MENU as i32)<0 && GetKeyState(VK_SHIFT as i32)<0 && key==VK_D && !self.panel.open(){self.dev_settings();return true;}
+        if self.contact_key(key,ctrl){return true;}
+        if ctrl && key == VK_L && GetKeyState(VK_SHIFT as i32) < 0 && !self.panel.open() && focus == self.editor {
+            self.toggle_link_preview();
+            return true;
+        }
+        if self.social_key(key,focus){return true}
+        if key == VK_ESCAPE && self.picker_open() { self.picker_close(); return true; }
+        if ctrl && key == VK_E && self.show_editor() { self.picker_toggle(); return true; }
+        if self.picker_open() && focus==self.picker_input() {
+            if key==VK_RETURN{self.picker_search_commit();return true;}
+            return false;
+        }
+        if ctrl && key == VK_OEM_COMMA {
+            if self.panel.open() {
+                self.close_settings();
+            } else {
+                self.show_settings(settings::LOOK);
+            }
+            return true;
+        }
+        if self.panel.open() {
+            match key {
+                VK_ESCAPE => self.close_settings(),
+                VK_UP | VK_DOWN | VK_TAB => self.panel_next(if key == VK_UP { -1 } else { 1 }),
+                VK_PRIOR | VK_NEXT => self.settings_scroll(if key == VK_PRIOR { 1 } else { -1 }),
+                VK_M if ctrl => self.show_settings(settings::ACCOUNTS),
+                VK_J if ctrl => self.show_settings(settings::ASTRA),
+                VK_D if ctrl => self.show_settings(settings::LOOK),
+                _ => {}
+            }
+            return true;
+        }
+        if key == VK_ESCAPE
+            && !self.model.borrow().find.active
+            && !self.model.borrow().find.back.is_empty()
+            && !self.ui.borrow().bar()
+            && self.ui.borrow().zoom.is_none()
+        {
+            self.jump_back();
+            return true;
+        }
+        if ctrl && focus==self.editor && GetKeyState(VK_SHIFT as i32)<0 && key==VK_M {
+            self.format_menu();
+            return true;
+        }
+        if ctrl && focus==self.editor && GetKeyState(VK_SHIFT as i32)<0 && matches!(key,VK_S|VK_C|VK_Q|VK_K|VK_P|VK_D) {
+            self.format_choice(match key { VK_S=>5,VK_C=>6,VK_Q=>8,VK_K=>9,VK_D=>11,_=>7 });
+            return true;
+        }
+        if ctrl && focus == self.editor && matches!(key, VK_B | VK_I | VK_U | VK_S) {
+            self.format_selection(key);
+            return true;
+        }
+        if self.selection_key(key, ctrl) {
+            return true;
+        }
+        if ctrl
+            && key == VK_V
+            && (focus == self.editor || focus == self.hwnd)
+            && GetKeyState(VK_MENU as i32) >= 0
+            && self.paste_attachment()
+        {
+            return true;
+        }
+        match key {
+            VK_G if ctrl && GetKeyState(VK_SHIFT as i32)<0 => self.group_menu(),
+            VK_L if ctrl => self.folder_menu(),
+            VK_T if ctrl && self.forum_active() => self.show_topics(!self.nav.open.get()),
+            VK_ESCAPE if self.nav.open.get() => self.show_topics(false),
+            VK_RETURN if focus == self.search && self.nav.open.get() => self.choose_topic_row(0),
+            VK_K if ctrl => {
+                SetFocus(self.search);
+                SendMessageW(self.search, EM_SETSEL, 0, -1);
+            }
+            VK_D if ctrl => self.show_settings(settings::LOOK),
+            VK_M if ctrl => self.accounts(),
+            VK_J if ctrl => self.show_settings(settings::ASTRA),
+            VK_R if ctrl => self.restore_failed(),
+            VK_F5
+                if self
+                    .model
+                    .borrow()
+                    .selected()
+                    .is_some_and(|c| c.retry.is_some()) =>
+            {
+                self.retry_page();
+                self.redraw();
+            }
+            VK_F5 => self.refresh(),
+            VK_RETURN if focus == self.search => {
+                if self.model.borrow().find.active {
+                    self.result_click(0)
+                } else {
+                    self.search_chats()
+                }
+            }
+            VK_F if ctrl => self.search_messages(GetKeyState(VK_SHIFT as i32) < 0),
+            VK_BACK if ctrl && focus != self.editor && focus != self.search => self.jump_back(),
+            VK_ESCAPE if self.model.borrow().find.active => {
+                self.model.borrow_mut().find.reset();
+                SetWindowTextW(self.search, w!(""));
+                self.left_redraw();
+            }
+            VK_RETURN if focus == self.editor => {
+                if GetKeyState(VK_SHIFT as i32) < 0 || (self.preferences.get().ctrl_enter && !ctrl)
+                {
+                    return false;
+                }
+                self.local_send()
+            }
+            VK_ESCAPE => {
+                SetWindowTextW(self.search, w!(""));
+                SetFocus(self.editor);
+            }
+            VK_TAB if self.model.borrow().can_write() => {
+                SetFocus(if focus == self.search {
+                    self.editor
+                } else {
+                    self.search
+                });
+            }
+            VK_PRIOR | VK_NEXT => {
+                self.wheel(self.geo.get().w, if key == VK_PRIOR { 300 } else { -300 })
+            }
+            _ => return false,
+        }
+        true
+    }
+    unsafe fn render(&self, dc: HDC, area: RECT) {
+        let geo = self.geo.get();
+        paint_buffered(dc, area, |dc| {
+            let p = Pen {
+                dc,
+                g: geo,
+                fonts: &self.fonts.borrow(),
+                underlay: None,
+            };
+            if self.locked.get() {privacy::draw(&p);return;}
+            if self.panel.open() {
+                settings::draw(&p, self);
+                self.draw_call_control(&p);
+                return;
+            }
+            let model = self.model.borrow();
+            if self.contact_is_open() && !model.stream && !self.contact_overlay() {
+                if RectVisible(dc,&geo.rect(0,0,geo.side,geo.h))!=0 {view::sidebar(&p,&model,&view::theme(),self);}
+                if RectVisible(dc,&geo.rect(geo.side,0,geo.w-geo.side,geo.h))!=0 {self.draw_contacts(&p,&model);}
+                self.draw_call_control(&p);
+                return;
+            }
+            let mut frame = self.frame.borrow_mut();
+            let swatch = if model.selected().is_some()
+                && model.wallpaper != 0
+                && RectVisible(dc, &motion::area(geo)) != 0
+            {
+                frame.update(
+                    geo,
+                    model.wallpaper,
+                    if self.preferences.get().motion {
+                        self.clock.borrow().time
+                    } else {
+                        0.0
+                    },
+                );
+                Some(&*frame)
+            } else {
+                None
+            };
+            self.scroll
+                .set(view::draw(&p, &model, self.scroll.get(), swatch, self));
+            if self.contact_overlay(){self.draw_contacts(&p,&model);}else{self.draw_picker(&p);}
+            self.draw_call_control(&p);
+            if self.clock.borrow().last.is_none() {
+                frame.release();
+            }
+        });
+        self.sync_text_effects();
+    }
+}
+
+// The owner keeps App alive until DestroyWindow returns. Only shared references
+// escape here. No mutable borrow is held across reentrant edit notifications.
+unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_GETMINMAXINFO {
+        let limits = &mut *(lp as *mut MINMAXINFO);
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        limits.ptMinTrackSize = POINT {
+            x: scale(710, dpi),
+            y: scale(465, dpi),
+        };
+        return 0;
+    }
+    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const App;
+    if raw.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let a = &*raw;
+    let g = a.geo.get();
+    if msg==privacy::SESSION_CHANGE && wp==privacy::SESSION_LOCK {a.live_location_stop();a.lock_app();return 0}
+    if a.locked.get() {
+        match msg {
+            WM_LBUTTONDOWN=>{if a.lock_hit(g.unit(lp as i16 as i32),g.unit((lp>>16)as i16 as i32)){a.unlock_app();}return 0},
+            WM_RBUTTONUP|WM_MOUSEWHEEL|WM_MOUSEMOVE|WM_LBUTTONUP|WM_LBUTTONDBLCLK|WM_COMMAND=>return 0,
+            WM_DROPFILES=>{windows_sys::Win32::UI::Shell::DragFinish(wp as HANDLE);return 0},
+            WM_SETFOCUS=>return 0,
+            WM_CLOSE=>{if a.checkpoint().is_ok(){a.resume.borrow_mut().loaded=false;DestroyWindow(hwnd);}return 0},
+            _=>{}
+        }
+    }
+    match msg {
+        WM_CLOSE => {
+            if a.leave_ready() {
+                a.resume.borrow_mut().loaded = false;
+                DestroyWindow(hwnd);
+            }
+        }
+        WM_TIMER if wp == timer_ids::CHECKPOINT => {
+            a.dev_archive_verify();
+            if a.resume.borrow().loaded {
+                let _ = a.checkpoint();
+            }
+        }
+        RESIZE_INPUT => {
+            let lines = SendMessageW(
+                a.editor,
+                windows_sys::Win32::UI::Controls::EM_GETLINECOUNT,
+                0,
+                0,
+            ) as i32;
+            let extra = if a.show_editor() {
+                (lines.clamp(1, 5) - 1) * 22
+            } else {
+                0
+            };
+            if extra != g.extra {
+                a.geo.set(Geo { extra, ..g });
+                a.frame.borrow_mut().release();
+                a.relayout();
+                a.sync_motion();
+            }
+        }
+        WM_DROPFILES => {
+            let paths = paste::paths(wp as HANDLE);
+            windows_sys::Win32::UI::Shell::DragFinish(wp as HANDLE);
+            if !a.busy.get() && !a.panel.open() && a.show_editor() {
+                match paths {
+                    Ok(v) => a.add_paths(v),
+                    Err(e) => a.alert(&e),
+                }
+            }
+        }
+        WM_TIMER if wp == timer_ids::TRANSFER_PROGRESS => {
+            if !a.busy.get() {
+                KillTimer(hwnd, timer_ids::TRANSFER_PROGRESS);
+                a.finish_waiting();
+            }
+        }
+        notice::OPEN => a.open_notice(wp),
+        WM_TIMER if wp == contacts::TIMER => a.contact_tick(),
+        WM_TIMER if wp == notice::TIMER => a.hide_notice(),
+        network::NEW => a.drain(),
+        pictures::READY => {
+            a.files.borrow_mut().pictures.drain();
+            if a.files.borrow().pictures.retry_pending(){SetTimer(hwnd,transfers::RETRY_TIMER,2000,None);}
+            a.gallery.repaint();
+            a.redraw();
+        }
+        transfers::SAVED => a.saved(),
+        interaction::MENU_READY => a.open_menu(),
+        WM_TIMER if wp == interaction::MENU_TIMER => a.open_menu(),
+        WM_RBUTTONUP if !a.panel.open() => {
+            let (x, y) = (g.unit(lp as i16 as i32), g.unit((lp >> 16) as i16 as i32));
+            if a.contact_is_open()&&(a.contact_overlay()||x>=g.side){return 0;}
+            if a.picker_context(x,y) { return 0; }
+            if a.send_mode_menu(x,y){return 0;}
+            let history_day=a.ui.borrow().day_hits.iter().find(|([l,t,w,h],_)|(*l..*l+*w).contains(&x)&&(*t..*t+*h).contains(&y)).map(|(_,d)|*d);
+            if let Some(day)=history_day{a.history_date(day,x,y);return 0;}
+            if x < g.side {
+                a.chat_menu(x, y);
+            } else {
+                a.context(x, y);
+            }
+        }
+        network::PROMPT => a.enter_auth(),
+        IPC_MESSAGE => a.ipc(),
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            a.render(dc, ps.rcPaint);
+            EndPaint(hwnd, &ps);
+        }
+        WM_PRINTCLIENT => {
+            a.render(wp as HDC, client(hwnd));
+        }
+        WM_ERASEBKGND => return 1,
+        WM_ACTIVATE => {
+            a.active.set((wp & 0xffff) != WA_INACTIVE as usize);
+            a.sync_motion();
+            if a.active.get() {
+                a.viewed();
+            } else {
+                if let Ok(mut ui)=a.ui.try_borrow_mut(){ui.revealed.clear();}
+                a.redraw();
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_SHOWWINDOW => {
+            if wp == 0 {
+                a.hide_gallery();
+                a.active.set(false);
+                if let Ok(mut ui)=a.ui.try_borrow_mut(){ui.revealed.clear();ui.media_revealed.clear();}
+                a.redraw();
+            }
+            a.sync_motion();
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_SIZE => {
+            if wp == SIZE_MINIMIZED as usize {
+                a.hide_gallery();
+                if let Ok(mut ui)=a.ui.try_borrow_mut(){ui.revealed.clear();ui.media_revealed.clear();}
+            }
+            if wp != SIZE_MINIMIZED as usize {
+                a.relayout();
+            }
+            a.sync_motion();
+        }
+        WM_DPICHANGED => {
+            let r = *(lp as *const RECT);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            a.update_fonts();
+            a.relayout();
+        }
+        WM_TIMER if wp==stickers::PICKER_SEARCH_TIMER=>a.picker_search_commit(),
+        WM_TIMER if wp==timer_ids::PINNED=>a.pins_tick(),
+        WM_TIMER if wp==timer_ids::VIEWERS=>a.message_viewers_tick(),
+        WM_TIMER if wp==draft_sync::TIMER=>a.draft_sync_tick(),
+        WM_TIMER if wp==transfers::RETRY_TIMER=>a.media_retry_tick(),
+        WM_TIMER if wp==miniapp::TIMER=>a.miniapp_tick(),
+        WM_TIMER if wp==timer_ids::CALLS=>a.call_tick(),
+        WM_COMMAND if (wp & 0xffff) == stickers::PICKER_SEARCH && (wp >> 16) == EN_CHANGE as usize => a.picker_search_changed(),
+        WM_COMMAND if (wp & 0xffff) == FIND && (wp >> 16) == EN_CHANGE as usize => {
+            a.search_changed()
+        }
+        WM_COMMAND if (wp & 0xffff) == TYPE && (wp >> 16) == EN_CHANGE as usize => {
+            PostMessageW(hwnd, RESIZE_INPUT, 0, 0);
+            a.track_text();
+            a.bot_text_changed();
+            a.typing_event();
+            a.sync_draft_later();
+            a.contact_draft_changed();
+            // repaint only the composer chrome as send state changes.
+            InvalidateRect(hwnd,&g.rect(g.side,g.h-BOTTOM-g.extra,g.w-g.side,BOTTOM+g.extra),0);
+        }
+        WM_CTLCOLOREDIT => {
+            let dc = wp as HDC;
+            let t = view::theme();
+            SetTextColor(dc, rgb(t.ink));
+            let bg=if lp as HWND==a.editor {t.base}else{t.field};
+            SetBkColor(dc, rgb(bg));
+            SetDCBrushColor(dc, rgb(bg));
+            return GetStockObject(DC_BRUSH) as isize;
+        }
+        WM_SETFOCUS => {
+            if a.show_editor() {
+                SetFocus(a.editor);
+            }
+        }
+        WM_LBUTTONDOWN => {let (x,y)=(g.unit(lp as i16 as i32),g.unit((lp>>16)as i16 as i32));a.quick_reaction_press(x,y);a.click(x,y);},
+        WM_LBUTTONDBLCLK => {let (x,y)=(g.unit(lp as i16 as i32),g.unit((lp>>16)as i16 as i32));a.quick_reaction_double(x,y);},
+        WM_LBUTTONUP | WM_CAPTURECHANGED => a.picker_end_drag(),
+        WM_MOUSEMOVE => {
+            let (x,y)=(g.unit(lp as i16 as i32),g.unit((lp>>16) as i16 as i32));
+            if !(a.contact_is_open()&&(a.contact_overlay()||x>=g.side))&&!a.picker_pointer(x,y){a.pointer(x,y);}
+        },
+        WM_MOUSEWHEEL => {
+            let mut pt = POINT {
+                x: lp as i16 as i32,
+                y: (lp >> 16) as i16 as i32,
+            };
+            ScreenToClient(hwnd, &mut pt);
+            let delta=(wp >> 16) as i16 as i32;
+            if !a.contact_wheel(g.unit(pt.x),delta) && !a.picker_wheel(g.unit(pt.x),g.unit(pt.y),delta) {a.wheel(g.unit(pt.x),delta);}
+        }
+        WM_SETCURSOR if lp as u16 == HTCLIENT as u16 && wp == hwnd as usize => {
+            let mut pt: POINT = zeroed();
+            GetCursorPos(&mut pt);
+            ScreenToClient(hwnd, &mut pt);
+            let (x, y) = (g.unit(pt.x), g.unit(pt.y));
+            let hit = if a.call_control_hit(x,y)||a.pinned_hit(x,y){true}else if a.contact_is_open()&&(a.contact_overlay()||x>=g.side) {true} else if a.picker_contains(x,y) {true} else if a.panel.open() {
+                a.settings_hit(x, y) != 0
+            } else if a.nav_hit(x, y) {
+                true
+            } else if x < g.side {
+                settings::gear(g, x, y)
+                    || ((99..139).contains(&y) && x < 237)
+                    || ((57..96).contains(&y)
+                        && x > g.side - 72
+                        && (if a.nav.open.get() {
+                            !a.nav.query.borrow().is_empty()
+                        } else {
+                            !a.model.borrow().query.is_empty()
+                        }))
+                    || (y >= TOP
+                        && ((y - TOP) / ROW)
+                            < a.model
+                                .borrow()
+                                .filtered()
+                                .skip(a.model.borrow().first)
+                                .count() as i32)
+            } else {
+                ({
+                    let m = a.model.borrow();
+                    m.selected().is_none()
+                        && welcome::action(g, x, y, !m.profile.is_empty(), m.ready, a.account_ui.qr_active()) > 0
+                }) || (g.h - 48..g.h - 4).contains(&y)
+                    && ((g.w - 84..g.w - 4).contains(&x)
+                        || (g.w - 120..g.w - 84).contains(&x) && crate::compose_view::link_control_visible(a,&a.ui.borrow())
+                        || x < g.side + 44
+                        || !a.ui.borrow().selected.is_empty())
+                    || a.ui.borrow().hit(x, y).is_some_and(|h| h.media.is_some())
+                    || a.ui.borrow().unread_hits.iter().any(|(r,_)|(r[0]..r[0]+r[2]).contains(&x)&&(r[1]..r[1]+r[3]).contains(&y))
+                    || a.ui.borrow().article_hits.iter().any(|(r,_)|
+                        (r[0]..r[0]+r[2]).contains(&x) && (r[1]..r[1]+r[3]).contains(&y))
+                    || a.ui.borrow().link_at(g, x, y).is_some()
+                    || a.ui.borrow().day_hits.iter().any(|([l,t,w,h],_)|(*l..*l+*w).contains(&x)&&(*t..*t+*h).contains(&y))
+                    || a.ui.borrow().origin_hits.iter().any(|([l,t,w,h],_)|(*l..*l+*w).contains(&x)&&(*t..*t+*h).contains(&y))
+                    || a.ui.borrow().date_hits.iter().any(|h|(h.rect.left..h.rect.right).contains(&g.s(x))&&(h.rect.top..h.rect.bottom).contains(&g.s(y)))
+                    || a.ui.borrow().spoiler_hits.iter().any(|(r,_,_,_)|(r.left..r.right).contains(&g.s(x))&&(r.top..r.bottom).contains(&g.s(y)))
+                    || a.ui.borrow().forward_at(x, y).is_some()
+                    || a.ui.borrow().bar() && y >= g.h - BOTTOM - g.extra - 48 && x > g.w - 165
+            };
+            SetCursor(LoadCursorW(
+                null_mut(),
+                if hit { IDC_HAND } else { IDC_ARROW },
+            ));
+            return 1;
+        }
+        WM_TIMER if wp==audio_ui::AUDIO_TIMER=>a.audio_tick(),
+        WM_TIMER if wp==speech_ui::TIMER=>a.speech_tick(),
+        WM_TIMER if wp==autoload::TIMER=>a.autoload_tick(),
+        WM_TIMER if wp==live_location::TIMER=>a.live_location_tick(),
+        WM_TIMER if wp==record_ui::RECORD_TIMER=>a.record_tick(),
+        WM_TIMER if wp == options::WALL_CLOCK => a.step(),
+        WM_TIMER if wp == spoiler::TIMER => a.text_effects_tick(),
+        WM_TIMER if wp == tgs::TIMER => a.tgs_tick(),
+        tgs::READY => a.tgs_ready(),
+        WM_TIMER if wp == timer_ids::HEARTBEAT => {
+            DestroyWindow(hwnd);
+        }
+        WM_DESTROY => {
+            a.privacy_stop();
+            a.hide_gallery();
+            a.disconnect();
+            a.call_join_retired();
+            if let Some(thread) = a.retiring.take() {
+                let _ = thread.join();
+            }
+            KillTimer(hwnd, options::WALL_CLOCK);
+            RemovePropW(hwnd, w!("HadalFrameCount"));
+            PostQuitMessage(0);
+        }
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+
+unsafe fn create() -> Result<Box<App>, u32> {
+    let instance = GetModuleHandleW(null());
+    let class = w!("HadalNative");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style:CS_DBLCLKS,
+        lpfnWndProc: Some(procedure),
+        hInstance: instance,
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        hIcon: LoadIconW(instance, 1usize as _),
+        hIconSm: LoadImageW(instance, 1usize as _, IMAGE_ICON, 16, 16, LR_SHARED) as _,
+        lpszClassName: class,
+        ..zeroed()
+    };
+    if RegisterClassExW(&wc) == 0 {
+        return Err(GetLastError());
+    }
+    let dpi = GetDpiForSystem().max(96) as i32;
+    let mut work: RECT = zeroed();
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as _, 0);
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: scale(1100, dpi),
+        bottom: scale(725, dpi),
+    };
+    AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, dpi as u32);
+    let width = (r.right - r.left).min(work.right - work.left);
+    let height = (r.bottom - r.top).min(work.bottom - work.top);
+    let hwnd = CreateWindowExW(
+        0,
+        class,
+        w!("Hadal"),
+        STYLE,
+        work.left + (work.right - work.left - width) / 2,
+        work.top + (work.bottom - work.top - height) / 2,
+        width,
+        height,
+        null_mut(),
+        null_mut(),
+        instance,
+        null(),
+    );
+    if hwnd.is_null() {
+        return Err(GetLastError());
+    }
+    let search = edit(hwnd, FIND, w!("Поиск чатов"), 80);
+    let editor = edit(hwnd, TYPE, w!("Сообщение…"), text_data::EDITOR_LIMIT);
+    if search.is_null() || editor.is_null() {
+        let code = GetLastError();
+        DestroyWindow(hwnd);
+        return Err(code);
+    }
+    let geo = Geo::from_pixels(width, height, dpi);
+    let app = Box::new(App {
+        contact_ui: RefCell::default(),
+        checklist_state:RefCell::default(),
+        poll_voters_state:RefCell::default(),
+        story_state:RefCell::default(),
+        reader_media_state:RefCell::default(),
+        article_map:RefCell::default(),
+        miniapp: RefCell::default(),
+        banner: Default::default(),
+        nav: Default::default(),
+        gallery: Default::default(),
+        panel: settings::Panel::default(),
+        preferences: Cell::default(),
+        ui: RefCell::default(),
+        files: RefCell::default(),
+        live_location:RefCell::default(),
+        stickers: RefCell::default(),
+        session: RefCell::default(),
+        retiring: RefCell::default(),
+        endpoint: RefCell::default(),
+        login: Cell::new(""),
+        account_ui: Default::default(),
+        secret: Default::default(),
+        calls: RefCell::default(),
+        busy: Cell::new(false),
+        locked: Cell::new(false),
+        privacy: privacy::State::default(),
+        typing: Cell::new(None),
+        book: RefCell::default(),
+        resume: RefCell::default(),
+        targets: RefCell::default(),
+        updating: Cell::new(false),
+        loading: Cell::new(false),
+        done: Cell::new(false),
+        hwnd,
+        search,
+        editor,
+        model: RefCell::new(Model::new()),
+        geo: Cell::new(geo),
+        fonts: RefCell::new(Fonts::new(dpi)),
+        scroll: Cell::new(0),
+        active: Cell::new(false),
+        clock: RefCell::default(),
+        frame: RefCell::default(),
+        bench_motion: Cell::new(false),
+    });
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*app as *const App) as isize);
+    app.titlebar();
+    app.update_fonts();
+    app.relayout();
+    Ok(app)
+}
+
+// Paint both real Windows EDITs to a memory surface in the hidden test.
+unsafe fn offscreen(a: &App, inspect: impl FnOnce(HDC, i32, i32)) {
+    let rc = client(a.hwnd);
+    let dc = GetDC(a.hwnd);
+    let mem = CreateCompatibleDC(dc);
+    let bitmap = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+    let old = SelectObject(mem, bitmap);
+    a.render(mem, rc);
+    let g = a.geo.get();
+    for (field, rect) in [(a.search, g.search()), (a.editor, g.editor())] {
+        if a.panel.open() || (field == a.editor && !a.show_editor()) {
+            continue;
+        }
+        let saved = SaveDC(mem);
+        SetViewportOrgEx(mem, rect.left, rect.top, null_mut());
+        SendMessageW(
+            field,
+            WM_PRINTCLIENT,
+            mem as usize,
+            (PRF_CLIENT | PRF_ERASEBKGND) as isize,
+        );
+        RestoreDC(mem, saved);
+    }
+    GdiFlush();
+    inspect(mem, rc.right, rc.bottom);
+    SelectObject(mem, old);
+    DeleteObject(bitmap);
+    DeleteDC(mem);
+    ReleaseDC(a.hwnd, dc);
+}
+
+fn main() {
+    unsafe {
+        let arg = std::env::args_os().nth(1).unwrap_or_default();
+        if arg == "--tgs-worker" {
+            std::process::exit(if tgs_worker::run().is_ok(){0}else{2});
+        }
+        if arg == "--article-webp-worker" {
+            std::process::exit(if articles::webp_anim::worker().is_ok(){0}else{2});
+        }
+        if arg == "--mcp" {
+            mcp::run();
+            return;
+        }
+        if arg == "--provision" {
+            std::process::exit(credentials::provision_from_stdin().err().unwrap_or(0) as i32);
+        }
+        if arg == "--check-config" {
+            let valid = credentials::read().is_ok_and(|c| c.api_id > 0 && c.api_hash().len() == 32);
+            std::process::exit(if valid { 0 } else { 1 });
+        }
+        let hidden = arg == "--bench" || arg == "--motion-bench" || arg == "--ipc-check";
+        let a = create().unwrap_or_else(|_| {
+            if !hidden {
+                MessageBoxW(
+                    null_mut(),
+                    w!("Не удалось создать окно."),
+                    w!("Hadal"),
+                    MB_ICONERROR,
+                );
+            }
+            std::process::exit(1)
+        });
+        if hidden {
+            if arg == "--ipc-check" {
+                *a.endpoint.borrow_mut() = bridge::listen(a.hwnd as isize, IPC_MESSAGE).ok();
+                a.reset_model("", false, false);
+            }
+            a.bench_motion.set(arg == "--motion-bench");
+            a.sync_motion();
+            offscreen(&a, |_, _, _| {});
+            SetPropW(a.hwnd, w!("HadalFrameCount"), 1usize as HANDLE);
+            SetTimer(a.hwnd, timer_ids::HEARTBEAT, 90_000, None);
+        } else {
+            if let Err(e) = a.startup() {
+                let msg: Vec<u16> = e.encode_utf16().chain([0]).collect();
+                MessageBoxW(a.hwnd, msg.as_ptr(), w!("Hadal"), MB_ICONWARNING);
+                DestroyWindow(a.hwnd);
+                return;
+            }
+            SetTimer(a.hwnd, timer_ids::CHECKPOINT, 60000, None);
+            SetTimer(a.hwnd,autoload::TIMER,1000,None);
+            windows_sys::Win32::UI::Shell::DragAcceptFiles(a.hwnd, 1);
+            ShowWindow(a.hwnd, SW_SHOWNORMAL);
+            a.sync_motion();
+            UpdateWindow(a.hwnd);
+        }
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_KEYDOWN
+                && (a.gallery_key(msg.hwnd, msg.wParam as u16)
+                    || a.key(msg.wParam as u16, msg.hwnd))
+            {
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if IsWindow(a.hwnd) != 0 {
+            DestroyWindow(a.hwnd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod check;

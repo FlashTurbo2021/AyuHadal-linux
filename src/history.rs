@@ -1,0 +1,1275 @@
+//! One layout in device-independent pixels for painting and pointer input.
+use crate::{
+    dialogs::Message, gdi::*, interaction::Hit, media::Attachment, model::*, view::Theme, App,
+};
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+};
+
+use windows_sys::Win32::Graphics::Gdi::*;
+
+type BoxDip = [i32; 4];
+
+#[cfg(test)]fn visible(rect:BoxDip,bottom:i32)->Option<BoxDip>{visible_from(rect,bottom,HEAD)}
+fn visible_from([x, y, w, h]: BoxDip, bottom: i32,viewport_top:i32) -> Option<BoxDip> {
+    let top = y.max(viewport_top);
+    let end = (y + h).min(bottom);
+    (end > top && w > 0).then_some([x, top, w, end - top])
+}
+
+// The bubble width determines the scale. Tall images scroll with the message.
+fn photo_size(width: i32, height: i32, room: i32) -> (i32, i32) {
+    let limit = i64::from(room.clamp(1, 344));
+    if width <= 0 || height <= 0 {
+        return (limit as i32, ((limit * 3 + 2) / 4).max(1) as i32);
+    }
+    let (w, h) = (i64::from(width), i64::from(height));
+    let fit = limit.min(w);
+    // Keep corrupt metadata inside Win32 drawing bounds, including at 400% DPI.
+    let scaled = ((fit * h + w / 2) / w).max(1);
+    if scaled > 8192 {
+        return (((8192 * w + h / 2) / h).max(1) as i32, 8192);
+    }
+    (fit as i32, scaled as i32)
+}
+
+unsafe fn play_button(p: &Pen, [x, y, w, h]: BoxDip) {
+    let d = 48.min(w).min(h);
+    if d < 24 {
+        return;
+    }
+    let left = x + (w - d) / 2;
+    let top = y + (h - d) / 2;
+    let r = p.g.rect(left, top, d, d);
+    if RectVisible(p.dc, &r) == 0 {
+        return;
+    }
+    // Blend a soft dark disc over the thumbnail, preserving its corners.
+    let n = p.g.s(d).clamp(1, 192);
+    let mut info: BITMAPINFO = std::mem::zeroed();
+    info.bmiHeader.biSize = 40;
+    info.bmiHeader.biWidth = n;
+    info.bmiHeader.biHeight = -n;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    let mut bits = std::ptr::null_mut();
+    let bmp = CreateDIBSection(
+        p.dc,
+        &info,
+        DIB_RGB_COLORS,
+        &mut bits,
+        std::ptr::null_mut(),
+        0,
+    );
+    if !bmp.is_null() {
+        let dc = CreateCompatibleDC(p.dc);
+        if !dc.is_null() && !bits.is_null() {
+            let old = SelectObject(dc, bmp);
+            let mid = (n - 1) as f32 * 0.5;
+            for row in 0..n {
+                for col in 0..n {
+                    let dist = ((row as f32 - mid).powi(2) + (col as f32 - mid).powi(2)).sqrt();
+                    let alpha = (172.0 * (mid + 1.0 - dist).clamp(0.0, 1.0)) as u32;
+                    bits.cast::<u32>()
+                        .add((row * n + col) as usize)
+                        .write(alpha << 24);
+                }
+            }
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            GdiAlphaBlend(
+                p.dc,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                dc,
+                0,
+                0,
+                n,
+                n,
+                blend,
+            );
+            SelectObject(dc, old);
+        }
+        if !dc.is_null() {
+            DeleteDC(dc);
+        }
+        DeleteObject(bmp);
+    }
+    p.text(left + 1, top, d, d, "\u{e768}", ICON, 0xffffff, DT_CENTER);
+}
+
+unsafe fn attachment(p: &Pen, a: &App,msg:&Message,item: &Attachment, rect: BoxDip, bg: u32) {
+    let [x, y, w, h] = rect;
+    if RectVisible(p.dc, &p.g.rect(x, y, w, h)) == 0 {
+        return;
+    }
+    if !a.media_visible(msg){
+        p.pill(x,y,w,h,9,0x262626,bg);
+        p.text(x+4,y+h/2-22,w-8,20,"\u{e72e}",ICON,0xcacaca,DT_CENTER);
+        p.text(x+4,y+h/2,w-8,22,"Показать скрытое медиа",SUB,0xe0e0e0,DT_CENTER);
+        return;
+    }
+    a.auto_primary(msg,item);
+    if item.is_audio(){a.draw_audio(p,msg,item,rect,bg);return;}
+    if item.is_sticker() {
+        if item.sticker_tgs && a.tgs_preview(p,&item.file,rect,None,true){return;}
+        if item.sticker_webm && a.webm_preview(p,&item.file,rect,None,true){return;}
+        let f=if item.sticker_webp {Some(&item.file)}else{item.thumb.as_ref()};
+        if !a.preferences.get().thumbnails || !f.is_some_and(|f| a.sticker_image_preview(p,f,rect,0)) {
+            if !(item.sticker_webp && a.decode_failed(&item.file) && item.thumb.as_ref().is_some_and(|f|a.sticker_image_preview(p,f,rect,0))) {
+                a.draw_sticker_fallback(p,rect,&item.name,bg);
+            }
+        }
+        return;
+    }
+    if item.is_video() {
+        let radius = 9.min(w / 2).min(h / 2);
+        if !a.preferences.get().thumbnails
+            || !item
+                .thumb
+                .as_ref()
+                .is_some_and(|t| t.id != item.file.id && a.preview(p, t, rect, radius))
+        {
+            p.pill(x, y, w, h, radius, 0x1e1e1e, bg);
+            if h >= 110 && w > 96 {
+                let title = if item.kind == "video_note" {
+                    "Видеосообщение"
+                } else {
+                    "Видео"
+                };
+                p.text(
+                    x + 5,
+                    y + h / 2 + 28,
+                    w - 10,
+                    20,
+                    title,
+                    SUB,
+                    0xbdbdbd,
+                    DT_CENTER,
+                );
+            }
+        }
+        play_button(p, rect);
+        return;
+    }
+    if item.kind == "photo" {
+        let preview = item.thumb.as_ref().unwrap_or(&item.file);
+        let radius = 9.min(w / 2).min(h / 2);
+        let drawn=if !a.preferences.get().thumbnails{false}
+        else if preview.id==item.file.id{a.photo_file_preview(p,preview,rect,radius,!msg.protected&&!msg.restricted&&msg.archive_safe)}
+        else{a.preview(p,preview,rect,radius)};
+        if !drawn {
+            p.pill(x, y, w, h, radius, 0x1e1e1e, bg);
+            if h >= 62 && w >= 80 {
+                p.text(
+                    x,
+                    y + h / 2 - 26,
+                    w,
+                    24,
+                    "\u{eb9f}",
+                    ICON,
+                    0xbfbfbf,
+                    DT_CENTER,
+                );
+                p.text(
+                    x + 5,
+                    y + h / 2 + 3,
+                    w - 10,
+                    20,
+                    &a.file_status(&item.file),
+                    SUB,
+                    0xbdbdbd,
+                    DT_CENTER,
+                );
+            }
+        }
+        return;
+    }
+    let inset = [x, y, h, h];
+    if !a.preferences.get().thumbnails
+        || !item
+            .thumb
+            .as_ref()
+            .is_some_and(|thumb| a.preview(p, thumb, inset, 9))
+    {
+        let glyph = match item.kind.as_str() {
+            "animation" => "\u{e768}",
+            "voice" => "\u{e720}",
+            "audio" => "\u{e8d6}",
+            "sticker" => "\u{e899}",
+            _ => "\u{e8a5}",
+        };
+        p.pill(x, y, h, h, 9, 0x191919, bg);
+        p.text(x, y, h, h, glyph, ICON, 0xe7e7e7, DT_CENTER);
+    }
+    let left = x + h + 12;
+    let room = w - h - 12;
+    p.text(left, y + 3, room, 23, &item.name, NAME, 0xf6f6f6, 0);
+    p.text(
+        left,
+        y + 27,
+        room,
+        22,
+        &a.file_status(&item.file),
+        SUB,
+        0xcacaca,
+        0,
+    );
+}
+
+unsafe fn quote(p:&Pen,m:&Model,a:&App,msg:&Message,[x,y,w,h]:BoxDip,bg:u32)->Option<(i64,i64)>{
+    let reply=msg.reply.as_ref()?;
+    let (src,pending)=crate::quote_ui::source(a,m,msg);
+    let author=src.as_ref().map(|source|m.author(source)).unwrap_or_else(||"Ответ".into());
+    let color=src.as_ref().map_or(0xbcbcbc,|source|m.author_color(source));
+    let snippet=src.as_ref().map(|s|crate::quote_ui::snippet(reply,s)).unwrap_or_else(||if pending{"Проверяю цитату…".into()}else{"Цитата недоступна".into()});
+    let thumb=src.as_ref().and_then(|s|s.attachment.as_ref()?.thumb.as_ref());
+    let tint = |shift: u32| (((color >> shift) & 255) * 12 + ((bg >> shift) & 255) * 88) / 100;
+    let fill = tint(16) << 16 | tint(8) << 8 | tint(0);
+    p.pill(x, y, w, h, 7, fill, bg);
+    p.pill(x, y + 2, 3, h - 4, 1, color, fill);
+    let mut left = x + 11;
+    if let Some(f) = thumb.filter(|_| a.preferences.get().thumbnails) {
+        let size = h - 10;
+        if !a.preview(p, f, [left, y + 5, size, size], 5) {
+            p.pill(left, y + 5, size, size, 5, 0x212121, fill);
+        }
+        left += size + 9;
+    }
+    p.text(left, y + 2, x + w - left - 6, 20, &author, BOLD, color, 0);
+    p.text(
+        left,
+        y + 21,
+        x + w - left - 6,
+        20,
+        if snippet.is_empty() {
+            "Сообщение"
+        } else {
+            &snippet
+        },
+        SUB,
+        0xe3e3e3,
+        0,
+    );
+    src.map(|s|(s.chat_id,s.id))
+}
+
+type Day = (u16, u16, u16);
+fn date_label((year, month, day): Day, now: u16) -> String {
+    const MONTHS: [&str; 12] = [
+        "января",
+        "февраля",
+        "марта",
+        "апреля",
+        "мая",
+        "июня",
+        "июля",
+        "августа",
+        "сентября",
+        "октября",
+        "ноября",
+        "декабря",
+    ];
+    let month = MONTHS[(month as usize).clamp(1, 12) - 1];
+    if year == now {
+        format!("{day} {month}")
+    } else {
+        format!("{day} {month} {year}")
+    }
+}
+unsafe fn date_chip(p: &Pen, t: &Theme, y: i32, date: Day, year: u16)->BoxDip {
+    let name = date_label(date, year);
+    let w = if year == date.0 { 116 } else { 150 };
+    let x = (p.g.side + p.g.w - w) / 2;
+    p.pill(x, y, w, 26, 13, 0x272727, t.wall);
+    p.text(x, y, w, 26, &name, BOLD, 0xe4e4e4, DT_CENTER);
+    [x,y,w,26]
+}
+unsafe fn avatar(p: &Pen, a: &App, m: &Model, msg: &Message, name: &str, x: i32, y: i32) {
+    if a.preferences.get().avatars
+        && m.author_photo(msg)
+            .is_some_and(|f| a.avatar_preview(p, f, [x, y, 34, 34]))
+    {
+        return;
+    }
+    let c = m.author_color(msg);
+    let tint = ((c & 0xfcfcfc) >> 2) + 0x121212;
+    p.pill(x, y, 34, 34, 17, tint, 0x131313);
+    p.text(
+        x,
+        y,
+        34,
+        34,
+        &crate::live::initials(name),
+        BOLD,
+        0xffffff,
+        DT_CENTER,
+    );
+}
+fn views(count: i64) -> String {
+    match count {
+        1_000_000.. => format!("{:.1}M", count as f64 / 1e6),
+        1000.. => format!("{:.1}K", count as f64 / 1e3),
+        _ => count.to_string(),
+    }
+}
+
+unsafe fn footer(
+    p: &Pen,
+    msg: &Message,
+    time: &str,
+    [x, y, w, h]: BoxDip,
+    bg: u32,
+    receipt: Option<bool>,
+    app: &App,
+    bottom:i32,viewport_top:i32,
+) {
+    let ink = if msg.out || bg > 0x383838 {
+        0xc9c9c9
+    } else {
+        0xb1b1b1
+    };
+    let mut edge = x + w - 13;
+    if let Some(read) = receipt {
+        for dx in if read { &[0, 6][..] } else { &[0][..] } {
+            p.text(
+                edge - 17 - dx,
+                y + h - 28,
+                18,
+                20,
+                "\u{e73e}",
+                TINY_ICON,
+                if read { 0xb6daff } else { ink },
+                DT_CENTER,
+            );
+        }
+        edge -= 24;
+    }
+    let stamp = if msg.failed { 54 } else { 43 };
+    p.text(
+        edge - stamp,
+        y + h - 28,
+        stamp,
+        20,
+        time,
+        SMALL,
+        ink,
+        DT_RIGHT,
+    );
+    edge -= stamp;
+    if msg.edited {
+        p.text(
+            edge - 65,
+            y + h - 28,
+            62,
+            20,
+            "изменено",
+            SMALL,
+            ink,
+            DT_RIGHT,
+        );
+        edge -= 65;
+    }
+    if msg.pinned {
+        p.text(
+            edge - 21,
+            y + h - 28,
+            20,
+            20,
+            "\u{e718}",
+            TINY_ICON,
+            ink,
+            DT_CENTER,
+        );
+        edge -= 21;
+    }
+    if msg.views > 0 {
+        let label = views(msg.views);
+        let width = (label.len() as i32 * 8).max(12);
+        p.text(
+            edge - width - 23,
+            y + h - 28,
+            19,
+            20,
+            "\u{e7b3}",
+            TINY_ICON,
+            ink,
+            DT_CENTER,
+        );
+        p.text(
+            edge - width - 2,
+            y + h - 28,
+            width,
+            20,
+            &label,
+            SMALL,
+            ink,
+            0,
+        );
+        edge -= width + 27;
+    }
+    let mut left = x + 12;
+    for (i, (emoji, count, chosen)) in msg.reactions.iter().enumerate() {
+        let n = msg.reactions.len() - i;
+        let number=match count {
+            1_000_000.. =>format!("{}M",count/1_000_000),
+            10_000.. =>format!("{}k",count/1000),
+            _=>count.to_string(),
+        };
+        let emoji_label=app.reaction_label(emoji);
+        let chip = if *count < 10 {
+            47
+        } else if *count < 100 {
+            56
+        } else {
+            72
+        };
+        if left + chip + if n > 1 { 43 } else { 6 } > edge {
+            if !msg.local_deleted{if let Some(rect)=visible_from([left,y+h-31,(edge-left-3).max(0),25],bottom,viewport_top){
+                app.ui.borrow_mut().bot_social.hits.push(crate::bot_social::Hit{rect,id:msg.id,action:crate::bot_social::Action::ReactionsMore});
+            }}
+            p.text(
+                left,
+                y + h - 31,
+                edge - left - 3,
+                25,
+                &format!("+{n}"),
+                SUB,
+                ink,
+                0,
+            );
+            break;
+        }
+        let (fill, color) = if *chosen {
+            (0xe9e9e9, 0x1a1a1a)
+        } else {
+            (0x191919, 0xe4e4e4)
+        };
+        p.pill(left, y + h - 31, chip, 25, 12, fill, bg);
+        if !msg.local_deleted{if let Some(rect)=visible_from([left,y+h-31,chip,25],bottom,viewport_top){
+            app.ui.borrow_mut().bot_social.hits.push(crate::bot_social::Hit{rect,id:msg.id,action:crate::bot_social::Action::Reaction(emoji.clone())});
+        }}
+        if let Some(id)=crate::social::custom_id(emoji) {
+            let rect=[left+5,y+h-28,19,19];
+            p.text(rect[0],rect[1],rect[2],rect[3],&emoji_label,SUB,color,DT_CENTER);
+            if !msg.local_deleted && !msg.restricted && !msg.protected { app.custom_emoji_preview(p,id,rect,fill); }
+            p.text(left+25,y+h-32,chip-27,26,&number,SUB,color,DT_LEFT);
+        } else {
+            let rect=[left+5,y+h-28,19,19];
+            if !crate::rich_layout::draw_emoji(p.dc,p.g.rect(rect[0],rect[1],rect[2],rect[3]),&emoji_label,p.g.dpi,color,fill){
+                p.text(rect[0],rect[1],rect[2],rect[3],&emoji_label,SUB,color,DT_CENTER);
+            }
+            p.text(left+25,y+h-32,chip-27,26,&number,SUB,color,DT_LEFT);
+        }
+        left += chip + 5;
+    }
+}
+
+// One cache per open conversation, bounded by the current page window.
+#[derive(Default)]
+pub struct Cache {
+    rows: HashMap<i64, Row>,
+    sums: Vec<Position>,
+}
+struct Position {
+    // Distances from the bottom before the gap, at the bubble top and after the divider.
+    start: i32,
+    top: i32,
+    end: i32,
+    date: Option<Day>,
+    show_avatar: bool,
+    share: bool,
+    post: bool,
+    receipt: Option<bool>,
+}
+#[derive(Default)]
+struct Row {
+    key: Option<(i32, i32, u64)>,
+    day: Option<Day>,
+    seen: bool,
+    w: i32,
+    h: i32,
+    tw: i32,
+    th: i32,
+    mw: i32,
+    mh: i32,
+    header: i32,
+    reply: i32,
+    gap: i32,
+    special_h:i32,
+    large_visual:bool,
+    author: Option<String>,
+    forward_label:Option<String>,
+    layout: Option<crate::rich_layout::Layout>,
+}
+fn forward_label(m:&Model,msg:&Message)->Option<String>{
+    use crate::text_data::ForwardOrigin::*;
+    if msg.restricted||matches!(msg.forwarded,None){return Option::None}
+    if m.stream{return Some("Переслано".into())}
+    let chat_name=|id:i64|m.ids.get(&id).map(|&i|m.chats[i].name.clone());
+    let name=match &msg.forwarded{
+        None=>return Option::None,
+        User(id)=>m.users.get(id).cloned().unwrap_or_else(||"Пользователь Telegram".into()),
+        Hidden(name)=>if name.is_empty(){"Скрытый автор".into()}else{format!("{name} · скрытый автор")},
+        Chat(id,sig)|Channel(id,_,sig)=>chat_name(*id).unwrap_or_else(||if sig.is_empty(){"Канал / чат Telegram".into()}else{format!("Канал / чат · подпись {sig}")}),
+        Unknown=>"Автор недоступен".into(),
+    };
+    Some(format!("Переслано от {name}"))
+}
+fn forward_accessible(m:&Model,o:&crate::text_data::ForwardOrigin)->bool{
+    use crate::text_data::ForwardOrigin::*;
+    match o{User(id)=>m.users.contains_key(id),Chat(id,_)|Channel(id,_,_)=>m.ids.contains_key(id),_=>false}
+}
+struct Visual<'a>{msg:&'a Message,time:&'a str,body:&'a str,members:Vec<&'a Message>}
+fn album_compatible(a:&Message,b:&Message)->bool{
+    a.album_id!=0&&a.album_id==b.album_id&&a.chat_id==b.chat_id&&a.sender==b.sender&&a.out==b.out&&
+        a.topic==b.topic&& !a.restricted&&!b.restricted &&
+        (!(a.local_deleted||b.local_deleted)||!a.protected&&!b.protected) &&
+        crate::live::day(a.date)==crate::live::day(b.date)&&
+        [a,b].iter().all(|m|m.attachment.as_ref().is_some_and(|v|matches!(v.kind.as_str(),"photo"|"video")))
+}
+fn visual_rows<'a>(rows:impl IntoIterator<Item=(&'a Message,&'a str,&'a str)>)->Vec<Visual<'a>>{
+    let mut list=Vec::<Visual>::new();
+    for (msg,time,body) in rows{
+        if let Some(last)=list.last_mut(){
+            let caption=msg.attachment.as_ref().is_some_and(|m|!m.caption.is_empty());
+            let previous_caption=last.msg.attachment.as_ref().is_some_and(|m|!m.caption.is_empty());
+            if last.members.len()<10&&album_compatible(last.msg,msg)&&!(caption&&previous_caption)&&
+                (msg.reply==last.msg.reply||match(&msg.reply,&last.msg.reply){(Some(a),Some(b))=>(a.chat,a.id,&a.quote)==(b.chat,b.id,&b.quote),_=>false})&&
+                !msg.failed&&!last.msg.failed{
+                if last.members.is_empty(){last.members.push(last.msg);}
+                last.members.push(msg);
+                if caption{last.msg=msg;last.body=body;}
+                continue
+            }
+        }
+        list.push(Visual{msg,time,body,members:Vec::new()});
+    }
+    for row in &mut list{row.members.reverse();}
+    list
+}
+fn album_size(count:usize,room:i32)->(i32,i32){
+    let w=room.clamp(80,344);let cols=if count<=4{2}else{3};
+    let tile=(w-(cols-1)*3)/cols;let height=tile.clamp(55,150);
+    (w,count.div_ceil(cols as usize) as i32*height+(count.div_ceil(cols as usize) as i32-1)*3)
+}
+fn album_cells(count:usize,[x,y,w,h]:BoxDip)->Vec<BoxDip>{
+    let cols=if count<=4{2}else{3};let rows=count.div_ceil(cols);
+    let tile_h=(h-(rows as i32-1)*3)/rows.max(1) as i32;
+    (0..count).map(|i|{
+        let row=i/cols;let col=i%cols;
+        let n=(count-row*cols).min(cols);
+        let cw=(w-(n as i32-1)*3)/n as i32;
+        let left=x+col as i32*(cw+3);
+        let width=if col+1==n{x+w-left}else{cw};
+        [left,y+row as i32*(tile_h+3),width,tile_h]
+    }).collect()
+}
+/// Local-only raster matching the live attachment card; no transfer, player,
+/// button action, file path or reveal is constructed from a deleted message.
+unsafe fn archive_attachment(p:&Pen,a:&App,msg:&Message,item:&Attachment,rect:BoxDip,bg:u32){
+    let [x,y,w,h]=rect;let t=crate::view::theme();
+    if RectVisible(p.dc,&p.g.rect(x,y,w,h))==0{return}
+    if item.spoiler{p.pill(x,y,w,h,9,0x262626,bg);p.text(x+4,y+h/2-22,w-8,20,"\u{e72e}",ICON,0xcacaca,DT_CENTER);p.text(x+4,y+h/2,w-8,22,"Скрытое медиа",SUB,0xe0e0e0,DT_CENTER);return}
+    let key=format!("dev-archive:{}:{}",msg.chat_id,msg.id);
+    let memory=|b:BoxDip,rad:i32|->bool{if !a.preferences.get().thumbnails{return false}let mut files=a.files.borrow_mut();let area=p.g.rect(b[0],b[1],b[2],b[3]);let shape=crate::pictures::Shape::Image(p.g.s(rad));(!msg.local_preview.is_empty()&&files.pictures.paint_memory_arc(a.hwnd,p.dc,&key,&msg.local_preview,area,shape))||(!msg.local_fallback.is_empty()&&files.pictures.paint_memory_arc(a.hwnd,p.dc,&format!("{key}:thumb"),&msg.local_fallback,area,shape))};
+    if item.is_sticker(){if !memory(rect,0){a.draw_sticker_fallback(p,rect,&item.name,bg);}return}
+    if item.is_audio(){
+        p.pill(x+4,y+4,44,44,22,t.accent,bg);p.text(x+4,y+4,44,44,"\u{e768}",ICON,t.base,DT_CENTER);
+        let left=x+54;let room=(w-62).max(1);p.text(left,y+1,room,18,&item.name,SUB,t.ink,DT_LEFT);
+        let seek_w=(room-48).max(1);p.pill(left,y+25,seek_w,5,2,t.line,bg);
+        let d=item.duration.max(0);p.text(left+seek_w+3,y+17,45,21,&format!("{}:{:02}",d/60,d%60),SMALL,t.secondary,DT_RIGHT);
+        p.text(left,y+h-17,room,16,"Локальная история · без воспроизведения",SMALL,t.secondary,DT_LEFT);return
+    }
+    if item.viewable(){let radius=9.min(w/2).min(h/2);if !memory(rect,radius){p.pill(x,y,w,h,radius,0x1e1e1e,bg);if h>=62&&w>=80{p.text(x,y+h/2-26,w,24,"\u{eb9f}",ICON,0xbfbfbf,DT_CENTER);p.text(x+5,y+h/2+3,w-10,20,if item.is_video(){"Видео"}else{"Фото"},SUB,0xbdbdbd,DT_CENTER);}}if item.is_video(){play_button(p,rect);}return}
+    let inset=[x,y,h,h];if !memory(inset,9){p.pill(x,y,h,h,9,0x191919,bg);p.text(x,y,h,h,"\u{e8a5}",ICON,0xe7e7e7,DT_CENTER);}
+    let left=x+h+12;let room=(w-h-12).max(1);p.text(left,y+3,room,23,&item.name,NAME,0xf6f6f6,0);
+    let size=item.file.size;let label=if size>=1024*1024{format!("{:.1} МиБ · локальная история",size as f64/1048576.)}else if size>0{format!("{} КиБ · локальная история",size.saturating_add(1023)/1024)}else{"Локальная история".into()};p.text(left,y+27,room,22,&label,SUB,0xcacaca,0);
+}
+unsafe fn archive_quote(p:&Pen,reply:&crate::actions::Reply,[x,y,w,h]:BoxDip,bg:u32,t:&Theme){
+    p.pill(x,y,w,h,7,t.field,bg);p.pill(x,y+2,3,h-4,1,t.accent,t.field);p.text(x+11,y+2,w-18,20,if reply.name.is_empty(){"Ответ"}else{&reply.name},BOLD,t.accent,0);p.text(x+11,y+21,w-18,20,if reply.quote.is_empty(){&reply.label}else{&reply.quote},SUB,0xe3e3e3,0);
+}
+unsafe fn archive_article(p:&Pen,a:&App,msg:&Message,v:&crate::articles::Preview,[x,y,w,h]:BoxDip,bg:u32,t:&Theme){
+    p.fill(x,y+5,2,h-10,t.accent);let image=!msg.local_article_preview.is_empty()&&w>=170;let width=w-if image{83}else{13};
+    p.text(x+9,y+4,width,18,&v.site,SMALL,t.secondary,0);p.text(x+9,y+22,width,22,&v.title,BOLD,t.ink,0);
+    if width>0&&!v.description.is_empty(){let words:Vec<u16>=v.description.encode_utf16().collect();SelectObject(p.dc,p.fonts.0[SUB]);SetTextColor(p.dc,rgb(t.ink));DrawTextW(p.dc,words.as_ptr(),words.len() as i32,&mut p.g.rect(x+9,y+44,width,44),DT_WORDBREAK|DT_NOPREFIX|DT_END_ELLIPSIS|DT_EDITCONTROL);}
+    if image{let r=[x+w-70,y+6,64,64];p.pill(r[0],r[1],r[2],r[3],7,t.field,bg);if a.preferences.get().thumbnails{let _=a.files.borrow_mut().pictures.paint_memory_arc(a.hwnd,p.dc,&format!("dev-archive:article:{}:{}",msg.chat_id,msg.id),&msg.local_article_preview,p.g.rect(r[0],r[1],r[2],r[3]),crate::pictures::Shape::Image(p.g.s(7)));}}
+    p.text(x+9,y+90,w-18,30,if v.instant{"Читать статью · Instant View ›"}else{"Открыть ссылку ›"},BOLD,t.accent,0);
+}
+fn archive_social_height(msg:&Message)->i32{
+    let face=&msg.format["archive_social"];let poll=&face["poll"];let keys=face["keys"].as_array().map_or(0,Vec::len).min(800)as i32;
+    let mut h=if keys>0{6+32*keys}else{0};if poll.is_object(){h+=34*poll["options"].as_array().map_or(0,Vec::len).min(100)as i32+72;if poll["explanation_button"]==true{h+=30}if poll["voters_button"]==true{h+=34}}h
+}
+unsafe fn archive_social(p:&Pen,msg:&Message,[x,mut y,w,_]:BoxDip,bg:u32,t:&Theme){
+    let face=&msg.format["archive_social"];let poll=&face["poll"];
+    if poll.is_object(){
+        let result=if poll["closed"]==true{"Закрыт"}else if poll["quiz"]==true{"Викторина"}else if poll["anonymous"]==true{"Анонимный опрос"}else{"Публичный опрос"};
+        p.text(x,y,w,24,&format!("{result} · {} голосов",crate::live::number(&poll["total"])),SMALL,t.secondary,DT_LEFT);y+=24;
+        for opt in poll["options"].as_array().into_iter().flatten().take(100){let selected=opt["chosen"]==true;let ink=if opt["correct"]==true{0x8cdf9e}else if opt["wrong"]==true{0xff9999}else{t.ink};let fill=if selected{t.picked}else{t.field};p.pill(x,y,w,29,8,fill,bg);let visible=poll["visible"]==true;let pct=crate::live::number(&opt["percent"]).clamp(0,100)as i32;if visible&&pct>0{p.fill(x+6,y+25,(w-12)*pct/100,2,t.secondary);}
+            p.text(x+4,y,23,29,if selected{"✓"}else{"○"},SUB,ink,DT_CENTER);let right=if visible&&w>190{80}else if visible{45}else{0};p.text(x+29,y,(w-32-right).max(1),29,opt["label"].as_str().unwrap_or_default(),SUB,ink,DT_LEFT);if right>0{p.text(x+w-right,y,right-3,29,&format!("{pct}% · {}",crate::live::number(&opt["count"])),SMALL,t.secondary,DT_RIGHT);}y+=34;}
+        p.text(x,y+3,w,28,if poll["closed"]==true{"Опрос завершён"}else{"Локальная история · голосование недоступно"},SUB,t.ink,DT_CENTER);y+=48;
+        if poll["explanation_button"]==true{p.pill(x,y,w,26,8,t.field,bg);p.text(x,y,w,26,"Пояснение к викторине",SUB,t.ink,DT_CENTER);y+=30;}
+        if poll["voters_button"]==true{p.pill(x,y,w,29,8,t.field,bg);p.text(x,y,w,29,"Кто голосовал ›",SUB,t.ink,DT_CENTER);y+=34;}
+    }
+    let keys=face["keys"].as_array().map(Vec::as_slice).unwrap_or_default();if !keys.is_empty(){y+=6;}
+    for row in keys.iter().take(800){let Some(keys)=row.as_array()else{continue};let n=keys.len().min(4)as i32;let step=w/n.max(1);for (i,b) in keys.iter().take(4).enumerate(){let bx=x+step*i as i32;let bw=(if i as i32==n-1{x+w-bx}else{step}-3).max(1);let enabled=b["enabled"]==true;p.pill(bx,y,bw,28,7,if enabled{t.picked}else{t.field},bg);p.text(bx+4,y,(bw-8).max(1),28,b["label"].as_str().unwrap_or_default(),SUB,if enabled{t.ink}else{t.soft},DT_CENTER);}y+=32;}
+}
+unsafe fn clip_archive_surface(p:&Pen,[x,y,w,h]:BoxDip,region:windows_sys::Win32::Foundation::RECT,draw:impl FnOnce(HDC)){
+    let mut r=p.g.rect(x,y,w,h);r.left=r.left.max(region.left);r.top=r.top.max(region.top);r.right=r.right.min(region.right);r.bottom=r.bottom.min(region.bottom);let _=paint_faded(p.dc,r,draw);
+}
+/// A fully deleted bubble retains its original album geometry. Each member
+/// has an independent local context hit, but the whole bubble is faded once.
+unsafe fn draw_ghost(p:&Pen,a:&App,m:&Model,t:&Theme,msg:&Message,time:&str,row:&Row,[x,y,w,h]:BoxDip,region:windows_sys::Win32::Foundation::RECT,show_avatar:bool,album:&[&Message],receipt:Option<bool>,bottom:i32,viewport_top:i32){
+    let g=p.g;let sticker=msg.attachment.as_ref().is_some_and(|f|f.is_sticker());
+    clip_archive_surface(p,[x-if show_avatar{44}else{0},y,w+if show_avatar{44}else{0},h],region,|dc|{let inner=Pen{dc,g,fonts:p.fonts,underlay:None};let service=msg.special.as_ref().is_some_and(|s|s.service)&&msg.attachment.is_none();let bg=if service{t.field}else if msg.out{t.own}else{t.bubble};if !sticker{inner.pill(x,y,w,h,14,bg,t.wall);}else{inner.pill(x+w-92,y+h-30,90,23,11,0x353535,t.wall);}
+        if let Some(name)=row.author.as_ref(){inner.text(x+14,y+7,w-28,21,name,BOLD,m.author_color(msg),0);if show_avatar{inner.pill(x-43,y+h-34,34,34,17,t.field,t.wall);inner.text(x-43,y+h-34,34,34,&crate::live::initials(name),SUB,t.ink,DT_CENTER);}}
+        if let Some(label)=row.forward_label.as_ref(){inner.text(x+14,y+7+if row.author.is_some(){24}else{0},w-28,21,label,BOLD,t.secondary,0);}
+        if let Some(reply)=msg.reply.as_ref(){archive_quote(&inner,reply,[x+9,y+9+row.header,w-18,45],bg,t);}
+        let my=y+10+row.header+row.reply;let media=[x+(w-row.mw)/2,my,row.mw,row.mh];
+        if let Some(card)=msg.card.as_ref(){card.draw(&inner,media,bg,false);}
+        if album.is_empty(){if let Some(item)=msg.attachment.as_ref(){archive_attachment(&inner,a,msg,item,media,bg);}}
+        else{for (member,r) in album.iter().zip(album_cells(album.len(),media)){if let Some(item)=member.attachment.as_ref(){archive_attachment(&inner,a,member,item,r,bg);}}}
+        let article_h=if msg.article.is_some(){crate::articles::CARD_H}else{0};let above=msg.article.as_ref().is_some_and(|v|v.above);
+        if let Some(v)=msg.article.as_ref(){archive_article(&inner,a,msg,v,[x+15,my+row.mh+row.gap+if above{0}else{row.th},w-30,article_h],bg,t);}
+        if let Some(layout)=&row.layout{let text_y=my+row.mh+row.gap+if above{article_h}else{0};let text_rect=g.rect(x+15,text_y,row.tw+3,row.th+7);let mut links=vec![];let mut spoilers=vec![];let mut covers=vec![];let mut dates=vec![];let _=layout.draw(&inner,text_rect,region,if service{t.secondary}else if msg.out{0xffffff}else{t.ink},bg,&mut links,&mut spoilers,&mut covers,&mut dates,msg.id as u64,0);}
+        if row.special_h>0{archive_social(&inner,msg,[x+12,my+row.mh+row.gap+row.th+article_h,w-24,row.special_h],bg,t);}
+        footer(&inner,msg,time,[x,y,w,h],bg,receipt,a,bottom,viewport_top);
+    });
+}
+/// Coordinates stored for interaction are clipped to the actual history viewport,
+/// independent of the dirty region Windows chose to repaint.
+pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i32 {
+    let g = p.g;
+    let dc = p.dc;
+    let viewport_top=HEAD+a.pinned_height(m);
+    a.ui.borrow_mut().clear_hits();
+    let Some(chat) = m.selected() else { return 0 };
+    let bar = (if a.ui.borrow().bar() { 48 } else { 0 }) + a.sender_strip();
+    let bottom = g.h - BOTTOM - g.extra - bar;
+    if bottom <= viewport_top || g.w - g.side < 150 {
+        return 0;
+    }
+    let region = g.rect(g.side, viewport_top, g.w - g.side + 1, bottom - viewport_top);
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, region.left, region.top, region.right, region.bottom);
+    let max_w = ((g.w - g.side - 46) * 80 / 100).min(590);
+    let inner = Pen {
+        underlay: None,
+        ..*p
+    };
+    let group = chat.real.as_ref().is_some_and(|d| d.kind == "group");
+    let broadcast = chat.real.as_ref().is_some_and(|d| d.kind == "channel");
+    let mut today = std::mem::zeroed();
+    windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut today);
+    let ad = Message::default();
+
+    let mut cache = std::mem::take(&mut a.ui.borrow_mut().history);
+    cache.sums.clear();
+    let mut total = 0;
+    let origin = bottom - 21;
+    let anchor = chat.anchor.take();
+    let mut previous = None;
+    let mut previous_day: Option<Day> = None;
+    let sponsored = chat
+        .sponsored.as_ref().filter(|_|chat.forum.scope.is_none())
+        .map(|(_, text)| (&ad, "", text.as_str()));
+    let ghosts=if !m.stream&&!a.locked.get()&&!m.bot&&!m.demo{a.resume.borrow().dev_archive.deleted_lines(chat,m.me)}else{Vec::new()};
+    let mut merged=chat.recent.iter().chain(ghosts.iter()).collect::<Vec<_>>();
+    merged.sort_by_key(|l|std::cmp::Reverse((l.data.date,l.data.id)));
+    let rows=merged.iter().map(|l|(&l.data,l.time.as_str(),l.body.as_str()));
+    let first_unread = chat.divider.and_then(|boundary| {
+        chat.recent
+            .iter()
+            .find(|r| {
+                !r.data.out
+                    && r.data.id > boundary
+                    && (boundary == 0 || chat.recent.first().is_some_and(|f| f.data.id <= boundary))
+            })
+            .map(|r| r.data.id)
+    });
+
+    let outbox = if chat.forum.active == 0 {
+        chat.outbox
+    } else {
+        chat.forum
+            .topics
+            .iter()
+            .find(|t| t.id == chat.forum.active)
+            .map_or(0, |t| t.outbox)
+    };
+    let rows=visual_rows(sponsored.into_iter().chain(rows));
+    for visual in &rows {
+        let (msg,body)=(visual.msg,visual.body);
+        let album=&visual.members;
+        let item=msg.attachment.as_ref();
+        let service=msg.special.as_ref().is_some_and(|s|s.service)&&item.is_none()&&msg.card.is_none();
+        let post = broadcast || m.author_is_channel(msg);
+        let chat_author=Model::author_is_chat(msg);
+        let named = !service && msg.id != 0 && (!msg.out || post || chat_author) && (group || post || chat_author);
+        let forward_label=forward_label(m,msg);
+        let show_avatar = named && group && !msg.out;
+        let share = !msg.local_deleted&&!service && post
+            && !msg.out
+            && msg.id != 0
+            && !msg.protected
+            && !chat.private
+            && !m.bot
+            && !msg.restricted
+            && a.ui.borrow().share_allowed(msg.id);
+        let max_w = max_w
+            .min(g.w - g.side - 48 - if show_avatar { 44 } else { 0 } - if share { 37 } else { 0 })
+            .max(110);
+        let author = named.then(|| m.author(msg));
+        let receipt = if msg.local_deleted{msg.local_receipt}else if !service && msg.out
+            && msg.id > 0
+            && !msg.pending
+            && !msg.failed
+            && !post
+            && !m.bot
+            && !m.demo
+            && chat
+                .real
+                .as_ref()
+                .is_some_and(|d| matches!(d.kind.as_str(), "private" | "group"))
+        {
+            Some(outbox >= msg.id)
+        } else {
+            None
+        };
+        let extra = if receipt.is_some() { 24 } else { 0 };
+        let article = msg.article.as_ref().filter(|_| !m.stream);
+        let article_h = if article.is_some() { crate::articles::CARD_H } else { 0 };
+        let special_h=if msg.local_deleted{archive_social_height(msg)}else{crate::bot_social::extra_height(msg,m.stream)};
+        let large_visual=!msg.local_deleted&&!m.stream&&crate::bot_social::large(msg,body);
+        let compact = article.is_none() && special_h==0 && !large_visual && !named && msg.card.is_none() && forward_label.is_none()
+            && msg.views == 0
+            && item.is_none()
+            && msg.reply.is_none()
+            && msg.reactions.is_empty()
+            && !msg.pinned
+            && !msg.edited
+            && !msg.failed;
+        let (mw,mut mh)=if msg.card.is_some(){((max_w-24).min(312),68)}else if !album.is_empty(){album_size(album.len(),max_w-16)}else{match item {
+            Some(media) if media.is_sticker() => photo_size(media.width,media.height,(max_w-16).min(144)),
+            Some(media) if media.viewable() => photo_size(media.width, media.height, max_w - 16),
+            Some(_) => ((max_w - 24).min(324), 52),
+            None => (0, 0),
+        }};
+        if !msg.local_deleted&&crate::speech_ui::visible(msg,chat,m.stream,m.demo,m.bot)&&album.is_empty(){mh+=32;}
+        let special_text=msg.special.as_ref().map(|v| {
+            if m.stream {return v.label.clone();}
+            let mut text=v.text();
+            let names=v.actors.iter().filter_map(|u|m.users.get(u)).take(8).cloned().collect::<Vec<_>>();
+            if !names.is_empty(){text.push_str(" · ");text.push_str(&names.join(", "));}
+            else if v.service && msg.sender!=0 {text.push_str(" · ");text.push_str(&m.author(msg));}
+            text
+        });
+        let text=if msg.card.is_some(){""}else{special_text.as_deref().unwrap_or_else(||item.map_or(body,|media|media.caption.as_str()))};
+
+        // Hash geometry inputs only. Read ticks and selection are painted live.
+        let mut hash = DefaultHasher::new();
+        (
+            msg.chat_id,
+            msg.date,
+            text,
+            m.stream,
+            &author,
+            post,
+            !msg.sender_tag.is_empty(),
+            chat_author,
+            extra,
+            compact,
+            service,
+        )
+            .hash(&mut hash);
+        (
+            mw,
+            mh,
+            item.is_some(),
+            item.is_some_and(Attachment::viewable),
+            msg.reply.is_some(),
+            msg.reactions.is_empty(),
+            msg.views > 0 && msg.edited,
+            article_h,
+        )
+            .hash(&mut hash);
+        for member in album {member.id.hash(&mut hash);member.local_deleted.hash(&mut hash);if let Some(file)=&member.attachment{file.file.id.hash(&mut hash);}}
+        special_h.hash(&mut hash);
+        large_visual.hash(&mut hash);
+        msg.format["entities"].hash(&mut hash);
+        msg.format["text"].hash(&mut hash);
+        forward_label.hash(&mut hash);
+        msg.local_deleted.hash(&mut hash);
+        msg.protected.hash(&mut hash);
+        msg.restricted.hash(&mut hash);
+        let spoiler_key=crate::rich_layout::fingerprint(&msg.format);
+        let revealed=if m.stream||msg.local_deleted{Default::default()}else{a.ui.borrow().revealed.get(&msg.id).filter(|(fingerprint,_)|*fingerprint==spoiler_key).map(|(_,keys)|keys.clone()).unwrap_or_default()};
+        revealed.hash(&mut hash);
+        crate::date_ui::cache_stamp(&msg.format).hash(&mut hash);
+        let key = (max_w, g.dpi, hash.finish());
+        let row = cache.rows.entry(msg.id).or_default();
+        if row.key != Some(key) {
+            let text = if m.stream && crate::notice::auth(msg.chat_id, text) {
+                "Код скрыт"
+            } else {
+                text
+            };
+
+            let wrap = if compact {
+                max_w - 74 - extra
+            } else if item.is_some() {
+                (mw + 16).max(250).min(max_w) - 30
+            } else {
+                max_w - 30
+            }.max(1);
+            SelectObject(dc, p.fonts.0[BODY]);
+            let layout = (!text.is_empty() && !large_visual).then(|| crate::rich_layout::Layout::new(dc,text,&msg.format,g.s(wrap),g.dpi,&revealed,msg.restricted,msg.protected));
+            let tw=if large_visual{(max_w-30).min(130)}else{layout.as_ref().map_or(0,|l|((l.width*96+g.dpi-1)/g.dpi).min(wrap))};
+            let th=if large_visual{if msg.format["dice"].is_object(){112}else{84}}else if text.is_empty() && (item.is_some()||msg.card.is_some()){0}else{layout.as_ref().map_or(20,|l|((l.height*96+g.dpi-1)/g.dpi).max(20))};
+            let header=(if named{24}else{0})+(if forward_label.is_some(){22}else{0});
+            let reply = if msg.reply.is_some() { 53 } else { 0 };
+            let gap = if mh > 0 && th > 0 { 8 } else { 0 };
+            let heading_width = if let Some(name) = author.as_ref() {
+                let name: Vec<u16> = name.encode_utf16().take(96).collect();
+                let mut size = std::mem::zeroed();
+                SelectObject(dc, p.fonts.0[BOLD]);
+                if !name.is_empty() {
+                    GetTextExtentPoint32W(dc, name.as_ptr(), name.len() as i32, &mut size);
+                }
+                g.unit(size.cx)
+                    + 30
+                    + if chat_author && !post {
+                        110
+                    } else if post || !msg.sender_tag.is_empty() {
+                        70
+                    } else {
+                        0
+                    }
+            } else {
+                0
+            };
+            let (w, h) = if compact {
+                (tw + 74 + extra, th + 22)
+            } else {
+                let min_w = if forward_label.is_some(){280}else if article.is_some() || special_h>0 {
+                    310
+                } else if !msg.reactions.is_empty() {
+                    320
+                } else if msg.reply.is_some() {
+                    290
+                } else if item.is_some() || msg.card.is_some() {
+                    250
+                } else {
+                    170
+                };
+                let pad = if item.is_some_and(Attachment::viewable) {
+                    16
+                } else {
+                    24
+                };
+                let width = min_w
+                    .max(mw + pad)
+                    .max(tw + 30)
+                    .max(heading_width)
+                    .max(if msg.views > 0 && msg.edited { 240 } else { 0 })
+                    .min(max_w);
+                let tail = if msg.reactions.is_empty() { 30 } else { 38 };
+                (width, 10 + header + reply + mh + gap + th + tail + article_h+special_h)
+            };
+
+            *row = Row {
+                key: Some(key),
+                day: crate::live::day(msg.date),
+                w,
+                h,
+                tw,
+                th,
+                mw,
+                mh,
+                header,
+                reply,
+                gap,
+                special_h,
+                large_visual,
+                author,
+                forward_label,
+                layout,
+                ..Default::default()
+            };
+        }
+        row.seen = true;
+        let start = total;
+        let date = previous_day.filter(|d| Some(*d) != row.day);
+        if date.is_some() {
+            total += 44;
+        } else if let Some(last) = previous {
+            total += if last == (msg.out, msg.sender) { 6 } else { 13 };
+        }
+        let top = total + row.h;
+        total = top + if first_unread == Some(msg.id)||album.iter().any(|m|Some(m.id)==first_unread){42}else{0};
+        cache.sums.push(Position {
+            start,
+            top,
+            end: total,
+            date,
+            show_avatar,
+            share,
+            post,
+            receipt,
+        });
+        previous = Some((msg.out, msg.sender));
+        previous_day = row.day;
+        if let Some((id, y)) = anchor {
+            if id == msg.id||album.iter().any(|m|m.id==id) {
+                offset = y + top - origin;
+            }
+        }
+    }
+    cache.rows.retain(|_, row| std::mem::take(&mut row.seen));
+    offset = offset.clamp(0, (total + viewport_top + 62 - origin).clamp(0, 2000000));
+    let base = origin + offset;
+    // Include partially visible date and unread separators in the interval.
+    let first = cache.sums.partition_point(|r| r.end <= base - bottom);
+    let last = cache.sums.partition_point(|r| r.start < base - viewport_top);
+    chat.visible.set(None);
+    if let Some(frame) = p.underlay {
+        frame.paint(dc);
+        if bar != 0 {
+            frame.remember(g.rect(g.side, bottom, g.w - g.side + 1, bar), 0, t.base);
+        }
+    } else {
+        p.fill(g.side, viewport_top, g.w - g.side + 2, bottom - viewport_top, t.wall);
+    }
+
+    for (visual,pos) in rows.iter().skip(first).zip(&cache.sums[first..last]) {
+        let (msg,time,album,body)=(visual.msg,visual.time,&visual.members,visual.body);
+        let row = cache.rows.get_mut(&msg.id).unwrap();
+        let Row {
+            w,
+            h,
+            tw,
+            th,
+            mw,
+            mh,
+            header,
+            reply,
+            gap,
+            special_h,
+            large_visual,
+            ..
+        } = *row;
+        let Position {
+            show_avatar,
+            share,
+            post,
+            receipt,
+            ..
+        } = *pos;
+        let item = msg.attachment.as_ref();
+        let author = row.author.as_ref();
+        let y = base - pos.top;
+        if let Some(date) = pos.date {
+            let hit=date_chip(p,t,y+h+9,date,today.wYear);
+            if let Some(r)=visible_from(hit,bottom,viewport_top){a.ui.borrow_mut().day_hits.push((r,date));}
+        }
+        let service=msg.special.as_ref().is_some_and(|s|s.service) && item.is_none();
+        let x = if service {
+            g.side+(g.w-g.side-w)/2
+        } else if msg.out {
+            g.w - 25 - w
+        } else if show_avatar {
+            g.side + 62
+        } else {
+            g.side + 25
+        };
+        let bounds = [x, y, w, h];
+        if first_unread==Some(msg.id)||album.iter().any(|m|Some(m.id)==first_unread){
+            let left = g.side + (g.w - g.side - 186) / 2;
+            p.pill(left, y - 34, 186, 26, 13, t.field, t.wall);
+            p.text(
+                left,
+                y - 34,
+                186,
+                26,
+                "Непрочитанные",
+                SMALL,
+                t.ink,
+                DT_CENTER,
+            );
+        }
+
+        let Some(rect) = visible_from(bounds,bottom,viewport_top) else {
+            continue;
+        };
+        let all_deleted=msg.local_deleted&&album.iter().all(|member|member.local_deleted);
+        let media_y = y + 10 + header + reply;
+        let media=(item.is_some()||msg.card.is_some()).then_some([x+(w-mw)/2,media_y,mw,mh]);
+        if all_deleted{
+            let mut ui=a.ui.borrow_mut();
+            if let Some(box_)=media{for (member,r) in album.iter().zip(album_cells(album.len(),box_)){if let Some(r)=visible_from(r,bottom,viewport_top){ui.archive_hits.push((r,member.id));}}}
+            ui.archive_hits.push((rect,msg.id));drop(ui);draw_ghost(p,a,m,t,msg,time,row,bounds,region,show_avatar,album,receipt,bottom,viewport_top);continue
+        }
+        if msg.id != 0 && !msg.local_deleted {
+            chat.visible.set(Some((msg.id,y)));a.unread_visible(msg.chat_id,chat.forum.active,msg.id,m.stream);
+        }else if let Some(live)=album.iter().rev().find(|member|!member.local_deleted){chat.visible.set(Some((live.id,y)));a.unread_visible(live.chat_id,chat.forum.active,live.id,m.stream);}
+        let selected = if msg.id != 0 {
+            let mut ui = a.ui.borrow_mut();
+            if !album.is_empty(){
+                if let Some(box_)=media{
+                    for (member,r) in album.iter().zip(album_cells(album.len(),box_)){
+                        if let Some(r)=visible_from(r,bottom,viewport_top){if member.local_deleted{ui.archive_hits.push((r,member.id));}else{ui.hits.push(Hit{id:member.id,rect:r,media:Some(r)});}}
+                    }
+                }
+            }
+            if !msg.local_deleted{ui.hits.push(Hit {
+                id: msg.id,rect,
+                media: if album.is_empty(){media.and_then(|r| visible_from(r,bottom,viewport_top))}else{None},
+            });}
+            !msg.local_deleted&&ui.selected.contains(&msg.id)
+        } else {
+            false
+        };
+        let bg = if selected || (msg.id != 0 && msg.id == chat.highlight) {
+            0x505050
+        } else if service {
+            t.field
+        } else if msg.out {
+            t.own
+        } else {
+            t.bubble
+        };
+        let bare_sticker=item.is_some_and(|f|f.is_sticker()) && !selected && !msg.restricted;
+        if !bare_sticker {p.pill(x, y, w, h, 14, bg, t.wall);}
+        else {p.pill(x+w-92,y+h-30,90,23,11,0x353535,t.wall);}
+        if selected {
+            let cx = if msg.out { x - 24 } else { x + w + 6 };
+            let cy = (y + h - 23).min(bottom - 21).max(viewport_top + 2);
+            p.pill(cx, cy, 18, 18, 9, t.accent, t.wall);
+            p.text(cx, cy, 18, 18, "\u{e73e}", TINY_ICON, t.base, DT_CENTER);
+        }
+        if let Some(name) = author {
+            let badge = if post {
+                "канал"
+            } else if Model::author_is_chat(msg) {
+                "от имени чата"
+            } else {
+                msg.sender_tag.as_str()
+            };
+            let label = if badge.is_empty() {
+                0
+            } else if post {
+                54
+            } else if Model::author_is_chat(msg) {
+                110
+            } else {
+                84
+            };
+            let color = m.author_color(msg);
+            inner.text(x + 14, y + 7, w - 28 - label, 21, name, BOLD, color, 0);
+            if label > 0 {
+                inner.text(
+                    x + w - label - 13,
+                    y + 7,
+                    label,
+                    21,
+                    badge,
+                    SMALL,
+                    t.secondary,
+                    DT_RIGHT,
+                );
+            }
+            if show_avatar {
+                if msg.local_deleted{inner.pill(x-43,y+h-34,34,34,17,t.field,t.wall);inner.text(x-43,y+h-34,34,34,&crate::live::initials(name),SUB,t.ink,DT_CENTER);}else{avatar(p,a,m,msg,name,x-43,y+h-34);}
+            }
+        }
+        if let Some(label)=row.forward_label.as_ref(){
+            let fy=y+7+if author.is_some(){24}else{0};
+            let clickable=!msg.local_deleted&&!m.stream&&!msg.protected&&!msg.restricted&&forward_accessible(m,&msg.forwarded);
+            inner.text(x+14,fy,w-28,21,label,BOLD,if clickable{0x83c5ff}else{t.secondary},0);
+            if clickable {
+                if let Some(r)=visible_from([x+14,fy,w-28,21],bottom,viewport_top){a.ui.borrow_mut().origin_hits.push((r,msg.forwarded.clone()));}
+            }
+        }
+        if share && !selected {
+            let sx = x + w + 8;
+            let sy = y + h - 34;
+            p.pill(sx, sy, 32, 32, 16, 0x353535, t.wall);
+            p.text(sx, sy, 32, 32, "\u{e72a}", ICON, 0xf2f2f2, DT_CENTER);
+            if let Some(button) = visible_from([sx, sy, 32, 32],bottom,viewport_top) {
+                a.ui.borrow_mut().shares.push((msg.id, button));
+            }
+        }
+        if reply != 0 {
+            let r=[x+9,y+9+header,w-18,45];
+            if msg.local_deleted{if let Some(reply)=msg.reply.as_ref(){archive_quote(&inner,reply,r,bg,t);}}else if let Some((chat,id))=quote(&inner,m,a,msg,r,bg){
+                if let Some(rect)=visible_from(r,bottom,viewport_top){a.ui.borrow_mut().quote_hits.push((rect,chat,id));}
+            }
+        }
+        if let (Some(card),Some(box_))=(&msg.card,media){
+            card.draw(&inner,box_,bg,m.stream||msg.protected);
+            if !m.stream&&!msg.protected&&msg.out&&a.live_location_owns(msg.chat_id,msg.id){
+                let [mx,my,mw_,_]=box_;inner.fill(mx+62,my+34,(mw_-70).max(1),24,t.field);
+                inner.text(mx+62,my+34,(mw_-70).max(1),24,"Остановить геопозицию",SUB,t.accent,DT_LEFT);
+            }
+        }
+        if let (Some(file),Some(box_))=(item,media){
+            if album.is_empty(){
+                if crate::speech_ui::visible(msg,chat,m.stream,m.demo,m.bot){
+                    let [mx,my,mw_,mh_]=box_;let media_h=(mh_-32).max(1);
+                    attachment(&inner,a,msg,file,[mx,my,mw_,media_h],bg);
+                    a.speech_draw(&inner,msg,[mx,my+media_h,mw_,32],bg);
+                    if let Some(hit)=visible_from([mx,my+media_h,mw_,32],bottom,viewport_top){a.ui.borrow_mut().speech_hits.push((hit,msg.id));}
+                }else if !crate::bot_social::draw_effect(&inner,a,msg,box_,bg){attachment(&inner,a,msg,file,box_,bg);}
+            }
+            else{
+                for (member,r) in album.iter().zip(album_cells(album.len(),box_)){
+                    if let Some(file)=&member.attachment{
+                        if member.local_deleted{clip_archive_surface(&inner,r,region,|dc|{let p=Pen{dc,..inner};archive_attachment(&p,a,member,file,r,bg);});}else{attachment(&inner,a,member,file,r,bg);}
+                        if !member.local_deleted&&a.ui.borrow().selected.contains(&member.id){
+                            p.text(r[0]+r[2]-22,r[1]+4,18,18,"\u{e73e}",TINY_ICON,t.accent,DT_CENTER);
+                        }
+                    }
+                }
+            }
+        }
+        let article = msg.article.as_ref().filter(|_| !m.stream);
+        let article_h = if article.is_some() { crate::articles::CARD_H } else { 0 };
+        let above = article.is_some_and(|v| v.above);
+        if let Some(v) = article {
+            let preview_y = media_y + mh + gap + if above {0} else {th};
+            let card = [x+15,preview_y,w-30,article_h];
+            v.paint(&inner,a,t,card,bg,!chat.private && !msg.protected);
+            if let Some(hit) = visible_from(card,bottom,viewport_top) {
+                a.ui.borrow_mut().article_hits.push((hit,msg.id));
+            }
+        }
+        if let Some(layout)=&row.layout {
+            let text_y=media_y+mh+gap+if above{article_h}else{0};
+            let text_rect=g.rect(x+15,text_y,tw+3,th+7);
+            if msg.local_deleted{
+                let r=[x+15,text_y,(tw+3).max(1),th+7];if let Some(r)=visible_from(r,bottom,viewport_top){a.ui.borrow_mut().archive_hits.push((r,msg.id));}
+                clip_archive_surface(&inner,r,region,|fc|{let faded=Pen{dc:fc,..inner};SelectObject(fc,p.fonts.0[BODY]);let mut links=vec![];let mut spoilers=vec![];let mut covers=vec![];let mut dates=vec![];let _=layout.draw(&faded,text_rect,region,if msg.out{0xffffff}else{t.ink},bg,&mut links,&mut spoilers,&mut covers,&mut dates,msg.id as u64,0);});
+            }else{
+            SelectObject(dc,p.fonts.0[BODY]);
+            let mut links=Vec::new();
+            let mut spoilers=Vec::new();
+            let mut covers=Vec::new();let mut dates=Vec::new();
+            let phase=crate::spoiler::phase(a.active.get()&&a.preferences.get().motion);
+            let customs=layout.draw(&inner,text_rect,region,if service{t.secondary}else if msg.out{0xffffff}else{t.ink},bg,&mut links,&mut spoilers,&mut covers,&mut dates,msg.id as u64,phase);
+            {
+                let mut ui=a.ui.borrow_mut();
+                if !m.stream&&!chat.private&&App::quick_plain(msg)&&!service&&!large_visual&&!selected{if let Some(hit)=visible_from([x+15,text_y,tw.max(1),th.max(1)],bottom,viewport_top){ui.quick_text_hits.push((hit,msg.id));}}
+                ui.links.extend(links);
+                ui.spoiler_covers.extend(covers);
+                ui.date_hits.extend(dates);
+                if msg.id!=0 && !msg.restricted {
+                    let key=crate::rich_layout::fingerprint(&msg.format);
+                    ui.spoiler_hits.extend(spoilers.into_iter().map(|(rect,disclosure)|(rect,msg.id,key,disclosure)));
+                }
+            }
+            for (id, rect) in customs { a.custom_emoji_preview(&inner,id,rect,bg); }
+            }
+        }
+        if large_visual{
+            crate::bot_social::draw_large(&inner,a,msg,body,[x+15,media_y+mh+gap+if above{article_h}else{0},tw,th],bg,t.ink,bottom);
+        }
+        if special_h>0{
+            let r=[x+12,media_y+mh+gap+th+article_h,w-24,special_h];
+            if msg.local_deleted{if let Some(r)=visible_from(r,bottom,viewport_top){a.ui.borrow_mut().archive_hits.push((r,msg.id));}clip_archive_surface(&inner,r,region,|dc|archive_social(&Pen{dc,..inner},msg,r,bg,t));}else{crate::bot_social::draw(&inner,a,t,msg,r,bottom,bg);}
+        }
+        if msg.local_deleted{let r=[x,y+h-38,w,38];if let Some(r)=visible_from(r,bottom,viewport_top){a.ui.borrow_mut().archive_hits.push((r,msg.id));}clip_archive_surface(&inner,r,region,|dc|{let faded=Pen{dc,..inner};footer(&faded,msg,time,bounds,bg,receipt,a,bottom,viewport_top);});}else{footer(&inner,msg,time,bounds,bg,receipt,a,bottom,viewport_top);}
+    }
+
+    a.ui.borrow_mut().history = cache;
+    let y = base - total;
+    if y > viewport_top {
+        if let Some(date) = previous_day {
+            let hit=date_chip(p,t,y-39,date,today.wYear);
+            if let Some(r)=visible_from(hit,bottom,viewport_top){a.ui.borrow_mut().day_hits.push((r,date));}
+        } else {
+            let x = g.side + (g.w - g.side - 120) / 2;
+            p.pill(x, y - 46, 120, 26, 13, t.field, t.wall);
+            let label = if m.demo {
+                "Сегодня"
+            } else if chat.retry.is_some() && !chat.loading {
+                "Ошибка"
+            } else if chat.loading {
+                "Загрузка…"
+            } else if chat.recent.is_empty() {
+                "Нет сообщений"
+            } else {
+                "Сообщения"
+            };
+            p.text(x, y - 46, 120, 25, label, SMALL, t.secondary, DT_CENTER);
+        }
+    }
+    if chat.retry.is_some() {
+        let x = g.side + (g.w - g.side - 256) / 2;
+        p.pill(x, viewport_top + 8, 256, 32, 14, t.field, t.wall);
+        p.text(
+            x,
+            viewport_top + 8,
+            256,
+            32,
+            if chat.loading {
+                "Загрузка…"
+            } else {
+                "Ошибка истории · Повторить (F5)"
+            },
+            SUB,
+            t.ink,
+            DT_CENTER,
+        );
+    }
+    crate::unread::draw(p,m,a,bottom);
+    RestoreDC(dc, saved);
+    offset
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn album_cells_keep_independent_message_tiles(){
+        let (w,h)=album_size(5,344);
+        let cells=album_cells(5,[10,20,w,h]);
+        assert_eq!(cells.len(),5);
+        assert!(cells.iter().all(|r|r[0]>=10&&r[1]>=20&&r[0]+r[2]<=10+w&&r[1]+r[3]<=20+h));
+        for (i,a) in cells.iter().enumerate(){for b in cells.iter().skip(i+1){
+            assert!(a[0]+a[2]<=b[0]||b[0]+b[2]<=a[0]||a[1]+a[3]<=b[1]||b[1]+b[3]<=a[1]);
+        }}
+    }
+    #[test]
+    fn mixed_album_keeps_deleted_tile_order_and_independent_hit(){
+        let msg=|id,deleted,caption:&str|Message{id,chat_id:100,sender:7,date:1700000000,album_id:99,local_deleted:deleted,attachment:Some(Attachment{kind:"photo".into(),caption:caption.into(),width:300,height:200,..Default::default()}),..Default::default()};
+        let a=msg(1,false,"");let b=msg(2,true,"Подпись");let c=msg(3,false,"");
+        let rows=visual_rows([(&c,"12:00",""),(&b,"12:00","Подпись"),(&a,"12:00","")]);assert_eq!(rows.len(),1);assert_eq!(rows[0].msg.id,2);assert_eq!(rows[0].members.iter().map(|m|m.id).collect::<Vec<_>>(),vec![1,2,3]);
+        let mut ui=crate::interaction::State::default();ui.hits.push(Hit{id:1,rect:[0,0,300,100],media:None});ui.archive_hits.push(([100,0,100,100],2));assert!(ui.hit(150,50).is_none());assert_eq!(ui.hit(50,50).unwrap().id,1);
+    }
+    #[test]
+    fn previews_keep_aspect_and_fit() {
+        assert_eq!(photo_size(1920, 1080, 500), (344, 194));
+        assert_eq!(photo_size(1080, 1920, 500), (344, 612));
+        assert_eq!(photo_size(400, 4000, 500), (344, 3440));
+        assert_eq!(photo_size(400, 4000, 200), (200, 2000));
+        assert_eq!(photo_size(100, 800, 500), (100, 800));
+        assert_eq!(photo_size(0, 0, 300), (300, 225));
+        assert_eq!(photo_size(1, i32::MAX, 400), (1, 8192));
+    }
+    #[test]
+    fn no_hits_under_header_or_actions() {
+        assert_eq!(visible([1, 0, 50, HEAD], 400), None);
+        assert_eq!(visible([1, 400, 50, 20], 400), None);
+        assert_eq!(
+            visible([1, 0, 50, 500], 400),
+            Some([1, HEAD, 50, 400 - HEAD])
+        );
+    }
+}

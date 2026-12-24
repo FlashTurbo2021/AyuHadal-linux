@@ -1,0 +1,364 @@
+//! Small GDI drawing helpers. Logical coordinates use 96 units per inch.
+use std::ptr::null_mut;
+use windows_sys::{
+    core::w,
+    Win32::{Foundation::*, Graphics::Gdi::*},
+};
+
+pub const BODY: usize = 0;
+pub const NAME: usize = 1;
+pub const SUB: usize = 2;
+pub const SMALL: usize = 3;
+pub const TITLE: usize = 4;
+pub const BOLD: usize = 5;
+pub const ICON: usize = 6;
+pub const TINY_ICON: usize = 7;
+
+// These resources are private to the UI process. GDI automatically releases
+// their copies at process exit. The stdio MCP server never calls this code.
+pub fn text_face() -> *const u16 {
+    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let loaded = READY.get_or_init(|| {
+        let files: [&[u8]; 2] = [
+            include_bytes!("../fonts/GoogleSans-Regular.ttf"),
+            include_bytes!("../fonts/GoogleSans-SemiBold.ttf"),
+        ];
+        let mut regular = false;
+        for (i, font) in files.iter().enumerate() {
+            let mut count = 0u32;
+            let handle = unsafe {
+                AddFontMemResourceEx(
+                    font.as_ptr().cast(),
+                    font.len() as u32,
+                    std::ptr::null(),
+                    &raw mut count,
+                )
+            };
+            if i == 0 {
+                regular = !handle.is_null() && count > 0;
+            }
+        }
+        regular
+    });
+    if *loaded {
+        w!("Hadal Google Sans")
+    } else {
+        w!("Google Sans")
+    }
+}
+
+pub fn rgb(hex: u32) -> COLORREF {
+    hex.swap_bytes() >> 8
+}
+pub fn scale(n: i32, dpi: i32) -> i32 {
+    (n * dpi + 48) / 96
+}
+
+pub struct Fonts(pub [HFONT; 8]);
+impl Fonts {
+    pub unsafe fn new(dpi: i32) -> Self {
+        let spec = [
+            (16, 400),
+            (16, 600),
+            (14, 400),
+            (12, 400),
+            (23, 600),
+            (14, 600),
+            (18, 400),
+            (14, 400),
+        ];
+        Self(std::array::from_fn(|i| {
+            let (h, weight) = spec[i];
+            CreateFontW(
+                -scale(h, dpi),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                0,
+                0,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                if i >= ICON {
+                    w!("Segoe MDL2 Assets")
+                } else {
+                    text_face()
+                },
+            )
+        }))
+    }
+}
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        for &f in &self.0 {
+            unsafe {
+                DeleteObject(f);
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct Geo {
+    pub extra: i32,
+    pub w: i32,
+    pub h: i32,
+    pub side: i32,
+    pub dpi: i32,
+}
+impl Geo {
+    pub fn from_pixels(px: i32, py: i32, dpi: i32) -> Self {
+        let w = (px * 96 + dpi / 2) / dpi;
+        let h = (py * 96 + dpi / 2) / dpi;
+        Self {
+            w,
+            h,
+            extra: 0,
+            side: (w * 29 / 100).clamp(265, 345),
+            dpi,
+        }
+    }
+    pub fn s(&self, n: i32) -> i32 {
+        scale(n, self.dpi)
+    }
+    pub fn unit(&self, n: i32) -> i32 {
+        (n * 96 + self.dpi / 2) / self.dpi
+    }
+    pub fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
+        RECT {
+            left: self.s(x),
+            top: self.s(y),
+            right: self.s(x + w),
+            bottom: self.s(y + h),
+        }
+    }
+    pub fn search(&self) -> RECT {
+        self.rect(50, 66, self.side - 125, 22)
+    }
+    pub fn editor(&self) -> RECT {
+        let [x,y,w,h]=crate::composer_geometry::Composer::new(self.w,self.h,self.side,self.extra).editor;
+        self.rect(x,y,w,h)
+    }
+}
+
+pub struct Pen<'a> {
+    pub dc: HDC,
+    pub g: Geo,
+    pub fonts: &'a Fonts,
+    pub underlay: Option<&'a crate::motion::Frame>,
+}
+// These calls match Win32 drawing arguments, with x, y, width and height in DIPs.
+#[allow(clippy::too_many_arguments)]
+/// One-line labels (sidebar previews, replies, titles) use the same atlas as
+/// history and picker. Text runs retain the selected native font and the
+/// sprites are transparent; the UI's actual background is never overwritten.
+unsafe fn sprite_label(dc:HDC,rect:RECT,text:&str,align:u32)->bool{
+    use unicode_segmentation::UnicodeSegmentation;
+    if !text.chars().any(|c|c as u32>=0x2000||matches!(c,'©'|'®'))||text.chars().any(|c|matches!(c as u32,0x0590..=0x08ff|0xfb1d..=0xfdff|0xfe70..=0xfeff)){return false}
+    let mut normal=String::new();let mut runs:Vec<(String,Option<crate::emoji_art::Asset>)>=Vec::new();let mut units=0;let mut shortened=false;
+    for g in text.graphemes(true){let n=g.encode_utf16().count();if units+n>96{shortened=true;break}units+=n;
+        if let Some(asset)=crate::emoji_art::lookup(g){if !normal.is_empty(){runs.push((std::mem::take(&mut normal),None));}runs.push((String::new(),Some(asset)));}
+        else if g.contains(['\r','\n']){normal.push(' ');}else{normal.push_str(g);}
+    }
+    if !normal.is_empty(){runs.push((normal,None));}if !runs.iter().any(|(_,a)|a.is_some()){return false}
+    if RectVisible(dc,&rect)==0{return true}let avail=rect.right-rect.left;if avail<=0{return true}
+    let mut tm:TEXTMETRICW=std::mem::zeroed();if GetTextMetricsW(dc,&mut tm)==0{return false}
+    let side=(tm.tmHeight-tm.tmInternalLeading).max(10).min(rect.bottom-rect.top);if side<=0{return false}
+    let measure=|s:&str|->i32{let v:Vec<u16>=s.encode_utf16().collect();let mut size:SIZE=std::mem::zeroed();if v.is_empty(){return 0}if GetTextExtentPoint32W(dc,v.as_ptr(),v.len()as i32,&mut size)!=0{size.cx.max(0)}else{0}};
+    let total:i32=runs.iter().map(|(s,a)|if a.is_some(){side+1}else{measure(s)}).sum();
+    let trunc=shortened||total>avail;let ellipsis=measure("…");let budget=if trunc{(avail-ellipsis).max(0)}else{avail};let mut used=0;let mut pieces=Vec::new();
+    for (s,a) in runs{let width=if a.is_some(){side+1}else{measure(&s)};if used+width<=budget{used+=width;pieces.push((s,a,width));continue}
+        if a.is_none(){let mut prefix=String::new();for g in s.graphemes(true){let old=prefix.len();prefix.push_str(g);if used+measure(&prefix)>budget{prefix.truncate(old);break}}if !prefix.is_empty(){let w=measure(&prefix);pieces.push((prefix,None,w));used+=w;}}
+        break
+    }
+    if trunc&&ellipsis<=avail-used{pieces.push(("…".into(),None,ellipsis));used+=ellipsis;}
+    let mut x=rect.left+if align&DT_CENTER!=0{(avail-used)/2}else if align&DT_RIGHT!=0{avail-used}else{0};
+    let saved=SaveDC(dc);if saved==0{return false}IntersectClipRect(dc,rect.left,rect.top,rect.right,rect.bottom);
+    for (s,a,w) in pieces{let r=RECT{left:x,top:rect.top,right:x+w,bottom:rect.bottom};if let Some(asset)=a{let _=crate::emoji_art::draw(dc,r,asset,side,None);}else{let v:Vec<u16>=s.encode_utf16().collect();DrawTextW(dc,v.as_ptr(),v.len()as i32,&mut RECT{right:r.right+2,..r},DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX|DT_NOCLIP);}x+=w;}
+    RestoreDC(dc,saved);true
+}
+
+impl Pen<'_> {
+    pub unsafe fn fill(&self, x: i32, y: i32, w: i32, h: i32, c: u32) {
+        SetDCBrushColor(self.dc, rgb(c));
+        FillRect(self.dc, &self.g.rect(x, y, w, h), GetStockObject(DC_BRUSH));
+    }
+    pub unsafe fn pill(&self, x: i32, y: i32, w: i32, h: i32, r: i32, c: u32, bg: u32) {
+        let b = self.g.rect(x, y, w, h);
+        let r = self
+            .g
+            .s(r)
+            .min((b.right - b.left) / 2)
+            .min((b.bottom - b.top) / 2)
+            .clamp(0, 96);
+        if let Some(frame) = self.underlay {
+            frame.remember(b, r, c);
+        }
+        if RectVisible(self.dc, &b) == 0 {
+            return;
+        }
+        SetDCBrushColor(self.dc, rgb(c));
+        let brush = GetStockObject(DC_BRUSH);
+        FillRect(
+            self.dc,
+            &RECT {
+                left: b.left + r,
+                right: b.right - r,
+                ..b
+            },
+            brush,
+        );
+        FillRect(
+            self.dc,
+            &RECT {
+                top: b.top + r,
+                bottom: b.bottom - r,
+                ..b
+            },
+            brush,
+        );
+        if r == 0 {
+            return;
+        }
+        // Rasterize one antialiased corner and reuse its pixels for all four.
+        // Only a small tile lives on the stack, even on a large monitor.
+        let mut tile = [0u32; 96 * 96];
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = 40;
+        info.bmiHeader.biWidth = r;
+        info.bmiHeader.biHeight = -r;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let corners = [
+            (b.left, b.top, false, false),
+            (b.right - r, b.top, true, false),
+            (b.left, b.bottom - r, false, true),
+            (b.right - r, b.bottom - r, true, true),
+        ];
+        for (x0, y0, flip_x, flip_y) in corners {
+            for j in 0..r {
+                for i in 0..r {
+                    let dy = 2 * if flip_y { j + 1 } else { r - j } - 1;
+                    let dx = 2 * if flip_x { i + 1 } else { r - i } - 1;
+                    let d = dx * dx + dy * dy;
+                    let px = if d < (2 * r - 1).pow(2) {
+                        c
+                    } else {
+                        let bg = self.underlay.map_or(bg, |f| f.color(x0 + i, y0 + j));
+                        if d > (2 * r + 1).pow(2) {
+                            bg
+                        } else {
+                            let alpha = ((2 * r + 1) as f32 - (d as f32).sqrt()) * 0.5;
+                            let mix = |shift: u32| {
+                                let lo = (bg >> shift) & 255;
+                                let hi = (c >> shift) & 255;
+                                ((lo as f32 + (hi as f32 - lo as f32) * alpha + 0.5) as u32)
+                                    << shift
+                            };
+                            mix(16) | mix(8) | mix(0)
+                        }
+                    };
+                    tile[(j * r + i) as usize] = px;
+                }
+            }
+            StretchDIBits(
+                self.dc,
+                x0,
+                y0,
+                r,
+                r,
+                0,
+                0,
+                r,
+                r,
+                tile.as_ptr().cast(),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+        }
+    }
+    pub unsafe fn text(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        txt: &str,
+        font: usize,
+        c: u32,
+        align: u32,
+    ) {
+        if w < 1 || h < 1 || txt.is_empty() {
+            return;
+        }
+        let mut buf = [0u16; 96];
+        let mut n = 0;
+        for v in txt.encode_utf16().take(buf.len()) {
+            buf[n] = v;
+            n += 1;
+        }
+        SelectObject(self.dc, self.fonts.0[font]);
+        SetTextColor(self.dc, rgb(c));
+        if font<ICON&&sprite_label(self.dc,self.g.rect(x,y,w,h),txt,align){return}
+        DrawTextW(
+            self.dc,
+            buf.as_ptr(),
+            n as i32,
+            &mut self.g.rect(x, y, w, h),
+            DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | align,
+        );
+    }
+}
+
+// Limit the lifetime and size of the bitmap to the dirty rectangle.
+// The window uses WS_CLIPCHILDREN. Native edit controls paint independently.
+pub unsafe fn paint_buffered(target: HDC, area: RECT, draw: impl FnOnce(HDC)) {
+    let (w, h) = (area.right - area.left, area.bottom - area.top);
+    if w < 1 || h < 1 || target.is_null() {
+        return;
+    }
+    let mem = CreateCompatibleDC(target);
+    let bitmap = CreateCompatibleBitmap(target, w, h);
+    let use_buffer = !mem.is_null() && !bitmap.is_null();
+    let dc = if use_buffer { mem } else { target };
+    let saved = SaveDC(dc);
+    if use_buffer {
+        SelectObject(dc, bitmap);
+        SetViewportOrgEx(dc, -area.left, -area.top, null_mut());
+    }
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SelectObject(dc, GetStockObject(NULL_PEN));
+    SetBkMode(dc, TRANSPARENT as i32);
+    draw(dc);
+    if use_buffer {
+        BitBlt(
+            target, area.left, area.top, w, h, dc, area.left, area.top, SRCCOPY,
+        );
+    }
+    RestoreDC(dc, saved);
+    if !mem.is_null() {
+        DeleteDC(mem);
+    }
+    if !bitmap.is_null() {
+        DeleteObject(bitmap);
+    }
+}
+
+/// Composite a whole local-history message (text, bubble and thumbnail) at
+/// exactly 50% constant opacity against the already painted chat background.
+/// No server state or hit targets are created by this draw path.
+pub const ARCHIVE_ALPHA:u8=128;
+pub unsafe fn paint_faded(target:HDC,area:RECT,draw:impl FnOnce(HDC))->bool{
+    let (w,h)=(area.right-area.left,area.bottom-area.top);if w<=0||h<=0||w>4096||h>4096||target.is_null()||RectVisible(target,&area)==0{return false}
+    let mem=CreateCompatibleDC(target);if mem.is_null(){return false}let bmp=CreateCompatibleBitmap(target,w,h);if bmp.is_null(){DeleteDC(mem);return false}
+    let old=SelectObject(mem,bmp);if old.is_null(){DeleteObject(bmp);DeleteDC(mem);return false}
+    SetViewportOrgEx(mem,-area.left,-area.top,null_mut());let copied=BitBlt(mem,area.left,area.top,w,h,target,area.left,area.top,SRCCOPY)!=0;
+    if copied{SelectObject(mem,GetStockObject(NULL_PEN));SetBkMode(mem,TRANSPARENT as i32);IntersectClipRect(mem,area.left,area.top,area.right,area.bottom);draw(mem);}
+    let blend=BLENDFUNCTION{BlendOp:AC_SRC_OVER as u8,BlendFlags:0,SourceConstantAlpha:ARCHIVE_ALPHA,AlphaFormat:0};let result=copied&&GdiAlphaBlend(target,area.left,area.top,w,h,mem,area.left,area.top,w,h,blend)!=0;
+    SelectObject(mem,old);DeleteObject(bmp);DeleteDC(mem);result
+}
