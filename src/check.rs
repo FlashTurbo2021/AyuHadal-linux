@@ -455,7 +455,7 @@ fn preauth_profiles() {
                 hotkeys:Default::default(),
                 avatars: false,
                 thumbnails: false,
-                motion: false,emoji_sound:false,compact_density:false,theme:0,text_scale:100,sidebar_width:0,resource_profile:0,build_quiet:false,wide_channel:false,minimize_to_tray:false,close_to_tray:true
+                motion: false,emoji_sound:false,compact_density:false,theme:0,text_scale:100,sidebar_width:0,resource_profile:0,build_quiet:false,wide_channel:false,center_chats:false,minimize_to_tray:false,close_to_tray:true
             }
         );
         a.show_settings(settings::ACCOUNTS);
