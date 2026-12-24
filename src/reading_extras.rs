@@ -14,41 +14,56 @@ const CLASS:&[u16]=&[72,97,100,97,108,82,101,97,100,105,110,103,87,105,110,100,1
 struct FilterState{key:FilterKey,token:u64,kind:Filter,offset:i32,anchor:Option<(i64,i32)>,names:Option<BTreeSet<String>>,identity_pending:bool,identity_ok:bool,owners:BTreeMap<i64,ReplyOwner>,reply_pending:Vec<i64>,requested_at:Option<Instant>}
 #[derive(Clone,Copy,PartialEq,Eq)]enum Check{Chat(i64),Basic(i64),Super(i64),Topic(i32),Page(i64)}
 
-// Session-owned projection cache: no raw TDLib content and no persistent
-// cache. Cached UTF-16 copies are wiped on removal, block, refresh and drop.
-struct SceneText { body:Vec<u16>, height:i32 }
-impl Drop for SceneText {
-    fn drop(&mut self){for c in &mut self.body{unsafe{std::ptr::write_volatile(c,0)}}}
-}
+// Session-owned projected-text layout. DWrite holds only the already
+// sanitized plain text. No shared rich rasters, links, or media requests.
+struct SceneText { body:crate::rich_layout::SceneTextLayout, height:i32 }
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+enum LayoutStatus{Ready,Pending,Unavailable}
 #[derive(Default)]
 struct SceneLayout{
     key:Option<(i32,i32,u16)>,
     rows:BTreeMap<i64,SceneText>,
+    renderer:crate::rich_layout::SceneRenderer,
+    format:Option<crate::rich_layout::SceneFormat>,
     positions:Vec<(i64,i32,i32)>,
     total:i32,
     dirty:bool,
+    failed:bool,
     #[cfg(test)]measures:usize,
 }
 impl SceneLayout{
-    fn remove(&mut self,id:i64){self.rows.remove(&id);self.dirty=true;}
+    fn remove(&mut self,id:i64){self.rows.remove(&id);self.dirty=true;self.failed=false;}
     fn clear(&mut self){*self=Self::default();}
-    fn ready(&self)->bool{self.key.is_some()&&!self.dirty}
-    // One UI-thread native measure may exceed the budget itself, but never
-    // start another after 12 new rows or 5ms. Publish positions and exact
-    // total only once all rows for the current projection/key are measured.
-    unsafe fn ensure(&mut self,dc:HDC,rows:&BTreeMap<i64,Projected>,width:i32,dpi:i32)->bool{
+    fn ready(&self)->bool{self.key.is_some()&&!self.dirty&&!self.failed}
+    fn unavailable(&mut self)->LayoutStatus{
+        self.rows.clear();self.positions.clear();self.renderer.release();self.format=None;self.total=0;self.failed=true;
+        LayoutStatus::Unavailable
+    }
+    // Native DWrite wrap/measure is reused verbatim for drawing. Keep
+    // progressive budget as a second safeguard for very large projections.
+    unsafe fn ensure(&mut self,rows:&BTreeMap<i64,Projected>,width:i32,dpi:i32)->LayoutStatus{
         let key=(width,dpi,crate::visual_system::text_scale());
-        if self.key!=Some(key){self.rows.clear();self.positions.clear();self.key=Some(key);self.dirty=true;}
-        if !self.dirty{return true}
+        if self.key!=Some(key){
+            self.rows.clear();self.positions.clear();self.renderer.release();self.format=None;
+            self.key=Some(key);self.dirty=true;self.failed=false;
+        }
+        if self.failed{return LayoutStatus::Unavailable}
+        if !self.dirty{return LayoutStatus::Ready}
+        if self.format.is_none(){self.format=crate::rich_layout::SceneFormat::new(dpi);}
+        if self.format.is_none(){return self.unavailable()}
         let began=Instant::now();
         let mut measured=0usize;
         for row in rows.values(){
             if self.rows.contains_key(&row.id){continue}
-            if measured>=12||measured>0&&began.elapsed()>=Duration::from_millis(5){return false}
-            let body=accounts::wide(&row.text);
-            let mut area=RECT{left:0,top:0,right:width-scale(24,dpi),bottom:0};
-            DrawTextW(dc,body.as_ptr(),(body.len().saturating_sub(1))as i32,&mut area,DT_WORDBREAK|DT_CALCRECT|DT_NOPREFIX|DT_EDITCONTROL);
-            self.rows.insert(row.id,SceneText{body,height:(area.bottom+scale(38,dpi)).max(scale(55,dpi))});
+            if measured>=12||measured>0&&began.elapsed()>=Duration::from_millis(5){return LayoutStatus::Pending}
+            let Some(body)=self.format.as_ref().and_then(|f|f.layout(&row.text,width-scale(24,dpi)))else{
+                // No GDI long-row fallback: it would block the shared UI
+                // thread and give incompatible scroll geometry. Explicit
+                // unavailable status; refresh or a new DPI retries.
+                return self.unavailable()
+            };
+            let height=(body.height.saturating_add(scale(38,dpi))).max(scale(55,dpi));
+            self.rows.insert(row.id,SceneText{body,height});
             measured+=1;
             #[cfg(test)]{self.measures+=1;}
         }
@@ -61,7 +76,7 @@ impl SceneLayout{
         }
         self.total=total;
         self.dirty=false;
-        true
+        LayoutStatus::Ready
     }
 }
 struct Aux{hwnd:HWND,session:SessionKey,token:u64,chat:i64,lane:Lane,mode:Mode,title:String,policy:archive_data::Policy,verified:BTreeSet<i64>,group_keys:BTreeSet<(bool,i64)>,topic_ok:bool,pending:Option<(Check,Instant)>,ready:bool,blocked:bool,rows:BTreeMap<i64,Projected>,layout:SceneLayout,fonts:Option<((i32,u16),Fonts)>,deleted:BTreeSet<i64>,refreshing:BTreeSet<i64>,mutated:BTreeSet<i64>,dirty:BTreeSet<i64>,cursor:i64,more:bool,offset:i32,max_offset:i32,pending_scroll:i32,page_after_layout:bool,visible:Option<(i64,i32)>,anchor:Option<(i64,i32)>,notice:&'static str}
@@ -149,7 +164,7 @@ impl App{
     }
     unsafe fn reading_aux_page(&self){let mut s=self.reading.borrow_mut();let Some(a)=s.aux.as_mut().filter(|a|a.ready&&!a.blocked&&a.more&&a.pending.is_none()&&valid_member(a)&&a.cursor>0)else{return};let Some(mut q)=a.lane.request(a.chat,a.cursor)else{return};a.pending=Some((Check::Page(a.cursor),Instant::now()));a.notice="Загружаю более ранние…";q["@extra"]=json!({"op":"reading_aux_request","token":a.token});let hwnd=a.hwnd;drop(s);if !self.send(q){if let Some(a)=self.reading.borrow_mut().aux.as_mut(){a.pending=None;a.notice="Запрос не принят · Обновить";}}InvalidateRect(hwnd,null(),0);}
     unsafe fn reading_aux_refresh(&self){let mut s=self.reading.borrow_mut();let token=s.token();let Some(a)=s.aux.as_mut()else{return};a.token=token;a.clear_rows();a.deleted.clear();a.refreshing.clear();a.mutated.clear();a.dirty.clear();a.policy=Default::default();a.verified.clear();a.group_keys.clear();a.topic_ok=false;a.pending=None;a.ready=false;a.blocked=false;a.cursor=0;a.more=true;a.offset=0;a.max_offset=0;a.pending_scroll=0;a.page_after_layout=false;a.visible=None;a.anchor=None;a.notice="Повторно проверяю доступ…";let hwnd=a.hwnd;drop(s);InvalidateRect(hwnd,null(),0);UpdateWindow(hwnd);self.reading_aux_step();}
-    unsafe fn reading_aux_scroll(&self,delta:i32){let mut s=self.reading.borrow_mut();let Some(a)=s.aux.as_mut()else{return};if !a.layout.ready(){if a.ready&&!a.blocked{a.pending_scroll=a.pending_scroll.saturating_add(delta);InvalidateRect(a.hwnd,null(),0);}return}let next=a.offset.saturating_add(delta).clamp(0,a.max_offset);let more=delta>0&&next==a.max_offset&&a.more&&a.pending.is_none();a.offset=next;a.anchor=None;let hwnd=a.hwnd;drop(s);InvalidateRect(hwnd,null(),0);if more{self.reading_aux_page();}}
+    unsafe fn reading_aux_scroll(&self,delta:i32){let mut s=self.reading.borrow_mut();let Some(a)=s.aux.as_mut()else{return};if !a.layout.ready(){if a.ready&&!a.blocked&&!a.layout.failed{a.pending_scroll=a.pending_scroll.saturating_add(delta);InvalidateRect(a.hwnd,null(),0);}return}let next=a.offset.saturating_add(delta).clamp(0,a.max_offset);let more=delta>0&&next==a.max_offset&&a.more&&a.pending.is_none();a.offset=next;a.anchor=None;let hwnd=a.hwnd;drop(s);InvalidateRect(hwnd,null(),0);if more{self.reading_aux_page();}}
     pub(crate) unsafe fn reading_tick(&self){self.reading_filter_tick();let mut close=None;let mut repaint=None;{let mut s=self.reading.borrow_mut();if let Some(a)=s.aux.as_mut(){if self.reading_session().as_ref()!=Some(&a.session){close=Some(a.hwnd);}else if a.pending.is_some_and(|(_,at)|at.elapsed()>Duration::from_secs(18)){let page=a.pending.take().is_some_and(|(k,_)|matches!(k,Check::Page(_)));if !page{a.block("Проверка доступа не завершилась · Обновить");}else{a.notice="Telegram не ответил · Обновить";}repaint=Some(a.hwnd);}}}if let Some(h)=close{DestroyWindow(h);}if let Some(h)=repaint{InvalidateRect(h,null(),0);}let s=self.reading.borrow();if s.aux.is_none()&&s.filter.is_none(){KillTimer(self.hwnd,TIMER);}}
     pub(crate) unsafe fn reading_extras_event(&self,v:&Value)->bool{
         let op=v["@extra"]["op"].as_str().unwrap_or_default();let token=v["@extra"]["token"].as_u64().unwrap_or_default();let ty=v["@type"].as_str().unwrap_or_default();
@@ -204,65 +219,107 @@ unsafe fn aux_paint(app:&App,hwnd:HWND,dc:HDC)->bool{
     let g=Geo::from_pixels(rect.right,rect.bottom,dpi);let pen=Pen{dc,g,fonts,underlay:None};
     pen.fill(0,0,g.w,58,t.base);let label="СТРИМ-СЦЕНА · 1 чат";pen.text(10,3,(g.w-315).max(30),24,label,BOLD,t.ink,0);pen.text(10,29,(g.w-315).max(30),23,"Только текст · окно для OBS",SMALL,t.secondary,0);for (x,w,text) in [(g.w-300,95,"Раньше"),(g.w-205,105,"Обновить"),(g.w-100,100,"Закрыть Esc")]{pen.pill(x+3,8,w-6,42,8,t.field,t.base);pen.text(x+3,8,w-6,42,text,SMALL,t.ink,DT_CENTER);}
     let top=sc(64);let bottom=(rect.bottom-sc(28)).max(top+1);let left=sc(16);let old=SelectObject(dc,fonts.0[BODY]);SetBkMode(dc,TRANSPARENT as i32);
-    let pending=valid&&!a.layout.ensure(dc,&a.rows,width,dpi);
-    if valid&&!pending{
+    let status=if valid{a.layout.ensure(&a.rows,width,dpi)}else{LayoutStatus::Unavailable};
+    let pending=valid&&status==LayoutStatus::Pending;
+    if valid&&status==LayoutStatus::Ready{
         let pos=&a.layout.positions;
         let total=a.layout.total;
         a.max_offset=(total-(bottom-top)).max(0);if let Some((id,y))=a.anchor.take(){if let Some((_,at,_))=pos.iter().find(|p|p.0==id){a.offset=(y-bottom+total-*at).clamp(0,a.max_offset);}}let delta=std::mem::take(&mut a.pending_scroll);a.offset=a.offset.saturating_add(delta).clamp(0,a.max_offset);if delta>0&&a.offset==a.max_offset&&a.more&&a.pending.is_none(){a.page_after_layout=true;}let origin=if total<bottom-top{top}else{bottom-total+a.offset};let clip=SaveDC(dc);IntersectClipRect(dc,0,top,rect.right,bottom);a.visible=None;
         let first=pos.partition_point(|&(_,at,h)|origin.saturating_add(at).saturating_add(h)<=top);
-        for &(id,at,h) in &pos[first..]{let y=origin.saturating_add(at);if y>=bottom{break}if a.visible.is_none(){a.visible=Some((id,y));}let row=&a.rows[&id];let bounds=RECT{left,top:y,right:left+width,bottom:y+h};SetDCBrushColor(dc,rgb(if row.out{t.own}else{t.field}));FillRect(dc,&bounds,GetStockObject(DC_BRUSH));let who=if row.out{"Вы"}else{"Входящее"};let head=format!("{} · {}",who,live::time(row.date));SetTextColor(dc,rgb(t.secondary));let head=accounts::wide(&head);let mut hdr=RECT{left:left+sc(12),top:y+sc(4),right:left+width-sc(12),bottom:y+sc(25)};SelectObject(dc,fonts.0[SMALL]);DrawTextW(dc,head.as_ptr(),(head.len()-1)as i32,&mut hdr,DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);SelectObject(dc,fonts.0[BODY]);SetTextColor(dc,rgb(t.ink));let text=&a.layout.rows[&id].body;let mut body=RECT{left:left+sc(12),top:y+sc(27),right:left+width-sc(12),bottom:y+h-sc(8)};DrawTextW(dc,text.as_ptr(),(text.len()-1)as i32,&mut body,DT_WORDBREAK|DT_NOPREFIX|DT_EDITCONTROL);}
+        for &(id,at,h) in &pos[first..]{let y=origin.saturating_add(at);if y>=bottom{break}if a.visible.is_none(){a.visible=Some((id,y));}let row=&a.rows[&id];let bounds=RECT{left,top:y,right:left+width,bottom:y+h};SetDCBrushColor(dc,rgb(if row.out{t.own}else{t.field}));FillRect(dc,&bounds,GetStockObject(DC_BRUSH));let who=if row.out{"Вы"}else{"Входящее"};let head=format!("{} · {}",who,live::time(row.date));SetTextColor(dc,rgb(t.secondary));let head=accounts::wide(&head);let mut hdr=RECT{left:left+sc(12),top:y+sc(4),right:left+width-sc(12),bottom:y+sc(25)};SelectObject(dc,fonts.0[SMALL]);DrawTextW(dc,head.as_ptr(),(head.len()-1)as i32,&mut hdr,DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);SelectObject(dc,fonts.0[BODY]);SetTextColor(dc,rgb(t.ink));let body=&a.layout.rows[&id].body;
+            let text_rect=RECT{left:left+sc(12),top:y+sc(27),right:left+width-sc(12),bottom:y+h-sc(8)};
+            let viewport=RECT{left:0,top,right:rect.right,bottom};
+            if !a.layout.renderer.draw(dc,body,text_rect,viewport,t.ink,if row.out{t.own}else{t.field}){
+                // Device/renderer failure never substitutes mismatched GDI
+                // line breaks using DWrite heights.
+                let _=pen.text(g.unit(text_rect.left),g.unit(text_rect.top),g.unit(width-sc(24)),24,"\u{422}\u{435}\u{43a}\u{441}\u{442} \u{43d}\u{435}\u{434}\u{43e}\u{441}\u{442}\u{443}\u{43f}\u{435}\u{43d}",SMALL,t.secondary,0);
+            }}
         RestoreDC(dc,clip);if a.rows.is_empty(){pen.text(16,82,g.w-32,80,"В этой части нет разрешённых сообщений. «Раньше» или «Обновить».",SUB,t.secondary,DT_CENTER);}
     }else if pending{pen.text(16,84,g.w-32,90,"\u{418}\u{437}\u{43c}\u{435}\u{440}\u{44f}\u{44e} \u{441}\u{43e}\u{43e}\u{431}\u{449}\u{435}\u{43d}\u{438}\u{44f}...",SUB,t.secondary,DT_CENTER);}
+    else if valid{pen.text(16,84,g.w-32,90,"DirectWrite: \u{43d}\u{435} \u{443}\u{434}\u{430}\u{43b}\u{43e}\u{441}\u{44c} \u{438}\u{437}\u{43c}\u{435}\u{440}\u{438}\u{442}\u{44c} \u{442}\u{435}\u{43a}\u{441}\u{442}. F5.",SUB,t.secondary,DT_CENTER);}
     else{pen.text(16,84,g.w-32,90,a.notice,SUB,t.secondary,DT_CENTER);}
     SelectObject(dc,old);pen.fill(0,g.h-27,g.w,27,t.base);pen.text(10,g.h-27,g.w-20,27,a.notice,SMALL,t.secondary,0);
     pending
 }
 
+
 #[cfg(test)]
 #[test]
 fn scene_layout_measures_only_changed_rows_on_scroll() {
     unsafe{
-        let _apartment=accessibility::Apartment::new();let _graphics=rich_layout::ThreadGraphics;
-        let started=Instant::now();eprintln!("[scene layout] start");
-        let dc=CreateCompatibleDC(null_mut());
-        assert!(!dc.is_null());
-        let fonts=Fonts::new(96);
-        let old=SelectObject(dc,fonts.0[BODY]);eprintln!("[scene layout] fonts ready {:?}",started.elapsed());
+        let timer=Instant::now();
+        let trace=|label:&str|eprintln!("[scene native] {label} {:.3}ms",timer.elapsed().as_secs_f64()*1000.);
+        trace("COM begin");
+        let apartment=crate::accessibility::Apartment::new();
+        let graphics=crate::rich_layout::ThreadGraphics;
+        trace("COM and graphics ready");
+        let dc=CreateCompatibleDC(null_mut());assert!(!dc.is_null());
+        let fonts=Fonts::new(96);let old=SelectObject(dc,fonts.0[BODY]);
+        trace("DC and fonts ready");
         let mut rows:BTreeMap<i64,Projected>=(1..=240).map(|id|(id,Projected{
             id,date:0,out:false,sender:0,sender_chat:false,text:"Long mixed text from a synthetic message. ".repeat(120)
         })).collect();
         let mut layout=SceneLayout::default();
         let complete=|layout:&mut SceneLayout,rows:&BTreeMap<i64,Projected>,width:i32|{
-            for _ in 0..=rows.len(){
+            let initial=layout.measures;
+            let mut milestone=60usize;
+            for step in 0..=rows.len(){
                 let before=layout.measures;
-                let done=layout.ensure(dc,rows,width,96);
+                let status=layout.ensure(rows,width,96);
+                if step==0{trace(&format!("width {width}, first slice {} measures",layout.measures-before));}
+                while layout.measures-initial>=milestone{
+                    trace(&format!("width {width}, {milestone} measured"));milestone+=60;
+                }
                 assert!(layout.measures-before<=12);
-                if layout.measures/60>before/60||before==0||done{eprintln!("[scene layout] width={} measured={} completed={} elapsed={:?}",width,layout.measures,done,started.elapsed());}
-                if done{return}
-                assert!(layout.measures>before);
-                assert!(!layout.ready());
+                match status{
+                    LayoutStatus::Ready=>return,
+                    LayoutStatus::Pending=>{assert!(layout.measures>before);assert!(!layout.ready());},
+                    LayoutStatus::Unavailable=>panic!("DirectWrite unavailable"),
+                }
             }
             panic!("scene layout did not complete");
         };
-        let text=accounts::wide(&rows[&1].text);
-        let mut area=RECT{left:0,top:0,right:460-24,bottom:0};
-        DrawTextW(dc,text.as_ptr(),(text.len()-1)as i32,&mut area,DT_WORDBREAK|DT_CALCRECT|DT_NOPREFIX|DT_EDITCONTROL);
-        let row_height=(area.bottom+38).max(55);eprintln!("[scene layout] exact independent reference height={row_height} elapsed={:?}",started.elapsed());
+        let row_height=(crate::rich_layout::scene_reference_height(&rows[&1].text,460-24,96).unwrap()+38).max(55);
+        trace(&format!("independent DWrite reference ready: row height {row_height}px"));
         complete(&mut layout,&rows,460);
         assert_eq!(layout.measures,240);
         let total=layout.total;
         assert_eq!(total,240*(row_height+8));
         assert_eq!(layout.positions.len(),240);
         for (i,&(_,at,height)) in layout.positions.iter().enumerate(){assert_eq!(at,i as i32*(row_height+8));assert_eq!(height,row_height);}
-        for _ in 0..100 {assert!(layout.ensure(dc,&rows,460,96));}
-        assert_eq!(layout.measures,240);
-        assert_eq!(layout.total,total);
+        for _ in 0..100 {assert_eq!(layout.ensure(&rows,460,96),LayoutStatus::Ready);}
+        assert_eq!(layout.measures,240);assert_eq!(layout.total,total);
+        trace("100 unchanged calls complete");
         rows.get_mut(&120).unwrap().text="Edited".into();layout.remove(120);
         complete(&mut layout,&rows,460);assert_eq!(layout.measures,241);
         rows.remove(&1);layout.remove(1);
         complete(&mut layout,&rows,460);assert_eq!(layout.measures,241);
+        trace("resize begin");
         complete(&mut layout,&rows,520);assert_eq!(layout.measures,480);
+        let resized=(crate::rich_layout::scene_reference_height(&rows[&2].text,520-24,96).unwrap()+38).max(55);
+        let edited=(crate::rich_layout::scene_reference_height(&rows[&120].text,520-24,96).unwrap()+38).max(55);
+        assert_eq!(layout.total,238*(resized+8)+edited+8);
+        trace("resize exact");
+        // Verify the exact cached native layout is drawable through the
+        // private D2D scratch surface on a real GDI bitmap. No rich raster.
+        let bounds=RECT{left:0,top:0,right:640,bottom:300};
+        let body_rect=RECT{left:10,top:10,right:506,bottom:290};
+        // Screen-compatible DC from GetDC avoids monochrome compatible bitmap.
+        let screen=GetDC(null_mut());assert!(!screen.is_null());
+        let color_dc=CreateCompatibleDC(screen);assert!(!color_dc.is_null());
+        let color_bmp=CreateCompatibleBitmap(screen,640,300);assert!(!color_bmp.is_null());
+        let old_color=SelectObject(color_dc,color_bmp);assert!(!old_color.is_null());
+        SetDCBrushColor(color_dc,rgb(0x223344));FillRect(color_dc,&bounds,GetStockObject(DC_BRUSH));
+        assert!(layout.renderer.draw(color_dc,&layout.rows[&2].body,body_rect,bounds,0xffffff,0x223344));
+        let mut changed=false;
+        for y in 10..110{for x in 10..400{if GetPixel(color_dc,x,y)!=rgb(0x223344){changed=true;break}}if changed{break}}
+        assert!(changed,"native scene text was not drawn");
+        layout.renderer.release();SelectObject(color_dc,old_color);DeleteObject(color_bmp);DeleteDC(color_dc);ReleaseDC(null_mut(),screen);
+        trace("native draw complete");
         layout.clear();assert!(layout.rows.is_empty());assert!(layout.positions.is_empty());
-        SelectObject(dc,old);DeleteDC(dc);eprintln!("[scene layout] native DC released elapsed={:?}",started.elapsed());
+        SelectObject(dc,old);drop(fonts);DeleteDC(dc);
+        trace("scene/layout/font/DC teardown complete");
+        drop(graphics);trace("thread graphics dropped");
+        drop(apartment);trace("COM dropped");
     }
 }

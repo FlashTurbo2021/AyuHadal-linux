@@ -419,6 +419,92 @@ unsafe fn draw_native(dc:HDC,rect:&RECT,clip:&RECT,layout:&IDWriteTextLayout,eff
         }else{*target=None;false}
     })
 }
+
+/// A deliberately separate plain-text surface for OBS safe scene. Only the
+/// already-authorized Projected.text reaches this interface. There are no
+/// entities, inferred URLs, sprites, media, hit targets, or shared rasters.
+pub(crate) struct SceneFormat{format:IDWriteTextFormat,fallback:Option<IDWriteFontFallback>}
+pub(crate) struct SceneTextLayout{native:IDWriteTextLayout,pub(crate) height:i32}
+#[derive(Default)]pub(crate) struct SceneRenderer{surface:Option<Surface>}
+impl SceneFormat{
+    pub(crate) unsafe fn new(dpi:i32)->Option<Self>{
+        with_factory(|factory|{
+            let f=factory?;
+            let size=16.0*dpi.max(96) as f32/96.0*crate::visual_system::text_scale() as f32/100.0;
+            let format=f.CreateTextFormat(w!("Segoe UI"),None,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,w!("ru-RU")).ok()?;
+            let fallback=f.cast::<IDWriteFactory2>().ok().and_then(|f|f.GetSystemFontFallback().ok());
+            Some(Self{format,fallback})
+        })
+    }
+    pub(crate) unsafe fn layout(&self,text:&str,width:i32)->Option<SceneTextLayout>{
+        // DWrite owns its private layout copy, released with the row. The
+        // transient UTF-16 input is explicitly wiped even on failure.
+        let mut words:Vec<u16>=text.encode_utf16().collect();
+        let result=with_factory(|factory|{
+            let layout=factory?.CreateTextLayout(&words,&self.format,width.max(1) as f32,200000.0).ok()?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK).ok()?;
+            if let (Some(fallback),Ok(l2))=(&self.fallback,layout.cast::<IDWriteTextLayout2>()){let _=l2.SetFontFallback(fallback);}
+            let mut metrics=DWRITE_TEXT_METRICS::default();layout.GetMetrics(&mut metrics).ok()?;
+            if !metrics.height.is_finite()||metrics.height<0.0{return None}
+            Some(SceneTextLayout{native:layout,height:metrics.height.ceil() as i32})
+        });
+        for c in &mut words{std::ptr::write_volatile(c,0);}
+        result
+    }
+}
+impl SceneRenderer{
+    pub(crate) fn release(&mut self){self.surface.take();}
+    pub(crate) unsafe fn draw(&mut self,dc:HDC,layout:&SceneTextLayout,rect:RECT,viewport:RECT,ink:u32,bg:u32)->bool{
+        let mut clip:RECT=std::mem::zeroed();
+        if GetClipBox(dc,&mut clip)<=0{return true}
+        clip.left=clip.left.max(viewport.left).max(rect.left);
+        clip.top=clip.top.max(viewport.top).max(rect.top);
+        clip.right=clip.right.min(viewport.right).min(rect.right);
+        clip.bottom=clip.bottom.min(viewport.bottom).min(rect.bottom).min(rect.top.saturating_add(layout.height));
+        let (width,height)=(clip.right-clip.left,clip.bottom-clip.top);
+        if width<=0||height<=0{return true}
+        if width>4096||height>4096||i64::from(width)*i64::from(height)>8_388_608{return false}
+        if self.surface.as_ref().is_none_or(|s|s.size[0]<width||s.size[1]<height){
+            self.release();
+            let Some(mut surface)=Surface::new(dc)else{return false};
+            let round=|n:i32|n.saturating_add(63)/64*64;
+            if !surface.fit(dc,round(width),round(height)){return false}
+            self.surface=Some(surface);
+        }
+        let Some(surface)=self.surface.as_mut()else{return false};
+        let Some(rt)=surface.target.as_ref()else{return false};
+        let target=Rect{left:0,top:0,right:width,bottom:height};
+        if rt.BindDC(NativeDc(surface.dc),&target).is_err(){self.release();return false}
+        let Ok(brush)=rt.CreateSolidColorBrush(&colorf(ink),None)else{self.release();return false};
+        rt.BeginDraw();rt.Clear(Some(&colorf(bg)));
+        let flags=if crate::visual_system::high_contrast(){d2::D2D1_DRAW_TEXT_OPTIONS_NONE}else{d2::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT};
+        rt.DrawTextLayout(D2D_POINT_2F{x:(rect.left-clip.left)as f32,y:(rect.top-clip.top)as f32},&layout.native,&brush,flags|d2::D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        let copied=rt.EndDraw(None,None).is_ok()&&BitBlt(dc,clip.left,clip.top,width,height,surface.dc,0,0,SRCCOPY)!=0;
+        drop(brush);
+        // Never retain projected pixels between paints, even in this private
+        // surface. A failed wipe destroys the entire scratch surface.
+        let wiped=PatBlt(surface.dc,0,0,surface.size[0],surface.size[1],BLACKNESS)!=0;
+        if !copied||!wiped{self.release();}
+        copied
+    }
+}
+#[cfg(test)]
+pub(crate) unsafe fn scene_reference_height(text:&str,width:i32,dpi:i32)->Option<i32>{
+    // Independent one-off native reference: no SceneFormat, SceneLayout,
+    // cache, position list or renderer state participates.
+    let f:IDWriteFactory=DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+    let size=16.0*dpi.max(96) as f32/96.0*crate::visual_system::text_scale() as f32/100.0;
+    let format=f.CreateTextFormat(w!("Segoe UI"),None,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,w!("ru-RU")).ok()?;
+    let words:Vec<u16>=text.encode_utf16().collect();
+    let layout=f.CreateTextLayout(&words,&format,width.max(1) as f32,200000.0).ok()?;
+    layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK).ok()?;
+    if let (Ok(f2),Ok(l2))=(f.cast::<IDWriteFactory2>(),layout.cast::<IDWriteTextLayout2>()){
+        if let Ok(fallback)=f2.GetSystemFontFallback(){let _=l2.SetFontFallback(&fallback);}
+    }
+    let mut m=DWRITE_TEXT_METRICS::default();layout.GetMetrics(&mut m).ok()?;
+    Some(m.height.ceil() as i32)
+}
+
 /// Compact colored emoji used by popup/picker controls.
 pub unsafe fn draw_emoji(dc:HDC,rect:RECT,emoji:&str,dpi:i32,color:u32,bg:u32)->bool{
     draw_emoji_sized(dc,rect,emoji,dpi,color,bg,24)
