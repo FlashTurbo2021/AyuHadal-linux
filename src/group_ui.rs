@@ -124,6 +124,7 @@ impl App {
         self.open_scope_at(scope,0);
     }
     unsafe fn open_scope_at(&self,scope:crate::group_data::Scope,anchor:i64){
+        self.nav_leave_current(true);let _guard=self.nav_replay();
         let key={
             let mut m=self.model.borrow_mut();
             if let Some((&k,_))=m.group_state.scopes.iter().find(|(_,s)|s.chat==scope.chat&&s.id==scope.id&&s.saved==scope.saved){
@@ -140,9 +141,7 @@ impl App {
             if self.model.borrow().current_id()==Some(scope.chat){
                 self.switch_topic(key);
                 if anchor!=0 && self.current_topic()==key{
-                    let mut m=self.model.borrow_mut();let i=m.active;
-                    m.chats[i].position=Some((anchor,HEAD+64));m.chats[i].highlight=anchor;
-                    drop(m);self.open_chat(None,Some(scope.chat));
+                    self.nav_apply_view(crate::nav_data::View{key:crate::nav_data::Key{chat:scope.chat,topic:key},row:anchor,y:HEAD+64,offset:0,latest:false});
                 }
             }
         }else{
@@ -151,7 +150,7 @@ impl App {
     }
     pub unsafe fn scope_back(&self){
         if self.model.borrow().selected().is_some_and(|c|c.forum.scope.as_ref().is_some_and(|s|s.saved)){self.show_saved_menu();return}
-        if !self.model.borrow().find.back.is_empty(){self.jump_back();}
+        if self.nav_can_back(){self.jump_back();}
         else{self.switch_topic(0);}
     }
     pub unsafe fn saved_origin(&self,id:i64){
@@ -501,18 +500,12 @@ impl App {
             "linked_thread"=>{
                 let target=number(&v["chat_id"]);let root=number(&v["message_thread_id"]);let post=number(&ex["id"]);
                 if target==0||root==0{self.alert("Обсуждение недоступно.");return true}
-                {let mut m=self.model.borrow_mut();
-                    let back=m.selected().and_then(|c|c.visible.get().map(|(row,y)|(m.current_id().unwrap_or(0),c.forum.active,row,y)));
-                    if let Some(back)=back{if m.find.back.len()>=32{m.find.back.remove(0);}m.find.back.push(back);}}
                 self.open_scope_at(crate::group_data::Scope{chat:target,id:root,saved:false,title:"Комментарии".into(),origin_chat:chat,origin_message:post},post);
             },
             "thread"=>{
                 let target=number(&v["chat_id"]);let root=number(&v["message_thread_id"]);
                 if target==0||root==0{self.alert("Обсуждение недоступно.");return true}
                 if self.model.borrow().current_id()!=Some(chat){return true}
-                {let mut m=self.model.borrow_mut();let topic=m.selected().map_or(0,|c|c.forum.active);let post=number(&ex["id"]);
-                    if m.find.back.len()>=32{m.find.back.remove(0);}
-                    m.find.back.push((chat,topic,post,HEAD+64));}
                 self.open_scope(crate::group_data::Scope{chat:target,id:root,saved:false,title:"Комментарии к публикации".into(),origin_chat:chat,origin_message:number(&ex["id"])});
             },
             "scope_chat"=>{

@@ -12,7 +12,6 @@ pub struct Search {
     date: Option<(u16, u16, u16)>,
     pub more: bool,
     saved_scope:Option<(i64,i32,i64)>,
-    pub back: Vec<(i64, i32, i64, i32)>,
 }
 #[derive(Clone)]
 pub struct ResultRow {
@@ -26,7 +25,6 @@ impl Search {
     pub fn reset(&mut self) {
         *self = Self {
             generation: self.generation.wrapping_add(1),
-            back: std::mem::take(&mut self.back),
             ..Default::default()
         };
     }
@@ -425,86 +423,18 @@ impl App {
             self.find_more()
         }
     }
-    pub unsafe fn jump(&self, chat: i64, id: i64, remember: bool) {
-        let mut m = self.model.borrow_mut();
-        let Some(&i) = m.ids.get(&chat) else {
-            if chat != 0 {
-                m.find.start("Открываю чат…");
-                drop(m);
-                self.ask_find(
-                    json!({"@type":"getChat","chat_id":chat}),
-                    &format!("resolve:{id}"),
-                );
-                return;
-            }
-            drop(m);
-            self.alert("Чат недоступен.");
-            return;
-        };
-        if remember {
-            if let Some(c) = m.selected() {
-                if let (Some(old), Some((row, y))) = (m.current_id(), c.visible.get()) {
-                    let topic = c.forum.active;
-                    if m.find.back.len() >= 32 {
-                        m.find.back.remove(0);
-                    }
-                    m.find.back.push((old, topic, row, y));
-                }
-            }
+    pub unsafe fn jump(&self, chat:i64,id:i64,remember:bool){
+        let mut m=self.model.borrow_mut();let Some(&i)=m.ids.get(&chat)else{if chat!=0{m.find.start("Открываю чат…");drop(m);self.ask_find(json!({"@type":"getChat","chat_id":chat}),&format!("resolve:{id}"));return}drop(m);self.alert("Чат недоступен.");return};let changed=m.current_id()!=Some(chat)||id!=0;m.find.reset();drop(m);
+        if remember&&changed{self.nav_leave_current(true);}let _guard=self.nav_replay();self.nav_cancel_seek();self.show_topics(false);SetWindowTextW(self.search,w!(""));
+        if self.model.borrow().current_id()!=Some(chat){self.select(i);}if self.model.borrow().current_id()!=Some(chat){return}self.show_topics(false);
+        if id!=0{
+            let change={let m=self.model.borrow();let c=&m.chats[i];c.forum.active!=0&&!c.recent.iter().any(|r|r.data.id==id)};
+            if change{self.switch_topic(0);if self.current_topic()!=0{return}}
+            self.nav_apply_view(crate::nav_data::View{key:crate::nav_data::Key{chat,topic:self.current_topic()},row:id,y:HEAD+64,offset:0,latest:false});
         }
-        m.find.reset();
-        drop(m);
-        self.show_topics(false);
-        SetWindowTextW(self.search, w!(""));
-        if id != 0 {
-            let change = {
-                let m = self.model.borrow();
-                let c = &m.chats[i];
-                c.forum.active != 0 && !c.recent.iter().any(|r| r.data.id == id)
-            };
-            if change {
-                self.select(i);
-                self.show_topics(false);
-                self.switch_topic(0);
-            }
-            let mut m = self.model.borrow_mut();
-            let c = &mut m.chats[i];
-            c.position = Some((id, HEAD + 64));
-            c.highlight = id;
-        }
-        self.select(i);
-        self.show_topics(false);
+        self.redraw();
     }
-    pub unsafe fn jump_same_topic(&self,chat:i64,id:i64,topic:i32){
-        let mut m=self.model.borrow_mut();
-        if m.current_id()!=Some(chat)||m.selected().is_none_or(|c|c.forum.active!=topic){return}
-        if let Some((old,y))=m.selected().and_then(|c|c.visible.get()){
-            if m.find.back.len()>=32{m.find.back.remove(0);}
-            m.find.back.push((chat,topic,old,y));
-        }
-        m.find.reset();
-        let idx=m.active;
-        m.chats[idx].position=Some((id,HEAD+64));m.chats[idx].highlight=id;
-        drop(m);
-        self.show_topics(false);
-        self.open_chat(None,Some(chat));self.redraw();
-    }
-    pub unsafe fn jump_back(&self) {
-        let last = self.model.borrow_mut().find.back.pop();
-        if let Some((chat, topic, row, y)) = last {
-            let idx = self.model.borrow().ids.get(&chat).copied();
-            if let Some(i) = idx {
-                self.select(i);
-                self.show_topics(false);
-                if self.current_topic() != topic {
-                    self.switch_topic(topic);
-                }
-                let mut m = self.model.borrow_mut();
-                m.chats[i].position = Some((row, y));
-                m.chats[i].highlight = 0;
-                drop(m);
-                self.open_chat(None, Some(chat));
-            }
-        }
-    }
+    pub unsafe fn jump_same_topic(&self,chat:i64,id:i64,topic:i32){if self.model.borrow().current_id()!=Some(chat)||self.current_topic()!=topic{return}self.nav_leave_current(true);self.nav_cancel_seek();self.model.borrow_mut().find.reset();self.show_topics(false);self.nav_apply_view(crate::nav_data::View{key:crate::nav_data::Key{chat,topic},row:id,y:HEAD+64,offset:0,latest:false});}
+    pub unsafe fn jump_back(&self){self.nav_step(false);}
+    pub unsafe fn jump_forward(&self){self.nav_step(true);}
 }

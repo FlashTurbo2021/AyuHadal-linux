@@ -449,7 +449,7 @@ impl Model {
                                 return;
                             }
                             if last == Some(row.data.id) {
-                                d.preview = crate::notice::preview(d.id, &crate::rich::preview_content(&v["new_content"]));
+                                d.preview = crate::notice::preview(d.id, &crate::rich::preview_content_for(d.id,row.data.sender,&v["new_content"]));
                             }
                             if v["new_content"]["is_secret"]==true{
                                 row.data.restricted=true;
@@ -548,6 +548,13 @@ mod tests {
         msg["sender_id"] = json!({"@type":"messageSenderUser","user_id":43});
         msg["forward_info"]["source"] = Value::Null;
         assert_eq!(dialogs::message(&msg).unwrap().channel, 0);
+    }
+    #[test]
+    fn foreign_reactions_initial_updates_clear_in_private_group_channel(){
+        let mut m=Model::login("fixture",false,0);
+        let fixtures=[(71,json!({"@type":"chatTypePrivate","user_id":71})),(-72,json!({"@type":"chatTypeBasicGroup","basic_group_id":72})),(-73,json!({"@type":"chatTypeSupergroup","supergroup_id":73,"is_channel":true}))];
+        let info=|n:i64|json!({"view_count":4,"reactions":{"reactions":[{"type":{"@type":"reactionTypeEmoji","emoji":"❤️"},"total_count":n,"is_chosen":false}],"can_get_added_reactions":true}});
+        for (chat,kind) in fixtures {m.handle(&json!({"@type":"chat","id":chat,"type":kind,"title":"fixture"}));let id=1048576;let i=m.ids[&chat];m.handle(&json!({"@type":"message","id":id,"chat_id":chat,"date":1,"is_outgoing":false,"interaction_info":info(3),"content":{"@type":"messageText","text":{"text":"fixture"}}}));assert_eq!(m.chats[i].recent[0].data.reactions,vec![("❤️".into(),3,false)]);m.handle(&json!({"@type":"updateMessageInteractionInfo","chat_id":chat,"message_id":id,"interaction_info":info(17)}));assert_eq!(m.chats[i].recent[0].data.reactions,vec![("❤️".into(),17,false)]);m.handle(&json!({"@type":"updateMessageInteractionInfo","chat_id":chat,"message_id":id,"interaction_info":{"view_count":5,"reactions":null}}));assert!(m.chats[i].recent[0].data.reactions.is_empty());}
     }
     #[test]
     fn bot_lists_requested_chats_and_conversations_only() {

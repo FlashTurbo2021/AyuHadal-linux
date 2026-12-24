@@ -267,7 +267,7 @@ impl App {
         let path=self.files.borrow().latest(&media.file).path.clone();if path.is_empty(){return}
         v.original.replace(Some(path.clone()));
         if media.kind=="animation"&&crate::gif_player::is_gif(&path){
-            match crate::gif_player::GifPlayer::open(&path,self.preferences.get().motion){
+            match crate::gif_player::GifPlayer::open(&path,crate::visual_system::motion_enabled(self.preferences.get().motion)){
                 Ok(player)=>{let play=player.playing();v.gif.replace(Some(player));if play{SetTimer(v.win.get(),crate::timer_ids::GALLERY,20,None);}v.repaint();},
                 Err(e)=>{v.error.replace(e);v.repaint();}
             }return

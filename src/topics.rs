@@ -12,7 +12,7 @@ pub struct Topic {
     pub pinned: bool,
     order: i64,
     last: i64,
-    read: i64,
+    pub(crate) read: i64,
     pub outbox: i64,
 }
 

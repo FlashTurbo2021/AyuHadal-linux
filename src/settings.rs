@@ -160,6 +160,7 @@ impl App {
                 rows.extend([avatars, previews, enter]);
                 let mut minimize=row(416,"\u{e921}","Сворачивать в трей","Скрывать окно при нажатии «Свернуть»; Telegram остаётся подключённым");minimize.checked=Some(s.minimize_to_tray);rows.push(minimize);
                 let mut close=row(417,"\u{e8bb}","Закрывать в трей","Крестик скрывает окно; Выход из меню значка завершает приложение");close.checked=Some(s.close_to_tray);rows.push(close);
+                rows.extend([row(450,"","Локальный inbox","Ранее доступные сообщения и черновики, только чтение"),row(451,"","Папки сохранения","Предложение папки по типу файла или текущему чату"),row(452,"","Локальная статистика","Собственные отправки, загрузки и известный кэш"),row(453,"","Прикрепить ещё раз","Недавние явно выбранные вложения")]);
                 rows.push(row(414,"\u{e896}","Локальная автозагрузка",&self.autoload_label()));
                 if self.live_location_active(){rows.push(row(415,"\u{e707}","Остановить живую геопозицию",&self.live_location_label()));}
                 if m.ready {
@@ -182,6 +183,10 @@ impl App {
                         banners.checked = Some(r.notices.enabled);
                         rows.push(banners);
                         let mut content=row(418,"\u{e8bd}","Содержание уведомлений","Имена, чаты и текст только если Telegram разрешает превью; без защищённых данных");content.checked=Some(r.notices.content);rows.push(content);
+                        let quiet=r.notices.quiet.map(|q|format!("{} · время Windows",q.display())).unwrap_or_else(||"Выключены · ежедневное расписание".into());rows.push(row(419,"\u{e823}","Тихие часы",&quiet));
+                        let mut selected=row(420,"\u{e8b5}","Только выбранные чаты","Фильтр баннеров и групп событий; пустой список отключает их");selected.checked=Some(r.notices.only_selected);rows.push(selected);
+                        rows.push(row(422,"\u{e8a7}","Список выбранных чатов",&format!("{} выбрано · можно отметить чат также из его меню",r.notices.count())));
+                        let mut grouped=row(421,"\u{e8bd}","Группы уведомлений в трее","Приглушённый индикатор событий отдельно от общего счётчика непрочитанных");grouped.checked=Some(r.notices.grouped_tray);rows.push(grouped);
                     }
                 }
                 if m.ready && !m.bot {
@@ -221,43 +226,12 @@ impl App {
                         "Подключи профиль, чтобы настроить уведомления",
                     ));
                 } else {
-                    if let Some(chat) = m.selected().filter(|_| m.may_send(m.active)) {
-                        rows.push(row(601, "\u{e710}", "Добавить открытый чат", &chat.name));
-                    }
-                    if !m.bot {
-                        rows.push(row(
-                            602,
-                            "\u{e734}",
-                            "Добавить «Избранное»",
-                            "Уведомления в личные заметки",
-                        ));
-                    }
-                    let targets = self.targets.borrow();
-                    for (i, t) in targets.iter().enumerate() {
-                        rows.push(row(
-                            700 + i,
-                            if i == 0 { "\u{e73e}" } else { "\u{e715}" },
-                            &t.alias,
-                            if i == 0 {
-                                "По умолчанию"
-                            } else {
-                                "Разрешены уведомления"
-                            },
-                        ));
-                    }
-                    rows.push(row(
-                        604,
-                        "\u{e946}",
-                        "Как настроить уведомления",
-                        "Адресаты, разрешения и разовая отправка",
-                    ));
-                    if !targets.is_empty() {
-                        rows.push(row(
-                            603,
-                            "\u{e7ba}",
-                            "Отключить все адресаты",
-                            "Отозвать разрешения текущего профиля",
-                        ));
+                    if self.mcp_scope.borrow().store.is_none(){rows.push(row(604,"\u{e946}","Журнал MCP недоступен","Отправки заблокированы; старые разрешения отключены"));}
+                    else{
+                        if let Some(chat)=m.selected().filter(|_|m.may_send(m.active)){rows.push(row(601,"\u{e710}","Разрешить приложение для чата / темы",&chat.name));}
+                        if !m.bot{rows.push(row(602,"\u{e734}","Разрешить приложение для Избранного","Отдельный ключ и точный маршрут"));}
+                        let scope=self.mcp_scope.borrow();if let Some(store)=&scope.store{for(i,g)in store.grants.iter().enumerate(){let detail=format!("{} · {} · тема {} · {}",g.integration,g.chat_name,g.topic,if crate::date_ui::now()>=g.until{"истекло"}else if g.reply{"ответы включены"}else{"уведомления"});rows.push(row(700+i,"\u{e715}",&g.alias,&detail));}if !store.grants.is_empty(){rows.push(row(603,"\u{e7ba}","Отозвать все разрешения MCP","Ключи отправок останутся в журнале"));}}
+                        rows.push(row(604,"\u{e946}","Настройка ключа и маршрута MCP","Без адресатов по умолчанию, 30 дней, лимиты"));
                     }
                 }
             }
@@ -346,7 +320,8 @@ impl App {
             return 0;
         }
         if self.panel.tab.get() == LOOK {
-            return appearance::hit(left, START, w, x, y);
+            let offset=(self.panel.offset.get() as i32).min((appearance::CONTENT-(g.h-START-10)).max(0));
+            return appearance::hit(left, START-offset, w, x, y);
         }
         let i = ((y - START) / STEP) as usize;
         if i >= visible(g) || (y - START) % STEP >= 60 {
@@ -357,6 +332,11 @@ impl App {
             .map_or(0, |r| r.id)
     }
     pub unsafe fn settings_scroll(&self, delta: i32) {
+        if self.panel.tab.get()==LOOK{
+            let max=(appearance::CONTENT-(self.geo.get().h-START-10)).max(0);
+            self.panel.offset.set((self.panel.offset.get() as i32-delta.signum()*48).clamp(0,max) as usize);
+            self.panel.hot.set(0);self.redraw();return
+        }
         let max = self
             .settings_rows()
             .len()
@@ -391,6 +371,10 @@ impl App {
             9 => self.close_settings(),
             119=>{self.close_settings();self.own_bot_info();},
             506=> self.update_action(),
+            450=>{self.close_settings();self.offline_inbox();},
+            451=>{self.close_settings();self.save_rules();},
+            452=>{self.close_settings();self.local_file_stats();},
+            453=>{self.close_settings();self.recent_attachments();},
             101 | 102 | 107 | 108 | 504 => {
                 self.close_settings();
                 self.account_action((id % 100) as u8);
@@ -411,10 +395,12 @@ impl App {
                     } else { self.open_own_profile(); }
                 }
             }
-            300..=303 | 401 | 402 | 405 | 416 | 417 => {
+            300..=303 | 430 | 431 | 401 | 402 | 405 | 416 | 417 => {
                 let mut s = self.preferences.get();
                 match id {
                     303 => s.motion = !s.motion,
+                    430=>s.theme=(s.theme+1)%3,
+                    431=>s.wide_channel=!s.wide_channel,
                     405 => s.ctrl_enter = !s.ctrl_enter,
                     416=>s.minimize_to_tray=!s.minimize_to_tray,417=>s.close_to_tray=!s.close_to_tray,
                     401 => s.avatars = !s.avatars,
@@ -431,7 +417,7 @@ impl App {
                 let enabled = !self.resume.borrow().ghost;
                 self.configure_read(None, Some(enabled));
             }
-            406 | 407 | 418 => self.notice_pref(id, None),
+            406 | 407 | 418 | 419 | 420 | 421 | 422 => self.notice_pref(id, None),
             408 => self.lock_configure(),
             409 => {self.close_settings();self.lock_app();},
             410 => self.toggle_draft_sync(),
@@ -471,6 +457,12 @@ impl App {
     }
     pub unsafe fn apply_settings(&self, s: Settings) {
         self.preferences.set(s);
+        crate::visual_system::refresh(s.theme);
+        self.titlebar();
+        self.apply_editor_format();
+        self.visual_sync_axis();
+        InvalidateRect(self.editor,null(),1);
+        InvalidateRect(self.search,null(),1);
         self.tray_sync();
         self.model.borrow_mut().wallpaper = s.wallpaper;
         self.frame.borrow_mut().release();
@@ -535,14 +527,22 @@ pub unsafe fn draw(p: &Pen, a: &App) {
     p.text(x, 32, w - 42, 36, title, TITLE, WHITE, 0);
     let desc = match tab {
         ACCOUNTS => "Профили Telegram на этом компьютере",
-        LOOK => "Фон и анимация в чатах",
+        LOOK => "Фон, тема, анимация и ось канала",
         3 => "Автозагрузка изображений и память",
         ASTRA => "Личные уведомления из Codex",
         _ => "Сведения о клиенте и управление",
     };
     p.text(x, 69, w, 24, desc, SUB, GRAY, 0);
     if tab == LOOK {
-        appearance::draw(p, x, START, w, a.preferences.get(), hot);
+        let offset=(a.panel.offset.get() as i32).min((appearance::CONTENT-(g.h-START-10)).max(0));
+        a.panel.offset.set(offset as usize);
+        let saved=SaveDC(p.dc);
+        if saved!=0{
+            let r=g.rect(x,START,w,g.h-START);
+            IntersectClipRect(p.dc,r.left,r.top,r.right,r.bottom);
+            appearance::draw(p,x,START-offset,w,a.preferences.get(),hot);
+            RestoreDC(p.dc,saved);
+        }
         return;
     }
     let rows = a.settings_rows();
@@ -602,5 +602,35 @@ pub unsafe fn draw(p: &Pen, a: &App) {
         let thumb = (track * count as i32 / rows.len() as i32).max(20);
         let y = START + (track - thumb) * first as i32 / (rows.len() - count) as i32;
         p.pill(x + w + 10, y, 4, thumb, 2, 0x666666, BASE);
+    }
+}
+
+impl App {
+    pub(crate) fn accessible_settings(&self)->Vec<(usize,String,[i32;4],bool)>{
+        let g=self.geo.get();let (s,left,w)=area(g);
+        let mut out=vec![(9,"Назад".into(),[12,15,s-24,48],false)];
+        for (i,(_,label)) in SECTIONS.iter().enumerate(){
+            out.push((i+1,(*label).into(),[12,86+i as i32*46,s-24,46],self.panel.tab.get()==i+1));
+        }
+        if self.panel.tab.get()==LOOK{
+            let offset=(self.panel.offset.get() as i32).min((appearance::CONTENT-(g.h-START-10)).max(0));
+            let prefs=self.preferences.get();
+            for (id,label,mut rect) in appearance::accessible_items(left,START-offset,w){
+                let bottom=(rect[1]+rect[3]).min(g.h);
+                rect[1]=rect[1].max(START);rect[3]=bottom-rect[1];if rect[3]<=0{continue}
+                let (label,checked)=match id{
+                    303=>(label.into(),prefs.motion),
+                    430=>(format!("{label}: {}",match prefs.theme{0=>"По Windows",1=>"Тёмная монохромная",_=>"Светлая монохромная"}),false),
+                    431=>(format!("{label}: {}",if prefs.wide_channel{"Широкая"}else{"Компактная"}),prefs.wide_channel),
+                    _=>(label.into(),prefs.wallpaper as usize==id-300),
+                };
+                out.push((id,label,rect,checked));
+            }
+        }else{
+            for (i,item) in self.settings_rows().into_iter().skip(self.panel.offset.get()).take(visible(g)).enumerate(){
+                out.push((item.id,format!("{} — {}",item.label,item.detail),[left,START+i as i32*STEP,w,60],item.checked.unwrap_or(false)));
+            }
+        }
+        out
     }
 }

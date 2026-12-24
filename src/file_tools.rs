@@ -1,0 +1,269 @@
+//! Explicit, account-local file conveniences and read-only inbox snapshots.
+use super::*;
+use serde_json::Value;
+use crate::file_tools_data::{self as data,Recent,Row};
+use std::{path::Path,os::windows::{fs::{MetadataExt,OpenOptionsExt},io::AsRawHandle},fs,io::Read,sync::{Arc,mpsc,atomic::{AtomicBool,Ordering}}};
+use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW,FILE_FLAG_OPEN_REPARSE_POINT,FILE_ATTRIBUTE_REPARSE_POINT,FILE_SHARE_READ,GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
+#[derive(Default)]
+pub struct State {pub data:data::State,pub snapshots:Vec<(Recent,interaction::Upload)>,stats_request:Option<StatsRequest>,captures:Vec<Capture>,repeat:Option<Repeat>}
+struct Capture{scope:(String,i64),cancel:Arc<AtomicBool>,rx:mpsc::Receiver<(Recent,Option<interaction::Upload>)>}
+impl Drop for Capture{fn drop(&mut self){self.cancel.store(true,Ordering::Relaxed)}}
+struct Repeat{scope:(String,i64),chat:i64,topic:i32,cancel:Arc<AtomicBool>,rx:mpsc::Receiver<Result<(Recent,Arc<LockedFile>,Option<interaction::Upload>),String>>}
+impl Drop for Repeat{fn drop(&mut self){self.cancel.store(true,Ordering::Relaxed)}}
+/// Hold the file and every ancestor without delete sharing; file itself has
+/// no write sharing. The same ordinary path remains stable through Book ack.
+pub struct LockedFile{path:String,file:fs::File,_dirs:Vec<fs::File>}
+impl LockedFile{
+ fn identity(file:&fs::File)->Option<(u32,u32,u32)>{let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};if unsafe{GetFileInformationByHandle(file.as_raw_handle().cast(),&mut info)}==0{return None}Some((info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow))}
+ pub fn matches_path(&self,path:&str)->bool{if self.path!=path{return false}let Some(id)=Self::identity(&self.file)else{return false};Self::open(path).and_then(|other|Self::identity(&other.file))==Some(id)}
+ fn open(path:&str)->Option<Self>{if !local(path){return None}let p=Path::new(path);let dirs=update_winfile::lock_dirs(p.parent()?).ok()?;
+  let file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p).ok()?;
+  let m=file.metadata().ok()?;if !m.is_file()||m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT!=0||m.len()==0{return None}
+  Some(Self{path:path.into(),file,_dirs:dirs})}
+ fn hash(&self,cancel:&AtomicBool)->Result<[u8;32],String>{struct Reader<'a>{file:&'a fs::File,cancel:&'a AtomicBool}impl Read for Reader<'_>{fn read(&mut self,buf:&mut[u8])->std::io::Result<usize>{if self.cancel.load(Ordering::Relaxed){return Err(std::io::Error::other("Отменено"))}self.file.read(buf)}}update_winfile::sha256(&mut Reader{file:&self.file,cancel})}
+}
+
+struct StatsRequest{nonce:u64,scope:(String,i64),started:std::time::Instant,body:String,result:Option<Option<data::Storage>>}
+static STATS_NONCE:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+pub fn local(path:&str)->bool{
+ let p=if path.len()==3&&path.as_bytes()[0].is_ascii_alphabetic()&&path.as_bytes()[1]==b':'&&matches!(path.as_bytes()[2],b'\\'|b'/'){path.to_owned()}else{let Some(p)=pictures::local_name(path)else{return false};p};
+ let root=accounts::wide(&p[..3]);matches!(unsafe{GetDriveTypeW(root.as_ptr())},2|3|6)
+}
+pub fn fingerprint(path:&str)->Option<(u64,u64)>{
+ if !local(path){return None}
+ let p=Path::new(path);let _dirs=update_winfile::lock_dirs(p.parent()?).ok()?;
+ let f=fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p).ok()?;
+ let m=f.metadata().ok()?;if !m.is_file()||m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT!=0{return None}
+ Some((m.len(),m.last_write_time()))
+}
+fn directory(path:&str)->bool{local(path)&&update_winfile::lock_dirs(Path::new(path)).is_ok()}
+fn stamp(t:i64)->String{if t<=0{return "—".into()}live::day(t).map(|(y,m,d)|format!("{d:02}.{m:02}.{y} {}",live::time(t))).unwrap_or_else(||"—".into())}
+impl App{
+ fn file_scope(&self)->Option<(String,i64)>{
+  let m=self.model.borrow();if self.locked.get()||!m.ready||m.demo||m.bot||m.stream||m.me==0||!self.resume.borrow().loaded{return None}Some((self.profile()?.id,m.me))
+ }
+ pub fn file_tools_allowed(&self,chat:i64)->bool{self.file_scope().is_some()&&self.resume.borrow().dev_archive.policy.allowed(chat)}
+ fn offline_allowed(&self,chat:i64)->bool{
+  if self.file_scope().is_none(){return false}let m=self.model.borrow();let r=self.resume.borrow();!r.dev_archive.policy.denied(chat)&&(!m.connected||r.dev_archive.policy.allowed(chat))
+ }
+ pub unsafe fn remember_attachments(&self,uploads:&[interaction::Upload]){
+  let Some(scope)=self.file_scope()else{return};let Some(chat)=self.model.borrow().current_id()else{return};if !self.file_tools_allowed(chat){return}
+  if self.resume.borrow().file_tools.captures.len()>=4{return}
+  let now=date_ui::now();let mut selected=Vec::new();
+  // Capture the actual ordinary file handle at explicit selection, before
+  // leaving the UI path; hashing itself takes place only in the worker.
+  for f in uploads.iter().take(24){if let Some(lock)=LockedFile::open(&f.path){let Ok(m)=lock.file.metadata()else{continue};
+   if f.temp.is_some()&&m.len()>32*1024*1024{continue}
+   selected.push((Recent{path:f.path.clone(),name:f.name.clone(),size:m.len(),stamp:m.last_write_time(),at:now,digest:None},lock,f.temp.as_ref().map(|_|f.clone())));
+  }}
+  if selected.is_empty(){return}
+  let (tx,rx)=mpsc::sync_channel(24);let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();
+  if std::thread::Builder::new().name("hadal-recent-sha256".into()).spawn(move||{
+   for (mut r,lock,temp) in selected{if stop.load(Ordering::Relaxed){break}
+    let digest=lock.hash(&stop);drop(lock);if let Ok(digest)=digest{r.digest=Some(digest);if tx.send((r,temp)).is_err(){break}}
+   }
+  }).is_err(){return}
+  self.resume.borrow_mut().file_tools.captures.push(Capture{scope,cancel,rx});
+  if SetTimer(self.hwnd,crate::timer_ids::LOCAL_RECENT,200,None)==0{self.resume.borrow_mut().file_tools.captures.clear();}
+ }
+ pub fn recent_attachments_available(&self)->bool{
+  let Some(chat)=self.model.borrow().current_id()else{return false};if !self.file_tools_allowed(chat){return false}let r=self.resume.borrow();!r.file_tools.data.recent.is_empty()||!r.file_tools.snapshots.is_empty()||!r.file_tools.captures.is_empty()||self.ui.borrow().uploads.iter().any(|u|u.recent_digest.is_some()&&u.recent_lock.is_none())
+ }
+ pub unsafe fn recent_attachments(&self){
+  let Some(scope)=self.file_scope()else{return};let chat=self.model.borrow().current_id();let topic=self.current_topic();
+  if !self.show_editor()||!chat.is_some_and(|c|self.file_tools_allowed(c))||self.ui.borrow().edit.is_some()||self.ui.borrow().recording.is_some(){self.alert("Повторное вложение доступно в обычном поле ввода.");return}
+  if self.resume.borrow().file_tools.repeat.is_some(){self.alert("Идёт проверка выбранного повторного вложения.");return}
+  let mut items={let mut r=self.resume.borrow_mut();r.file_tools.data.prune(date_ui::now());r.file_tools.snapshots.retain(|(a,_)|a.at>=date_ui::now()-7*86400);let mut v=r.file_tools.snapshots.iter().map(|(a,b)|(a.clone(),Some(b.clone()))).collect::<Vec<_>>();v.extend(r.file_tools.data.recent.iter().cloned().map(|a|(a,None)));v};
+  // Recovered drafts retain their expected digest but not a process-local
+  // file lock. Offer explicit revalidation in place, not a silent send.
+  for u in self.ui.borrow().uploads.iter().filter(|u|u.recent_digest.is_some()&&u.recent_lock.is_none()){
+   let Some((size,stamp))=fingerprint(&u.path)else{continue};
+   items.insert(0,(Recent{path:u.path.clone(),name:format!("Проверить восстановленное: {}",u.name),size,stamp,at:date_ui::now(),digest:u.recent_digest},Some(u.clone())));
+  }
+  if items.is_empty(){let idle=self.resume.borrow().file_tools.captures.is_empty();self.alert(if idle{"Нет недавно выбранных вложений этого профиля."}else{"Идёт вычисление SHA-256 выбранных файлов. Открой список после проверки."});return}
+  let menu=items.iter().enumerate().map(|(i,(r,_))|(i+1,format!("{} · {} Б · {}",r.name,r.size,stamp(r.at)))).collect::<Vec<_>>();
+  self.busy.set(true);let n=popup::show(self.hwnd,&menu,80,100);self.busy.set(self.locked.get());
+  if n==0||Some(scope.clone())!=self.file_scope()||chat!=self.model.borrow().current_id()||topic!=self.current_topic()||!self.show_editor()||!chat.is_some_and(|c|self.file_tools_allowed(c)){return}
+  let Some((r,snapshot))=items.get(n-1).cloned()else{return};let Some(expected)=r.digest else{self.alert("Для файла нет проверенного SHA-256. Выбери актуальный файл вручную.");return};
+  let recovered=snapshot.as_ref().is_some_and(|u|u.recent_digest.is_some()&&u.recent_lock.is_none());
+  if !recovered&&self.ui.borrow().uploads.len()>=paste::MAX_FILES{self.alert("Достигнут предел вложений.");return}
+  let (tx,rx)=mpsc::sync_channel(1);let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();
+  if std::thread::Builder::new().name("hadal-repeat-sha256".into()).spawn(move||{
+   let result=(||{let lock=LockedFile::open(&r.path).ok_or("Файл удалён, используется или недоступен.")?;
+    if lock.file.metadata().ok().map(|m|m.len())!=Some(r.size)||lock.hash(&stop)?!=expected{return Err("Содержимое файла изменилось. Выбери его заново вручную.".into())}
+    Ok((r,Arc::new(lock),snapshot))})();let _=tx.send(result);
+  }).is_err(){self.alert("Не удалось запустить проверку файла.");return}
+  self.resume.borrow_mut().file_tools.repeat=Some(Repeat{scope,chat:chat.unwrap(),topic,cancel,rx});
+  if SetTimer(self.hwnd,crate::timer_ids::LOCAL_RECENT,200,None)==0{self.resume.borrow_mut().file_tools.repeat=None;self.alert("Не удалось запустить проверку файла.");}
+ }
+ pub unsafe fn local_recent_tick(&self){
+  let scope=self.file_scope();let mut captured=Vec::new();
+  {let mut r=self.resume.borrow_mut();let f=&mut r.file_tools;
+   f.captures.retain(|job|{if scope.as_ref()!=Some(&job.scope){return false}
+    loop{match job.rx.try_recv(){Ok(v)=>captured.push(v),Err(mpsc::TryRecvError::Empty)=>return true,Err(mpsc::TryRecvError::Disconnected)=>return false}}
+   });
+   for (r,temp) in captured{if let Some(temp)=temp{f.snapshots.insert(0,(r,temp));f.snapshots.truncate(3);}else{f.data.remember(r);}}
+  }
+  let current=self.model.borrow().current_id();let topic=self.current_topic();
+  let mut r=self.resume.borrow_mut();let f=&mut r.file_tools;
+  if f.repeat.as_ref().is_some_and(|q|scope.as_ref()!=Some(&q.scope)||current!=Some(q.chat)||topic!=q.topic){f.repeat=None;}
+  let result=if !self.busy.get(){f.repeat.as_ref().and_then(|q|match q.rx.try_recv(){Ok(v)=>Some(v),Err(mpsc::TryRecvError::Empty)=>None,Err(mpsc::TryRecvError::Disconnected)=>Some(Err("Проверка файла не завершена.".into()))})}else{None};
+  if result.is_some(){f.repeat=None}
+  if f.repeat.is_none()&&f.captures.is_empty(){KillTimer(self.hwnd,crate::timer_ids::LOCAL_RECENT);}
+  drop(r);
+  if let Some(result)=result{if !self.show_editor()||!current.is_some_and(|c|self.file_tools_allowed(c))||self.ui.borrow().edit.is_some()||self.ui.borrow().recording.is_some(){return}
+   match result.and_then(|(r,lock,temp)|{
+    let checked=self.prepare_upload(r.path.clone(),temp.as_ref().and_then(|f|f.temp.clone()))?;
+    let recovered=temp.as_ref().filter(|u|u.recent_digest.is_some()&&u.recent_lock.is_none());
+    let mut u=recovered.cloned().unwrap_or(checked);u.recent_digest=r.digest;u.recent_lock=Some(lock);Ok((u,recovered.is_some()))
+   }){
+    Ok((u,recovered))=>{
+     let mut ui=self.ui.borrow_mut();if recovered{let Some(i)=ui.uploads.iter().position(|old|old.path==u.path&&old.recent_digest==u.recent_digest&&old.recent_lock.is_none())else{return};if !self.model.borrow().can_media(ui.uploads[i].actual_kind()){drop(ui);self.alert("Права на вложение изменились.");return}ui.uploads[i].recent_lock=u.recent_lock;}
+     else{if ui.uploads.len()>=paste::MAX_FILES{drop(ui);self.alert("Достигнут предел вложений.");return}ui.uploads.push(u);}drop(ui);self.refresh_ui();SetFocus(self.editor);
+    },Err(e)=>self.alert(&e)
+   }
+  }
+ }
+ pub fn file_tools_event(&self,v:&Value){
+  let enabled=self.file_scope().is_some();let tag=v["@type"].as_str().unwrap_or("");
+  let chat=live::number(&v["chat_id"]);let now=date_ui::now();
+  let connected=self.model.borrow().connected;
+  let mut resume=self.resume.borrow_mut();let r=&mut *resume;
+  let p=&r.dev_archive.policy;let d=&mut r.file_tools.data;
+  let before=(d.chats.len(),d.chats.values().map(|c|c.rows.len()).sum::<usize>(),d.last_download);
+  d.chats.retain(|id,_|!p.denied(*id));if d.last_download.is_some_and(|(id,_)|p.denied(id)){d.last_download=None;}
+  if matches!(tag,"updateDeleteMessages"){for id in v["message_ids"].as_array().into_iter().flatten(){d.remove(chat,live::number(id));}if d.last_download.is_some_and(|(c,id)|c==chat&&v["message_ids"].as_array().is_some_and(|a|a.iter().any(|x|live::number(x)==id))){d.last_download=None;}}
+  if matches!(tag,"updateMessageEdited"|"updateMessageContent"){let id=live::number(&v["message_id"]);d.remove(chat,id);if d.last_download==Some((chat,id)){d.last_download=None;}}
+  if tag=="updateChatReadInbox"{if let Some(c)=d.chats.get_mut(&chat){c.read=live::number(&v["last_read_inbox_message_id"]);}}
+  let mut raw=Vec::new();match tag{
+   "message"=>raw.push(v),"messages"=>raw.extend(v["messages"].as_array().into_iter().flatten().take(100)),
+   "updateNewMessage"|"updateMessageSendSucceeded"=>raw.push(&v["message"]),
+   "updateNewChat"=>raw.push(&v["chat"]["last_message"]),
+   "chat"|"updateChatLastMessage"=>raw.push(&v["last_message"]),_=>{}
+  }
+  let raw_chat=if tag=="chat"{Some(v)}else if tag=="updateNewChat"{Some(&v["chat"])}else{None};
+  let m=self.model.borrow();let mut revoked=before!=(d.chats.len(),d.chats.values().map(|c|c.rows.len()).sum::<usize>(),d.last_download);
+  for v in raw{let (chat,id)=archive_data::key(v);if p.denied(chat)||!archive_data::message_allowed(v){revoked|=d.chats.get(&chat).is_some_and(|c|c.rows.iter().any(|r|r.id==id));d.remove(chat,id);if d.last_download==Some((chat,id)){d.last_download=None;revoked=true;}continue}
+   if !enabled||!connected||!p.allowed(chat){continue}
+   let typ=v["content"]["@type"].as_str().unwrap_or("");let label=match typ{"messageText"=>"","messagePhoto"=>"Фото","messageVideo"=>"Видео","messageDocument"=>"Документ","messageAudio"=>"Аудио","messageAnimation"=>"Анимация","messageVoiceNote"=>"Голосовое","messageVideoNote"=>"Видеосообщение",_=>{d.remove(chat,id);continue}};
+   let Some(msg)=dialogs::message(v)else{continue};let meta=m.ids.get(&chat).and_then(|&i|m.chats.get(i)).map(|c|(c.name.as_str(),c.boundary)).or_else(||raw_chat.filter(|c|live::number(&c["id"])==chat).and_then(|c|Some((c["title"].as_str()?,live::number(&c["last_read_inbox_message_id"])))));let Some((title,boundary))=meta else{continue};
+   let mut t=rich::preview_message(&msg);if !label.is_empty(){let caption=&v["content"]["caption"];t=format!("{label} (только текст)\n{}",rich_semantics::masked(caption["text"].as_str().unwrap_or(""),caption));if rich::preview_sensitive(&msg){t=format!("{label} (содержание скрыто)");}}
+   if !t.is_empty(){d.observe(chat,title,boundary,Row{id,date:msg.date,out:msg.out,text:t},now);}
+  }
+  // Persist known restrictions/deletions immediately, without collecting or
+  // synchronizing the draft or any other UI state.
+  let flush=if revoked&&resume.loaded&&m.me>0{self.profile().map(|profile|(profile,m.me,resume.file_tools.data.packet()))}else{None};
+  drop(m);drop(resume);
+  if let Some((profile,me,packet))=flush{
+   if let Ok(mut stored)=profiles::resume(&profile,me,None){if stored.is_object(){stored["file_tools"]=packet;let _=profiles::resume(&profile,me,Some(&stored));}}
+  }
+ }
+ pub unsafe fn offline_inbox(&self){
+  let scope=self.file_scope();if scope.is_none(){self.alert("Локальный inbox доступен только в авторизованном обычном профиле.");return}
+  let (mut chats,last)={let mut r=self.resume.borrow_mut();r.file_tools.data.prune(date_ui::now());(r.file_tools.data.chats.clone(),r.file_tools.data.last_sync)};
+  // Draft-only chats also appear, but only if their ordinary policy is known.
+  let drafts=self.resume.borrow().offline_drafts();
+  let m=self.model.borrow();for &(id,_) in drafts.keys(){if let Some(c)=m.ids.get(&id).and_then(|&i|m.chats.get(i)){chats.entry(id).or_insert_with(||data::Chat{title:c.name.clone(),..Default::default()});}}if let Some(id)=m.current_id(){if self.resume.borrow().dev_archive.policy.allowed(id){if let Some(c)=m.selected(){chats.entry(id).or_insert_with(||data::Chat{title:c.name.clone(),..Default::default()});}}}let online=m.connected;drop(m);
+  chats.retain(|id,_|self.offline_allowed(*id));
+  let heading=format!("{} · последнее получение: {}. Только ранее сохранённые данные, без обновления и отметки прочтения.",if online{"Сеть доступна"}else{"Сеть недоступна / ожидание"},stamp(last));
+  if chats.is_empty(){self.alert(&format!("{heading}\nЛокальных доступных сообщений пока нет."));return}
+  let list=chats.into_iter().collect::<Vec<_>>();let mut menu=vec![(1,heading.clone())];
+  menu.extend(list.iter().enumerate().map(|(i,(_,c))|(i+2,format!("{} · {} сообщ.",c.title,c.rows.len()))));
+  self.busy.set(true);let n=popup::show(self.hwnd,&menu,80,100);self.busy.set(self.locked.get());if n<2||scope!=self.file_scope(){return}
+  let Some((id,c))=list.get(n-2)else{return};if !self.offline_allowed(*id){return}
+  let original=self.resume.borrow().file_tools.data.chats.get(id).cloned();if original.as_ref().is_some_and(|current|current!=c)||original.is_none()&&!c.rows.is_empty(){self.alert("Локальные данные изменились. Открой inbox ещё раз.");return}
+  let mut body=format!("{heading}\nДанные чата: {}\n\n",stamp(c.observed));
+  for r in &c.rows{body.push_str(&format!("{} · {}\n{}\n\n",stamp(r.date),if r.out{"исходящее"}else if r.id<=c.read{"прочитано ранее"}else{"прочтение не подтверждено"},r.text));}
+  for (&(chat,topic),draft) in &drafts{if chat==*id&&!(self.model.borrow().current_id()==Some(chat)&&self.current_topic()==topic){body.push_str(&format!("Черновик (тема {topic})\n{draft}\n\n"));}}
+  if self.model.borrow().current_id()==Some(*id)&&self.file_tools_allowed(*id){let text=data::short(&rich_semantics::masked(&get_text(self.editor),&self.ui.borrow().format),16384);let n=self.ui.borrow().uploads.len();if !text.is_empty()||n>0{body.push_str(&format!("Текущий черновик\n{text}\nВложений: {n}\n"));}}
+  let expected=original;
+  let guard=||scope==self.file_scope()&&self.offline_allowed(*id)&&self.model.borrow().connected==online&&self.resume.borrow().file_tools.data.chats.get(id).cloned()==expected;
+  self.busy.set(true);modal::rich_preview(self.hwnd,&format!("Локальный inbox — {}",c.title),&body,&serde_json::Value::Null,None,None,&guard);self.busy.set(self.locked.get());
+ }
+ pub fn save_directory(&self,chat:i64,name:&str)->Option<String>{
+  if !self.file_tools_allowed(chat){return None}self.resume.borrow().file_tools.data.propose(chat,name).filter(|p|directory(p)).map(str::to_owned)
+ }
+ pub unsafe fn save_rules(&self){
+  let scope=self.file_scope();if scope.is_none(){self.alert("Настройки папок доступны в авторизованном обычном профиле.");return}let chat=self.model.borrow().current_id().filter(|&c|self.file_tools_allowed(c));
+  let mut keys=data::KINDS.iter().map(|(k,l)|(k.to_string(),l.to_string())).collect::<Vec<_>>();if let Some(chat)=chat{keys.insert(0,(format!("chat:{chat}"),"Текущий чат (приоритет)".into()));}
+  let items={let r=self.resume.borrow();keys.iter().enumerate().map(|(i,(k,l))|(i+1,format!("{l}: {}",r.file_tools.data.rules.get(k).map(String::as_str).unwrap_or("по умолчанию")))).collect::<Vec<_>>()};
+  self.busy.set(true);let n=popup::show(self.hwnd,&items,80,100);self.busy.set(self.locked.get());if n==0||scope!=self.file_scope(){return}
+  let Some((key,label))=keys.get(n-1)else{return};
+  self.busy.set(true);let choice=popup::show(self.hwnd,&[(1,"Указать папку…".into()),(2,"Сбросить правило".into())],80,100);self.busy.set(self.locked.get());if scope!=self.file_scope(){return}
+  let path=match choice{1=>{self.busy.set(true);let result=file_ui::folder(self.hwnd,label);self.busy.set(self.locked.get());let s=match result{Ok(Some(s))=>s,Ok(None)=>return,Err(e)=>{self.alert(&e);return}};if !directory(&s){self.alert("Выбери существующую локальную папку без ссылок.");return}Some(s)},2=>None,_=>return};
+  if scope!=self.file_scope()||key.starts_with("chat:")&&!chat.is_some_and(|c|self.model.borrow().current_id()==Some(c)&&self.file_tools_allowed(c)){return}let mut r=self.resume.borrow_mut();if let Some(p)=path{r.file_tools.data.rules.insert(key.clone(),p);}else{r.file_tools.data.rules.remove(key);}drop(r);if let Err(e)=self.checkpoint(){self.alert(&e);}else{self.alert("Правило сохранено. Папка будет только предложена в окне сохранения.");}
+ }
+ pub fn count_send(&self,chat:i64,upload:bool){if self.file_tools_allowed(chat){let mut r=self.resume.borrow_mut();let s=&mut r.file_tools.data.stats;s.sends=s.sends.saturating_add(1);if upload{s.uploads=s.uploads.saturating_add(1);}}}
+ pub fn count_download(&self,msg:&dialogs::Message,path:&str){if self.file_tools_allowed(msg.chat_id)&&msg.archive_safe&&!msg.protected&&!msg.restricted&&fingerprint(path).is_some(){let mut r=self.resume.borrow_mut();let d=&mut r.file_tools.data;d.stats.downloads=d.stats.downloads.saturating_add(1);d.last_download=Some((msg.chat_id,msg.id));}}
+ pub fn count_export(&self,chat:i64){if self.file_tools_allowed(chat){let mut r=self.resume.borrow_mut();r.file_tools.data.stats.exports=r.file_tools.data.stats.exports.saturating_add(1);}}
+ pub fn has_palette_last_download(&self)->bool{
+  let last=self.resume.borrow().file_tools.data.last_download;last.is_some_and(|(chat,_)|self.file_tools_allowed(chat)&&self.model.borrow().connected)
+ }
+ pub unsafe fn palette_last_download(&self){
+  if !self.has_palette_last_download(){self.alert("Нет доступной подтверждённой загрузки этого профиля.");return}
+  let last=self.resume.borrow().file_tools.data.last_download;if let Some((chat,id))=last{if !self.send(serde_json::json!({"@type":"getMessage","chat_id":chat,"message_id":id,"@extra":{"op":"last_download","chat":chat,"message":id}})){self.alert("Не удалось проверить доступ к сообщению.");}}
+ }
+ pub unsafe fn last_download_event(&self,v:&Value)->bool{
+  if v["@extra"]["op"]!="last_download"{return false}
+  let chat=live::number(&v["@extra"]["chat"]);let id=live::number(&v["@extra"]["message"]);
+  let valid=self.has_palette_last_download()&&self.resume.borrow().file_tools.data.last_download==Some((chat,id))&&archive_data::key(v)==(chat,id)&&archive_data::message_allowed(v)&&dialogs::message(v).and_then(|m|m.attachment).is_some_and(|a|{
+    let files=self.files.borrow();!files.secret_excluded(a.file.id)&&fingerprint(&files.latest(&a.file).path).is_some()
+  });
+  if valid{self.jump(chat,id,true);}else{self.alert("Сообщение или локальный файл больше недоступны.");}true
+ }
+ pub unsafe fn local_file_stats(&self){
+  let Some(scope)=self.file_scope()else{self.alert("Локальная статистика доступна в авторизованном обычном профиле.");return};let stats=self.resume.borrow().file_tools.data.stats.clone();
+  let mut bytes=0u64;let mut seen=std::collections::HashSet::new();
+  if let Some(root)=self.profile().and_then(|p|profiles::directories(&p).ok()).map(|x|x.1){
+   let m=self.model.borrow();let r=self.resume.borrow();let f=self.files.borrow();
+   for c in &m.chats{if !c.real.as_ref().is_some_and(|c|r.dev_archive.policy.allowed(c.id)){continue}
+    for row in &c.recent{let msg=&row.data;if !msg.archive_safe||msg.protected||msg.restricted{continue}if let Some(a)=&msg.attachment{for file in std::iter::once(&a.file).chain(a.thumb.iter()){
+     let file=f.latest(file);if seen.len()>=512||f.secret_excluded(file.id)||!Path::new(&file.path).starts_with(&root)||!seen.insert(file.path.clone()){continue}
+     if let Some((n,_))=fingerprint(&file.path){bytes=bytes.saturating_add(n);}
+    }}}
+   }
+  }
+  let body=format!("Только собственная активность этого профиля (с начала учёта):\nПодтверждённые отправки: {}\nИз них вложения: {}\nЯвные завершённые загрузки: {}\nСохранено файлов: {}\nИзвестный доступный кэш: {} Б (до 512 локальных файлов из загруженных обычных сообщений).\nБез внешней телеметрии.",stats.sends,stats.uploads,stats.downloads,stats.exports,bytes);
+  let nonce=STATS_NONCE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+  self.resume.borrow_mut().file_tools.stats_request=Some(StatsRequest{nonce,scope,started:std::time::Instant::now(),body,result:None});
+  let ok=self.send(serde_json::json!({"@type":"getStorageStatisticsFast","@extra":{"op":"local_storage_stats","nonce":nonce}}));
+  if !ok{if let Some(req)=self.resume.borrow_mut().file_tools.stats_request.as_mut(){req.result=Some(None);}}
+  if SetTimer(self.hwnd,crate::timer_ids::LOCAL_STATS,200,None)==0{
+   self.resume.borrow_mut().file_tools.stats_request=None;self.alert("Не удалось запустить получение локальной статистики.");return
+  }
+ }
+ pub fn local_stats_event(&self,v:&Value)->bool{
+  if v["@extra"]["op"]!="local_storage_stats"{return false}
+  let scope=self.file_scope();let mut r=self.resume.borrow_mut();
+  if let Some(q)=r.file_tools.stats_request.as_mut(){if scope.as_ref()==Some(&q.scope)&&v["@extra"]["nonce"].as_u64()==Some(q.nonce)&&q.started.elapsed()<std::time::Duration::from_secs(10){q.result=Some(data::storage(v));}}
+  true
+ }
+ pub unsafe fn local_stats_tick(&self){
+  let scope=self.file_scope();let req={
+   let mut r=self.resume.borrow_mut();let req=&mut r.file_tools.stats_request;
+   if !req.as_ref().is_some_and(|q|scope.as_ref()==Some(&q.scope)){*req=None;KillTimer(self.hwnd,crate::timer_ids::LOCAL_STATS);return}
+   if self.busy.get(){return}
+   if !req.as_ref().is_some_and(|q|q.result.is_some()||q.started.elapsed()>=std::time::Duration::from_secs(10)){return}
+   req.take().unwrap()
+  };
+  KillTimer(self.hwnd,crate::timer_ids::LOCAL_STATS);
+  let total=if let Some(Some(t))=req.result{format!("\nФайловый кэш TDLib профиля: ≈ {} Б · ≈ {} файлов (оценка TDLib, без неизвестных типов файлов).\nБаза TDLib: {} Б.",t.files_size,t.file_count,t.database_size)}else{"\nОбщий размер кэша TDLib: неизвестно — локальная статистика не получена.".into()};
+  let body=format!("{}{total}",req.body);let guard=||self.file_scope().as_ref()==Some(&req.scope);
+  self.busy.set(true);modal::rich_preview(self.hwnd,"Локальная статистика",&body,&Value::Null,None,None,&guard);self.busy.set(self.locked.get());
+ }
+}
+
+
+#[cfg(test)]
+mod identity_tests{
+ use super::*;
+ #[test]fn repeat_hash_detects_identical_size_and_timestamp_changes_and_holds_file(){
+  let root=std::env::temp_dir().join(format!("hadal-repeat-hash-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+  fs::create_dir(&root).unwrap();let path=root.join("file.bin");let name=path.to_str().unwrap();
+  fs::write(&path,b"AAAA").unwrap();let original=fs::metadata(&path).unwrap().modified().unwrap();
+  let lock=LockedFile::open(name).unwrap();let first=lock.hash(&AtomicBool::new(false)).unwrap();
+  assert!(lock.matches_path(name));assert!(fs::write(&path,b"BBBB").is_err());assert!(fs::rename(&path,root.join("moved.bin")).is_err());
+  drop(lock);fs::write(&path,b"BBBB").unwrap();fs::OpenOptions::new().write(true).open(&path).unwrap().set_times(fs::FileTimes::new().set_modified(original)).unwrap();
+  let lock=LockedFile::open(name).unwrap();assert_ne!(lock.hash(&AtomicBool::new(false)).unwrap(),first);drop(lock);fs::remove_dir_all(root).unwrap();
+ }
+}

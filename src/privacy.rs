@@ -133,6 +133,7 @@ impl App {
         // Pause interaction and retain the current editor/scroll position. Modal
         // windows are closed before the first unlock attempt.
         self.busy.set(true);
+        self.nav_clear_read_cache();self.history_scroll_release();
         self.miniapp_stop();
         self.call_stop();self.story_reset();self.reader_media_reset();self.poll_voters_reset();self.checklist_reset();self.article_map_reset();
         self.live_location_stop();

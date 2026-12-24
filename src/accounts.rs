@@ -85,10 +85,12 @@ impl App {
         }
         self.resume.replace(Default::default());
         let old = self.session.borrow_mut().take();
+        self.ui.borrow_mut().reaction_sync=Default::default();
         self.login.set("");self.account_ui.clear();
         self.done.set(false);
         self.loading.set(false);
         self.targets.borrow_mut().clear();
+        self.mcp_scope.replace(Default::default());
         *self.book.borrow_mut() = Default::default();
         if let Some(old) = old {
             self.retiring.replace(Some(old.retire()));
@@ -103,6 +105,7 @@ impl App {
             && ui.forward.is_empty()
     }
     pub unsafe fn input_visible(&self) {
+        self.visual_sync_axis();
         let show = self.show_editor();
         if !show && self.picker_open() && !self.pack_view_open() && self.ui.borrow().bot_social.reaction_target.is_none(){self.picker_close();}
         let sending = self.ui.borrow().edit.as_ref().is_some_and(|e| e.sending);
@@ -132,7 +135,7 @@ impl App {
         self.input_visible();
     }
     pub unsafe fn reset_model(&self, label: &str, bot: bool, demo: bool) {
-        self.show_topics(false);
+        self.nav_reset();self.show_topics(false);
         self.loading.set(false);
         self.done.set(false);
         self.panel.reset();

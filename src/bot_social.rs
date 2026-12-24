@@ -150,7 +150,7 @@ mod inline_grid{
         let hwnd=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,class,w!("Результаты inline-бота"),WS_POPUP,anchor.x,anchor.y,1,1,app.hwnd,null_mut(),instance,null());if hwnd.is_null(){return 0}
         let dpi=GetDpiForWindow(hwnd).max(96)as i32;let margin=scale(5,dpi);let w=((work.right-work.left-2*margin)*96/dpi).min(476);let maxh=((work.bottom-work.top-2*margin)*96/dpi).min(500);if w<170||maxh<120{DestroyWindow(hwnd);return 0}
         let layout=build(&pages.borrow(),w);if layout.slots.is_empty(){DestroyWindow(hwnd);return 0}
-        let h=maxh.min(if pages.borrow().next.is_some(){maxh}else{layout.full.max(72)});let g=Geo{w,h,dpi,side:0,extra:0};let menu=Menu{app,session,pages,g,fonts:Fonts::new(dpi),layout:RefCell::new(layout),scroll:Cell::new(0),hot:Cell::new(NONE),closed:Cell::new(false)};
+        let h=maxh.min(if pages.borrow().next.is_some(){maxh}else{layout.full.max(72)});let g=Geo{w,h,dpi,side:0,extra:0,channel_width:0};let menu=Menu{app,session,pages,g,fonts:Fonts::new(dpi),layout:RefCell::new(layout),scroll:Cell::new(0),hot:Cell::new(NONE),closed:Cell::new(false)};
         let width=g.s(w);let height=g.s(h);let left=anchor.x.clamp(work.left+margin,(work.right-margin-width).max(work.left+margin));let top=(anchor.y-height-g.s(5)).clamp(work.top+margin,(work.bottom-margin-height).max(work.top+margin));
         let d=g.s(18);let region=CreateRoundRectRgn(0,0,width+1,height+1,d,d);if !region.is_null()&&SetWindowRgn(hwnd,region,0)==0{DeleteObject(region);}
         SetWindowLongPtrW(hwnd,GWLP_USERDATA,(&menu as *const Menu)as isize);
@@ -675,7 +675,7 @@ impl App {
             Action::Reaction(key)=>{
                 if msg.reactions.iter().any(|(s,_,_)|s==&key)&&!self.model.borrow().bot{self.react_choice(chat,msg.id,&key);}
             }
-            Action::ReactionsMore=>self.reaction_picker(chat,msg.id,vec![],false),
+            Action::ReactionsMore=>self.reaction_summary(chat,msg.id),
             Action::DicePlay=>{
                 if self.preferences.get().motion&&msg.format["dice"].is_object()&&!msg.protected
                     &&self.model.borrow().selected().is_some_and(|c|!c.private){
@@ -1048,6 +1048,21 @@ impl App {
             "@extra":{"op":"bot_reactors","chat":chat,"id":id,"token":t}}));
         if !ok{self.ui.borrow_mut().bot_social.reactor_token=None;}ok
     }
+    /// Overflow shows all aggregate counters rather than silently hiding
+    /// reactions or presenting only the available-reaction picker.
+    unsafe fn reaction_summary(&self,chat:i64,id:i64){
+        let Some(msg)=self.social_message(chat,id)else{return};
+        let observed=msg.reactions.clone();let bot=self.model.borrow().bot;
+        let mut items=observed.iter().enumerate().map(|(i,(key,n,mine))|{
+            let label=if let Some(custom)=crate::social::custom_id(key).filter(|id|!self.reaction_custom_known(*id)){format!("Эмодзи #{custom}")}else{self.reaction_label(key)};
+            (40000+i,format!("{}{} · {n}",if *mine{"✓ "}else{""},label))
+        }).collect::<Vec<_>>();
+        if msg.format["reactors"]==true&&!msg.restricted{items.push((39998,"Кто отреагировал…".into()));}
+        if !bot&&!msg.pending&&!msg.failed&&!msg.restricted{items.push((39999,"Добавить реакцию…".into()));}
+        if items.is_empty(){return}
+        let pick=self.social_popup(&items);if !self.social_current(chat,id){return}
+        match pick{39998=>{if self.social_message(chat,id).is_some_and(|m|m.format["reactors"]==true&&!m.restricted){if !self.reactor_request(chat,id,""){self.alert("Telegram недоступен.");}}},39999 if !bot=>self.reaction_picker(chat,id,vec![],false),_=>{if !bot{if let Some((key,_,_))=pick.checked_sub(40000).and_then(|i|observed.get(i)){if self.social_message(chat,id).is_some_and(|m|m.reactions.iter().any(|(s,_,_)|s==key)){self.react_choice(chat,id,key);}}}}}
+    }
     pub unsafe fn reaction_picker(&self,chat:i64,id:i64,available:Vec<String>,custom:bool){
         if !self.social_current(chat,id){return}
         if available.is_empty()&&!custom{
@@ -1105,6 +1120,7 @@ impl App {
     }
     pub unsafe fn react_choice(&self,chat:i64,id:i64,key:&str){
         let Some(msg)=self.social_message(chat,id)else{return};
+        if key==crate::social::PAID_KEY{if let Some((_,count,_))=msg.reactions.iter().find(|(k,_,_)|k==key){self.alert(&format!("Платные реакции: {count} ⭐. Для отправки Stars используй отдельное подтверждаемое действие."));}return;}
         let remove=msg.reactions.iter().any(|(e,_,mine)|e==key&&*mine);
         if !self.send(crate::social::react(chat,id,key,remove)){self.alert("Telegram недоступен.");}
     }
@@ -1498,7 +1514,7 @@ impl App {
                 let mut available=crate::social::all_candidates(v,self.premium_reactions());
                 if let Some(msg)=self.social_message(chat,id){
                     for (key,_,mine) in msg.reactions{
-                        if mine&&!available.contains(&key){available.insert(0,key);}
+                        if mine&&key!=crate::social::PAID_KEY&&!available.contains(&key){available.insert(0,key);}
                     }
                 }
                 if error||available.is_empty()&&!custom&&!paid {self.alert("Нет разрешённых реакций.");return true}

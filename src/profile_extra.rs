@@ -131,3 +131,17 @@ impl App{
         "extra_report_verify"=>{if v["can_report_chat"]==true{let ids=ex["ids"].as_array().into_iter().flatten().map(number).collect::<Vec<_>>();self.report_verify(ex["context"].clone(),ids,number(&ex["index"]) as usize+1);}else{self.alert("Telegram не разрешает жалобу по одному из выбранных сообщений. Ничего не отправлено.");}},_=>{}
     }true}
 }
+
+impl App{
+    pub(super) fn accessible_status_items(&self,s:&State,rect:[i32;4])->Vec<(String,String,[i32;4])>{
+        if s.user["is_premium"]!=true||s.pending{return vec![]}
+        let [x,y,w,_]=rect;
+        let mut out=vec![("status-clear".into(),"Снять emoji-статус".into(),[x+w-108,y+49,91,34])];
+        let (left,top,cols,rows)=Self::status_geometry(rect);let row=s.scroll.min(s.extras.len().div_ceil(cols).saturating_sub(rows));
+        for (n,v) in s.extras.iter().skip(row*cols).take(cols*rows).enumerate(){
+            let i=row*cols+n;let label=if s.user["emoji_status"]["type"]==v["type"]{"Текущий emoji-статус".into()}else{format!("Emoji-статус {}",i+1)};
+            out.push((format!("status:{i}"),label,[left+(n%cols)as i32*58+2,top+(n/cols)as i32*58+2,54,54]));
+        }
+        out
+    }
+}

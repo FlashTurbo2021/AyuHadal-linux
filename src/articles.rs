@@ -643,16 +643,16 @@ impl<'a> Reader<'a> {
         for (i,b) in self.blocks.iter().enumerate().take(index){if matches!(b,Block::Details{end,..} if *end>index){open.insert(i);}}
         drop(open);self.jump.set(Some(index));self.invalidate_layout(hwnd);
     }
-    unsafe fn click(&self,hwnd:HWND,x:i32,y:i32) {
+    unsafe fn click(&self,hwnd:HWND,px:i32,py:i32) {
         if !self.valid(){EndDialog(hwnd,0);return}
-        let g=Self::geo(hwnd);
+        let g=Self::geo(hwnd);let (x,y)=(g.hit_unit(px),g.hit_unit(py));
         if y>=g.h-FOOT {
             if x<140 {EndDialog(hwnd,0);}
             else if x>=g.w-180 {self.result.replace(Some(self.url.into()));EndDialog(hwnd,0);}
             return;
         }
         if y<HEADLINE {return;}
-        let (x,y)=(g.s(x),g.s(y));
+        let (x,y)=(px,py);
         let action=self.targets.borrow().iter().rev().find(|h|x>=h.r.left&&x<h.r.right&&y>=h.r.top&&y<h.r.bottom).map(|h|h.action.clone());
         match action{
             Some(Click::Link(url)) if url.starts_with(data::ANCHOR_PREFIX)=>self.anchor(hwnd,&url),
@@ -681,8 +681,8 @@ unsafe extern "system" fn reader_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize)->isiz
         let dpi=GetDpiForWindow(reader.app.hwnd).max(96) as i32;
         let w=scale(720,dpi).min((anchor.right-anchor.left).max(scale(440,dpi)));
         let h=scale(740,dpi).min((anchor.bottom-anchor.top).max(scale(360,dpi)));
-        SetWindowPos(hwnd,null_mut(),anchor.left+(anchor.right-anchor.left-w)/2,
-            anchor.top+(anchor.bottom-anchor.top-h)/2,w,h,SWP_NOZORDER);
+        let r=crate::gdi::owner_popup(reader.app.hwnd,w,h);
+        SetWindowPos(hwnd,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER);
         SetTimer(hwnd,READER_TIMER,900,None);SetFocus(hwnd);return 0;
     }
     let raw=GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const Reader;
@@ -702,6 +702,7 @@ unsafe extern "system" fn reader_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize)->isiz
             m.ptMinTrackSize.y=scale(320,dpi);
         }
         WM_SIZE|WM_DPICHANGED=>{
+            if msg==WM_DPICHANGED{let area=*(lp as *const RECT);SetWindowPos(hwnd,null_mut(),area.left,area.top,area.right-area.left,area.bottom-area.top,SWP_NOZORDER|SWP_NOACTIVATE);}
             r.size.set((0,0));InvalidateRect(hwnd,null(),0);
         }
         WM_MOUSEWHEEL|WM_MOUSEHWHEEL=>{
@@ -734,7 +735,7 @@ unsafe extern "system" fn reader_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize)->isiz
             };
             if delta!=0 {r.scroll_to(hwnd,r.offset.get()+delta);}
         }
-        WM_LBUTTONUP=>{let g=Reader::geo(hwnd);r.click(hwnd,g.unit(lp as i16 as i32),g.unit((lp>>16) as i16 as i32));}
+        WM_LBUTTONUP=>{r.click(hwnd,lp as i16 as i32,(lp>>16) as i16 as i32);}
         WM_TIMER if wp==READER_TIMER=>{
             // No paint polling when idle, but close immediately on lock, chat
             // switch or changed access even when there are no pending images.

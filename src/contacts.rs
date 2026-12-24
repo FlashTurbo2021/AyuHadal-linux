@@ -366,9 +366,10 @@ impl App {
                     let protected=protected_chat||raw["can_be_saved"]!=true;
                     let content=&raw["content"];
                     let concealed=content["is_secret"]==true||content["has_spoiler"]==true||!raw["self_destruct_type"].is_null()||!raw["ephemeral_content"].is_null();
-                    let name=if protected{"Защищённое сообщение".into()}else if concealed{"Скрытое сообщение".into()}else{dialogs::message(raw).map(|m|notice::preview(chat,&rich::preview_message(&m))).unwrap_or_else(||"Сообщение".into())};
+                    let parsed=dialogs::message(raw);let sensitive=parsed.as_ref().is_some_and(rich::preview_sensitive);
+                    let name=if protected{"Защищённое сообщение".into()}else if concealed{"Скрытое сообщение".into()}else{parsed.as_ref().map(|m|notice::preview(chat,&rich::preview_message(m))).unwrap_or_else(||"Сообщение".into())};
                     let mut r=row(name,local_date(number(&raw["date"])),Action::Jump(chat,id));
-                    if grid&&!protected&&!concealed&&!m.stream {
+                    if grid&&!protected&&!concealed&&!sensitive&&!m.stream {
                         r.thumb=photo_thumbnail(raw);r.video=content["@type"]=="messageVideo";
                     }
                     s.results.push(r);
@@ -818,4 +819,49 @@ mod tests{
         assert_eq!(photo_thumbnail(&raw).map(|f|f.id),Some(2));
         raw["can_be_saved"]=json!(false);assert!(photo_thumbnail(&raw).is_none());
     }
+}
+
+impl App{
+    pub(crate) fn accessible_contacts(&self)->Vec<(String,String,[i32;4])>{
+        let s=self.contact_ui.borrow();let Some(page)=s.page else{return vec![]};
+        let m=self.model.borrow();if m.stream{return vec![]}
+        let g=self.geo.get();let gen=s.generation;let mut out=Vec::new();
+        let mut add=|id:String,label:String,rect:[i32;4]|out.push((format!("contact:{gen}:{id}"),label,rect));
+        if self.contact_overlay(){
+            let [x,y,w,h]=profile_area(g);let profile=page_is_profile(page);
+            add("close".into(),"Закрыть".into(),[x+w-49,y+7,37,35]);
+            if !s.back.is_empty(){add("back".into(),"Назад".into(),[x+12,y+7,37,35]);}
+            if profile&&number(&s.user["id"])>0&&(s.user["have_access"]==true||page==Page::Own){add("photo".into(),"Фотографии профиля".into(),[x+(w-76)/2,y+47,76,76]);}
+            if page==Page::EmojiStatus{
+                for (id,label,r) in self.accessible_status_items(&s,[x,y,w,h]){add(id,label,r);}
+                return out
+            }
+            if let Page::Photo(user,_)=page{
+                if !s.pending{
+                    add("photo-prev".into(),"Предыдущее фото".into(),[x+8,y+h/2-18,32,36]);
+                    add("photo-next".into(),"Следующее фото".into(),[x+w-40,y+h/2-18,32,36]);
+                    if user==m.me&&!s.full.is_null(){add("photo-delete".into(),"Удалить это фото".into(),[x+18,y+h-48,w-36,33]);}
+                }
+                return out
+            }
+            let rows=self.contact_rows(&m,&s);let skip=profile_skip(page);let count=profile_visible(h,profile);let scroll=s.scroll.min(rows.len().saturating_sub(skip+count));let top=y+profile_list_top(profile);
+            for (i,r) in rows.iter().skip(skip+scroll).take(count).enumerate(){if !matches!(r.action,Action::None){add(format!("row:{}",i+skip+scroll),format!("{} — {}",r.name,r.detail),[x+12,top+i as i32*PROFILE_ROW,w-24,PROFILE_ROW]);}}
+        }else{
+            let w=(g.w-g.side-36).min(570);let x=g.side+(g.w-g.side-w)/2;
+            add("back".into(),"Назад".into(),[x,10,40,44]);
+            if let Page::Messages(id,filter)=page{
+                let a=MediaLayout::new(g,filter=="searchMessagesFilterPhotoAndVideo");
+                for (i,(label,_)) in MEDIA_TABS.iter().enumerate(){let l=a.x+a.width*i as i32/MEDIA_TABS.len()as i32;let w=a.x+a.width*(i+1)as i32/MEDIA_TABS.len()as i32-l;add(format!("media-tab:{i}"),(*label).into(),[l,82,w,31]);}
+                let scroll=s.scroll.min(s.results.len().div_ceil(a.cols).saturating_sub(a.visible));
+                let protected=m.ids.get(&id).is_none_or(|i|m.chats[*i].private);
+                for (i,r) in s.results.iter().skip(scroll*a.cols).take(a.visible*a.cols).enumerate(){add(format!("media:{}",scroll*a.cols+i),if protected{"Защищённое сообщение".into()}else{r.name.clone()},[a.x+(i%a.cols)as i32*a.cell_w,a.top+(i/a.cols)as i32*a.cell_h,a.cell_w,a.cell_h]);}
+                if s.next!=0&&!s.pending{add("more".into(),"Загрузить ещё".into(),[a.x,a.bottom+5,a.width,34]);}
+            }else{
+                let count=((g.h-90)/54).max(1)as usize;
+                for (i,r) in self.contact_rows(&m,&s).iter().skip(s.scroll).take(count).enumerate(){if !matches!(r.action,Action::None){add(format!("row:{}",s.scroll+i),format!("{} — {}",r.name,r.detail),[x,90+i as i32*54,w,53]);}}
+            }
+        }
+        out
+    }
+    pub(crate) fn accessible_chat_profile(&self)->bool{self.contact_allowed()}
 }

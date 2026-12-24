@@ -41,6 +41,8 @@ pub struct Settings {
     pub avatars: bool,
     pub thumbnails: bool,
     pub motion: bool,
+    pub theme:u8,
+    pub wide_channel:bool,
     pub minimize_to_tray:bool,
     pub close_to_tray:bool,
 }
@@ -48,11 +50,12 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            wallpaper: 1,
+            wallpaper: 0,
             ctrl_enter: false,
             avatars: true,
             thumbnails: true,
             motion: true,
+            theme:0,wide_channel:false,
             minimize_to_tray:false,close_to_tray:true,
         }
     }
@@ -191,6 +194,7 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
             || s.ends_with(".live-cleanup.dpapi")
             || s.ends_with(".qr-proxy-restore.dpapi")
             || s.ends_with(".secret-media-cleanup.dpapi")
+            || s.ends_with(".mcp.dpapi")
     }) {
         flags |= MOVEFILE_REPLACE_EXISTING;
     }
@@ -217,11 +221,14 @@ fn decode_settings(bytes: &[u8]) -> Option<Settings> {
         avatars: value["avatars"].as_bool()?,
         thumbnails: value["thumbnails"].as_bool()?,
         motion: value["motion"].as_bool()?,
+        theme:value["theme"].as_u64().filter(|n|*n<=2).unwrap_or(1) as u8,
+        wide_channel:value["wide_channel"]==true,
         minimize_to_tray:value["minimize_to_tray"]==true,close_to_tray:crate::tray_policy::close_preference(version,value["close_to_tray"].as_bool()),
     })
 }
 
 fn encode_settings(s: Settings) -> Result<String> {
+    if s.theme>2{return Err("Неизвестная тема оформления.".into())}
     if s.wallpaper > MAX_WALLPAPER {
         return Err("Неизвестный вариант обоев.".into());
     }
@@ -230,7 +237,7 @@ fn encode_settings(s: Settings) -> Result<String> {
         "wallpaper": s.wallpaper,
         "ctrl_enter":s.ctrl_enter,"avatars": s.avatars,
         "thumbnails": s.thumbnails,
-        "motion": s.motion,"minimize_to_tray":s.minimize_to_tray,"close_to_tray":s.close_to_tray,
+        "motion": s.motion,"theme":s.theme,"wide_channel":s.wide_channel,"minimize_to_tray":s.minimize_to_tray,"close_to_tray":s.close_to_tray,
     })
     .to_string())
 }
@@ -632,7 +639,7 @@ mod tests {
     #[test]
     fn settings_round_trip_without_profile_or_disk() {
         let defaults = Settings::default();
-        assert_eq!(defaults.wallpaper, 1);
+        assert_eq!(defaults.wallpaper, 0);
         assert!(defaults.avatars && defaults.thumbnails && defaults.motion);
         assert!(defaults.close_to_tray&&!defaults.minimize_to_tray);
         for wallpaper in 0..=MAX_WALLPAPER {
@@ -641,7 +648,7 @@ mod tests {
                 ctrl_enter: false,
                 avatars: false,
                 thumbnails: true,
-                motion: false,minimize_to_tray:true,close_to_tray:false,
+                motion: false,theme:2,wide_channel:true,minimize_to_tray:true,close_to_tray:false,
             };
             assert_eq!(
                 decode_settings(encode_settings(s).unwrap().as_bytes()),
@@ -838,3 +845,27 @@ pub fn secret_media_cleanup(p:&Profile,data:Option<&Value>)->Result<Value>{
     match fs::symlink_metadata(&path){Err(e)if e.kind()==ErrorKind::NotFound=>return Ok(Value::Null),Err(_)=>return Err(PROFILE_ERROR.into()),Ok(_)=>{}}
     let b=read_small(&path,16384)?;let c=dpapi(&b,&context,false)?;serde_json::from_slice(c.bytes()).map_err(|_|PROFILE_ERROR.into())
 }
+
+/// Independent MCP account scope. Reservations are committed synchronously with
+/// file.sync_all and MOVEFILE_WRITE_THROUGH before UI enqueues Telegram sends.
+/// Invalid or substituted existing storage is never reset implicitly.
+pub fn mcp_store(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{
+    let (old,context)=target_location(p,me,data.is_some())?;let path=old.with_extension("mcp.dpapi");let context=format!("{context}/mcp-ledger/v2");mcp_store_at(&path,&context,data)
+}
+fn mcp_store_at(path:&Path,context:&str,data:Option<&Value>)->Result<Value>{
+    const MAX:usize=4*1024*1024;
+    match fs::symlink_metadata(&path){Ok(m) if m.is_file()&&m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT==0=>{},Err(e) if e.kind()==ErrorKind::NotFound=>{if data.is_none(){return Ok(Value::Null)}},_=>return Err(UNSAFE_PATH.into())}
+    if let Some(v)=data{let mut bytes=serde_json::to_vec(v).map_err(|_|IO_ERROR)?;if bytes.len()>MAX{wipe(&mut bytes);return Err(IO_ERROR.into())}let sealed=dpapi(&bytes,&context,true);wipe(&mut bytes);publish(&path,sealed?.bytes())?;return Ok(Value::Null)}
+    let sealed=read_small(&path,MAX+65536)?;let clear=dpapi(&sealed,&context,false)?;if clear.bytes().len()>MAX{return Err(PROFILE_ERROR.into())}serde_json::from_slice(clear.bytes()).map_err(|_|PROFILE_ERROR.into())
+}
+pub fn mcp_token()->Result<String>{let mut bytes=[0u8;32];random(&mut bytes)?;let token=bytes.iter().map(|b|format!("{b:02x}")).collect::<String>();wipe(&mut bytes);Ok(token)}
+pub fn mcp_nonce()->Result<String>{nonce()}
+fn mcp_hash_bytes(data:&[u8])->Result<String>{let mut digest=[0u8;32];let status=unsafe{BCryptHash(BCRYPT_SHA256_ALG_HANDLE,null(),0,data.as_ptr(),data.len()as u32,digest.as_mut_ptr(),digest.len()as u32)};if status<0{return Err(PROFILE_ERROR.into())}let text=digest.iter().map(|b|format!("{b:02x}")).collect();wipe(&mut digest);Ok(text)}
+pub fn mcp_hash(token:&str)->Result<String>{if !crate::mcp_scope::token(token){return Err(PROFILE_ERROR.into())}mcp_hash_bytes(token.as_bytes())}
+pub fn mcp_payload_hash(route:&str,key:&str,question:bool,text:&str)->Result<String>{let mut data=crate::mcp_scope::payload_material(route,key,question,text).ok_or(PROFILE_ERROR)?;let result=mcp_hash_bytes(&data);wipe(&mut data);result}
+
+
+#[cfg(test)]mod mcp_file_test{use super::*;#[test]fn actual_dpapi_sync_publish_round_trip_and_corruption_refusal(){
+    let dir=std::env::temp_dir().join(format!("Hadal-mcp-test-{}",nonce().unwrap()));fs::create_dir(&dir).unwrap();let path=dir.join("synthetic.mcp.dpapi");let context="Hadal/test/mcp-synthetic";
+    assert!(mcp_store_at(&path,context,None).unwrap().is_null());let initial=json!({"version":2,"reservation":"unknown"});mcp_store_at(&path,context,Some(&initial)).unwrap();assert_eq!(mcp_store_at(&path,context,None).unwrap(),initial);assert!(mcp_store_at(&path,"other-account",None).is_err());
+    let final_=json!({"version":2,"reservation":"sent","id":123});mcp_store_at(&path,context,Some(&final_)).unwrap();assert_eq!(mcp_store_at(&path,context,None).unwrap(),final_);fs::write(&path,b"corrupted synthetic record").unwrap();assert!(mcp_store_at(&path,context,None).is_err());fs::remove_file(&path).unwrap();fs::remove_dir(&dir).unwrap();}}

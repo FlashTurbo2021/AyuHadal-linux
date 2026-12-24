@@ -105,8 +105,11 @@ fn win32_scenario() {
         a.update_input(&accounts::wide(note));
         assert_eq!(get_text(a.editor),note);
         assert!(SendMessageW(a.editor,windows_sys::Win32::UI::Controls::EM_GETLINECOUNT,0,0)>=3);
+        rich::verify_format_menu(&a);
         let first=a.model.borrow().active;
         let second={let mut m=a.model.borrow_mut();m.handle(&serde_json::json!({"@type":"updateNewChat","chat":{"id":200,"type":{"@type":"chatTypePrivate","user_id":200},"title":"Другой диалог","positions":[{"list":{"@type":"chatListMain"},"order":"94"}]}}));m.ids[&200]};
+        a.model.borrow_mut().sort_live();
+        accessibility::verify_provider(&a,second);
         a.select(second);a.update_input(&accounts::wide("Второй\nчерновик"));
         a.select(first);assert_eq!(get_text(a.editor),note);
         a.select(second);assert_eq!(get_text(a.editor),"Второй\nчерновик");a.select(first);
@@ -214,6 +217,31 @@ fn win32_scenario() {
         a.wheel(a.geo.get().w, 5000);
         offscreen(&a, |_, _, _| {});
         assert!(a.scroll.get() < 5000);
+        // Exercise the actual pointer dispatch, not a standalone geometry helper.
+        let jump=a.history_jump_rect().expect("jump-to-latest must render when scrolled");
+        let g=a.geo.get();
+        let click_lp=|x:i32,y:i32|((g.s(y) as u16 as u32)<<16|g.s(x) as u16 as u32)as isize;
+        let before_scroll=a.scroll.get();
+        let (thumb_top,thumb_h)=a.history_test_thumb();
+        let [tx,ty,tw,th]=a.history_test_track().expect("loaded scrollbar");
+        SendMessageW(a.hwnd,WM_LBUTTONDOWN,0,click_lp(tx+tw/2,thumb_top+thumb_h/2));
+        assert!(a.history_scroll_dragging());
+        SendMessageW(a.hwnd,WM_MOUSEMOVE,1,click_lp(tx+tw/2,ty+th-2));
+        SendMessageW(a.hwnd,WM_LBUTTONUP,0,click_lp(tx+tw/2,ty+th-2));
+        assert!(!a.history_scroll_dragging());
+        assert!(a.scroll.get()<before_scroll);
+        a.history_scroll_to(before_scroll,true);
+        offscreen(&a,|_,_,_|{});
+        SendMessageW(a.hwnd,WM_LBUTTONDOWN,0,click_lp(tx+tw/2,ty+th-3));
+        SendMessageW(a.hwnd,WM_LBUTTONUP,0,click_lp(tx+tw/2,ty+th-3));
+        assert!(a.scroll.get()<before_scroll);
+        offscreen(&a,|_,_,_|{});
+        if let Some(r)=a.history_jump_rect(){SendMessageW(a.hwnd,WM_LBUTTONDOWN,0,click_lp(r[0]+r[2]/2,r[1]+r[3]/2));}
+        assert_eq!(a.scroll.get(),0);
+        offscreen(&a,|_,_,_|{});
+        assert!(a.history_jump_rect().is_none());
+        assert!(jump[2]>0&&jump[3]>0);
+
         a.click(110, 110);
         assert!(a.model.borrow().only_unread);
         a.click(25, TOP + 15);
@@ -379,7 +407,7 @@ fn preauth_profiles() {
                 ctrl_enter: false,
                 avatars: false,
                 thumbnails: false,
-                motion: false,minimize_to_tray:false,close_to_tray:true
+                motion: false,theme:0,wide_channel:false,minimize_to_tray:false,close_to_tray:true
             }
         );
         a.show_settings(settings::ACCOUNTS);
@@ -497,6 +525,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
             book: RefCell::default(),
             resume: RefCell::default(),
             targets: RefCell::default(),
+            mcp_scope:RefCell::default(),
             updating: Cell::default(),
             loading: Cell::default(),
             done: Cell::default(),
@@ -525,49 +554,22 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
         assert!(app.locked.get());assert_eq!(commands.try_recv(),Err(TryRecvError::Empty));
         app.locked.set(false);
         assert_ne!(call(&json!({"op":"activate_existing_window","version":1,"extra":"unexpected"}))["activated"],true);
-        let notify = json!({"name":"hadal_notify","arguments":{
-            "target":"Телефон","key":"synthetic-1","text":"Сборка готова"
-        }});
-        let status = json!({"name":"hadal_notification_status",
-                            "arguments":{"key":"synthetic-1"}});
-        assert_eq!(call(&notify)["ok"], false);
-        assert_eq!(commands.try_recv(), Err(TryRecvError::Empty));
-        app.targets.borrow_mut().push(profiles::Target {
-            alias: "Телефон".into(),
-            chat: 222,
-        });
-        assert_eq!(call(&notify), json!({"ok":true,"state":"queued"}));
-        let request = commands.try_recv().unwrap();
-        assert_eq!(request["@type"], "sendMessage");
-        assert_eq!(request["chat_id"], 222);
-        assert_eq!(
-            request["input_message_content"]["text"]["text"],
-            "Астра\n\nСборка готова"
-        );
-        assert_eq!(request["@extra"]["op"], "send");
-        let mut message = json!({"@type":"message","id":13,"chat_id":222,
-            "date":1700000000,"is_outgoing":true,
-            "content":{"@type":"messageText","text":request["input_message_content"]["text"]},
-            "sending_state":{"@type":"messageSendingStatePending"},
-            "@extra":request["@extra"]});
-        events.send(message.clone()).unwrap();
-        app.drain();
-        assert_eq!(call(&status)["state"], "pending");
-        assert_eq!(call(&notify)["duplicate"], true);
-        message.as_object_mut().unwrap().remove("@extra");
-        message.as_object_mut().unwrap().remove("sending_state");
-        message["id"] = json!(14);
-        events
-            .send(json!({"@type":"updateMessageSendSucceeded",
-                           "old_message_id":13,"message":message}))
-            .unwrap();
-        app.drain();
-        assert_eq!(call(&status), json!({"ok":true,"state":"sent"}));
-        assert_eq!(
-            call(&notify),
-            json!({"ok":true,"state":"sent","duplicate":true})
-        );
-        assert_eq!(commands.try_recv(), Err(TryRecvError::Empty));
+        // Legacy alias/default paths remain closed even if old permissions exist.
+        let old=json!({"name":"hadal_notify","arguments":{"target":"Телефон","key":"synthetic-1","text":"Сборка готова"}});
+        assert_eq!(call(&old)["ok"],false);assert_eq!(commands.try_recv(),Err(TryRecvError::Empty));
+        let cap="a".repeat(64);let handle="route_11111111111111111111111111111111";let at=crate::date_ui::now();
+        let grant=crate::mcp_scope::Route{handle:handle.into(),alias:"Телефон".into(),integration:"test".into(),chat:222,kind:crate::mcp_scope::Kind::Private(222),topic:0,topic_name:String::new(),chat_name:"Другой свой аккаунт".into(),reply:true,until:at+crate::mcp_scope::SCOPE_TTL,hash:profiles::mcp_hash(&cap).unwrap()};
+        app.mcp_scope.replace(crate::mcp_state::Session{profile:"synthetic".into(),me:111,store:Some(crate::mcp_scope::Store{grants:vec![grant],rows:vec![],clock:at}),memory:true,..Default::default()});
+        let notify=json!({"name":"hadal_notify","capability":cap,"arguments":{"route":handle,"key":"synthetic-1","text":"Сборка готова"}});
+        let status=json!({"name":"hadal_notification_status","capability":cap,"arguments":{"route":handle,"key":"synthetic-1"}});
+        let mut bad=notify.clone();bad["capability"]=json!("b".repeat(64));assert_eq!(call(&bad)["ok"],false);assert_eq!(commands.try_recv(),Err(TryRecvError::Empty));
+        let sent=bridge::memory_call(notify.clone(),|pending|{requests.try_send(pending).ok().unwrap();app.ipc();let check=commands.try_recv().unwrap();assert_eq!(check["@type"],"getChat");assert_eq!(check["chat_id"],222);
+            events.send(json!({"@type":"chat","id":222,"type":{"@type":"chatTypePrivate","user_id":222},"has_protected_content":false,"message_auto_delete_time":0,"message_sender_id":null,"block_list":null,"@extra":check["@extra"]})).unwrap();app.drain();let check=commands.try_recv().unwrap();assert_eq!(check["@type"],"getUser");assert_eq!(check["user_id"],222);
+            events.send(json!({"@type":"user","id":222,"type":{"@type":"userTypeRegular"},"have_access":true,"@extra":check["@extra"]})).unwrap();app.drain();});assert_eq!(sent["state"],"queued");
+        let request=commands.try_recv().unwrap();assert_eq!(request["@type"],"sendMessage");assert_eq!(request["chat_id"],222);assert_eq!(request["input_message_content"]["text"]["text"],"Астра\n\nСборка готова");assert_eq!(request["@extra"]["op"],"mcp_send");assert!(request["topic_id"].is_null());
+        {let session=app.mcp_scope.borrow();let packed=session.store.as_ref().unwrap().encode("synthetic",111);let restart=crate::mcp_scope::Store::decode(&packed,"synthetic",111).unwrap();assert_eq!(restart.find(handle,"synthetic-1").unwrap().status(false,at,false)["state"],"unknown");}
+        let mut message=json!({"@type":"message","id":13,"chat_id":222,"date":1700000000,"is_outgoing":true,"content":{"@type":"messageText","text":request["input_message_content"]["text"]},"sending_state":{"@type":"messageSendingStatePending"},"@extra":request["@extra"]});events.send(message.clone()).unwrap();app.drain();assert_eq!(call(&status)["state"],"pending");assert_eq!(call(&notify)["duplicate"],true);
+        message.as_object_mut().unwrap().remove("@extra");message.as_object_mut().unwrap().remove("sending_state");message["id"]=json!(14);events.send(json!({"@type":"updateMessageSendSucceeded","old_message_id":13,"message":message})).unwrap();app.drain();assert_eq!(call(&status)["state"],"sent");assert_eq!(call(&notify)["duplicate"],true);let mut changed=notify.clone();changed["arguments"]["text"]=json!("Другой текст");assert_eq!(call(&changed)["ok"],false);changed=notify.clone();changed["name"]=json!("hadal_ask");assert_eq!(call(&changed)["ok"],false);assert_eq!(commands.try_recv(),Err(TryRecvError::Empty));
         app.model.borrow_mut().choose(0, String::new());
         app.model.borrow_mut().bot = true;
         app.open_chat(Some(123), Some(222));

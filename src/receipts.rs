@@ -52,9 +52,11 @@ pub struct Book {
     early: VecDeque<Early>,
     failed_uploads: Vec<(i64, FailedUpload)>,
     pub failures: Vec<FailedSend>,
+    completed:Vec<(i64,bool)>,
 }
 
 impl Book {
+    pub fn take_completed(&mut self)->Vec<(i64,bool)>{std::mem::take(&mut self.completed)}
     pub fn format(&mut self, seq: u64, fmt: Value) {
         if let Some(s) = self.active.iter_mut().find(|s| s.seq == seq) {
             s.format = fmt;
@@ -300,6 +302,7 @@ impl Book {
 
     fn finish(&mut self, i: usize, sent: bool) -> Option<()> {
         let send = self.active.swap_remove(i);
+        if sent{self.completed.push((send.chat,send.upload.is_some()));}
         self.prune(send.chat);
         if let Some(key) = send.key {
             self.done.insert(key, if sent { "sent" } else { "failed" });
@@ -336,10 +339,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn confirmed_own_transfer_only_once(){let mut b=Book::default();let seq=b.allocate(11,None,"hello").unwrap();b.update(&pending(seq,11,55));b.update(&event(11,55,true));b.update(&event(11,55,true));b.update(&event(22,66,true));assert_eq!(b.take_completed(),vec![(11,false)]);assert!(b.take_completed().is_empty());}
+    #[test]
     fn failed_upload_keeps_path_caption_and_reply_even_after_pending() {
         let mut b = Book::default();
         let file = Upload {
             temp: None,
+            recent_lock:None,recent_digest:None,
             path: "image.png".into(),
             name: "image.png".into(),
             photo: true,

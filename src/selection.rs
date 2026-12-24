@@ -11,6 +11,7 @@ static NEXT:AtomicU64=AtomicU64::new(1);
 #[derive(Clone,Debug)]
 pub enum Purpose {
     Copy,
+    CopyPreview,
     Delete{x:i32,y:i32},
     DeleteCommit{revoke:bool},
     Forward,
@@ -52,7 +53,7 @@ impl App {
         let Some(chat)=chat else{return;};
         let topic=self.current_topic();let target=self.current_topic_target();
         if self.locked.get(){return}
-        let forbidden=matches!(purpose,Purpose::Copy|Purpose::Forward|Purpose::CommitForward{..}) &&
+        let forbidden=matches!(purpose,Purpose::Copy|Purpose::CopyPreview|Purpose::Forward|Purpose::CommitForward{..}) &&
             (self.model.borrow().stream || self.model.borrow().selected().is_none_or(|c|c.private));
         if forbidden{self.alert("Содержимое защищено или включён безопасный режим.");return}
         let mut ui=self.ui.borrow_mut();
@@ -81,7 +82,7 @@ impl App {
             let Some(msg)=dialogs::message(raw).filter(|m|m.id==id && m.chat_id==b.chat && !m.pending && !m.failed)else{return false};
             if !crate::text_data::in_topic(&b.target,raw){return false}
             let protected=msg.protected || msg.restricted;
-            let text=if !protected && matches!(b.purpose,Purpose::Copy){interaction::copy_text(&msg)}else{None};
+            let text=if !protected {match b.purpose{Purpose::Copy=>interaction::copy_text(&msg),Purpose::CopyPreview=>Some(crate::notice_data::safe_text(&crate::rich::preview_message(&msg),320)),_=>None}}else{None};
             b.rows.insert(id,Verified{protected,text,..Default::default()});
         }
         b.awaiting=b.ids.iter().copied().collect();
@@ -162,7 +163,7 @@ impl App {
         if !self.batch_current(&b){return}
         let private=self.model.borrow().stream || self.model.borrow().selected().is_none_or(|c|c.private);
         match b.purpose.clone(){
-            Purpose::Copy=>{
+            Purpose::Copy|Purpose::CopyPreview=>{
                 if private {self.alert("Копирование запрещено.");return}
                 let texts=b.ids.iter().map(|id|b.rows.get(id)?.text.clone()).collect::<Option<Vec<_>>>();
                 let Some(text)=texts.map(|a|a.join("\r\n\r\n")).filter(|s|!s.is_empty())else{
@@ -257,6 +258,12 @@ impl App {
 mod tests{
     use super::*;
     #[test]fn ids_are_bounded_and_stable(){assert_eq!(sorted_ids(&[20,1,1]),Some(vec![1,20]));assert!(sorted_ids(&[-1]).is_none());assert!(sorted_ids(&[1;101]).is_none());}
+    #[test]fn explicit_clipboard_preview_is_not_full_copy(){
+        let raw=json!({"@type":"message","id":10,"chat_id":-7,"sender_id":{"@type":"messageSenderUser","user_id":12},"can_be_saved":true,"content":{"@type":"messageText","text":{"text":"Your login code: 000000"}}});
+        let payload=json!({"@type":"messages","messages":[raw]});
+        let check=|purpose|{let mut b=Batch{token:1,chat:-7,topic:0,target:Value::Null,ids:vec![10],purpose,started:Instant::now(),rows:Default::default(),awaiting:Default::default()};assert!(App::verify_rows(&mut b,&payload));b.rows.remove(&10).unwrap().text.unwrap()};
+        assert_eq!(check(Purpose::Copy),"Your login code: 000000");assert_eq!(check(Purpose::CopyPreview),crate::preview_privacy::HIDDEN);
+    }
     #[test]fn responses_must_match_every_source_id(){
         let mut b=Batch{token:1,chat:-7,topic:0,target:Value::Null,ids:vec![10,20],purpose:Purpose::Copy,started:Instant::now(),rows:Default::default(),awaiting:Default::default()};
         let msg=|id,chat|json!({"@type":"message","id":id,"chat_id":chat,"can_be_saved":true,"content":{"@type":"messageText","text":{"text":"ok"}}});

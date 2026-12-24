@@ -46,10 +46,11 @@ pub unsafe fn source(a:&App,m:&Model,reply:&Message)->(Option<Message>,bool){
 /// A stored quote is displayed only when its current source still contains it.
 /// If edited/deleted/protected, show a neutral label rather than stale content.
 pub fn snippet(reply:&crate::actions::Reply,source:&Message)->String{
+    if crate::rich::preview_sensitive(source){return crate::preview_privacy::HIDDEN.into()}
     let f=format_of(source);let text=text_data::source_text(&f);
     if !reply.quote.is_empty(){
         let masked=crate::rich_layout::masked(text,&f);
-        if masked.contains(&reply.quote){return reply.quote.clone()}
+        if masked.contains(&reply.quote){return crate::rich::preview_excerpt(source,&reply.quote)}
         return "Цитата изменена".into()
     }
     if source.attachment.as_ref().is_some_and(|m|m.kind=="photo")&&text.is_empty(){"Фотография".into()}
@@ -117,6 +118,7 @@ impl App{
         let text=text_data::source_text(&fmt);
         if text.is_empty(){return}
         let masked=crate::rich_layout::masked(text,&fmt);
+        if crate::rich::preview_sensitive(msg)&&!self.approve("Скрытый код входа","Превью скрыто. Открыть исходный текст для явного выбора цитаты?","Выбрать из оригинала"){return}
         let limit=self.text_limits().quote;
         self.busy.set(true);
         let selection=modal::select_text(self.hwnd,&format!("Выдели цитату (до {limit})"),&masked,"Ответить с цитатой");

@@ -6,6 +6,8 @@ mod update_http;
 mod update_install;
 mod update_winfile;
 mod updater;
+mod reaction_sync;
+mod reaction_ui;
 mod shortcuts;
 mod account_data;
 mod calls;
@@ -16,6 +18,7 @@ mod call_devices;
 mod contacts;
 mod actions;
 mod appearance;
+mod visual_system;
 mod articles;
 mod checklist;
 mod checklist_data;
@@ -52,6 +55,8 @@ mod dialogs;
 mod emoji_art;
 mod emoji_art_data;
 mod file_ui;
+mod file_tools;
+mod file_tools_data;
 mod find;
 mod folder_edit;
 mod folders;
@@ -66,6 +71,8 @@ mod interaction;
 mod links;
 mod live;
 mod mcp;
+mod mcp_scope;
+mod mcp_state;
 mod media;
 mod autoload;
 mod autoload_data;
@@ -82,9 +89,13 @@ mod modal;
 mod model;
 mod motion;
 mod navigation;
+mod nav_data;
+mod palette;
+mod history_scroll;
 mod network;
 mod notice;
 mod notice_data;
+mod preview_privacy;
 mod tray;
 mod tray_policy;
 mod options;
@@ -98,6 +109,7 @@ mod reading;
 mod receipts;
 mod resume;
 mod rich;
+mod accessibility;
 mod rich_layout;
 mod rich_semantics;
 mod route;
@@ -189,6 +201,7 @@ struct App {
     book: RefCell<receipts::Book>,
     resume: RefCell<resume::Resume>,
     targets: RefCell<Vec<profiles::Target>>,
+    mcp_scope:RefCell<mcp_state::Session>,
     updating: Cell<bool>,
     loading: Cell<bool>,
     done: Cell<bool>,
@@ -234,6 +247,7 @@ unsafe extern "system" fn field_proc(
     id: usize,
     hint: usize,
 ) -> isize {
+    if msg==WM_NCDESTROY{accessibility::clear_native(hwnd);}
     if msg == WM_PASTE && id == TYPE && GetFocus() == hwnd {
         let ptr = GetWindowLongPtrW(GetParent(hwnd), GWLP_USERDATA) as *const App;
         if !ptr.is_null() && (*ptr).paste_attachment() {
@@ -338,6 +352,7 @@ unsafe fn edit(parent: HWND, id: usize, label: *const u16, max: usize) -> HWND {
         );
         SendMessageW(field, EM_SETCUEBANNER, 1, label as isize);
         SetWindowSubclass(field, Some(field_proc), id, label as usize);
+        accessibility::name_native(field,label);
     }
     field
 }
@@ -349,16 +364,28 @@ unsafe fn client(hwnd: HWND) -> RECT {
 }
 
 impl App {
+    fn visual_channel_width(&self)->i32{
+        let Ok(model)=self.model.try_borrow()else{return self.geo.get().channel_width};
+        if model.selected().and_then(|c|c.real.as_ref()).is_some_and(|d|d.kind=="channel"){
+            if self.preferences.get().wide_channel{850}else{590}
+        }else{0}
+    }
+    unsafe fn visual_sync_axis(&self){
+        if self.geo.get().channel_width!=self.visual_channel_width(){self.relayout();}
+    }
     unsafe fn relayout(&self) {
         let r = client(self.hwnd);
         if r.bottom == 0 || r.right == 0 {
             return;
         }
+        self.nav_preserve_anchor();
         let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
         let mut g = Geo::from_pixels(r.right, r.bottom, dpi);
         g.extra = self.geo.get().extra;
+        g.channel_width=self.visual_channel_width();
         PostMessageW(self.hwnd, RESIZE_INPUT, 0, 0);
         self.geo.set(g);
+        if let Ok(mut ui)=self.ui.try_borrow_mut(){ui.clear_hits();}
         self.model.borrow_mut().clamp_scroll(g.h);
         for (window, rect) in [(self.search, g.search()), (self.editor, g.editor())] {
             MoveWindow(
@@ -403,6 +430,7 @@ impl App {
             .unwrap_or_else(|| get_text(self.editor));
         // Local draft is authoritative during navigation; the remote timer
         // never applies a different chat draft while switching.
+        if self.model.borrow().active!=idx{self.history_scroll_release();self.nav_leave_current(true);self.nav_cancel_seek();}
         self.reset_interaction();
         let mut m = self.model.borrow_mut();
         let old = m.current_id();
@@ -412,7 +440,7 @@ impl App {
         }
         if selected != idx {
             if let Some(chat) = m.chats.get_mut(selected) {
-                chat.position = if self.scroll.get() > 0 {
+                chat.position = if self.scroll.get() > 0||chat.newer {
                     chat.visible.get()
                 } else {
                     None
@@ -434,7 +462,7 @@ impl App {
         let _ = self.checkpoint();
         self.sync_draft_later();
         if !self.model.borrow().demo {
-            self.open_chat(old, new);
+            self.open_chat_cached(old,new);
         }
         if self.forum_active() {
             self.show_topics(true);
@@ -469,7 +497,10 @@ impl App {
         drop(m);
         self.left_redraw();
     }
-    unsafe fn click(&self, x: i32, y: i32) {
+    unsafe fn click(&self,x:i32,y:i32){
+        let g=self.geo.get();self.click_pixel(x,y,g.s(x),g.s(y));
+    }
+    unsafe fn click_pixel(&self, x: i32, y: i32, px:i32,py:i32) {
         let g = self.geo.get();
         if self.busy.get() {
             return;
@@ -529,7 +560,7 @@ impl App {
         if x>=g.side && y<HEAD && (g.w-151..g.w-121).contains(&x) && self.model.borrow().selected().is_some() {
             self.group_menu();return;
         }
-        if x>=g.side && self.sender_strip()>0 {
+        if (g.axis().0..g.axis().1).contains(&x) && self.sender_strip()>0 {
             let bottom=g.h-BOTTOM-g.extra-if self.ui.borrow().bar(){48}else{0};
             if (bottom-26..bottom).contains(&y){self.sender_menu();return;}
         }
@@ -567,13 +598,13 @@ impl App {
                 welcome::action(g, x, y, !m.profile.is_empty(), m.ready, self.account_ui.qr_active())
             };
             self.account_action(action);
-        } else if !self.history_click(x, y)
+        } else if !self.history_click_pixel(x, y,px,py)
             && self.model.borrow().can_write()
             && (g.h - 48..g.h - 4).contains(&y)
         {
-            if (g.w - 44..g.w - 4).contains(&x) {
+            if crate::composer_geometry::contains(g.composer().send,x,y) {
                 self.local_send();
-            } else if x < g.w - 84 {
+            } else if (g.axis().0..g.composer().emoji[0]).contains(&x) {
                 SetFocus(self.editor);
             }
         }
@@ -621,32 +652,15 @@ impl App {
             if more {
                 self.load_chats(false);
             }
-        } else {
-            if self.model.borrow().selected().is_none() {
-                return;
-            }
-            let old = self.scroll.get();
-            self.scroll.set((old + delta).clamp(0, 2000000));
-            if delta > 0 {
-                self.load_older();
-            } else {
-                self.load_newer();
-            }
-            if self.scroll.get() == 0 {
-                self.viewed();
-            }
-            if old != self.scroll.get() {
-                InvalidateRect(
-                    self.hwnd,
-                    &g.rect(g.side, HEAD, g.w - g.side, g.h - HEAD - BOTTOM - g.extra),
-                    0,
-                );
-            }
-        }
+        }else{self.history_scroll_delta(delta);}
     }
+
     unsafe fn key(&self, key: u16, focus: HWND) -> bool {
         let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
         if self.locked.get(){if key==VK_RETURN{self.unlock_app();}return true}
+        if accessibility::key(self,key,focus){return true;}
+        if ctrl&&GetKeyState(VK_MENU as i32)<0&&key==VK_K{self.command_palette("");return true;}
+        if key==VK_RETURN&&focus==self.search{let q=get_text(self.search);if let Some(q)=q.trim_start().strip_prefix('>'){self.command_palette(q.trim());return true;}}
         if ctrl && GetKeyState(VK_MENU as i32)<0 && key==VK_L && self.privacy.enabled(){self.lock_app();return true;}
         if ctrl&&GetKeyState(VK_MENU as i32)<0&&key==VK_G&&self.live_location_active(){self.live_location_stop();return true;}
         if ctrl && GetKeyState(VK_MENU as i32)<0 && key==VK_C {self.call_menu();return true;}
@@ -683,9 +697,10 @@ impl App {
             }
             return true;
         }
+        if key==VK_ESCAPE&&self.nav_cancel_seek(){self.redraw();return true}
         if key == VK_ESCAPE
             && !self.model.borrow().find.active
-            && !self.model.borrow().find.back.is_empty()
+            && self.nav_can_back()
             && !self.ui.borrow().bar()
             && self.ui.borrow().zoom.is_none()
         {
@@ -704,6 +719,11 @@ impl App {
             self.format_selection(key);
             return true;
         }
+        let alt=GetKeyState(VK_MENU as i32)<0;
+        if alt&&!ctrl&&key==VK_LEFT{self.jump_back();return true}
+        if alt&&!ctrl&&key==VK_RIGHT{self.jump_forward();return true}
+        if ctrl&&key==VK_END&&focus!=self.editor&&focus!=self.search{self.history_latest(true);return true}
+        if ctrl&&key==VK_HOME&&focus!=self.editor&&focus!=self.search{self.history_scroll_delta(2_000_000);return true}
         if self.selection_key(key, ctrl) {
             return true;
         }
@@ -772,9 +792,9 @@ impl App {
                     self.search
                 });
             }
-            VK_PRIOR | VK_NEXT => {
-                self.wheel(self.geo.get().w, if key == VK_PRIOR { 300 } else { -300 })
-            }
+            VK_PRIOR | VK_NEXT=>self.history_page_step(key==VK_PRIOR),
+            VK_HOME if focus!=self.editor&&focus!=self.search=>self.history_scroll_delta(2_000_000),
+            VK_END if focus!=self.editor&&focus!=self.search=>self.history_latest(true),
             _ => return false,
         }
         true
@@ -803,13 +823,13 @@ impl App {
             }
             let mut frame = self.frame.borrow_mut();
             let swatch = if model.selected().is_some()
-                && model.wallpaper != 0
+                && model.wallpaper != 0 && visual_system::wallpaper_allowed()
                 && RectVisible(dc, &motion::area(geo)) != 0
             {
                 frame.update(
                     geo,
                     model.wallpaper,
-                    if self.preferences.get().motion {
+                    if visual_system::motion_enabled(self.preferences.get().motion) {
                         self.clock.borrow().time
                     } else {
                         0.0
@@ -848,6 +868,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     let a = &*raw;
+    if msg==WM_GETOBJECT{if let Some(result)=accessibility::object(a,wp,lp){return result}}
     let g = a.geo.get();
     if a.tray_taskbar_message(msg){return 0}
     if msg==tray::CALLBACK{a.tray_callback(wp,lp);return 0}
@@ -856,7 +877,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     if msg==privacy::SESSION_CHANGE&&wp==8{a.notice_session_lock(false);return 0}
     if a.locked.get() {
         match msg {
-            WM_LBUTTONDOWN=>{if a.lock_hit(g.unit(lp as i16 as i32),g.unit((lp>>16)as i16 as i32)){a.unlock_app();}return 0},
+            WM_LBUTTONDOWN=>{if a.lock_hit(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32)){a.unlock_app();}return 0},
             WM_RBUTTONUP|WM_MOUSEWHEEL|WM_MOUSEMOVE|WM_LBUTTONUP|WM_LBUTTONDBLCLK|WM_COMMAND=>return 0,
             WM_DROPFILES=>{windows_sys::Win32::UI::Shell::DragFinish(wp as HANDLE);return 0},
             WM_SETFOCUS=>return 0,
@@ -872,6 +893,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
         }
         WM_TIMER if wp == timer_ids::UPDATE => a.update_tick(),
+        WM_TIMER if wp == timer_ids::LOCAL_STATS => a.local_stats_tick(),
+        WM_TIMER if wp == timer_ids::LOCAL_RECENT => a.local_recent_tick(),
         WM_TIMER if wp == timer_ids::CHECKPOINT => {
             a.dev_archive_verify();
             if a.resume.borrow().loaded {
@@ -929,7 +952,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         interaction::MENU_READY => a.open_menu(),
         WM_TIMER if wp == interaction::MENU_TIMER => a.open_menu(),
         WM_RBUTTONUP if !a.panel.open() => {
-            let (x, y) = (g.unit(lp as i16 as i32), g.unit((lp >> 16) as i16 as i32));
+            let (x, y) = (g.hit_unit(lp as i16 as i32), g.hit_unit((lp >> 16) as i16 as i32));
             if a.contact_is_open()&&(a.contact_overlay()||x>=g.side){return 0;}
             if a.picker_context(x,y) { return 0; }
             if a.send_mode_menu(x,y){return 0;}
@@ -947,10 +970,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let mut ps: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(hwnd, &mut ps);
             a.render(dc, ps.rcPaint);
+            accessibility::paint(a,dc);
             EndPaint(hwnd, &ps);
         }
         WM_PRINTCLIENT => {
             a.render(wp as HDC, client(hwnd));
+            accessibility::paint(a,wp as HDC);
         }
         WM_ERASEBKGND => return 1,
         WM_ACTIVATE => {
@@ -984,6 +1009,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 a.relayout();
             }
             a.sync_motion();
+        }
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_POWERBROADCAST => {
+            visual_system::refresh(a.preferences.get().theme);
+            a.titlebar();
+            a.frame.borrow_mut().release();
+            a.apply_editor_format();
+            a.sync_motion();
+            a.redraw();
         }
         WM_DPICHANGED => {
             let r = *(lp as *const RECT);
@@ -1029,17 +1062,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             SetDCBrushColor(dc, rgb(bg));
             return GetStockObject(DC_BRUSH) as isize;
         }
+        WM_KILLFOCUS=>accessibility::blur(a,wp as HWND),
         WM_SETFOCUS => {
-            if a.show_editor() {
+            if a.show_editor()&&!accessibility::canvas_focused(a) {
                 SetFocus(a.editor);
             }
         }
-        WM_LBUTTONDOWN => {let (x,y)=(g.unit(lp as i16 as i32),g.unit((lp>>16)as i16 as i32));a.quick_reaction_press(x,y);a.click(x,y);},
-        WM_LBUTTONDBLCLK => {let (x,y)=(g.unit(lp as i16 as i32),g.unit((lp>>16)as i16 as i32));a.quick_reaction_double(x,y);},
-        WM_LBUTTONUP | WM_CAPTURECHANGED => a.picker_end_drag(),
+        WM_LBUTTONDOWN=>{accessibility::mouse(a);let(x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));if !a.history_scroll_press(x,y){a.quick_reaction_press(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);a.click_pixel(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);}},
+        WM_LBUTTONDBLCLK=>{let(x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));if !a.history_nav_hit(x,y){a.quick_reaction_double(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);}},
+        WM_LBUTTONUP|WM_CAPTURECHANGED=>{if !a.history_scroll_release(){a.picker_end_drag();}},
         WM_MOUSEMOVE => {
-            let (x,y)=(g.unit(lp as i16 as i32),g.unit((lp>>16) as i16 as i32));
-            if !(a.contact_is_open()&&(a.contact_overlay()||x>=g.side))&&!a.picker_pointer(x,y){a.pointer(x,y);}
+            let (x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16) as i16 as i32));
+            if a.history_scroll_move(x,y){return 0}if !(a.contact_is_open()&&(a.contact_overlay()||x>=g.side))&&!a.picker_pointer(x,y){a.pointer(x,y);}
         },
         WM_MOUSEWHEEL => {
             let mut pt = POINT {
@@ -1048,14 +1082,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             };
             ScreenToClient(hwnd, &mut pt);
             let delta=(wp >> 16) as i16 as i32;
-            if !a.contact_wheel(g.unit(pt.x),delta) && !a.picker_wheel(g.unit(pt.x),g.unit(pt.y),delta) {a.wheel(g.unit(pt.x),delta);}
+            if !a.contact_wheel(g.hit_unit(pt.x),delta) && !a.picker_wheel(g.hit_unit(pt.x),g.hit_unit(pt.y),delta) {a.wheel(g.hit_unit(pt.x),delta);}
         }
         WM_SETCURSOR if lp as u16 == HTCLIENT as u16 && wp == hwnd as usize => {
             let mut pt: POINT = zeroed();
             GetCursorPos(&mut pt);
             ScreenToClient(hwnd, &mut pt);
-            let (x, y) = (g.unit(pt.x), g.unit(pt.y));
-            let hit = if a.call_control_hit(x,y)||a.update_button_hit(x,y)||a.pinned_hit(x,y){true}else if a.contact_is_open()&&(a.contact_overlay()||x>=g.side) {true} else if a.picker_contains(x,y) {true} else if a.panel.open() {
+            let (x, y) = (g.hit_unit(pt.x), g.hit_unit(pt.y));
+            let hit = if a.history_nav_hit(x,y)||a.call_control_hit(x,y)||a.update_button_hit(x,y)||a.pinned_hit(x,y){true}else if a.contact_is_open()&&(a.contact_overlay()||x>=g.side) {true} else if a.picker_contains(x,y) {true} else if a.panel.open() {
                 a.settings_hit(x, y) != 0
             } else if a.nav_hit(x, y) {
                 true
@@ -1082,21 +1116,21 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     m.selected().is_none()
                         && welcome::action(g, x, y, !m.profile.is_empty(), m.ready, a.account_ui.qr_active()) > 0
                 }) || (g.h - 48..g.h - 4).contains(&y)
-                    && ((g.w - 84..g.w - 4).contains(&x)
-                        || (g.w - 120..g.w - 84).contains(&x) && crate::compose_view::link_control_visible(a,&a.ui.borrow())
-                        || x < g.side + 44
+                    && ((g.composer().emoji[0]..g.axis().1-4).contains(&x)
+                        || crate::composer_geometry::contains(g.composer().preview,x,y) && crate::compose_view::link_control_visible(a,&a.ui.borrow())
+                        || crate::composer_geometry::contains(g.composer().attach,x,y)
                         || !a.ui.borrow().selected.is_empty())
                     || a.ui.borrow().hit(x, y).is_some_and(|h| h.media.is_some())
                     || a.ui.borrow().unread_hits.iter().any(|(r,_)|(r[0]..r[0]+r[2]).contains(&x)&&(r[1]..r[1]+r[3]).contains(&y))
                     || a.ui.borrow().article_hits.iter().any(|(r,_)|
                         (r[0]..r[0]+r[2]).contains(&x) && (r[1]..r[1]+r[3]).contains(&y))
-                    || a.ui.borrow().link_at(g, x, y).is_some()
+                    || a.ui.borrow().link_at_pixels(pt.x,pt.y).is_some()
                     || a.ui.borrow().day_hits.iter().any(|([l,t,w,h],_)|(*l..*l+*w).contains(&x)&&(*t..*t+*h).contains(&y))
                     || a.ui.borrow().origin_hits.iter().any(|([l,t,w,h],_)|(*l..*l+*w).contains(&x)&&(*t..*t+*h).contains(&y))
-                    || a.ui.borrow().date_hits.iter().any(|h|(h.rect.left..h.rect.right).contains(&g.s(x))&&(h.rect.top..h.rect.bottom).contains(&g.s(y)))
-                    || a.ui.borrow().spoiler_hits.iter().any(|(r,_,_,_)|(r.left..r.right).contains(&g.s(x))&&(r.top..r.bottom).contains(&g.s(y)))
+                    || a.ui.borrow().date_hits.iter().any(|h|(h.rect.left..h.rect.right).contains(&pt.x)&&(h.rect.top..h.rect.bottom).contains(&pt.y))
+                    || a.ui.borrow().spoiler_hits.iter().any(|(r,_,_,_)|(r.left..r.right).contains(&pt.x)&&(r.top..r.bottom).contains(&pt.y))
                     || a.ui.borrow().forward_at(x, y).is_some()
-                    || a.ui.borrow().bar() && y >= g.h - BOTTOM - g.extra - 48 && x > g.w - 165
+                    || a.ui.borrow().bar() && y >= g.h - BOTTOM - g.extra - 48 && x > g.axis().1 - 165 && x < g.axis().1
             };
             SetCursor(LoadCursorW(
                 null_mut(),
@@ -1106,7 +1140,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_TIMER if wp==audio_ui::AUDIO_TIMER=>a.audio_tick(),
         WM_TIMER if wp==speech_ui::TIMER=>a.speech_tick(),
-        WM_TIMER if wp==autoload::TIMER=>a.autoload_tick(),
+        WM_TIMER if wp==autoload::TIMER=>{a.autoload_tick();a.reaction_refresh_tick();},
         WM_TIMER if wp==live_location::TIMER=>a.live_location_tick(),
         WM_TIMER if wp==record_ui::RECORD_TIMER=>a.record_tick(),
         WM_TIMER if wp == options::WALL_CLOCK => a.step(),
@@ -1114,6 +1148,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER if wp == tgs::TIMER => a.tgs_tick(),
         tgs::READY => a.tgs_ready(),
         WM_TIMER if wp == timer_ids::HEARTBEAT => {
+            a.mcp_tick();
             DestroyWindow(hwnd);
         }
         WM_DESTROY => {
@@ -1226,6 +1261,7 @@ unsafe fn create() -> Result<Box<App>, u32> {
         book: RefCell::default(),
         resume: RefCell::default(),
         targets: RefCell::default(),
+        mcp_scope:RefCell::default(),
         updating: Cell::new(false),
         loading: Cell::new(false),
         done: Cell::new(false),
@@ -1305,6 +1341,7 @@ fn main() {
             let valid = credentials::read().is_ok_and(|c| c.api_id > 0 && c.api_hash().len() == 32);
             std::process::exit(if valid { 0 } else { 1 });
         }
+        let _accessibility_apartment=accessibility::Apartment::new();
         let hidden = arg == "--bench" || arg == "--motion-bench" || arg == "--ipc-check";
         let updating_from = if arg == "--update-post" {std::env::args_os().nth(2)} else {None};
         if arg == "--update-post" && updating_from.is_none() {std::process::exit(2);}
@@ -1352,7 +1389,10 @@ fn main() {
         }
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            if msg.message == WM_KEYDOWN
+            // USER32 emits WM_SYSKEYDOWN for Alt combinations; keep Alt+F4
+            // and other native system shortcuts outside application routing.
+            let nav_alt=msg.message==WM_SYSKEYDOWN&&GetKeyState(VK_MENU as i32)<0&&((GetKeyState(VK_CONTROL as i32)<0&&msg.wParam as u16==VK_K)||(GetKeyState(VK_CONTROL as i32)>=0&&matches!(msg.wParam as u16,VK_LEFT|VK_RIGHT)));
+            if (msg.message == WM_KEYDOWN||nav_alt)
                 && (a.gallery_key(msg.hwnd, msg.wParam as u16)
                     || a.key(msg.wParam as u16, msg.hwnd))
             {

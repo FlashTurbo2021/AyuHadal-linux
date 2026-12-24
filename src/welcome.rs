@@ -67,8 +67,8 @@ pub unsafe fn draw(p: &Pen, status: &str, profile: &str, ready: bool, bot: bool,
             let step=(g.s(186)/(q.size+8)).max(1);let size=step*(q.size+8);
             let left=g.s(mid)-size/2;let yy=g.s(top+2);
             let brush=GetStockObject(DC_BRUSH) as windows_sys::Win32::Graphics::Gdi::HBRUSH;
-            SetDCBrushColor(p.dc,rgb(0xffffff));FillRect(p.dc,&windows_sys::Win32::Foundation::RECT{left,top:yy,right:left+size,bottom:yy+size},brush);
-            SetDCBrushColor(p.dc,rgb(0x000000));
+            SetDCBrushColor(p.dc,0xffffff);FillRect(p.dc,&windows_sys::Win32::Foundation::RECT{left,top:yy,right:left+size,bottom:yy+size},brush);
+            SetDCBrushColor(p.dc,0);
             for row in 0..q.size{for col in 0..q.size{if q.dark(col,row){let xx=left+(col+4)*step;let y=yy+(row+4)*step;FillRect(p.dc,&windows_sys::Win32::Foundation::RECT{left:xx,top:y,right:xx+step,bottom:y+step},brush);}}}
         }else{p.text(mid-118,top+40,236,96,"QR-код недоступен. Обнови ниже.",SUB,t.ink,DT_CENTER);}
         p.text(x,top+189,w,22,"Открой Telegram на телефоне",BOLD,t.ink,DT_CENTER);
@@ -151,4 +151,10 @@ pub unsafe fn draw(p: &Pen, status: &str, profile: &str, ready: bool, bot: bool,
         };
         p.text(b.x, b.y, b.w, b.h, if b.id==6&&!bot {"Новый чат"}else{b.label}, font, ink, DT_CENTER);
     }
+}
+
+pub(crate) fn accessible_items(g:Geo,has_profile:bool,ready:bool,qr:bool)->Vec<(u8,&'static str,[i32;4])>{
+    let (_,_,buttons)=layout(g,has_profile,ready,qr);
+    buttons.into_iter().take(if has_profile&&!qr{2}else{3})
+        .map(|b|(b.id,b.label,[b.x,b.y,b.w,b.h])).collect()
 }

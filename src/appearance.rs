@@ -11,7 +11,8 @@ const GAP: i32 = 12;
 const TILE: i32 = 180;
 const IMAGE: i32 = 130;
 const TOGGLE: i32 = TILE + 18;
-const ROW: i32 = 62;
+const ROW: i32 = 54;
+pub const CONTENT:i32=TOGGLE+3*(ROW+8)+35;
 const CHOICES: [(u8, &str); 3] = [(1, "Волны"), (2, "Звёзды"), (0, "Без обоев")];
 
 fn bounds(x: i32, w: i32, i: i32) -> (i32, i32) {
@@ -24,8 +25,9 @@ pub fn hit(x: i32, y: i32, w: i32, mx: i32, my: i32) -> usize {
     if !(x..x + w).contains(&mx) {
         return 0;
     }
-    if (y + TOGGLE..y + TOGGLE + ROW).contains(&my) {
-        return 303;
+    for (i,id) in [303,430,431].into_iter().enumerate(){
+        let top=y+TOGGLE+i as i32*(ROW+8);
+        if (top..top+ROW).contains(&my){return id}
     }
     if (y..y + TILE).contains(&my) {
         for (i, (kind, _)) in CHOICES.iter().enumerate() {
@@ -202,31 +204,43 @@ pub unsafe fn draw(p: &Pen, x: i32, y: i32, w: i32, s: Settings, hot: usize) {
         top,
         w - 98,
         ROW,
-        "Анимация обоев",
+        "Анимация (с учётом Windows)",
         BODY,
         INK,
         DT_LEFT,
     );
     let left = x + w - 60;
     let track = if s.motion { INK } else { 0x505050 };
-    p.pill(left, top + 19, 42, 24, 12, track, fill);
+    p.pill(left, top + (ROW-24)/2, 42, 24, 12, track, fill);
     p.pill(
         left + if s.motion { 21 } else { 3 },
-        top + 22,
+        top + (ROW-18)/2,
         18,
         18,
         9,
         if s.motion { BG } else { INK },
         track,
     );
-    p.text(
-        x + 3,
-        top + ROW + 9,
-        w - 6,
-        26,
-        "Анимация на паузе, пока окно неактивно.",
-        SUB,
-        SOFT,
-        DT_LEFT,
-    );
+    let theme=match s.theme{0=>"По Windows",1=>"Тёмная монохромная",_=>"Светлая монохромная"};
+    for (i,id,label,value) in [(1,430,"Тема",theme),(2,431,"Ширина канала",if s.wide_channel{"Широкая"}else{"Компактная"})]{
+        let y=top+i*(ROW+8);
+        let fill=if hot==id{0x292929}else{CARD};
+        p.pill(x,y,w,ROW,14,fill,BG);
+        p.text(x+18,y,w/2-18,ROW,label,BODY,INK,DT_LEFT);
+        p.text(x+w/2,y,w/2-18,ROW,value,SUB,SOFT,DT_RIGHT);
+    }
+    let note=if !crate::visual_system::wallpaper_allowed(){"Обои на паузе в светлой / контрастной теме."}
+        else if !crate::visual_system::motion_enabled(s.motion){"Без анимации: отключено в клиенте или Windows."}
+        else{"Анимация на паузе, пока окно неактивно."};
+    p.text(x+3,top+3*(ROW+8),w-6,26,note,SUB,SOFT,DT_LEFT);
+}
+
+pub(crate) fn accessible_items(x:i32,y:i32,w:i32)->Vec<(usize,&'static str,[i32;4])>{
+    let mut out=CHOICES.iter().enumerate().map(|(i,(kind,label))|{
+        let (left,width)=bounds(x,w,i as i32);
+        (300+usize::from(*kind),*label,[left,y,width,TILE])
+    }).collect::<Vec<_>>();
+    out.extend([(303,"Анимация (с учётом Windows)",[x,y+TOGGLE,w,ROW]),
+        (430,"Тема",[x,y+TOGGLE+ROW+8,w,ROW]),
+        (431,"Ширина канала",[x,y+TOGGLE+2*(ROW+8),w,ROW])]);out
 }

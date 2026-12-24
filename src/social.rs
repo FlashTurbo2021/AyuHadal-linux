@@ -2,6 +2,7 @@
 use serde_json::{json, Value};
 
 const ROW_SIZE: usize = 6;
+pub const PAID_KEY:&str="paid:stars";
 
 pub fn available(chat: i64, id: i64) -> Value {
     json!({
@@ -69,14 +70,18 @@ pub fn counts(interaction_info: &Value) -> Vec<(String, i64, bool)> {
     items
         .iter()
         .filter_map(|item| {
-            let s = emoji(item)?;
-            let n = item["total_count"].as_i64().filter(|&n| n > 0)?;
+            // The aggregate is server authoritative; is_chosen is only the
+            // current user's tint, never a filter for somebody else's reaction.
+            let s = if item["type"]["@type"]=="reactionTypePaid"{PAID_KEY.to_owned()}else{emoji(item)?};
+            let n = item["total_count"].as_i64().or_else(||item["total_count"].as_str()?.parse().ok()).filter(|&n| n > 0)?;
             Some((s, n, item["is_chosen"] == true))
         })
         .collect()
 }
 
 pub fn react(chat: i64, id: i64, emoji: &str, remove: bool) -> Value {
+    // Paid reactions require the separate Stars confirmation flow.
+    if emoji==PAID_KEY{return Value::Null;}
     let mut request = json!({
         "@type":if remove { "removeMessageReaction" } else { "addMessageReaction" },
         "chat_id":chat, "message_id":id,
@@ -168,11 +173,13 @@ mod tests {
         ]}});
         assert_eq!(
             counts(&info),
-            [("👍".into(), 12, true), ("🔥".into(), 1, false)]
+            [("👍".into(), 12, true), (PAID_KEY.into(), 2, false), ("🔥".into(), 1, false)]
         );
         assert!(counts(&Value::Null).is_empty());
         assert!(counts(&json!({"reactions":null})).is_empty());
     }
+
+    #[test]fn foreign_only_counts_and_custom_and_payout_safeguard(){let info=json!({"reactions":{"reactions":[{"type":{"@type":"reactionTypeEmoji","emoji":"❤️"},"total_count":81,"is_chosen":false},{"type":{"@type":"reactionTypeCustomEmoji","custom_emoji_id":"123456789012345"},"total_count":7,"is_chosen":false},{"type":{"@type":"reactionTypePaid"},"total_count":23,"is_chosen":true},{"type":{"@type":"reactionTypeEmoji","emoji":"🔥"},"total_count":0,"is_chosen":false}]}});assert_eq!(counts(&info),vec![("❤️".into(),81,false),("custom:123456789012345".into(),7,false),(PAID_KEY.into(),23,true)]);assert!(react(1,2,PAID_KEY,false).is_null());assert!(react(1,2,PAID_KEY,true).is_null());}
 
     #[test]
     fn remove_operations_omit_add_only_fields() {

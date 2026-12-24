@@ -73,6 +73,9 @@ impl Layout {
             let size=logical_size.clamp(10.0,42.0)*dpi as f32/96.0;
             let tf=factory.CreateTextFormat(w!("Segoe UI"),None,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,w!("ru-RU"))?;
             let layout=factory.CreateTextLayout(&words,&tf,width.max(1) as f32,200000.0)?;
+            // Emergency wrapping is essential for a URL or a single token
+            // wider than the viewport; native hit-test uses the same layout.
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
             if let (Ok(f2),Ok(l2))=(factory.cast::<IDWriteFactory2>(),layout.cast::<IDWriteTextLayout2>()) {
                 if let Ok(fallback)=f2.GetSystemFontFallback(){let _=l2.SetFontFallback(&fallback);}
             }
@@ -134,6 +137,7 @@ impl Layout {
             }
             for (h,key) in &hidden { action_ranges.push((h.clone(),Action::Disclosure(*key))); }
             let single=enlarge_single&&visible.graphemes(true).count()==1 && emoji(&visible);
+            let bidi=visible.chars().any(|c|matches!(c as u32,0x0590..=0x08ff|0x200e..=0x200f|0x202a..=0x202e|0x2066..=0x2069|0xfb1d..=0xfdff|0xfe70..=0xfeff));
             let mut at=0;
             for cluster in visible.graphemes(true){
                 let end=at+cluster.encode_utf16().count();
@@ -146,9 +150,9 @@ impl Layout {
                     // custom emoji over a matching ordinary fallback cluster.
                     if !hidden.iter().any(|(h,_)|overlaps(h,&range))
                         && !action_ranges.iter().any(|(h,a)|matches!(a,Action::Emoji(_))&&overlaps(h,&range)) {
-                        if let Some(asset)=crate::emoji_art::lookup(cluster){
+                        if !bidi{if let Some(asset)=crate::emoji_art::lookup(cluster){
                             action_ranges.push((range,Action::Art(asset)));
-                        }
+                        }}
                     }
                 }
                 at=end;
@@ -236,12 +240,12 @@ impl Layout {
                 Action::Hashtag(tag)=>links.push(Link{rect:b,url:tag.clone(),kind:crate::links::Kind::Hashtag}),
                 Action::Emoji(id)=> {
                     // Native sticker overlay can draw only a wholly visible glyph.
-                    if b.left==left&&b.top==top&&b.right==rect.left+(x+w).ceil() as i32&&b.bottom==rect.top+(y+h).ceil() as i32{
+                    if !crate::visual_system::high_contrast()&&b.left==left&&b.top==top&&b.right==rect.left+(x+w).ceil() as i32&&b.bottom==rect.top+(y+h).ceil() as i32{
                         customs.push((*id,[p.g.unit(b.left),p.g.unit(b.top),p.g.unit(b.right-b.left),p.g.unit(b.bottom-b.top)]));
                     }
                 },
                 Action::Art(asset)=>{
-                    if dirty {
+                    if dirty&&!crate::visual_system::high_contrast() {
                         let glyph=RECT{left,top,right:rect.left+(x+w).ceil() as i32,bottom:rect.top+(y+h).ceil() as i32};
                         let saved=SaveDC(p.dc);
                         if saved!=0 {
@@ -269,6 +273,7 @@ unsafe fn hit_range(layout:&IDWriteTextLayout,r:&Range<usize>)->Vec<DWRITE_HIT_T
     hits.truncate(count as usize);hits
 }
 fn colorf(c:u32)->D2D1_COLOR_F{
+    let c=crate::visual_system::resolve(c);
     D2D1_COLOR_F{r:((c>>16)&255)as f32/255.,g:((c>>8)&255)as f32/255.,b:(c&255)as f32/255.,a:1.}
 }
 struct Surface {
@@ -320,7 +325,7 @@ unsafe fn draw_native(dc:HDC,rect:&RECT,clip:&RECT,layout:&IDWriteTextLayout,eff
         for r in concealed{ let _=layout.SetDrawingEffect(&hidden_brush,tr(r)); }
         rt.BeginDraw();
         rt.Clear(Some(&colorf(bg)));
-        rt.DrawTextLayout(D2D_POINT_2F{x:(rect.left-clip.left)as f32,y:(rect.top-clip.top)as f32},layout,&brush,d2::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT|d2::D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        rt.DrawTextLayout(D2D_POINT_2F{x:(rect.left-clip.left)as f32,y:(rect.top-clip.top)as f32},layout,&brush,(if crate::visual_system::high_contrast(){d2::D2D1_DRAW_TEXT_OPTIONS_NONE}else{d2::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT})|d2::D2D1_DRAW_TEXT_OPTIONS_CLIP);
         let ok=rt.EndDraw(None,None).is_ok();
         for r in effects.iter().chain(concealed){ let _=layout.SetDrawingEffect(None,tr(r)); }
         if ok{
@@ -351,4 +356,49 @@ pub unsafe fn draw_emoji_sized(dc:HDC,rect:RECT,emoji:&str,dpi:i32,color:u32,bg:
         Some(layout)
     });
     result.is_some_and(|layout|draw_native(dc,&rect,&rect,&layout,&[],&[],color,bg))
+}
+
+#[cfg(test)]
+mod visual_tests{
+    use super::*;
+    #[test]
+    fn native_long_wrapped_links_and_bidi_regions_match_layout(){
+        unsafe{
+            let screen=GetDC(std::ptr::null_mut());
+            assert!(!screen.is_null());
+            let dc=CreateCompatibleDC(screen);
+            assert!(!dc.is_null());
+            let text=format!("{}\n{}\n{}\n{}",
+                "Русский English 😀 العربية 👩‍💻 ".repeat(12),
+                "x".repeat(190),
+                "long overflow test\n".repeat(50),
+                "return code");
+            let fmt=serde_json::json!({"text":text,"entities":[{"offset":0,"length":text.encode_utf16().count(),"type":{"@type":"textEntityTypeTextUrl","url":"https://example.org/"}}]});
+            for dpi in [96,120,144,192]{
+                let font=gdi::Fonts::new(dpi);
+                let previous_font=SelectObject(dc,font.0[gdi::BODY]);
+                let width=gdi::scale(220,dpi);
+                let layout=Layout::new(dc,&text,&fmt,width,dpi,&Default::default(),false,false);
+                assert!(layout.native.is_some(),"DirectWrite layout must work");
+                assert!(layout.height>gdi::scale(50*16,dpi));
+                assert!(layout.width<=width);
+                let links:Vec<_>=layout.regions.iter().filter(|r|matches!(r.action,Action::Url(..))).collect();
+                assert!(links.len()>50);
+                assert!(links.iter().all(|r|r.bounds[1]>=0.&&r.bounds[1]+r.bounds[3]<=layout.height as f32+2.));
+                let h=gdi::scale(160,dpi);
+                let bmp=CreateCompatibleBitmap(screen,width+12,h+12);
+                assert!(!bmp.is_null());
+                let previous=SelectObject(dc,bmp);
+                let pen=Pen{dc,g:gdi::Geo::from_pixels(width+12,h+12,dpi),fonts:&font,underlay:None};
+                let rect=RECT{left:0,top:0,right:width+3,bottom:layout.height};
+                let viewport=RECT{left:0,top:0,right:width,bottom:h};
+                let mut painted=vec![];let mut spoilers=vec![];let mut covers=vec![];let mut dates=vec![];
+                let _=layout.draw(&pen,rect,viewport,0xf5f5f5,0x202020,&mut painted,&mut spoilers,&mut covers,&mut dates,0,0);
+                assert!(!painted.is_empty()&&painted.len()<links.len());
+                assert!(painted.iter().all(|l|l.rect.top>=0&&l.rect.bottom<=h&&l.rect.left>=0&&l.rect.right<=width));
+                SelectObject(dc,previous);DeleteObject(bmp);SelectObject(dc,previous_font);
+            }
+            DeleteDC(dc);ReleaseDC(std::ptr::null_mut(),screen);
+        }
+    }
 }

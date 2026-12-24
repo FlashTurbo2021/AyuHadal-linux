@@ -295,7 +295,7 @@ impl Cache{
 }
 
 impl App{
-    fn tgs_motion(&self)->bool{unsafe{!self.locked.get()&&!self.contact_is_open()&&self.preferences.get().thumbnails&&self.preferences.get().motion&&self.active.get()&&IsWindowVisible(self.hwnd)!=0&&IsIconic(self.hwnd)==0&&!self.panel.open()}}
+    fn tgs_motion(&self)->bool{unsafe{!self.locked.get()&&!self.contact_is_open()&&self.preferences.get().thumbnails&&crate::visual_system::motion_enabled(self.preferences.get().motion)&&self.active.get()&&IsWindowVisible(self.hwnd)!=0&&IsIconic(self.hwnd)==0&&!self.panel.open()}}
     pub unsafe fn sync_tgs(&self){
         let active=self.tgs_motion();
         if let Ok(mut files)=self.files.try_borrow_mut(){files.tgs.set_motion(self.hwnd,active);}

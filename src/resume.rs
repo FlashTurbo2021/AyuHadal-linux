@@ -13,6 +13,7 @@ pub use bot_cache::cutoff;
 pub struct Resume {
     pub draft_sync: crate::draft_sync::State,
     pub dev_archive: crate::dev_archive::State,
+    pub file_tools: crate::file_tools::State,
     drafts: HashMap<(i64, i32), Value>,
     pub recover: Vec<Value>,
     pub bot: bot_cache::BotCache,
@@ -30,7 +31,7 @@ fn key(v: &Value) -> (i64, i32) {
     (number(&v["chat"]), number(&v["topic"]) as i32)
 }
 pub fn pack(f: &Upload) -> Result<Value, String> {
-    let mut data = json!({"name":f.name,"path":f.path,"photo":f.photo,"can":f.can_photo,"kind":f.kind.key(),"info":f.info.json(),"spoiler":f.spoiler,"strip_metadata":f.strip_metadata,"conversion":f.conversion.map(|q|q.key())});
+    let mut data = json!({"recent_digest":f.recent_digest,"name":f.name,"path":f.path,"photo":f.photo,"can":f.can_photo,"kind":f.kind.key(),"info":f.info.json(),"spoiler":f.spoiler,"strip_metadata":f.strip_metadata,"conversion":f.conversion.map(|q|q.key())});
     if let Some(t) = &f.temp {
         use std::fmt::Write;
         if !std::fs::metadata(&t.0).is_ok_and(|m|m.len()<=32*1024*1024){return Err("Временное вложение слишком большое для черновика.".into())}
@@ -63,6 +64,7 @@ fn unpack(v: &Value) -> Option<Upload> {
         v["path"].as_str()?.to_owned()
     };
     Some(Upload {
+        recent_lock:None,recent_digest:serde_json::from_value(v["recent_digest"].clone()).ok(),
         path,
         temp,
         name: v["name"].as_str()?.into(),
@@ -76,6 +78,9 @@ fn unpack(v: &Value) -> Option<Upload> {
     })
 }
 impl Resume {
+    pub fn offline_drafts(&self)->HashMap<(i64,i32),String>{
+        self.drafts.iter().filter(|((chat,_),v)|self.dev_archive.policy.allowed(*chat)&&v["edit"].is_null()).map(|(k,v)|(*k,format!("{}\nВложений: {}",crate::rich_semantics::masked(v["text"].as_str().unwrap_or(""),&v["format"]),v["files"].as_array().map_or(0,Vec::len)))).collect()
+    }
     pub fn contains_unsent(&self,chat:i64)->bool {
         self.drafts.iter().any(|(&(id,_),v)| id==chat && v["edit"].is_null() &&
           (v["text"].as_str().is_some_and(|x|!x.trim().is_empty())||v["files"].as_array().is_some_and(|x|!x.is_empty())))
@@ -204,6 +209,9 @@ impl App {
         state["emoji_recents"]=json!(self.stickers.borrow().saved_recents(&format!("{}:{}",p.id,m.me)));
         state["draft_sync"]=r.draft_sync.packet();
         state["dev_archive"]=r.dev_archive.packet();
+        r.file_tools.data.prune(date_ui::now());
+        state["file_tools"]=r.file_tools.data.packet();
+        state["nav_views"]=self.nav_views_packet();
         // Preserve legacy data on a failed migration without making the
         // new cache a prerequisite for saving drafts.
         if p.bot && (bot_result.is_err() || r.bot_read_failed) {
@@ -234,6 +242,8 @@ impl App {
         r.dev_archive=crate::dev_archive::State::load(&data["dev_archive"]);
         r.dev_archive.policy=policy;
         r.dev_archive.purge_denied();
+        r.file_tools.data=crate::file_tools_data::State::load(&data["file_tools"],date_ui::now());
+        {let r=&mut *r;r.file_tools.data.chats.retain(|id,_|!r.dev_archive.policy.denied(*id));}
         if let Some(id)=data["folder_view"]["id"].as_i64().and_then(|n|i32::try_from(n).ok()){
             let first=data["folder_view"]["first"].as_u64().unwrap_or(0).min(1500) as usize;
             let mut m=self.model.borrow_mut();
@@ -242,6 +252,7 @@ impl App {
         }
         self.model.borrow_mut().group_state.scopes=data["scopes"].as_array().into_iter().flatten().filter_map(crate::group_data::Scope::unpack).collect();
         self.stickers.borrow_mut().restore_recents(format!("{}:{}",p.id,me),&data["emoji_recents"]);
+        self.restore_nav_views(&data["nav_views"]);
         r.notices = crate::notice::Prefs::parse(&data["notices"]);
         r.ghost = data["ghost"] == true;
         r.overrides = serde_json::from_value(data["overrides"].clone()).unwrap_or_default();

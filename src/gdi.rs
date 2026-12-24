@@ -48,10 +48,10 @@ pub fn text_face() -> *const u16 {
 }
 
 pub fn rgb(hex: u32) -> COLORREF {
-    hex.swap_bytes() >> 8
+    crate::visual_system::resolve(hex).swap_bytes() >> 8
 }
 pub fn scale(n: i32, dpi: i32) -> i32 {
-    (n * dpi + 48) / 96
+    crate::composer_geometry::scale(n,dpi)
 }
 
 pub struct Fonts(pub [HFONT; 8]);
@@ -105,6 +105,7 @@ impl Drop for Fonts {
 #[derive(Copy, Clone)]
 pub struct Geo {
     pub extra: i32,
+    pub channel_width: i32,
     pub w: i32,
     pub h: i32,
     pub side: i32,
@@ -118,6 +119,7 @@ impl Geo {
             w,
             h,
             extra: 0,
+            channel_width: 0,
             side: (w * 29 / 100).clamp(265, 345),
             dpi,
         }
@@ -126,7 +128,12 @@ impl Geo {
         scale(n, self.dpi)
     }
     pub fn unit(&self, n: i32) -> i32 {
-        (n * 96 + self.dpi / 2) / self.dpi
+        ((n as i64 * 96 + (if n>=0 {self.dpi/2}else{-self.dpi/2}) as i64) / self.dpi as i64) as i32
+    }
+    // Largest logical origin whose rounded device coordinate is not after
+    // this pixel: an exact inverse for half-open drawn rectangles.
+    pub fn hit_unit(&self,n:i32)->i32{
+        crate::composer_geometry::hit_unit(n,self.dpi)
     }
     pub fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
         RECT {
@@ -139,12 +146,28 @@ impl Geo {
     pub fn search(&self) -> RECT {
         self.rect(50, 66, self.side - 125, 22)
     }
+    pub fn axis(&self)->(i32,i32){crate::composer_geometry::axis(self.w,self.side,self.channel_width)}
+    pub fn composer(&self)->crate::composer_geometry::Composer{
+        let (left,right)=self.axis();
+        crate::composer_geometry::Composer::new(right,self.h,left,self.extra)
+    }
     pub fn editor(&self) -> RECT {
-        let [x,y,w,h]=crate::composer_geometry::Composer::new(self.w,self.h,self.side,self.extra).editor;
+        let [x,y,w,h]=self.composer().editor;
         self.rect(x,y,w,h)
     }
 }
 
+pub unsafe fn owner_popup(owner:windows_sys::Win32::Foundation::HWND,width:i32,height:i32)->RECT{
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut anchor:RECT=std::mem::zeroed();GetWindowRect(owner,&mut anchor);
+    let mut mi:MONITORINFO=std::mem::zeroed();mi.cbSize=std::mem::size_of::<MONITORINFO>()as u32;
+    let work=if GetMonitorInfoW(MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST),&mut mi)!=0{mi.rcWork}else{anchor};
+    let width=width.min(work.right-work.left).max(1);
+    let height=height.min(work.bottom-work.top).max(1);
+    let left=(anchor.left+(anchor.right-anchor.left-width)/2).clamp(work.left,(work.right-width).max(work.left));
+    let top=(anchor.top+(anchor.bottom-anchor.top-height)/2).clamp(work.top,(work.bottom-height).max(work.top));
+    RECT{left,top,right:left+width,bottom:top+height}
+}
 pub struct Pen<'a> {
     pub dc: HDC,
     pub g: Geo,
@@ -158,6 +181,7 @@ pub struct Pen<'a> {
 /// sprites are transparent; the UI's actual background is never overwritten.
 unsafe fn sprite_label(dc:HDC,rect:RECT,text:&str,align:u32)->bool{
     use unicode_segmentation::UnicodeSegmentation;
+    if crate::visual_system::high_contrast(){return false}
     if !text.chars().any(|c|c as u32>=0x2000||matches!(c,'©'|'®'))||text.chars().any(|c|matches!(c as u32,0x0590..=0x08ff|0xfb1d..=0xfdff|0xfe70..=0xfeff)){return false}
     let mut normal=String::new();let mut runs:Vec<(String,Option<crate::emoji_art::Asset>)>=Vec::new();let mut units=0;let mut shortened=false;
     for g in text.graphemes(true){let n=g.encode_utf16().count();if units+n>96{shortened=true;break}units+=n;
@@ -184,7 +208,8 @@ unsafe fn sprite_label(dc:HDC,rect:RECT,text:&str,align:u32)->bool{
 
 impl Pen<'_> {
     pub unsafe fn fill(&self, x: i32, y: i32, w: i32, h: i32, c: u32) {
-        SetDCBrushColor(self.dc, rgb(c));
+        let color=if crate::visual_system::high_contrast()&&(w==1||h==1){0xffffff}else{c};
+        SetDCBrushColor(self.dc, rgb(color));
         FillRect(self.dc, &self.g.rect(x, y, w, h), GetStockObject(DC_BRUSH));
     }
     pub unsafe fn pill(&self, x: i32, y: i32, w: i32, h: i32, r: i32, c: u32, bg: u32) {
@@ -203,6 +228,17 @@ impl Pen<'_> {
         }
         SetDCBrushColor(self.dc, rgb(c));
         let brush = GetStockObject(DC_BRUSH);
+        if crate::visual_system::high_contrast(){
+            FillRect(self.dc,&b,brush);
+            if crate::visual_system::resolve(c)==crate::visual_system::resolve(bg)&&c!=bg{
+                SetDCBrushColor(self.dc,rgb(0xffffff));
+                FrameRect(self.dc,&b,brush);
+                if c==0x303030||c==0x343434{
+                    FrameRect(self.dc,&RECT{left:b.left+1,top:b.top+1,right:b.right-1,bottom:b.bottom-1},brush);
+                }
+            }
+            return
+        }
         FillRect(
             self.dc,
             &RECT {
@@ -233,6 +269,7 @@ impl Pen<'_> {
         info.bmiHeader.biHeight = -r;
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
+        let remap=!crate::visual_system::wallpaper_allowed();
         let corners = [
             (b.left, b.top, false, false),
             (b.right - r, b.top, true, false),
@@ -262,7 +299,7 @@ impl Pen<'_> {
                             mix(16) | mix(8) | mix(0)
                         }
                     };
-                    tile[(j * r + i) as usize] = px;
+                    tile[(j * r + i) as usize] = if remap{crate::visual_system::resolve(px)}else{px};
                 }
             }
             StretchDIBits(
@@ -298,9 +335,10 @@ impl Pen<'_> {
         }
         let mut buf = [0u16; 96];
         let mut n = 0;
-        for v in txt.encode_utf16().take(buf.len()) {
-            buf[n] = v;
-            n += 1;
+        for cluster in unicode_segmentation::UnicodeSegmentation::graphemes(txt,true){
+            let units=cluster.encode_utf16().count();
+            if n+units>buf.len(){break}
+            for v in cluster.encode_utf16(){buf[n]=v;n+=1}
         }
         SelectObject(self.dc, self.fonts.0[font]);
         SetTextColor(self.dc, rgb(c));

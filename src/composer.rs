@@ -108,7 +108,7 @@ impl App {
         let can_photo=kind!=Kind::Document&&m.can_media(kind);
         let can_convert=crate::media_input::video_demuxer(&path).is_some()&&temp.is_none()&&m.can_media(Kind::Video);
         if !can_photo&&!can_convert&&!m.can_media(Kind::Document){return Err("Этот тип вложения запрещён в чате.".into())}
-        Ok(Upload{path,name,photo:can_photo,can_photo,temp,kind,info,spoiler:false,strip_metadata:false,conversion:None})
+        Ok(Upload{path,name,photo:can_photo,can_photo,temp,kind,info,spoiler:false,strip_metadata:false,conversion:None,recent_lock:None,recent_digest:None})
     }
     pub unsafe fn submit(&self) {
         if self.locked.get() || self.busy.get()
@@ -364,6 +364,9 @@ impl App {
         let mut prepared=files.to_vec();
         let original_profile=self.profile();let original_topic=self.current_topic();
         for f in &mut prepared{
+            if f.recent_digest.is_some()&&!f.recent_lock.as_ref().is_some_and(|lock|lock.matches_path(&f.path)){
+                return Err("Повторное вложение восстановлено без проверки файла. Удали его из черновика и выбери «Прикрепить ещё раз» заново.".into())
+            }
             if let Some(q)=f.conversion{
                 if f.temp.is_some()||self.locked.get()||!self.model.borrow().can_media(crate::media_input::Kind::Video){return Err("Подготовка видео недоступна.".into())}
                 let video=crate::tgs::codec::prepare(self,&f.path,q)?;
@@ -372,14 +375,14 @@ impl App {
                 }
                 f.path=video.file.0.to_str().ok_or("Недопустимый путь.")?.to_owned();
                 f.name=format!("{}.mp4",Path::new(&f.name).file_stem().and_then(|s|s.to_str()).unwrap_or("video"));
-                f.info=video.info;f.temp=Some(video.file);f.kind=crate::media_input::Kind::Video;f.can_photo=true;f.photo=true;f.conversion=None;
+                f.info=video.info;f.temp=Some(video.file);f.kind=crate::media_input::Kind::Video;f.can_photo=true;f.photo=true;f.conversion=None;f.recent_lock=None;f.recent_digest=None;
             }
             if f.strip_metadata{
                 if !std::fs::metadata(&f.path).is_ok_and(|m|m.len()<=32*1024*1024){return Err("Изображение слишком большое для очистки метаданных.".into())}
                 let bytes=std::fs::read(&f.path).map_err(|_|"Не удалось прочитать изображение.")?;
                 let cleaned=crate::media_input::strip_metadata(&bytes).ok_or("Не удалось безопасно удалить метаданные; файл не отправлен.")?;
                 let temp=crate::paste::snapshot_named(&cleaned,&f.name)?;
-                f.path=temp.0.to_str().ok_or("Недопустимый путь.")?.to_owned();f.temp=Some(temp);f.strip_metadata=false;
+                f.path=temp.0.to_str().ok_or("Недопустимый путь.")?.to_owned();f.temp=Some(temp);f.strip_metadata=false;f.recent_lock=None;f.recent_digest=None;
             }
         }
         let files=&prepared;

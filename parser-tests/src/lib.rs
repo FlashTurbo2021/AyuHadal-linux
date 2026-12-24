@@ -64,8 +64,12 @@ mod account_data;
 mod archive_data;
 #[path="../../src/notice_data.rs"]
 mod notice_data;
+#[path="../../src/preview_privacy.rs"]
+mod preview_privacy;
 #[path="../../src/tray_policy.rs"]
 mod tray_policy;
+#[path="../../src/nav_data.rs"]
+mod nav_data;
 
 #[path="../../src/calls_data.rs"]
 mod calls_data;
@@ -94,3 +98,11 @@ mod reader_media_data;
 #[path="../../src/live_location_data.rs"] mod live_location_data;
 
 #[path="../../src/update_data.rs"] mod update_data;
+
+#[path="../../src/reaction_sync.rs"] mod reaction_sync;
+
+#[path="../../src/file_tools_data.rs"]
+mod file_tools_data;
+
+#[path="../../src/mcp_scope.rs"]
+mod mcp_scope;

@@ -76,7 +76,7 @@ fn suggestion(raw: &str) -> String {
     out
 }
 
-unsafe fn dialog(hwnd: HWND, save_as: Option<&str>) -> Result<Option<Vec<String>>, String> {
+unsafe fn dialog(hwnd: HWND, save_as: Option<&str>,initial:Option<&str>,overwrite_prompt:bool) -> Result<Option<Vec<String>>, String> {
     let mut file = vec![0u16; 32768];
     if let Some(name) = save_as {
         for (dst, unit) in file.iter_mut().zip(suggestion(name).encode_utf16()) {
@@ -84,6 +84,7 @@ unsafe fn dialog(hwnd: HWND, save_as: Option<&str>) -> Result<Option<Vec<String>
         }
     }
     let save = save_as.is_some();
+    let dir=initial.map(|p|p.encode_utf16().chain([0]).collect::<Vec<_>>());
     let mut params = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
@@ -92,6 +93,7 @@ unsafe fn dialog(hwnd: HWND, save_as: Option<&str>) -> Result<Option<Vec<String>
         } else {
             w!("Выбрать файл для отправки")
         },
+        lpstrInitialDir:dir.as_ref().map_or(std::ptr::null(),|p|p.as_ptr()),
         lpstrFilter: w!("Все файлы (*.*)\0*.*\0"),
         nFilterIndex: 1,
         lpstrFile: file.as_mut_ptr(),
@@ -103,7 +105,7 @@ unsafe fn dialog(hwnd: HWND, save_as: Option<&str>) -> Result<Option<Vec<String>
             | OFN_DONTADDTORECENT
             | OFN_NODEREFERENCELINKS
             | if save {
-                OFN_OVERWRITEPROMPT | OFN_NOREADONLYRETURN | OFN_NOTESTFILECREATE
+                (if overwrite_prompt{OFN_OVERWRITEPROMPT}else{0}) | OFN_NOREADONLYRETURN | OFN_NOTESTFILECREATE
             } else {
                 OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT
             },
@@ -162,14 +164,25 @@ unsafe fn dialog(hwnd: HWND, save_as: Option<&str>) -> Result<Option<Vec<String>
 /// # Safety
 /// Pass the live owning window on its GUI thread. The dialog runs a modal loop.
 pub unsafe fn pick(hwnd: HWND) -> Result<Option<Vec<String>>, String> {
-    dialog(hwnd, None)
+    dialog(hwnd, None,None,false)
 }
 
 /// # Safety
 /// Pass the live owning window on its GUI thread. The dialog runs a modal loop.
 pub unsafe fn destination(hwnd: HWND, name: &str) -> Result<Option<String>, String> {
-    Ok(dialog(hwnd, Some(name))?.and_then(|mut v| v.pop()))
+    Ok(dialog(hwnd, Some(name),None,true)?.and_then(|mut v| v.pop()))
 }
+
+pub unsafe fn folder(owner:HWND,title:&str)->Result<Option<String>,String>{
+    use windows::{core::PCWSTR,Win32::{Foundation::HWND as ComHwnd,System::Com::{CoCreateInstance,CoTaskMemFree,CLSCTX_INPROC_SERVER},UI::Shell::{IFileOpenDialog,FileOpenDialog,FOS_PICKFOLDERS,FOS_FORCEFILESYSTEM,FOS_PATHMUSTEXIST,FOS_NOCHANGEDIR,SIGDN_FILESYSPATH}}};
+    let dialog:IFileOpenDialog=CoCreateInstance(&FileOpenDialog,None,CLSCTX_INPROC_SERVER).map_err(|e|e.to_string())?;
+    let options=dialog.GetOptions().map_err(|e|e.to_string())?;dialog.SetOptions(options|FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_NOCHANGEDIR).map_err(|e|e.to_string())?;
+    let wide=title.encode_utf16().chain([0]).collect::<Vec<_>>();dialog.SetTitle(PCWSTR(wide.as_ptr())).map_err(|e|e.to_string())?;
+    if let Err(e)=dialog.Show(ComHwnd(owner.cast())){if e.code().0 as u32==0x800704c7{return Ok(None)}return Err(e.to_string())}
+    let p=dialog.GetResult().and_then(|v|v.GetDisplayName(SIGDN_FILESYSPATH)).map_err(|e|e.to_string())?;
+    let path=p.to_string().map_err(|_|"Некорректный путь папки".to_owned());CoTaskMemFree(Some(p.0.cast()));path.map(Some)
+}
+pub unsafe fn destination_in(hwnd:HWND,name:&str,initial:Option<&str>)->Result<Option<String>,String>{Ok(dialog(hwnd,Some(name),initial,false)?.and_then(|mut v|v.pop()))}
 
 /// # Safety
 /// Pass the live owning window on its GUI thread.

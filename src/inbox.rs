@@ -53,29 +53,27 @@ impl App {
             self.load_topics(false);
         }
     }
-    pub fn open_chat(&self, old: Option<i64>, new: Option<i64>) {
+    pub fn open_chat(&self,old:Option<i64>,new:Option<i64>){self.open_chat_impl(old,new,false);}
+    pub fn open_chat_cached(&self,old:Option<i64>,new:Option<i64>){self.open_chat_impl(old,new,true);}
+    fn open_chat_impl(&self, old: Option<i64>, new: Option<i64>,use_cache:bool) {
         self.typing.set(None);
         let bot = self.model.borrow().bot;
-        if !bot {
-            if let Some(id) = old.filter(|v| Some(*v) != new) {
-                self.send(json!({"@type":"closeChat","chat_id":id}));
-            }
-        }
+        let _=old; // Open/close ownership is centralised; refresh is not a new open.
+        if !bot{self.sync_open_chat(new);}
         let Some(id) = new else { return };
-        if !bot {
-            if !self.invisible(id) {
-                self.send(json!({"@type":"openChat","chat_id":id}));
-            }
-        }
         let mut m = self.model.borrow_mut();
         let idx = m.active;
         let c = &mut m.chats[idx];
         c.read_error = false;
-        c.divider = (c.unread > 0 && c.forum.active == 0).then_some(c.boundary);
-        if !bot && c.position.is_none() && c.boundary > 0 && c.divider.is_some() {
-            c.position = Some((c.boundary, HEAD - 35));
+        c.divider=if c.forum.active==0{(c.unread>0).then_some(c.boundary)}else if c.forum.active>0{c.forum.topics.iter().find(|t|t.id==c.forum.active&&t.unread>0).map(|t|t.read)}else{None};
+        if use_cache&&!bot{
+            let key=crate::nav_data::Key{chat:id,topic:c.forum.active};let view=self.nav_saved_view(key).unwrap_or_else(||c.position.map(|(row,y)|crate::nav_data::View{key,row,y,offset:0,latest:false}).unwrap_or(crate::nav_data::View::latest(key)));
+            if self.nav_apply_cached(c,view){drop(m);self.pins_start();return}
+            if c.position.is_none()&&!view.latest{c.position=view.anchor();}
         }
-        let saved = c.position;
+        if !bot&&c.position.is_none(){if let Some(boundary)=c.divider.filter(|b|*b>0){c.position=Some((boundary,HEAD-35));}}
+        let saved=c.position;
+        self.nav.suppress_read.set(saved.is_some());
         c.visible.set(None);
         c.anchor.set(saved);
         c.newer = saved.is_some();
@@ -119,12 +117,13 @@ impl App {
         }
     }
     pub fn load_older(&self) {
-        self.page(false)
+        self.page(false,false)
     }
     pub fn load_newer(&self) {
-        self.page(true)
+        self.page(true,false)
     }
-    fn page(&self, forward: bool) {
+    pub fn load_history_edge(&self,forward:bool){self.page(forward,true)}
+    fn page(&self, forward: bool,edge:bool) {
         let mut m = self.model.borrow_mut();
         let idx = m.active;
         let bot = m.bot;
@@ -138,7 +137,7 @@ impl App {
             return;
         }
         let n = c.recent.len();
-        if let Some((id, _)) = c.visible.get() {
+        if !edge{if let Some((id, _)) = c.visible.get() {
             if let Some(pos) = c.recent.iter().position(|l| l.data.id == id) {
                 if (!forward && pos > 14) || (forward && n - pos > 36 && self.scroll.get() > 0) {
                     return;
@@ -146,7 +145,7 @@ impl App {
             }
         } else if n > 45 {
             return;
-        }
+        }}
         let Some(row) = (if forward {
             c.recent.last()
         } else {
@@ -168,6 +167,7 @@ impl App {
         }
         self.request_page(c, req);
     }
+    pub fn nav_bot_view(&self,v:crate::nav_data::View){self.bot_page(v.key.chat,v.anchor().map_or(0,|p|p.0),0);}
     fn bot_page(&self, id: i64, from: i64, dir: i32) {
         let r = self.resume.borrow();
         let min = crate::resume::cutoff();
@@ -197,6 +197,7 @@ impl App {
         let from = number(&ex["from"]);
         let forward = ex["forward"] == true;
         let reset = ex["reset"] == true;
+        let layout_anchor=self.nav_scroll_anchor();
         let mut m = self.model.borrow_mut();
         if m.current_id() != Some(id) {
             return;
@@ -223,45 +224,31 @@ impl App {
         let mut anchor = if reset {
             c.position.take()
         } else {
-            c.visible.get()
+            layout_anchor.or(c.visible.get())
         };
         if !reset && from != 0 && !c.recent.iter().any(|r| r.data.id == from) {
             return;
         }
-        if reset && (!items.is_empty() || c.forum.scope.is_some()) {
-            c.recent.clear();
-        }
+        if reset {c.recent.clear();}
         let old = c.recent.len();
         c.paging = true;
         m.handle(v);
         let c = &mut m.chats[idx];
         c.paging = false;
-        if reset && from > 0 && c.divider == Some(from) && c.highlight == 0 {
+        if reset&&from>0&&c.divider==Some(from)&&c.highlight==0&&ex["nav_exact"]!=true {
             if let Some(row) = c.recent.iter().find(|r| !r.data.out && r.data.id > from) {
                 anchor = Some((row.data.id, HEAD + 45));
             }
         }
-        if reset && from != 0 {
-            c.newer = true;
-        }
+        if reset{c.newer=from!=0;if from==0{anchor=None;self.scroll.set(0);self.nav.suppress_read.set(false);}}
         if forward {
             c.newer = items.iter().any(|r| number(&r["id"]) > from);
         } else {
             c.has_more = items.iter().any(|r| from == 0 || number(&r["id"]) < from);
         }
-        if c.recent.len() > 135 {
-            if forward {
-                let trim = c.recent.len() - 135;
-                c.recent.drain(..trim);
-                c.has_more = true;
-            } else {
-                c.recent.truncate(135);
-                c.newer = true;
-            }
-        }
-        if forward || reset || c.newer {
-            c.anchor.set(anchor);
-        }
+        if c.recent.len()>135{let len=c.recent.len();let pos=anchor.and_then(|(id,_)|c.recent.iter().position(|r|r.data.id==id));let (start,end)=crate::nav_data::keep_window(len,135,forward||reset&&from==0,pos);if end<len{c.recent.truncate(end);c.newer=true;}if start>0{c.recent.drain(..start);c.has_more=true;}}
+        if anchor.is_some_and(|(id,_)|!c.recent.iter().any(|r|r.data.id==id)){if let Some((id,y))=anchor{anchor=c.recent.iter().min_by_key(|r|r.data.id.abs_diff(id)).map(|r|(r.data.id,y));}}
+        c.anchor.set(anchor);
         let retry = from == 0
             && !items.is_empty()
             && c.recent.len() < 10
@@ -272,7 +259,7 @@ impl App {
         }
     }
     pub fn viewed(&self) {
-        if self.locked.get() || self.contact_is_open() || self.panel.open()
+        if self.locked.get() || self.nav.suppress_read.get() || self.contact_is_open() || self.panel.open()
             || !self.active.get()
             || self.scroll.get() > 0
             || self.busy.get()
@@ -382,12 +369,9 @@ impl App {
         if let Err(e) = profiles::set_active(&p.id) {
             self.alert(&e);
         }
-        match profiles::targets(&p, me) {
-            Ok(list) => {
-                self.targets.replace(list);
-            }
-            Err(e) => self.alert(&e),
-        }
+        let scope=mcp_state::Session::load(&p,me,crate::date_ui::now());
+        self.targets.replace(scope.targets());
+        self.mcp_scope.replace(scope);
         if !p.bot {
             self.send(
                 json!({"@type":"createPrivateChat","user_id":me,"force":false,"@extra":"saved"}),
@@ -400,11 +384,17 @@ impl App {
     }
     unsafe fn event(&self, mut v: Value) {
         if self.secret_event(&mut v){return;}
+        if self.nav_unread_event(&v)||self.nav_restore_event(&v){return;}
+        self.nav_invalidate_event(&v);
+        if matches!(v["@type"].as_str(),Some("updateNewMessage"|"updateMessageContent"|"updateDeleteMessages"|"updateMessageEdited"|"updateMessageInteractionInfo")){self.nav_preserve_anchor();}
+        if self.mcp_event(&v){config::clear_value(&mut v);return;}
         self.notice_metadata(&v);if self.notice_route_event(&v){return;}
         if self.account_event(&v)||self.call_event(&v){config::clear_value(&mut v);return;}
         if self.checklist_event(&v)||self.poll_voters_event(&v)||self.story_event(&v)||self.reader_media_event(&v){return;}
         self.live_location_event(&v);
         self.dev_archive_event(&v);
+        self.file_tools_event(&v);
+        if self.last_download_event(&v)||self.local_stats_event(&v){return;}
         self.draft_event(&v);
         if self.contact_event(&v){return;}
         self.batch_update(&v);
@@ -447,6 +437,8 @@ impl App {
             self.find_event(&v);
             return;
         }
+        if op == "reaction_open_state" { self.reaction_open_event(&v);return; }
+        if op == "reaction_view" { return; }
         if op == "view" || op == "mark" {
             self.read_event(&v);
             return;
@@ -604,11 +596,12 @@ impl App {
         if op == "send" && extra["sticker"] == true && ty == "error" && !self.busy.get() {
             self.alert(error_text(&v));
         }
-        let (failed, failed_files) = {
+        let (failed, failed_files, completed) = {
             let mut book = self.book.borrow_mut();
             book.update(&v);
-            (book.take_failures(), book.take_failed_uploads())
+            (book.take_failures(), book.take_failed_uploads(),book.take_completed())
         };
+        for (chat,upload) in completed{self.count_send(chat,upload);}
         let reconnect = ty == "updateConnectionState"
             && !self.model.borrow().connected
             && v["state"]["@type"] == "connectionStateReady";

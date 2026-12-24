@@ -23,6 +23,8 @@ pub struct Edit {
 }
 #[derive(Clone)]
 pub struct Upload {
+    pub recent_lock: Option<std::sync::Arc<crate::file_tools::LockedFile>>,
+    pub recent_digest: Option<[u8;32]>,
     pub temp: Option<std::sync::Arc<crate::paste::Temporary>>,
     pub path: String,
     pub name: String,
@@ -67,6 +69,7 @@ struct Perm {
 }
 #[derive(Default)]
 pub struct State {
+    pub reaction_sync:crate::reaction_sync::State,
     pub send_mode:crate::text_data::SendMode,
     pub scheduled_token:u64,
     pub saved_tags_token:u64,
@@ -125,6 +128,7 @@ pub struct State {
 }
 impl State {
     pub fn clear_hits(&mut self) {
+        self.reaction_sync.clear_frame();
         self.hits.clear();
         self.quick_text_hits.clear();
         self.archive_hits.clear();
@@ -140,8 +144,7 @@ impl State {
         self.date_hits.clear();
         self.shares.clear();
     }
-    pub fn link_at(&self, g: Geo, x: i32, y: i32) -> Option<&crate::links::Link> {
-        let (x, y) = (g.s(x), g.s(y));
+    pub fn link_at_pixels(&self, x:i32,y:i32) -> Option<&crate::links::Link> {
         self.links
             .iter()
             .find(|l| {
@@ -254,7 +257,10 @@ impl App {
         KillTimer(self.hwnd,crate::timer_ids::PINNED);KillTimer(self.hwnd,crate::timer_ids::VIEWERS);
         self.picker_close();
         self.audio_stop();
-        self.ui.replace(State::default());
+        // A chat switch resets view-local controls, not the TDLib session's
+        // reference-counted openChat ownership or outstanding acknowledgement.
+        let open=std::mem::take(&mut self.ui.borrow_mut().reaction_sync.open);
+        let mut next=State::default();next.reaction_sync.open=open;self.ui.replace(next);
         self.hide_gallery();
     }
     pub unsafe fn dismiss(&self) -> bool {
@@ -421,7 +427,7 @@ impl App {
             }
             if !bot {
                 for (s, _, mine) in &msg.reactions {
-                    if *mine && !emoji.contains(s) {
+                    if *mine && s!=social::PAID_KEY && !emoji.contains(s) {
                         emoji.insert(0, s.clone());
                     }
                 }
@@ -531,6 +537,7 @@ impl App {
                 if perm.basic.reply {items.push((1601,"Ответить с цитатой…".into()));}
             }
         }
+        if !private&&ids.iter().all(|i|self.model.borrow().row(*i).is_none_or(|r|!r.data.protected&&!r.data.restricted&&!r.data.local_deleted)){items.push((1610,"Копировать безопасное превью".into()));}
         if ids.len() == 1 && perm.basic.link {
             items.push((4, "Копировать ссылку на сообщение".into()));
         }
@@ -600,6 +607,7 @@ impl App {
             }
             1 | 2 => self.compose_on(&msg, action == 2),
             3 => self.copy_messages(&ids),
+            1610 => if self.model.borrow().demo{let text={let m=self.model.borrow();ids.iter().map(|id|m.row(*id).filter(|r|!r.data.protected&&!r.data.restricted&&!r.data.local_deleted).map(|r|crate::notice_data::safe_text(&crate::rich::preview_message(&r.data),320))).collect::<Option<Vec<_>>>()};if let Some(lines)=text{if let Err(e)=file_ui::clipboard(self.hwnd,&lines.join("\r\n\r\n")){self.alert(&e);}}}else{self.request_batch(&ids,crate::selection::Purpose::CopyPreview)},
             1601 => self.select_quote(&msg),
             15 => {
                 if !self.model.borrow().selected().is_none_or(|c| c.private) {
@@ -989,7 +997,7 @@ impl App {
         let ui=self.ui.borrow();if !ui.selected.is_empty()||!ui.forward.is_empty()||ui.batch.is_some()||ui.zoom.is_some()||ui.recording.is_some(){return None}
         let msg=&m.row(target.id)?.data;if msg.chat_id!=target.chat||!Self::quick_plain(msg)||crate::rich_layout::fingerprint(&msg.format)!=target.version{return None}Some(msg.clone())
     }
-    unsafe fn quick_target_at(&self,x:i32,y:i32)->Option<QuickPress>{
+    unsafe fn quick_target_at(&self,x:i32,y:i32,px:i32,py:i32)->Option<QuickPress>{
         if GetKeyState(VK_CONTROL as i32)<0||GetKeyState(VK_SHIFT as i32)<0||GetKeyState(VK_MENU as i32)<0||self.locked.get()||self.busy.get()||self.panel.open()||self.contact_is_open()||self.picker_open()||self.call_control_hit(x,y)||self.pinned_hit(x,y){return None}
         let g=self.geo.get();if x<g.side||y<HEAD||y>=g.h-BOTTOM-g.extra{return None}
         let profile=self.profile()?.id;let m=self.model.borrow();if m.demo||m.stream||m.bot||!m.ready{return None}let chat=m.selected()?;let chat_id=m.current_id()?;if chat.private||chat.real.as_ref().is_some_and(|d|d.kind=="secret"){return None}
@@ -997,13 +1005,13 @@ impl App {
         // The history renderer registers only clipped plaintext rectangles.
         // Explicit hit tests still disallow interactive overlays that may
         // overlap that rectangle (e.g. floating unread button).
-        let pixel=(g.s(x),g.s(y));if ui.link_at(g,x,y).is_some()||ui.spoiler_hits.iter().any(|(r,_,_,_)|(r.left..r.right).contains(&pixel.0)&&(r.top..r.bottom).contains(&pixel.1))||ui.date_hits.iter().any(|h|(h.rect.left..h.rect.right).contains(&pixel.0)&&(h.rect.top..h.rect.bottom).contains(&pixel.1))||ui.archive_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.bot_social.hits.iter().any(|h|contains(h.rect,x,y))||ui.unread_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.day_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.quote_hits.iter().any(|(r,_,_)|contains(*r,x,y))||ui.origin_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.article_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.forward_at(x,y).is_some(){return None}
+        let pixel=(px,py);if ui.link_at_pixels(px,py).is_some()||ui.spoiler_hits.iter().any(|(r,_,_,_)|(r.left..r.right).contains(&pixel.0)&&(r.top..r.bottom).contains(&pixel.1))||ui.date_hits.iter().any(|h|(h.rect.left..h.rect.right).contains(&pixel.0)&&(h.rect.top..h.rect.bottom).contains(&pixel.1))||ui.archive_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.bot_social.hits.iter().any(|h|contains(h.rect,x,y))||ui.unread_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.day_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.quote_hits.iter().any(|(r,_,_)|contains(*r,x,y))||ui.origin_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.article_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.forward_at(x,y).is_some(){return None}
         let id=ui.quick_text_hits.iter().find(|(r,_)|contains(*r,x,y)).map(|(_,id)|*id)?;let msg=&m.row(id)?.data;if msg.chat_id!=chat_id||!Self::quick_plain(msg){return None}
         Some(QuickPress{profile,chat:chat_id,topic:chat.forum.target(),id,version:crate::rich_layout::fingerprint(&msg.format)})
     }
-    pub unsafe fn quick_reaction_press(&self,x:i32,y:i32){let press=self.quick_target_at(x,y);self.ui.borrow_mut().quick_press=press;}
-    pub unsafe fn quick_reaction_double(&self,x:i32,y:i32){
-        let first=self.ui.borrow_mut().quick_press.take();let Some(target)=self.quick_target_at(x,y)else{return};if first.as_ref()!=Some(&target){return}
+    pub unsafe fn quick_reaction_press(&self,x:i32,y:i32,px:i32,py:i32){let press=self.quick_target_at(x,y,px,py);self.ui.borrow_mut().quick_press=press;}
+    pub unsafe fn quick_reaction_double(&self,x:i32,y:i32,px:i32,py:i32){
+        let first=self.ui.borrow_mut().quick_press.take();let Some(target)=self.quick_target_at(x,y,px,py)else{return};if first.as_ref()!=Some(&target){return}
         let Some(key)=self.preferred_reaction()else{self.alert("Выберите быструю реакцию: Настройки → Аккаунты → Настройки Telegram.");return};if self.ui.borrow().quick_reaction.as_ref().is_some_and(|r|r.started.elapsed()<std::time::Duration::from_secs(30)){return}
         let token=QUICK_SERIAL.fetch_add(1,std::sync::atomic::Ordering::Relaxed);let mut req=social::available(target.chat,target.id);req["row_size"]=serde_json::json!(25);req["@extra"]=serde_json::json!({"op":"quick_reaction_available","chat":target.chat,"id":target.id,"token":token,"profile":target.profile});
         if self.send(req){self.ui.borrow_mut().quick_reaction=Some(QuickReaction{target,key,token,started:std::time::Instant::now(),applying:false});}else{self.alert("Нет подключения к Telegram.");}
@@ -1019,7 +1027,11 @@ impl App {
         if self.send(req){pending.applying=true;pending.started=std::time::Instant::now();self.ui.borrow_mut().quick_reaction=Some(pending);}else{self.alert("Нет подключения к Telegram.");}
         true
     }
-    pub unsafe fn history_click(&self, x: i32, y: i32) -> bool {
+    #[cfg(test)]
+    pub unsafe fn history_click(&self,x:i32,y:i32)->bool{
+        let g=self.geo.get();self.history_click_pixel(x,y,g.s(x),g.s(y))
+    }
+    pub unsafe fn history_click_pixel(&self, x: i32, y: i32,px:i32,py:i32) -> bool {
         let g = self.geo.get();
         if self.ui.borrow().zoom.is_some() {
             self.dismiss();
@@ -1045,29 +1057,30 @@ impl App {
             && (g.h - BOTTOM - g.extra - 48..g.h - BOTTOM - g.extra).contains(&y)
         {
             if self.ui.borrow().recording.is_some(){self.record_click(x);return true;}
-            if x >= g.w - 58 {
+            if !(g.axis().0..g.axis().1).contains(&x){return true}
+            if x >= g.axis().1 - 58 {
                 self.dismiss();
             } else if !self.ui.borrow().uploads.is_empty()
                 && self.ui.borrow().edit.is_none()
-                && x < g.w - 162
+                && x < g.axis().1 - 162
             {
                 self.files_menu(x, y);
-            } else if x >= g.w - 162 && self.ui.borrow().edit.is_none() {
+            } else if x >= g.axis().1 - 162 && self.ui.borrow().edit.is_none() {
                 self.files_menu(x,y);
             }
             return true;
         }
         if y >= g.h - BOTTOM - g.extra {
-            if (g.h-48..g.h-4).contains(&y) && (g.w-120..g.w-84).contains(&x) && self.model.borrow().can_write() && crate::compose_view::link_control_visible(self,&self.ui.borrow()) {
+            if (g.h-48..g.h-4).contains(&y) && crate::composer_geometry::contains(g.composer().preview,x,y) && self.model.borrow().can_write() && crate::compose_view::link_control_visible(self,&self.ui.borrow()) {
                 self.toggle_link_preview(); return true;
             }
-            if (g.h-48..g.h-4).contains(&y) && (g.w-120..g.w-84).contains(&x)&&self.inline_input_ready(){
+            if (g.h-48..g.h-4).contains(&y) && crate::composer_geometry::contains(g.composer().preview,x,y)&&self.inline_input_ready(){
                 self.inline_search();return true;
             }
-            if (g.h-48..g.h-4).contains(&y) && (g.w-120..g.w-84).contains(&x)&&self.reply_keyboard_available(){
+            if (g.h-48..g.h-4).contains(&y) && crate::composer_geometry::contains(g.composer().preview,x,y)&&self.reply_keyboard_available(){
                 self.reply_keyboard();return true;
             }
-            if (g.side + 4..g.side + 44).contains(&x) && self.model.borrow().can_write() {
+            if crate::composer_geometry::contains(g.composer().attach,x,y) && self.model.borrow().can_write() {
                 self.attach_actions(x,y);
                 return true;
             }
@@ -1103,7 +1116,7 @@ impl App {
                 return true;
             }
             let reveal=self.ui.borrow().spoiler_hits.iter().find(|(r,_,_,_)|
-                (r.left..r.right).contains(&g.s(x))&&(r.top..r.bottom).contains(&g.s(y))).map(|(_,id,key,disclosure)|(*id,*key,*disclosure));
+                (r.left..r.right).contains(&px)&&(r.top..r.bottom).contains(&py)).map(|(_,id,key,disclosure)|(*id,*key,*disclosure));
             if let Some((id,key,disclosure))=reveal {
                 if !self.model.borrow().stream {
                     let mut ui=self.ui.borrow_mut();
@@ -1118,9 +1131,9 @@ impl App {
                 return true;
             }
             let date=self.ui.borrow().date_hits.iter().find(|h|
-                (h.rect.left..h.rect.right).contains(&g.s(x))&&(h.rect.top..h.rect.bottom).contains(&g.s(y))).cloned();
+                (h.rect.left..h.rect.right).contains(&px)&&(h.rect.top..h.rect.bottom).contains(&py)).cloned();
             if let Some(hit)=date{self.inspect_date(hit);return true;}
-            let link=self.ui.borrow().link_at(g,x,y).cloned();
+            let link=self.ui.borrow().link_at_pixels(px,py).cloned();
             if let Some(link)=link{
                 self.open_text_link(link);
                 return true;

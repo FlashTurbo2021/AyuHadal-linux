@@ -1,6 +1,6 @@
 //! Pure, fail-closed notification routing and Telegram visibility policy.
 use serde_json::{json,Value};
-use std::{collections::BTreeMap,time::{Duration,Instant}};
+use std::{collections::{BTreeMap,BTreeSet},time::{Duration,Instant}};
 use crate::archive_data::Policy;
 fn n(v:&Value)->i64{v.as_i64().or_else(||v.as_str()?.parse().ok()).unwrap_or_default()}
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
@@ -26,7 +26,7 @@ impl Target{
 #[derive(Clone,Copy,Debug)]struct Setting{mute:Choice<Option<Instant>>,preview:Choice<bool>}
 impl Setting{
     fn parse(v:&Value,scope:bool,now:Instant)->Self{
-        let mute=if !scope&&v["use_default_mute_for"]==true{Choice::Inherit}else if let Some(seconds)=v["mute_for"].as_i64().filter(|n|*n>=0){Choice::Value(if seconds==0{None}else{now.checked_add(Duration::from_secs(seconds as u64))})}else{Choice::Unknown};
+        let mute=if !scope&&v["use_default_mute_for"]==true{Choice::Inherit}else if let Some(seconds)=v["mute_for"].as_i64().filter(|n|(0..=i32::MAX as i64).contains(n)){if seconds==0{Choice::Value(None)}else{now.checked_add(Duration::from_secs(seconds as u64)).map_or(Choice::Unknown,|t|Choice::Value(Some(t)))}}else{Choice::Unknown};
         let preview=if !scope&&v["use_default_show_preview"]==true{Choice::Inherit}else if let Some(on)=v["show_preview"].as_bool(){Choice::Value(on)}else{Choice::Unknown};Self{mute,preview}
     }
 }
@@ -79,7 +79,56 @@ pub fn safe_text(text:&str,limit:usize)->String{text.chars().map(|c|if c=='\n'||
 /// separate forum threads or desktop/in-window quiet modes.
 pub fn stack(rows:&[(Target,bool)],limit:usize)->Vec<(usize,usize)>{let mut groups:Vec<(usize,usize)>=vec![];for (i,(target,quiet)) in rows.iter().enumerate().rev(){if let Some((_,count))=groups.iter_mut().find(|(idx,_)|{let (other,q)=rows[*idx];other.chat==target.chat&&other.topic==target.topic&&q==*quiet}){*count+=1;}else if groups.len()<limit{groups.push((i,1));}}groups}
 pub fn details_allowed(local:bool,server:bool,rule:bool,sensitive:bool)->bool{local&&server&&rule&&!sensitive}
-pub fn auth(chat:i64,text:&str)->bool{if matches!(chat,777000|489000|4244000|42777){return true}let lower=text.to_lowercase();["login code","verification code","confirmation code","one-time password","код входа","код для входа","код подтверждения","одноразовый код","код авторизации","telegram code","код телеграм","security code"].iter().any(|tag|lower.contains(tag))}
+pub fn auth(chat:i64,text:&str)->bool{crate::preview_privacy::sensitive(chat,0,text)}
+
+/// Daily local-time interval, with explicit distinction for overnight ranges.
+/// Equal endpoints are rejected (off is represented by None, not 24 hours).
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct QuietHours{pub start:u16,pub end:u16}
+impl QuietHours{
+    pub fn new(start:u16,end:u16)->Option<Self>{(start<1440&&end<1440&&start!=end).then_some(Self{start,end})}
+    pub fn parse(s:&str)->Option<Self>{let (a,b)=s.split_once('-').or_else(||s.split_once('–')).or_else(||s.split_once('—'))?;fn minute(x:&str)->Option<u16>{let (h,m)=x.trim().split_once(':')?;if h.is_empty()||m.len()!=2||h.len()>2||!h.bytes().chain(m.bytes()).all(|v|v.is_ascii_digit()){return None}let h=h.parse::<u16>().ok()?;let m=m.parse::<u16>().ok()?;(h<24&&m<60).then_some(h*60+m)}Self::new(minute(a)?,minute(b)?)}
+    pub fn active(self,minute:u16)->bool{if minute>=1440{return true}if self.start<self.end{(self.start..self.end).contains(&minute)}else{minute>=self.start||minute<self.end}}
+    pub fn display(self)->String{format!("{:02}:{:02}–{:02}:{:02}",self.start/60,self.start%60,self.end/60,self.end%60)}
+}
+const FILTER_LIMIT:usize=4096;
+fn valid_chat(id:i64)->bool{id!=0&&!crate::secret_data::is_secret(id)}
+/// Profile-local settings, serialized only inside the existing encrypted
+/// Resume. No chat names/text or event content are persisted here.
+#[derive(Default,Clone,Debug,PartialEq,Eq)]pub struct Prefs{
+    pub enabled:bool,pub stream:bool,pub content:bool,pub quiet:Option<QuietHours>,pub only_selected:bool,pub grouped_tray:bool,
+    modes:BTreeMap<i64,u8>,selected:BTreeSet<i64>,
+}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]pub struct LocalDelivery{pub popup:Option<bool>,pub tray:bool}
+impl Prefs{
+    pub fn parse(v:&Value)->Self{
+        let modes=v["modes"].as_object().into_iter().flatten().filter_map(|(id,n)|{let id=id.parse::<i64>().ok()?;let mode=u8::try_from(n.as_u64()?).ok()?;(valid_chat(id)&&mode<=2).then_some((id,mode))}).take(FILTER_LIMIT).collect();
+        let selected=v["selected"].as_array().into_iter().flatten().map(n).filter(|id|valid_chat(*id)).take(FILTER_LIMIT).collect();
+        let quiet=v["quiet"]["start"].as_u64().zip(v["quiet"]["end"].as_u64()).and_then(|(a,b)|QuietHours::new(u16::try_from(a).ok()?,u16::try_from(b).ok()?));
+        Self{enabled:v["enabled"]==true&&(v["quiet"].is_null()||quiet.is_some()),stream:v["stream"]==true,content:v["content"]==true,quiet,only_selected:v["only_selected"]==true,grouped_tray:v["grouped_tray"]==true,modes,selected}
+    }
+    pub fn value(&self)->Value{json!({"enabled":self.enabled,"stream":self.stream,"content":self.content,"modes":self.modes,"quiet":self.quiet.map(|q|json!({"start":q.start,"end":q.end})),"only_selected":self.only_selected,"selected":self.selected,"grouped_tray":self.grouped_tray})}
+    pub fn mode(&self,chat:i64)->u8{self.modes.get(&chat).copied().unwrap_or_default()}
+    pub fn set_mode(&mut self,chat:i64,mode:u8)->bool{if !valid_chat(chat)||mode>2{return false}if mode==0{self.modes.remove(&chat);return true}if !self.modes.contains_key(&chat)&&self.modes.len()>=FILTER_LIMIT{return false}self.modes.insert(chat,mode);true}
+    pub fn chosen(&self,chat:i64)->bool{self.selected.contains(&chat)}
+    pub fn selected(&self)->impl Iterator<Item=i64>+'_ {self.selected.iter().copied()}
+    pub fn count(&self)->usize{self.selected.len()}
+    pub fn toggle(&mut self,chat:i64)->bool{if !valid_chat(chat){return false}if self.selected.remove(&chat){return true}if self.selected.len()>=FILTER_LIMIT{return false}self.selected.insert(chat);true}
+    pub fn active(&self)->bool{self.enabled||self.grouped_tray}
+    /// Local preferences may only suppress or downgrade events after server
+    /// rules. Quiet hours prevent all banner presentation, but a configured
+    /// silent grouped indicator can still count eligible live events.
+    pub fn delivery(&self,chat:i64,server_silent:bool,local_minute:u16,foreground:bool)->LocalDelivery{
+        if self.stream||!valid_chat(chat)||self.only_selected&&!self.chosen(chat)||self.mode(chat)>=2{return LocalDelivery::default()}
+        let mode=self.mode(chat);let quiet=server_silent||mode==1;
+        let popup=if self.enabled&&!self.quiet.is_some_and(|q|q.active(local_minute))&&(!quiet||foreground){Some(quiet)}else{None};
+        LocalDelivery{popup,tray:self.grouped_tray&&mode==0}
+    }
+}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]pub struct GroupCount{pub groups:u32,pub events:u32}
+/// A count of actually admitted events retained in the current session.
+/// Group by exact conversation/topic; never count a server aggregate as an
+/// individual notification and never combine separate forum threads.
+pub fn grouped_counts(targets:impl IntoIterator<Item=Target>)->GroupCount{let mut groups=BTreeSet::new();let mut messages=BTreeSet::new();for t in targets{groups.insert((t.chat,t.topic));messages.insert(t);}GroupCount{groups:groups.len().min(u32::MAX as usize) as u32,events:messages.len().min(u32::MAX as usize) as u32}}
 pub fn tray_count(v:&Value)->Option<u32>{(v["@type"]=="updateUnreadMessageCount"&&v["chat_list"]["@type"]=="chatListMain").then(||n(&v["unread_unmuted_count"]).clamp(0,u32::MAX as i64)as u32)}
 #[cfg(test)]mod tests{
     use super::*;
@@ -93,3 +142,18 @@ pub fn tray_count(v:&Value)->Option<u32>{(v["@type"]=="updateUnreadMessageCount"
     #[test]fn group_membership_revoke_and_server_settings_chat(){let now=Instant::now();let mut r=Rules::default();let mut group=chat(-5);group["type"]=json!({"@type":"chatTypeSupergroup","supergroup_id":42,"is_channel":false});r.event(&group,now);r.event(&chat(1),now);r.event(&json!({"@type":"updateScopeNotificationSettings","scope":{"@type":Scope::Private.tag()},"notification_settings":{"mute_for":0,"show_preview":true}}),now);let t=Target{chat:-5,..target()};assert_eq!(r.decision(t,1,true,now),Decision::Pending);r.event(&json!({"@type":"updateSupergroup","supergroup":{"id":42,"status":{"@type":"chatMemberStatusMember"}}}),now);assert_eq!(r.decision(t,1,true,now),Decision::Allow{preview:true});r.event(&json!({"@type":"updateSupergroup","supergroup":{"id":42,"status":{"@type":"chatMemberStatusLeft"}}}),now);assert_eq!(r.decision(t,1,true,now),Decision::Deny);}
     #[test]fn main_unmuted_count_only_and_sanitized_labels(){assert_eq!(tray_count(&json!({"@type":"updateUnreadMessageCount","chat_list":{"@type":"chatListMain"},"unread_count":100,"unread_unmuted_count":4})),Some(4));assert_eq!(tray_count(&json!({"@type":"updateUnreadMessageCount","chat_list":{"@type":"chatListArchive"},"unread_unmuted_count":4})),None);assert_eq!(safe_text("a\u{202e}b\nc",10),"ab c");}
 }
+#[cfg(test)]mod local_tests{
+    use super::*;
+    #[test]fn quiet_hours_local_midnight_edges(){let night=QuietHours::parse("22:00–07:00").unwrap();assert_eq!(night.display(),"22:00–07:00");for m in [1320,1439,0,419]{assert!(night.active(m))}for m in [420,1000,1319]{assert!(!night.active(m))}let day=QuietHours::parse("9:00-17:30").unwrap();assert!(day.active(540));assert!(day.active(1049));assert!(!day.active(1050));for s in ["25:00-08:00","22:99-08:00","7:1-8:00","22:00-22:00","bad"]{assert!(QuietHours::parse(s).is_none())}}
+    #[test]fn local_delivery_never_enables_disabled_or_nonselected(){let mut p=Prefs{enabled:true,grouped_tray:true,only_selected:true,quiet:QuietHours::parse("22:00-07:00"),..Default::default()};assert_eq!(p.delivery(12,false,800,true),LocalDelivery::default());p.toggle(12);assert_eq!(p.delivery(12,false,1330,true),LocalDelivery{popup:None,tray:true});assert_eq!(p.delivery(12,false,800,false),LocalDelivery{popup:Some(false),tray:true});assert_eq!(p.delivery(12,true,800,false),LocalDelivery{popup:None,tray:true});assert_eq!(p.delivery(12,true,800,true),LocalDelivery{popup:Some(true),tray:true});p.set_mode(12,1);assert_eq!(p.delivery(12,false,800,true),LocalDelivery{popup:Some(true),tray:false});p.set_mode(12,2);assert_eq!(p.delivery(12,false,800,true),LocalDelivery::default());p.set_mode(12,0);p.stream=true;assert_eq!(p.delivery(12,false,800,true),LocalDelivery::default());}
+    #[test]fn old_profile_compatible_and_filter_persisted_separately(){let old=Prefs::parse(&json!({"enabled":true,"content":true,"modes":{"123":1,"17":99}}));assert!(!old.only_selected&&!old.grouped_tray&&old.quiet.is_none());assert_eq!(old.mode(123),1);assert_eq!(old.mode(17),0);let mut p=old;p.only_selected=true;p.grouped_tray=true;p.quiet=QuietHours::parse("22:00-06:00");assert!(p.toggle(123));assert!(!p.toggle(crate::secret_data::chat_id(5).unwrap()));let data=p.value();assert_eq!(Prefs::parse(&data),p);assert!(!Prefs::parse(&Value::Null).chosen(123));assert!(!Prefs::parse(&json!({"enabled":true,"quiet":{"start":9999,"end":120}})).enabled);}
+    #[test]fn real_event_grouper_deduplicates_messages_and_topics(){let a=Target{chat:-4,message:1,topic:Topic::Forum(7)};let b=Target{message:2,..a};let c=Target{topic:Topic::Forum(8),message:3,..a};assert_eq!(grouped_counts([a,a,b,c]),GroupCount{groups:2,events:3});assert_eq!(grouped_counts([]),GroupCount::default());}
+}
+/// Physical-pixel placement constrained to the one monitor's work area. All
+/// rectangles use right/bottom exclusive, so negative monitor origins work.
+pub fn clamp_banner(work:[i32;4],x:i32,y:i32,w:i32,h:i32,margin:i32)->Option<[i32;4]>{
+    let [l,t,r,b]=work;let margin=margin.max(0);let l=l.checked_add(margin)?;let r=r.checked_sub(margin)?;let t=t.checked_add(margin)?;let b=b.checked_sub(margin)?;
+    if w<=0||h<=0||r.checked_sub(l)?<w||b.checked_sub(t)?<h{return None}let x=x.clamp(l,r.checked_sub(w)?);let y=y.clamp(t,b.checked_sub(h)?);Some([x,y,x.checked_add(w)?,y.checked_add(h)?])
+}
+pub fn banner_overlap(a:[i32;4],b:[i32;4])->bool{a[0]<b[2]&&b[0]<a[2]&&a[1]<b[3]&&b[1]<a[3]}
+#[cfg(test)]mod geometry_tests{use super::*;#[test]fn negative_monitor_and_dpi_scaled_dimensions(){let area=[-1920,0,0,1040];let r=clamp_banner(area,-100,1000,522,165,20).unwrap();assert_eq!(r,[-542,855,-20,1020]);assert!(!banner_overlap(r,[-542,690,-20,855]));assert!(banner_overlap(r,[-542,800,-20,900]));assert_eq!(clamp_banner([0,0,200,100],0,0,500,130,10),None);}}

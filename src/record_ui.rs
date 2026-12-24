@@ -102,7 +102,7 @@ fn run(kind:Kind,commands:Receiver<Command>,events:SyncSender<Event>)->Result<Op
         temp=masked;path=dest;
     }
     let name=temp.0.file_name().unwrap_or_default().to_string_lossy().to_string();
-    Ok(Some(Upload{path,name,photo:true,can_photo:true,kind,info,spoiler:false,strip_metadata:false,conversion:None,temp:Some(temp)}))
+    Ok(Some(Upload{path,name,photo:true,can_photo:true,kind,info,spoiler:false,strip_metadata:false,conversion:None,temp:Some(temp),recent_lock:None,recent_digest:None}))
 }
 struct LocalPreview{player:Option<Player>,window:HWND,com:bool}
 impl Drop for LocalPreview{
@@ -177,6 +177,7 @@ impl App{
             else if m.ready&&!m.bot&&!m.stream&&m.may_send(m.active){items.push((7,"Поделиться живой геопозицией…".into()));}
 
         }
+        if self.recent_attachments_available(){items.push((8,"Прикрепить ещё раз…".into()));}
         self.busy.set(true);let n=popup::show(self.hwnd,&items,g.s(x),g.s(y));self.busy.set(false);
         if self.model.borrow().current_id()!=current{return}
         match n{
@@ -187,6 +188,7 @@ impl App{
             5=>self.share_static_location(),
             6=>self.social_composer_menu(),
             7=>self.share_live_location(),
+            8=>self.recent_attachments(),
             _=>{}
         }
     }

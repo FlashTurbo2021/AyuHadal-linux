@@ -194,6 +194,7 @@ impl App {
                 uploads.push(self.prepare_upload(path, Some(temp))?);
             }
         }
+        self.remember_attachments(&uploads);
         self.ui.borrow_mut().uploads.extend(uploads);
         self.refresh_ui();
         SetFocus(self.editor);

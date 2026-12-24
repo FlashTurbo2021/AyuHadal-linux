@@ -230,7 +230,7 @@ unsafe fn quote(p:&Pen,m:&Model,a:&App,msg:&Message,[x,y,w,h]:BoxDip,bg:u32)->Op
     let author=src.as_ref().map(|source|m.author(source)).unwrap_or_else(||"Ответ".into());
     let color=src.as_ref().map_or(0xbcbcbc,|source|m.author_color(source));
     let snippet=src.as_ref().map(|s|crate::quote_ui::snippet(reply,s)).unwrap_or_else(||if pending{"Проверяю цитату…".into()}else{"Цитата недоступна".into()});
-    let thumb=src.as_ref().and_then(|s|s.attachment.as_ref()?.thumb.as_ref());
+    let thumb=src.as_ref().filter(|s|!crate::rich::preview_sensitive(s)&&!s.attachment.as_ref().is_some_and(|a|a.spoiler)).and_then(|s|s.attachment.as_ref()?.thumb.as_ref());
     let tint = |shift: u32| (((color >> shift) & 255) * 12 + ((bg >> shift) & 255) * 88) / 100;
     let fill = tint(16) << 16 | tint(8) << 8 | tint(0);
     p.pill(x, y, w, h, 7, fill, bg);
@@ -415,6 +415,8 @@ unsafe fn footer(
         );
         edge -= width + 27;
     }
+    // Reactions have their own row; timestamps/views/pins cannot cover counts.
+    let edge=x+w-12;
     let mut left = x + 12;
     for (i, (emoji, count, chosen)) in msg.reactions.iter().enumerate() {
         let n = msg.reactions.len() - i;
@@ -432,13 +434,13 @@ unsafe fn footer(
             72
         };
         if left + chip + if n > 1 { 43 } else { 6 } > edge {
-            if !msg.local_deleted{if let Some(rect)=visible_from([left,y+h-31,(edge-left-3).max(0),25],bottom,viewport_top){
+            if !msg.local_deleted{if let Some(rect)=visible_from([left,y+h-59,(edge-left-3).max(0),25],bottom,viewport_top){
                 app.ui.borrow_mut().bot_social.hits.push(crate::bot_social::Hit{rect,id:msg.id,action:crate::bot_social::Action::ReactionsMore});
             }}
             p.text(
                 left,
-                y + h - 31,
-                edge - left - 3,
+                y + h - 59,
+                (edge-left-3).max(1),
                 25,
                 &format!("+{n}"),
                 SUB,
@@ -452,21 +454,21 @@ unsafe fn footer(
         } else {
             (0x191919, 0xe4e4e4)
         };
-        p.pill(left, y + h - 31, chip, 25, 12, fill, bg);
-        if !msg.local_deleted{if let Some(rect)=visible_from([left,y+h-31,chip,25],bottom,viewport_top){
+        p.pill(left, y + h - 59, chip, 25, 12, fill, bg);
+        if !msg.local_deleted{if let Some(rect)=visible_from([left,y+h-59,chip,25],bottom,viewport_top){
             app.ui.borrow_mut().bot_social.hits.push(crate::bot_social::Hit{rect,id:msg.id,action:crate::bot_social::Action::Reaction(emoji.clone())});
         }}
         if let Some(id)=crate::social::custom_id(emoji) {
-            let rect=[left+5,y+h-28,19,19];
+            let rect=[left+5,y+h-56,19,19];
             p.text(rect[0],rect[1],rect[2],rect[3],&emoji_label,SUB,color,DT_CENTER);
             if !msg.local_deleted && !msg.restricted && !msg.protected { app.custom_emoji_preview(p,id,rect,fill); }
-            p.text(left+25,y+h-32,chip-27,26,&number,SUB,color,DT_LEFT);
+            p.text(left+25,y+h-60,chip-27,26,&number,SUB,color,DT_LEFT);
         } else {
-            let rect=[left+5,y+h-28,19,19];
+            let rect=[left+5,y+h-56,19,19];
             if !crate::rich_layout::draw_emoji(p.dc,p.g.rect(rect[0],rect[1],rect[2],rect[3]),&emoji_label,p.g.dpi,color,fill){
                 p.text(rect[0],rect[1],rect[2],rect[3],&emoji_label,SUB,color,DT_CENTER);
             }
-            p.text(left+25,y+h-32,chip-27,26,&number,SUB,color,DT_LEFT);
+            p.text(left+25,y+h-60,chip-27,26,&number,SUB,color,DT_LEFT);
         }
         left += chip + 5;
     }
@@ -594,7 +596,7 @@ unsafe fn archive_attachment(p:&Pen,a:&App,msg:&Message,item:&Attachment,rect:Bo
     let size=item.file.size;let label=if size>=1024*1024{format!("{:.1} МиБ · локальная история",size as f64/1048576.)}else if size>0{format!("{} КиБ · локальная история",size.saturating_add(1023)/1024)}else{"Локальная история".into()};p.text(left,y+27,room,22,&label,SUB,0xcacaca,0);
 }
 unsafe fn archive_quote(p:&Pen,reply:&crate::actions::Reply,[x,y,w,h]:BoxDip,bg:u32,t:&Theme){
-    p.pill(x,y,w,h,7,t.field,bg);p.pill(x,y+2,3,h-4,1,t.accent,t.field);p.text(x+11,y+2,w-18,20,if reply.name.is_empty(){"Ответ"}else{&reply.name},BOLD,t.accent,0);p.text(x+11,y+21,w-18,20,if reply.quote.is_empty(){&reply.label}else{&reply.quote},SUB,0xe3e3e3,0);
+    p.pill(x,y,w,h,7,t.field,bg);p.pill(x,y+2,3,h-4,1,t.accent,t.field);p.text(x+11,y+2,w-18,20,if reply.name.is_empty(){"Ответ"}else{&reply.name},BOLD,t.accent,0);p.text(x+11,y+21,w-18,20,&crate::preview_privacy::orphan_quote(reply.chat,reply.sender,&reply.quote,&reply.label),SUB,0xe3e3e3,0);
 }
 unsafe fn archive_article(p:&Pen,a:&App,msg:&Message,v:&crate::articles::Preview,[x,y,w,h]:BoxDip,bg:u32,t:&Theme){
     p.fill(x,y+5,2,h-10,t.accent);let image=!msg.local_article_preview.is_empty()&&w>=170;let width=w-if image{83}else{13};
@@ -650,16 +652,16 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
     let dc = p.dc;
     let viewport_top=HEAD+a.pinned_height(m);
     a.ui.borrow_mut().clear_hits();
-    let Some(chat) = m.selected() else { return 0 };
+    let Some(chat) = m.selected() else {a.nav.scroll.borrow_mut().clear();return 0 };
     let bar = (if a.ui.borrow().bar() { 48 } else { 0 }) + a.sender_strip();
     let bottom = g.h - BOTTOM - g.extra - bar;
     if bottom <= viewport_top || g.w - g.side < 150 {
-        return 0;
+        a.nav.scroll.borrow_mut().clear();return 0;
     }
     let region = g.rect(g.side, viewport_top, g.w - g.side + 1, bottom - viewport_top);
     let saved = SaveDC(dc);
     IntersectClipRect(dc, region.left, region.top, region.right, region.bottom);
-    let max_w = ((g.w - g.side - 46) * 80 / 100).min(590);
+    let max_w = if g.channel_width>0{let (left,right)=g.axis();right-left}else{((g.w - g.side - 46) * 80 / 100).min(590)};
     let inner = Pen {
         underlay: None,
         ..*p
@@ -723,9 +725,9 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
             && !m.bot
             && !msg.restricted
             && a.ui.borrow().share_allowed(msg.id);
-        let max_w = max_w
+        let max_w = if broadcast {max_w}else{max_w
             .min(g.w - g.side - 48 - if show_avatar { 44 } else { 0 } - if share { 37 } else { 0 })
-            .max(110);
+            .max(110)};
         let author = named.then(|| m.author(msg));
         let receipt = if msg.local_deleted{msg.local_receipt}else if !service && msg.out
             && msg.id > 0
@@ -748,7 +750,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         let article_h = if article.is_some() { crate::articles::CARD_H } else { 0 };
         let special_h=if msg.local_deleted{archive_social_height(msg)}else{crate::bot_social::extra_height(msg,m.stream)};
         let large_visual=!msg.local_deleted&&!m.stream&&crate::bot_social::large(msg,body);
-        let compact = article.is_none() && special_h==0 && !large_visual && !named && msg.card.is_none() && forward_label.is_none()
+        let compact = !broadcast && article.is_none() && special_h==0 && !large_visual && !named && msg.card.is_none() && forward_label.is_none()
             && msg.views == 0
             && item.is_none()
             && msg.reply.is_none()
@@ -816,7 +818,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         let key = (max_w, g.dpi, hash.finish());
         let row = cache.rows.entry(msg.id).or_default();
         if row.key != Some(key) {
-            let text = if m.stream && crate::notice::auth(msg.chat_id, text) {
+            let text = if m.stream && crate::rich::preview_sensitive(msg) {
                 "Код скрыт"
             } else {
                 text
@@ -874,13 +876,13 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
                 } else {
                     24
                 };
-                let width = min_w
+                let width = if broadcast && !service {max_w} else {min_w
                     .max(mw + pad)
                     .max(tw + 30)
                     .max(heading_width)
                     .max(if msg.views > 0 && msg.edited { 240 } else { 0 })
-                    .min(max_w);
-                let tail = if msg.reactions.is_empty() { 30 } else { 38 };
+                    .min(max_w)};
+                let tail = if msg.reactions.is_empty() { 30 } else { 66 };
                 (width, 10 + header + reply + mh + gap + th + tail + article_h+special_h)
             };
 
@@ -933,7 +935,10 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         }
     }
     cache.rows.retain(|_, row| std::mem::take(&mut row.seen));
-    offset = offset.clamp(0, (total + viewport_top + 62 - origin).clamp(0, 2000000));
+    let max_offset=(total+viewport_top+62-origin).clamp(0,2_000_000);
+    offset=offset.clamp(0,max_offset);
+    let anchors=rows.iter().zip(cache.sums.iter()).filter_map(|(visual,pos)|{let msg=if visual.msg.id>0&&!visual.msg.local_deleted{visual.msg}else{*visual.members.iter().find(|m|m.id>0&&!m.local_deleted)?};let row=cache.rows.get(&visual.msg.id)?;Some(crate::nav_data::AnchorRow{id:msg.id,top:pos.top,size:row.h})}).collect();
+    a.nav.scroll.borrow_mut().publish(m,g,crate::nav_data::Range::new(viewport_top,bottom,max_offset,offset,chat.has_more,chat.newer),origin,anchors);
     let base = origin + offset;
     // Include partially visible date and unread separators in the interval.
     let first = cache.sums.partition_point(|r| r.end <= base - bottom);
@@ -980,7 +985,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
             if let Some(r)=visible_from(hit,bottom,viewport_top){a.ui.borrow_mut().day_hits.push((r,date));}
         }
         let service=msg.special.as_ref().is_some_and(|s|s.service) && item.is_none();
-        let x = if service {
+        let x = if service || broadcast {
             g.side+(g.w-g.side-w)/2
         } else if msg.out {
             g.w - 25 - w
@@ -1161,7 +1166,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
             let mut links=Vec::new();
             let mut spoilers=Vec::new();
             let mut covers=Vec::new();let mut dates=Vec::new();
-            let phase=crate::spoiler::phase(a.active.get()&&a.preferences.get().motion);
+            let phase=crate::spoiler::phase(a.active.get()&&crate::visual_system::motion_enabled(a.preferences.get().motion));
             let customs=layout.draw(&inner,text_rect,region,if service{t.secondary}else if msg.out{0xffffff}else{t.ink},bg,&mut links,&mut spoilers,&mut covers,&mut dates,msg.id as u64,phase);
             {
                 let mut ui=a.ui.borrow_mut();
@@ -1184,10 +1189,11 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
             let r=[x+12,media_y+mh+gap+th+article_h,w-24,special_h];
             if msg.local_deleted{if let Some(r)=visible_from(r,bottom,viewport_top){a.ui.borrow_mut().archive_hits.push((r,msg.id));}clip_archive_surface(&inner,r,region,|dc|archive_social(&Pen{dc,..inner},msg,r,bg,t));}else{crate::bot_social::draw(&inner,a,t,msg,r,bottom,bg);}
         }
-        if msg.local_deleted{let r=[x,y+h-38,w,38];if let Some(r)=visible_from(r,bottom,viewport_top){a.ui.borrow_mut().archive_hits.push((r,msg.id));}clip_archive_surface(&inner,r,region,|dc|{let faded=Pen{dc,..inner};footer(&faded,msg,time,bounds,bg,receipt,a,bottom,viewport_top);});}else{footer(&inner,msg,time,bounds,bg,receipt,a,bottom,viewport_top);}
+        if msg.local_deleted{let footer_h=if msg.reactions.is_empty(){38}else{66};let r=[x,y+h-footer_h,w,footer_h];if let Some(r)=visible_from(r,bottom,viewport_top){a.ui.borrow_mut().archive_hits.push((r,msg.id));}clip_archive_surface(&inner,r,region,|dc|{let faded=Pen{dc,..inner};footer(&faded,msg,time,bounds,bg,receipt,a,bottom,viewport_top);});}else{footer(&inner,msg,time,bounds,bg,receipt,a,bottom,viewport_top);}
     }
 
     a.ui.borrow_mut().history = cache;
+    a.reaction_rendered(m,chat);
     let y = base - total;
     if y > viewport_top {
         if let Some(date) = previous_day {
@@ -1229,6 +1235,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         );
     }
     crate::unread::draw(p,m,a,bottom);
+    a.history_scroll_draw(p,t);
     RestoreDC(dc, saved);
     offset
 }

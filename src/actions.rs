@@ -205,7 +205,7 @@ impl Reply {
             let label = if media["@type"] == "messagePhoto" {
                 "Фотография".into()
             } else {
-                crate::rich::preview_content(media).chars().take(128).collect()
+                crate::rich::preview_content_for(number(&target["chat_id"]),sender,media).chars().take(128).collect()
             };
             (thumb, label)
         };

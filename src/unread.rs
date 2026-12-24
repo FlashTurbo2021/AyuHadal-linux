@@ -31,7 +31,7 @@ pub unsafe fn draw(p:&Pen,m:&Model,a:&App,bottom:i32){
     let Some(c)=m.selected()else{return};
     if m.stream||m.demo||m.bot||!m.ready||!a.ui.borrow().selected.is_empty()||!a.ui.borrow().forward.is_empty(){return}
     let counts=active_counts(c);
-    let mut y=bottom-54;
+    let mut y=bottom-54-if a.history_jump_visible(){46}else{0};
     let x=p.g.w-68;
     if x<p.g.side+16{return}
     let theme=view::theme();

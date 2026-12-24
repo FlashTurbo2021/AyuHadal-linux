@@ -1,255 +1,101 @@
-//! MCP only deals with user-defined routes and the agent's own outgoing text.
+//! MCP has one explicit application/route grant per launch credential. All
+//! sends are durably reserved before TDLib acceptance; no current/default path.
 use super::*;
-use crate::profiles::Target;
-use serde_json::{json, Value};
-
-fn fail(reason: &str) -> Value {
-    json!({"ok":false,"error":reason})
-}
-
-fn resolve(target: &str, items: &[Target], m: &Model) -> Option<(i64, bool)> {
-    let key = target.trim().to_lowercase();
-    let chat = match key.as_str() {
-        "" => items.first()?.chat,
-        "saved" if !m.bot && m.me > 0 => m.me,
-        "current" => m.current_id()?,
-        _ => items.iter().find(|t| t.alias.to_lowercase() == key)?.chat,
-    };
-    let confirm = key == "current" || !items.iter().any(|t| t.chat == chat);
-    Some((chat, confirm))
-}
-impl App {
-    pub unsafe fn astra_action(&self, action: usize) {
-        if self.busy.get() {
-            return;
-        }
-        let (me, ready, _bot, current) = {
-            let m = self.model.borrow();
-            (m.me, m.ready, m.bot, m.current_id())
-        };
-        if !ready || me == 0 {
-            self.alert("Сначала войди в аккаунт или подключи бота. Затем открой нужный диалог и открой настройки «Астра и MCP» для уведомлений.");
-            return;
-        }
-        let Some(p) = self.profile() else {
-            return;
-        };
-        let mut list = self.targets.borrow().clone();
-        if action == 4 {
-            self.alert("Открой личный диалог с другим своим аккаунтом, канал или «Избранное» и добавь его в разделе «Астра и MCP». Укажи местное имя, например «Телефон». Галочка отмечает основной адресат.\n\nMCP может отправлять уведомления по сохранённому имени, пока Hadal открыт и выбран этот профиль. Разовая отправка в текущий чат требует подтверждения. Содержимое входящих сообщений в MCP не передаётся.");
-            return;
-        }
+use crate::{mcp_scope as scope,mcp_state};
+use serde_json::{json,Value};
+use std::collections::BTreeSet;
+fn fail(s:&str)->Value{json!({"ok":false,"error":s})}
+fn now()->i64{crate::date_ui::now()}
+fn n(v:&Value)->i64{live::number(v)}
+#[derive(Clone,Debug,PartialEq,Eq)]struct Selection{chat:i64,kind:scope::Kind,topic:i32,topic_name:String,chat_name:String,reply_possible:bool}
+impl App{
+    fn selection_for_grant(&self,saved:bool)->Option<Selection>{let m=self.model.borrow();if !m.ready||m.me<=0||m.demo{return None}if saved&&m.bot{return None}if saved{return Some(Selection{chat:m.me,kind:scope::Kind::Private(m.me),topic:0,topic_name:String::new(),chat_name:"Избранное".into(),reply_possible:false})}
+        let c=m.selected()?;let d=c.real.as_ref()?;if !m.may_send(m.active)||c.forum.scope.is_some()||c.blocked||!c.send_as.is_null()&&crate::group_data::sender(&c.send_as)!=Some((false,m.me)){return None}
+        let kind=match d.kind.as_str(){"private"|"saved"=>scope::Kind::Private(if d.kind=="saved"{m.me}else{c.peer_user}),"group" if c.supergroup>0=>scope::Kind::Super(c.supergroup),"group" if c.basic_group>0=>scope::Kind::Basic(c.basic_group),_=>return None};
+        let topic=if m.is_forum(m.active){c.forum.active}else{0};if m.is_forum(m.active)&&topic<=0{return None}let topic_name=if topic>0{let t=c.forum.topics.iter().find(|t|t.id==topic&&!t.closed)?;scope::safe_label(&t.name,150)?}else{String::new()};let chat_name=scope::safe_label(&d.title,150)?;
+        Some(Selection{chat:d.id,kind,topic,topic_name,chat_name,reply_possible:!m.bot&&!c.bot_dialog&&topic==0&&matches!(kind,scope::Kind::Private(peer) if peer>0&&peer!=m.me&&peer==d.id)})
+    }
+    fn mcp_ready(&self)->Option<(profiles::Profile,i64)>{if self.locked.get(){return None}let p=self.profile()?;let m=self.model.borrow();if !m.ready||m.me<=0||m.demo||!self.mcp_scope.borrow().ready(&p,m.me){return None}Some((p,m.me))}
+    fn mcp_save(&self,p:&profiles::Profile,next:scope::Store)->Result<(),String>{let result=self.mcp_scope.borrow_mut().commit(p,next);self.targets.replace(self.mcp_scope.borrow().targets());result}
+    unsafe fn mcp_copy_token(&self,mut token:String){let button=modal::confirm(self.hwnd,"Новый ключ интеграции","Ключ одноразово доступен здесь. Скопировать его в буфер обмена для настройки переменной окружения HADAL_MCP_TOKEN указанного приложения? Не вставляй его в обычный чат, историю агенту или инструмент MCP. При утрате нажми «Продлить и сменить ключ».","Скопировать");if button&&!self.locked.get(){if mcp_state::copy_capability(self.hwnd,&token).is_err(){if !self.locked.get()&&modal::confirm(self.hwnd,"Нет безопасного копирования","Windows не смогла отключить историю или облачную синхронизацию буфера. Показать ключ только в этом локальном окне вместо копирования?", "Показать локально")&&!self.locked.get(){let mut detail=format!("HADAL_MCP_TOKEN:\n{token}\n\nКлюч не был скопирован. Введи его вручную в локальную конфигурацию интеграции.");modal::confirm(self.hwnd,"Локальный ключ интеграции",&detail,"Закрыть");config::wipe(&mut detail);}}}config::wipe(&mut token);}
+    pub unsafe fn astra_action(&self,action:usize){if self.busy.get()||self.locked.get(){return}
+        if action==4{self.alert("Астра/MCP работает только через локальный Hadal.exe той же Windows-сессии и отдельный ключ интеграции. Старые разрешения по имени/default/current отключены. Открой нужный чат или конкретную тему форума, добавь маршрут, укажи приложение и скопируй его новый ключ. Запускай MCP с переменной окружения HADAL_MCP_TOKEN; ключ не является аргументом инструмента. hadal_list_targets вернёт непрозрачный route. Для каждой отправки обязательны route и key. Повторы не отправляются 30 дней, unknown означает неопределённый результат известной отправки. Разрешение можно отозвать, срок 30 дней. Ответы с телефона включаются отдельно только в личном диалоге и доступны лишь как данные конкретного незавершённого вопроса.");return}
+        let Some((p,me))=self.mcp_ready()else{self.alert("Журнал MCP недоступен или профиль не подключён. Старые разрешения не используются. При повреждённом журнале не сбрасывай его: неизвестные отправки защищены от повторов.");return};
         self.busy.set(true);
-        let change = (|| -> bool {
-            if action == 1 || action == 2 {
-                let Some(chat) = (if action == 1 { current } else { Some(me) }) else {
-                    return false;
-                };
-                if action == 1 && !self.model.borrow().may_send(self.model.borrow().active) {
-                    self.alert("В этот чат отправка недоступна.");
-                    return false;
-                }
-                if list.iter().any(|t| t.chat == chat) {
-                    self.alert(
-                        "Этот чат уже есть в списке. Выбери его имя в разделе «Астра и MCP».",
-                    );
-                    return false;
-                }
-                let Some(alias)=modal::prompt(self.hwnd,"Адресат Астры","Короткое имя для MCP. Например, «Телефон». Оно будет видно агенту, название чата останется в Hadal.",false,48)else{return false;};
-                let title = self.title_for(chat);
-                let label = alias.trim();
-                let what=format!("Профиль — {}\nДиалог — {title}\nID диалога — {chat}\nИмя для MCP — {label}\n\nРазрешить MCP отправлять сюда уведомления без дополнительного запроса? Проверь, что это твой адресат. В группе или канале текст смогут видеть другие участники.\n\nРазрешение можно убрать в разделе «Астра и MCP».",p.name);
-                if !modal::confirm(self.hwnd, "Разрешение на уведомления", &what, "Разрешить")
-                {
-                    return false;
-                }
-                list.push(Target {
-                    alias: label.into(),
-                    chat,
-                });
-                true
-            } else if action == 3 {
-                if !modal::confirm(
-                    self.hwnd,
-                    "Отключить уведомления",
-                    "Убрать все сохранённые адресаты этого профиля?",
-                    "Отключить",
-                ) {
-                    return false;
-                }
-                list.clear();
-                true
-            } else if action >= 100 && action - 100 < list.len() {
-                let idx = action - 100;
-                let entry = &list[idx];
-                let items = vec![
-                    (201, "Сделать основным".into()),
-                    (202, "Убрать разрешение…".into()),
-                    (203, "Открыть диалог".into()),
-                ];
-                let g = self.geo.get();
-                match popup::show(self.hwnd, &items, g.s(g.w - 360), g.s(125)) {
-                    201 => {
-                        let chosen = list.remove(idx);
-                        list.insert(0, chosen);
-                        true
+        if matches!(action,1|2){let saved=action==2;let selected=self.selection_for_grant(saved);if let Some(sel)=selected{
+                let application=modal::prompt(self.hwnd,"Приложение интеграции","Местное название, например Codex. Разрешение привязано к ключу этой интеграции и только выбранному маршруту.",false,48).and_then(|x|scope::safe_label(&x,48));
+                let alias=application.as_ref().and_then(|_|modal::prompt(self.hwnd,"Название маршрута","Местное имя для интеграции, например «Телефон». Не идентификатор Telegram.",false,48)).and_then(|x|scope::safe_label(&x,48));
+                if let (Some(application),Some(alias))=(application,alias){let replies=sel.reply_possible&&modal::confirm(self.hwnd,"Разрешить ответы с телефона?",&format!("Только первый текстовый ответ через Reply от этого конкретного пользователя (ID {}). Только на вопрос текущей интеграции и не более 24 часов. Запросы на произвольное чтение чата и выполнение команд запрещены.",sel.chat),"Разрешить ответы");
+                    let detail=format!("Профиль: {} · аккаунт {me}\nИнтеграция: {application}\nМаршрут: {alias}\nЧат: {} · ID {}\nТема: {} · ID {}\n\nРазрешить этому локальному ключу отправлять только сюда уведомления 30 дней? Лимиты: 5/мин, 40/час. В группе или теме сообщения доступны участникам. Ответы через Reply: {}. Отзыв в настройках; уже принятая Telegram отправка не может быть гарантированно отменена.",p.name,sel.chat_name,sel.chat,if sel.topic==0{"Нет"}else{&sel.topic_name},sel.topic,if replies{"Да"}else{"Нет"});
+                    if modal::confirm(self.hwnd,"Разрешение интеграции MCP",&detail,"Разрешить")&&!self.locked.get()&&self.mcp_ready().is_some_and(|(q,id)|q==p&&id==me)&&self.selection_for_grant(saved).as_ref()==Some(&sel){
+                        let result=(||->Result<String,String>{let mut store=self.mcp_scope.borrow().store.clone().ok_or("Журнал недоступен.")?;if store.grants.len()>=scope::MAX_GRANTS{return Err("Достигнут лимит 32 разрешений.".into())}let at=now();if at<=0||at<store.clock{return Err("Проверь системное время Windows.".into())}let mut token=profiles::mcp_token()?;let hash=match profiles::mcp_hash(&token){Ok(v)=>v,Err(e)=>{config::wipe(&mut token);return Err(e)}};let handle=match profiles::mcp_nonce(){Ok(v)=>format!("route_{v}"),Err(e)=>{config::wipe(&mut token);return Err(e)}};if store.grants.iter().any(|g|g.handle==handle||g.hash==hash){config::wipe(&mut token);return Err("Не удалось создать уникальный ключ.".into())}store.prune(at);store.grants.push(scope::Route{handle,alias,integration:application,chat:sel.chat,kind:sel.kind,topic:sel.topic,topic_name:sel.topic_name,chat_name:sel.chat_name,reply:replies,until:at+scope::SCOPE_TTL,hash});if let Err(e)=self.mcp_save(&p,store){config::wipe(&mut token);return Err(e)}Ok(token)})();match result{Ok(token)=>self.mcp_copy_token(token),Err(e)=>self.alert(&e)}
                     }
-                    202 => {
-                        if modal::confirm(
-                            self.hwnd,
-                            "Убрать разрешение",
-                            &format!(
-                                "Прекратить отправку уведомлений по имени «{}»?",
-                                entry.alias
-                            ),
-                            "Убрать",
-                        ) {
-                            list.remove(idx);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    203 => {
-                        let i = self.model.borrow().ids.get(&entry.chat).copied();
-                        if let Some(i) = i {
-                            self.close_settings();
-                            self.select(i);
-                        } else {
-                            self.alert("Диалог пока не загружен. Обнови список чатов.");
-                        }
-                        false
-                    }
-                    _ => false,
                 }
-            } else {
-                false
-            }
-        })();
-        self.busy.set(false);
-        if change && self.model.borrow().me == me && self.model.borrow().ready {
-            match profiles::save_targets(&p, me, &list) {
-                Ok(()) => {
-                    self.targets.replace(list);
-                    InvalidateRect(self.hwnd, null(), 0);
-                }
-                Err(e) => self.alert(&e),
-            }
-        }
+            }else{self.alert("Выбери доступный обычный чат или конкретную открытую тему форума. Секретные чаты, каналы, комментарии и неопределённая общая лента форума не подходят.");}}
+        else if action==3{if modal::confirm(self.hwnd,"Отозвать MCP-доступ","Удалить все разрешения интеграций этого профиля? Все ключи отправок остаются в журнале минимум 30 дней. Уже принятые TDLib отправки не повторяются.","Отозвать")&&self.mcp_ready().is_some_and(|(q,id)|q==p&&id==me){let store=self.mcp_scope.borrow().store.clone();if let Some(mut store)=store{store.revoke_all();if let Err(e)=self.mcp_save(&p,store){self.alert(&format!("{e}\nИзменение не сохранено. После перезапуска прежний ключ может остаться действующим, поэтому отзови его снова после устранения ошибки."));}}}}
+        else if let Some(index)=action.checked_sub(100){let grant=self.mcp_scope.borrow().store.as_ref().and_then(|s|s.grants.get(index)).cloned();if let Some(g)=grant{let ggeo=self.geo.get();let items=vec![(201,"Продлить и сменить ключ…".into()),(202,"Отозвать разрешение…".into()),(203,"Показать область доступа".into())];match popup::show(self.hwnd,&items,ggeo.s(ggeo.w-360),ggeo.s(125)){
+                201=>{let detail=format!("Продлить разрешение для {} к {} (ID {}, тема {}) ещё на 30 дней и сменить ключ? Старый ключ перестанет работать. История ключей отправки и route сохраняются.",g.integration,g.chat_name,g.chat,g.topic);if modal::confirm(self.hwnd,"Сменить ключ MCP",&detail,"Сменить")&&self.mcp_ready().is_some_and(|(q,id)|q==p&&id==me){let result=(||->Result<String,String>{let mut store=self.mcp_scope.borrow().store.clone().ok_or("Журнал недоступен.")?;let at=now();if at<store.clock||at<=0{return Err("Проверь системное время.".into())}let mut token=profiles::mcp_token()?;let hash=match profiles::mcp_hash(&token){Ok(v)=>v,Err(e)=>{config::wipe(&mut token);return Err(e)}};if store.grants.iter().any(|r|r.hash==hash){config::wipe(&mut token);return Err("Невозможно создать уникальный ключ.".into())}let Some(grant)=store.grants.iter_mut().find(|r|**r==g)else{config::wipe(&mut token);return Err("Разрешение изменилось.".into())};grant.hash=hash;grant.until=at+scope::SCOPE_TTL;store.prune(at);if let Err(e)=self.mcp_save(&p,store){config::wipe(&mut token);return Err(e)}Ok(token)})();match result{Ok(token)=>self.mcp_copy_token(token),Err(e)=>self.alert(&e)}}},
+                202=>{if modal::confirm(self.hwnd,"Отозвать MCP-доступ",&format!("Отозвать разрешение {} / {}? Новые запросы и повторные отправки не допускаются.",g.integration,g.alias),"Отозвать")&&self.mcp_ready().is_some_and(|(q,id)|q==p&&id==me){let store=self.mcp_scope.borrow().store.clone();if let Some(mut store)=store{store.revoke(&g.handle);if let Err(e)=self.mcp_save(&p,store){self.alert(&format!("{e}\nИзменение не сохранено. После перезапуска прежний ключ может остаться действующим, поэтому отзови его снова после устранения ошибки."));}}}},
+                203=>self.alert(&format!("Профиль {} · аккаунт {me}\nИнтеграция {}\nМаршрут {}\nЧат {} · ID {}\nТема {} · ID {}\nОтветы: {}\nОставшийся срок: {} ч",p.name,g.integration,g.handle,g.chat_name,g.chat,g.topic_name,g.topic,if g.reply{"да"}else{"нет"},(g.until-now()).max(0)/3600)),_=>{}
+            }}}
+        self.busy.set(self.locked.get());InvalidateRect(self.hwnd,null(),0);
     }
-    fn title_for(&self, chat: i64) -> String {
-        let m = self.model.borrow();
-        if chat == m.me && !m.bot {
-            return "Избранное".into();
-        }
-        m.ids
-            .get(&chat)
-            .map(|&i| {
-                m.chats[i]
-                    .name
-                    .chars()
-                    .filter(|c| {
-                        !c.is_control()
-                            && !matches!(*c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-                    })
-                    .collect()
-            })
-            .unwrap_or_else(|| "Чат Telegram".into())
+    pub unsafe fn ipc(&self){let Some(msg)=self.endpoint.borrow().as_ref().and_then(|r|r.try_recv().ok())else{return};if msg.expired(){return}
+        if msg.value==json!({"op":"activate_existing_window","version":1}){self.tray_restore();msg.respond(json!({"activated":true}));return}
+        self.mcp_receive(msg);
     }
-    pub unsafe fn ipc(&self) {
-        let Some(msg) = self
-            .endpoint
-            .borrow()
-            .as_ref()
-            .and_then(|r| r.try_recv().ok())
-        else {
-            return;
-        };
-        if msg.expired() {
-            return;
-        }
-        // This exact command is accepted only through the pre-existing named
-        // pipe's same-logon, same-session and same-executable authentication.
-        // It restores the main window, including its PIN screen; it never
-        // unlocks or exposes messages, and is not a public MCP tool.
-        if msg.value==serde_json::json!({"op":"activate_existing_window","version":1}){self.tray_restore();msg.respond(serde_json::json!({"activated":true}));return}
-        let result = self.mcp_request(&msg);
-        msg.respond(result);
+    unsafe fn mcp_receive(&self,msg:bridge::Pending){
+        let Some((p,_me))=self.mcp_ready()else{msg.respond(fail("Hadal заблокирован, профиль не готов или журнал MCP недоступен."));return};let v=&msg.value;
+        if v.as_object().is_none_or(|o|o.len()!=3||!o.keys().all(|k|matches!(k.as_str(),"name"|"arguments"|"capability"))){msg.respond(fail("Некорректный запрос интеграции."));return}
+        let name=v["name"].as_str().unwrap_or("");let args=&v["arguments"];if !mcp::validate(name,args){msg.respond(fail("Обязательны разрешённые route и key; устаревшие псевдонимы не принимаются."));return}
+        let Some(cap)=v["capability"].as_str().filter(|s|scope::token(s))else{msg.respond(fail("Нет действующего разрешения приложения."));return};let Ok(hash)=profiles::mcp_hash(cap)else{msg.respond(fail("Нет действующего разрешения приложения."));return};let at=now();let route=args["route"].as_str();let grant=self.mcp_scope.borrow().store.as_ref().and_then(|s|s.auth(&hash,route,at)).cloned();let Some(grant)=grant else{msg.respond(fail("Маршрут не принадлежит действующему разрешению этого профиля/приложения."));return};
+        if name=="hadal_status"{msg.respond(json!({"ok":true,"connected":self.model.borrow().connected,"authorized":true,"scope":grant.public()}));return}
+        if name=="hadal_list_targets"{msg.respond(json!({"ok":true,"targets":[grant.public()]}));return}
+        let key=args["key"].as_str().unwrap_or("");if matches!(name,"hadal_notification_status"|"hadal_question_status"){let result=self.mcp_scope.borrow().status(&grant.handle,key,at,name=="hadal_question_status");msg.respond(result);return}
+        let ask=name=="hadal_ask";if ask&&(!grant.reply||p.bot){msg.respond(fail("Ответы не разрешены для этого личного маршрута."));return}
+        let Ok(fingerprint)=profiles::mcp_payload_hash(&grant.handle,key,ask,args["text"].as_str().unwrap_or(""))else{msg.respond(fail("Не удалось проверить идентичность текста запроса."));return};
+        let duplicate={let state=self.mcp_scope.borrow();state.store.as_ref().and_then(|s|s.find(&grant.handle,key)).filter(|r|at<r.created.saturating_add(scope::RETENTION)).map(|r|if r.same_payload(ask,&fingerprint){state.status(&grant.handle,key,at,ask)}else{fail("Конфликт: тот же route/key использован с другим текстом или типом операции. Сообщение не отправлено.")})};if let Some(mut result)=duplicate{result["duplicate"]=json!(true);msg.respond(result);return}
+        if self.busy.get()||IsWindowEnabled(self.hwnd)==0||!self.model.borrow().connected{msg.respond(fail("Hadal занят или Telegram не подключён; отправка не выполнена."));return}
+        let Ok(seq)=profiles::mcp_nonce()else{msg.respond(fail("Не удалось создать идентификатор проверки."));return};let pending=mcp_state::PendingRoute{msg,route:grant,seq,phase:1,regular:false};self.mcp_query(pending,json!({"@type":"getChat"}));
     }
-    unsafe fn mcp_request(&self, msg: &bridge::Pending) -> Value {
-        if self.locked.get(){return fail("Hadal заблокирован. Разблокируй приложение.");}
-        let v = &msg.value;
-        let name = v["name"].as_str().unwrap_or("");
-        let args = &v["arguments"];
-        if !mcp::validate(name, args) {
-            return fail("Некорректный запрос.");
-        }
-        let (me, ready, bot, current) = {
-            let m = self.model.borrow();
-            (m.me, m.ready, m.bot, m.current_id())
-        };
-        if name == "hadal_status" {
-            return json!({"ok":true,"connected":ready && me>0 && self.model.borrow().connected,"authorized":ready && me>0,"bot":bot,"targets":self.targets.borrow().len(),"open_chat":current.is_some()});
-        }
-        if !ready || me == 0 {
-            return fail("В Hadal нужно выбрать профиль Telegram и войти.");
-        }
-        if name == "hadal_list_targets" {
-            let items = self.targets.borrow();
-            return json!({"ok":true,"targets":items.iter().map(|t|&t.alias).collect::<Vec<_>>(),"default":items.first().map(|t|&t.alias),"can_use_saved":!bot,"can_request_current":current.is_some()});
-        }
-        if name == "hadal_notification_status" {
-            return json!({"ok":true,"state":self.book.borrow().status(args["key"].as_str().unwrap_or("")).unwrap_or("unknown")});
-        }
-        if name != "hadal_notify" || self.busy.get() || IsWindowEnabled(self.hwnd) == 0 {
-            return fail("Сейчас Hadal занят. Отправка не выполнена.");
-        }
-        let target = args["target"].as_str().unwrap_or("");
-        let route = resolve(target, &self.targets.borrow(), &self.model.borrow());
-        let Some((chat, ask)) = route else {
-            return fail("Адресат не задан или недоступен. Настрой его в разделе «Астра и MCP».");
-        };
-        if let Some(idx) = self.model.borrow().ids.get(&chat) {
-            if !self.model.borrow().may_send(*idx) {
-                return fail("Отправка в этот диалог недоступна.");
-            }
-        } else if chat != me {
-            return fail("Этот чат ещё не загружен. Открой его в Hadal перед отправкой.");
-        }
-        let body = args["text"].as_str().unwrap_or("");
-        let key = args["key"].as_str();
-        if let Some(state) = key.and_then(|k| self.book.borrow().status(k)) {
-            return json!({"ok":!matches!(state,"failed"|"unknown"),"duplicate":true,"state":state});
-        }
-        let text = format!("Астра\n\n{body}");
-        if ask {
-            let prompt = format!(
-                "Получатель — {}\nID — {chat}\n\n{text}",
-                self.title_for(chat)
-            );
-            self.busy.set(true);
-            let accepted =
-                modal::confirm(self.hwnd, "Разовая отправка из MCP", &prompt, "Отправить");
-            self.busy.set(false);
-            if !accepted {
-                return fail("Отправка отменена.");
-            }
-            let m = self.model.borrow();
-            if !m.ready
-                || m.me != me
-                || (target.eq_ignore_ascii_case("current") && m.current_id() != Some(chat))
-            {
-                return fail("Чат или аккаунт изменился.");
-            }
-        }
-        if msg.expired() {
-            return fail("Время подтверждения истекло.");
-        }
-        match self.queue_message(chat,&text,key,false){
-            Ok(())=>json!({"ok":true,"state":"queued"}),
-            Err(_)=>fail("Не удалось поставить уведомление в очередь. Проверь доступность чата и ключ отправки.")
-        }
+    fn mcp_query(&self,pending:mcp_state::PendingRoute,mut request:Value){
+        if request["@type"]=="getChat"{request["chat_id"]=json!(pending.route.chat);}request["@extra"]=json!({"op":"mcp_check","seq":pending.seq,"phase":pending.phase});let mut state=self.mcp_scope.borrow_mut();state.sweep();if state.pending.is_some(){drop(state);pending.msg.respond(fail("Предыдущая проверка ещё не завершилась."));return}state.pending=Some(pending);drop(state);if !self.send(request){if let Some(p)=self.mcp_scope.borrow_mut().pending.take(){p.msg.respond(fail("Не удалось проверить разрешённый маршрут. Отправка не выполнена."));}}
     }
+    unsafe fn mcp_check_event(&self,v:&Value){let ex=&v["@extra"];let pending={let mut s=self.mcp_scope.borrow_mut();if s.pending.as_ref().is_none_or(|p|ex["seq"].as_str()!=Some(&p.seq)||ex["phase"]!=p.phase){return}s.pending.take()};let Some(mut pending)=pending else{return};if pending.msg.expired(){return}let Some((p,me))=self.mcp_ready()else{pending.msg.respond(fail("Профиль изменился."));return};if v["@type"]=="error"{pending.msg.respond(fail("Telegram не подтвердил права или существование маршрута."));return}
+        if pending.phase==1{if !pending.route.valid_chat(v,me){pending.msg.respond(fail("Чат, отправитель или разрешённые свойства маршрута изменились."));return}pending.regular=v["permissions"]["can_send_basic_messages"]==true;
+            let request=match pending.route.kind{scope::Kind::Private(user)=>{pending.phase=4;json!({"@type":"getUser","user_id":user})},scope::Kind::Basic(id)=>{pending.phase=2;json!({"@type":"getBasicGroup","basic_group_id":id})},scope::Kind::Super(id)=>{pending.phase=2;json!({"@type":"getSupergroup","supergroup_id":id})}};self.mcp_query(pending,request);return
+        }
+        if pending.phase==2{if !pending.route.member_allowed(v,pending.regular){pending.msg.respond(fail("Права группы или тип форума изменились. Отправка не выполнена."));return}if pending.route.topic>0{pending.phase=3;let request=json!({"@type":"getForumTopic","chat_id":pending.route.chat,"forum_topic_id":pending.route.topic});self.mcp_query(pending,request);return}}
+        else if pending.phase==3{if !pending.route.valid_topic(v){pending.msg.respond(fail("Разрешённая тема закрыта, скрыта или недоступна."));return}}
+        else if pending.phase==4{let ask=pending.msg.value["name"]=="hadal_ask";let expected=if let scope::Kind::Private(id)=pending.route.kind{id}else{0};if v["@type"]!="user"||n(&v["id"])!=expected||v["have_access"]!=true||!v["restriction_info"].is_null()||n(&v["paid_message_star_count"])!=0||!matches!(v["type"]["@type"].as_str(),Some("userTypeRegular"|"userTypeBot"))||ask&&(v["type"]["@type"]!="userTypeRegular"||expected==me){pending.msg.respond(fail("Получатель личного диалога недоступен или не соответствует разрешению ответов."));return}}
+        else{pending.msg.respond(fail("Некорректная проверка маршрута."));return}
+        self.mcp_commit_send(pending,p,me);
+    }
+    unsafe fn mcp_commit_send(&self,pending:mcp_state::PendingRoute,p:profiles::Profile,me:i64){if pending.msg.expired(){return}let at=now();if self.busy.get()||self.locked.get()||!self.model.borrow().connected||self.profile().as_ref()!=Some(&p)||self.model.borrow().me!=me||IsWindowEnabled(self.hwnd)==0{pending.msg.respond(fail("Сеанс изменился; отправка не выполнена."));return}
+        {let m=self.model.borrow();if let Some(&i)=m.ids.get(&pending.route.chat){if let Some(c)=m.chats.get(i){let sender_changed=!c.send_as.is_null()&&crate::group_data::sender(&c.send_as)!=Some((false,me));let topic_closed=pending.route.topic>0&&c.forum.topics.iter().any(|t|t.id==pending.route.topic&&(t.closed||scope::safe_label(&t.name,150).as_deref()!=Some(&pending.route.topic_name)));if c.blocked||sender_changed||topic_closed{drop(m);pending.msg.respond(fail("Условия отправки изменились после проверки. Сообщение не отправлено."));return}}}}
+        let cap=pending.msg.value["capability"].as_str().unwrap_or("");let Ok(hash)=profiles::mcp_hash(cap)else{pending.msg.respond(fail("Разрешение недоступно."));return};let Some(mut next)=self.mcp_scope.borrow().store.clone()else{pending.msg.respond(fail("Журнал MCP недоступен."));return};if next.auth(&hash,Some(&pending.route.handle),at)!=Some(&pending.route){pending.msg.respond(fail("Разрешение отозвано или изменилось."));return}
+        let args=&pending.msg.value["arguments"];let key=args["key"].as_str().unwrap_or("");let ask=pending.msg.value["name"]=="hadal_ask";let body=args["text"].as_str().unwrap_or("");let mut text=if ask{format!("Астра · вопрос\n\n{body}\n\nОтветь именно через «Ответить» на это сообщение в течение 24 часов.")}else{format!("Астра\n\n{body}")};if text.encode_utf16().count()>self.text_limits().text{config::wipe(&mut text);pending.msg.respond(fail("Превышен лимит текста Telegram."));return}
+        let Ok(fingerprint)=profiles::mcp_payload_hash(&pending.route.handle,key,ask,body)else{config::wipe(&mut text);pending.msg.respond(fail("Не удалось вычислить отпечаток операции."));return};if let Err(e)=next.reserve(&pending.route,key,&pending.seq,&fingerprint,ask,at){config::wipe(&mut text);pending.msg.respond(fail(e));return}
+        // Durable unknown is published before the first irreversible queue call.
+        // Crash at any later instruction cannot release this logical key.
+        if let Err(e)=self.mcp_scope.borrow_mut().commit(&p,next){config::wipe(&mut text);pending.msg.respond(fail(&e));return}
+        let mut req=network::text_request(pending.route.chat,&text,0);config::wipe(&mut text);req["topic_id"]=pending.route.topic_value();req["@extra"]=json!({"op":"mcp_send","txn":pending.seq,"chat":pending.route.chat,"topic":pending.route.topic});
+        let enqueued=if pending.msg.expired(){config::clear_value(&mut req);false}else{self.send(req)};if !enqueued{let _=self.mcp_scope.borrow_mut().fail_before_enqueue(&p,&pending.seq);pending.msg.respond(fail("Запрос не поставлен в очередь. Ключ сохранён; не повторяй его автоматически."));return}
+        self.mcp_scope.borrow_mut().live.insert(pending.seq.clone());pending.msg.respond(json!({"ok":true,"state":"queued","route":pending.route.handle,"duplicate":false}));
+    }
+    pub unsafe fn mcp_event(&self,v:&Value)->bool{
+        let op=v["@extra"]["op"].as_str().unwrap_or("");if op=="mcp_check"{self.mcp_check_event(v);return true}
+        let ty=v["@type"].as_str().unwrap_or("");if op!="mcp_send"&&!matches!(ty,"updateMessageSendSucceeded"|"updateMessageSendFailed"|"updateDeleteMessages"|"updateNewMessage"|"updateMessageContent"|"updateMessageEdited"|"updateChatHasProtectedContent"|"updateChatMessageAutoDeleteTime"|"updateChatBlockList"){return false}
+        let Some(p)=self.profile()else{return false};let me=self.model.borrow().me;let mut s=self.mcp_scope.borrow_mut();if !s.ready(&p,me){return false}if ty=="updateNewMessage"&&s.store.as_ref().is_none_or(|state|!state.rows.iter().any(|r|r.question&&!r.question_closed&&r.result==scope::Outcome::Sent&&r.chat==n(&v["message"]["chat_id"]))){return false}let mut next=match s.store.clone(){Some(x)=>x,None=>return false};let mut changed=false;let mut confirmed=None;let at=now();
+        if op=="mcp_send"{let txn=v["@extra"]["txn"].as_str().unwrap_or("");if let Some(row)=next.by_txn_mut(txn).filter(|r|r.result==scope::Outcome::Unknown){let ty=v["@type"].as_str().unwrap_or("");if ty=="error"&&n(&v["@extra"]["chat"])==row.chat{row.result=scope::Outcome::Failed;changed=true}else if ty=="message"&&v["is_outgoing"]==true&&n(&v["chat_id"])==row.chat&&if row.topic>0{v["topic_id"]["@type"]=="messageTopicForum"&&n(&v["topic_id"]["forum_topic_id"])==i64::from(row.topic)}else{v["topic_id"].is_null()}{let id=n(&v["id"]);match v["sending_state"]["@type"].as_str(){Some("messageSendingStatePending") if id!=0=>{row.temp=id;s.early.consume(row);changed=true},Some("messageSendingStateFailed")=>{row.result=scope::Outcome::Failed;changed=true},None if v["sending_state"].is_null()&&id>0=>{row.result=scope::Outcome::Sent;row.final_id=id;changed=true},_=>{}}}if row.result==scope::Outcome::Sent{confirmed=Some(row.chat);}if row.result!=scope::Outcome::Unknown||row.temp==0&&!changed{s.live.remove(txn);s.early.clear(txn);}}}
+        else if let Some(d)=scope::Delivery::parse(v){if let Some(row)=next.rows.iter_mut().find(|r|r.result==scope::Outcome::Unknown&&d.matches(r)){d.finish(row);if row.result==scope::Outcome::Sent{confirmed=Some(row.chat);}s.live.remove(&row.txn);s.early.clear(&row.txn);changed=true}else{let txns=next.rows.iter().filter(|r|r.result==scope::Outcome::Unknown&&r.chat==d.chat&&r.temp==0&&s.live.contains(&r.txn)).map(|r|r.txn.clone()).collect::<BTreeSet<_>>();s.early.record(d,txns);}}
+        else if v["@type"]=="updateDeleteMessages"&&v["from_cache"]==false{let chat=n(&v["chat_id"]);if let Some(ids)=v["message_ids"].as_array(){for row in &mut next.rows{if row.result==scope::Outcome::Unknown&&row.chat==chat&&row.temp!=0&&ids.iter().any(|id|n(id)==row.temp){row.result=scope::Outcome::Failed;s.live.remove(&row.txn);s.early.clear(&row.txn);changed=true;}if row.question&&row.chat==chat&&ids.iter().any(|id|n(id)==row.final_id||row.answer_id>0&&n(id)==row.answer_id){row.wipe_answer();row.question_closed=true;changed=true;}}}}
+        else if matches!(ty,"updateMessageContent"|"updateMessageEdited"){let chat=n(&v["chat_id"]);let id=n(&v["message_id"]);if id>0{for row in &mut next.rows{if row.question&&row.chat==chat&&(row.final_id==id||row.answer_id==id)&&(!row.question_closed||row.answer.is_some()){row.wipe_answer();row.question_closed=true;changed=true;}}}}
+        else if (ty=="updateChatHasProtectedContent"&&v["has_protected_content"]==true)||(ty=="updateChatMessageAutoDeleteTime"&&n(&v["message_auto_delete_time"])>0)||(ty=="updateChatBlockList"&&!v["block_list"].is_null()){let chat=n(&v["chat_id"]);for row in &mut next.rows{if row.question&&row.chat==chat&&(!row.question_closed||row.answer.is_some()){row.wipe_answer();row.question_closed=true;changed=true;}}}
+        else if next.accept_reply(v,at,me){changed=true}
+        if changed{next.clock=next.clock.max(at);let persisted=s.commit(&p,next).is_ok();drop(s);if persisted{if let Some(chat)=confirmed{self.count_send(chat,false);}}}false
+    }
+    pub fn mcp_tick(&self){let mut s=self.mcp_scope.borrow_mut();s.sweep();let Some(p)=self.profile()else{return};let at=now();if let Some(mut next)=s.store.clone(){if at>=next.clock&&next.rows.iter().any(|r|at>=r.created.saturating_add(scope::RETENTION)||r.answer.is_some()&&at>=r.created.saturating_add(scope::QUESTION_TTL)){next.prune(at);let _=s.commit(&p,next);}}}
     pub fn queue_message(
         &self,
         chat: i64,
@@ -264,12 +110,9 @@ impl App {
         {
             return Err("Отправка недоступна или превышен лимит текста.".into());
         }
-        if !manual {
-            let m=self.model.borrow();
-            if m.ids.get(&chat).is_some_and(|i| m.chats[*i].real.as_ref().is_some_and(|d|d.kind=="channel") || crate::group_data::sender(&m.chats[*i].send_as).is_some_and(|(channel,id)| channel||id!=m.me)) {
-                return Err("MCP не может отправлять от имени канала или другого профиля. Выбери личный профиль в чате.".into());
-            }
-        }
+        // Legacy MCP alias/key path is intentionally unavailable. The normal
+        // composer has its own Book; scoped automation uses the durable ledger.
+        if !manual||key.is_some(){return Err("MCP требует отдельный защищённый маршрут и журнал.".into())}
         let seq = self
             .book
             .borrow_mut()
@@ -294,32 +137,5 @@ impl App {
             return Err("Очередь Telegram недоступна.".into());
         }
         Ok(())
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn named_routes_not_arbitrary_ids() {
-        let mut m = Model::login("me", false, 0);
-        m.me = 9;
-        let routes = vec![
-            Target {
-                alias: "Телефон".into(),
-                chat: 42,
-            },
-            Target {
-                alias: "канал".into(),
-                chat: -333,
-            },
-        ];
-        assert_eq!(resolve("ТЕЛЕФОН", &routes, &m), Some((42, false)));
-        assert_eq!(resolve("канал", &routes, &m), Some((-333, false)));
-        assert_eq!(resolve("", &routes, &m), Some((42, false)));
-        assert_eq!(resolve("42", &routes, &m), None);
-        assert_eq!(resolve("saved", &routes, &m), Some((9, true)));
-        assert_eq!(resolve("current", &routes, &m), None);
-        m.bot = true;
-        assert_eq!(resolve("saved", &routes, &m), None);
     }
 }

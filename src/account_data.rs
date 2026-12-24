@@ -51,7 +51,7 @@ pub fn revoke_request(session:&Value)->Option<Value>{
     Some(json!({"@type":"terminateSession","session_id":session_id(session)?}))
 }
 pub fn is_private_request(v:&Value)->bool{
-    v["@extra"]["op"]=="secret_chat"||v["@extra"]=="auth"||v["payload"]["@type"]=="callbackQueryPayloadDataWithPassword"||
+    matches!(v["@extra"]["op"].as_str(),Some("secret_chat"|"mcp_send"))||v["@extra"]=="auth"||v["payload"]["@type"]=="callbackQueryPayloadDataWithPassword"||
         matches!(v["@type"].as_str(),Some("addProxy"|"editProxy"|"pingProxy"|"testProxy"|"sendCallSignalingData"|"joinVideoChat"|"joinLiveStory"|"createGroupCall"|"joinGroupCall"|"getGroupCallParticipants"|"setPassword"|"setRecoveryEmailAddress"|"checkRecoveryEmailAddressCode"|"getRecoveryEmailAddress"|"recoverPassword"|"checkPasswordRecoveryCode"|"recoverAuthenticationPassword"|"checkAuthenticationPasswordRecoveryCode"))
 }
 pub fn label(v:&Value,max:usize)->String{v.as_str().unwrap_or_default().chars().filter(|c|!c.is_control()).take(max).collect()}

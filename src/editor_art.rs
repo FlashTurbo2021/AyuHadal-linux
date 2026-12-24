@@ -5,14 +5,15 @@ use super::*;
 use unicode_segmentation::UnicodeSegmentation;
 thread_local!{static COMPOSING:Cell<bool>=const{Cell::new(false)};}
 pub fn composing(on:bool){COMPOSING.with(|v|v.set(on));}
+pub fn is_composing()->bool{COMPOSING.with(|v|v.get())}
 unsafe fn position(hwnd:HWND,index:usize)->Option<POINT>{
     let mut p=POINT{x:i32::MIN,y:i32::MIN};
     SendMessageW(hwnd,windows_sys::Win32::UI::Controls::EM_POSFROMCHAR,(&mut p as *mut POINT) as usize,index as isize);
     (p.x!=i32::MIN&&p.y!=i32::MIN).then_some(p)
 }
 pub unsafe fn draw(hwnd:HWND,dc:HDC,a:&App){
-    if dc.is_null()||!rich::is_rich_editor(hwnd)||a.locked.get()||COMPOSING.with(Cell::get){return}
-    let text=get_text(hwnd);if text.is_empty(){return}
+    if crate::visual_system::high_contrast()||dc.is_null()||!rich::is_rich_editor(hwnd)||a.locked.get()||COMPOSING.with(Cell::get){return}
+    let text=get_text(hwnd);if text.is_empty()||text.chars().any(|c|matches!(c as u32,0x0590..=0x08ff|0x200e..=0x200f|0x202a..=0x202e|0x2066..=0x2069|0xfb1d..=0xfdff|0xfe70..=0xfeff)){return}
     let mut selected=(0u32,0u32);SendMessageW(hwnd,windows_sys::Win32::UI::Controls::EM_GETSEL,(&mut selected.0 as *mut u32)as usize,(&mut selected.1 as *mut u32)as isize);
     let selection=(selected.0.min(selected.1)as usize,selected.0.max(selected.1)as usize);
     let mut clip:RECT=zeroed();SendMessageW(hwnd,windows_sys::Win32::UI::Controls::EM_GETRECT,0,(&mut clip as *mut RECT)as isize);
@@ -29,7 +30,7 @@ pub unsafe fn draw(hwnd:HWND,dc:HDC,a:&App){
         // ordinary paint the sprite returns; clipboard always retains Unicode.
         if selection.0!=selection.1&&start<selection.1&&end>selection.0{continue}
         let Some(p)=position(hwnd,start)else{continue};if p.y>=clip.bottom||p.y+normal<=clip.top||p.x<clip.left-2||p.x>=clip.right{continue}
-        let q=position(hwnd,end);let width=match q{Some(q)if q.y==p.y&&q.x>p.x=>q.x-p.x,Some(q)if q.y>p.y=>normal.min(clip.right-p.x),None=>normal.min(clip.right-p.x),_=>continue};
+        let q=position(hwnd,end);let width=match q{Some(q)if q.y==p.y&&q.x>p.x=>q.x-p.x,_=>continue};
         if width<5||width>normal*3{continue}
         let bg=if spoiler.iter().any(|&(s,e)|start<e&&end>s){0x555555}else{theme.base};
         let rect=RECT{left:p.x,top:p.y,right:(p.x+width).min(clip.right),bottom:(p.y+normal).min(clip.bottom)};

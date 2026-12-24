@@ -180,9 +180,9 @@ impl<'a> Viewer<'a>{
                 MessageBoxW(h,w!("Windows не смог исключить это окно из захвата. Защищённая история не будет открыта."),w!("Hadal"),MB_OK|MB_ICONWARNING);EndDialog(h,0);return
             }
         }
-        let mut r:RECT=zeroed();GetWindowRect(GetWindow(h,GW_OWNER),&mut r);let dpi=GetDpiForWindow(h).max(96)as i32;
+        let owner=GetWindow(h,GW_OWNER);let dpi=GetDpiForWindow(owner).max(96)as i32;
         let (w,hg)=if self.item.width>0&&self.item.height>self.item.width{(scale(490,dpi),scale(730,dpi))}else{(scale(780,dpi),scale(590,dpi))};
-        SetWindowPos(h,null_mut(),r.left+(r.right-r.left-w)/2,r.top+(r.bottom-r.top-hg)/2,w,hg,SWP_NOZORDER);
+        let r=crate::gdi::owner_popup(owner,w,hg);SetWindowPos(h,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER);
         if let ViewerSource::Tdlib(token)=&self.source{if let Some(a)=self.app.reader_media_state.borrow_mut().active.as_mut().filter(|a|a.token==*token){a.window=h;}}
         self.layout(h);self.fetch();self.start_ready(h);SetTimer(h,TIMER,if matches!(&self.source,ViewerSource::Local{webp:Some(clip),..} if clip.animated){10}else{40},None);SetFocus(h);
     }
@@ -245,7 +245,7 @@ impl<'a> Viewer<'a>{
         let Some(path)=pictures::local_name(&f.path)else{self.error.replace("Некорректный локальный путь к медиафайлу.".into());return};
         self.started_path.replace(path.clone());self.error.borrow_mut().clear();
         if let ViewerSource::Local{webp:Some(clip),..}=&self.source{
-            match crate::articles::webp_anim::Player::new(clip.clone(),self.app.preferences.get().motion){
+            match crate::articles::webp_anim::Player::new(clip.clone(),crate::visual_system::motion_enabled(self.app.preferences.get().motion)){
                 Ok(player)=>{self.gif.replace(Some(NativeAnimation::Webp(player)));self.ready.set(true);},Err(e)=>{self.error.replace(e);}
             }
             InvalidateRect(h,null(),0);return;
@@ -270,7 +270,7 @@ impl<'a> Viewer<'a>{
                 if !self.ready.get(){self.error.replace("Для этого документа нет безопасного текстового просмотра. Сохранение или выполнение файла не выполняется автоматически.".into());}
             }
             Kind::Animation if gif_player::is_gif(&path)=>{
-                match gif_player::GifPlayer::open(&path,self.app.preferences.get().motion){Ok(g)=>{self.gif.replace(Some(NativeAnimation::Gif(g)));self.ready.set(true);},Err(e)=>{self.error.replace(e);}}
+                match gif_player::GifPlayer::open(&path,crate::visual_system::motion_enabled(self.app.preferences.get().motion)){Ok(g)=>{self.gif.replace(Some(NativeAnimation::Gif(g)));self.ready.set(true);},Err(e)=>{self.error.replace(e);}}
             }
             _=>{
                 let g=Self::geo(h);let [x,y,w,hg]=self.picture(g);
@@ -371,7 +371,8 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,wp:usize,lp:isize)->isize{
     if msg==WM_INITDIALOG{SetWindowLongPtrW(h,GWLP_USERDATA,lp);(&*(lp as *const Viewer)).init(h);return 0}
     let p=GetWindowLongPtrW(h,GWLP_USERDATA)as *const Viewer;if p.is_null(){return 0}let v=&*p;
     match msg{
-        WM_SIZE|WM_DPICHANGED=>v.layout(h),
+        WM_SIZE=>v.layout(h),
+        WM_DPICHANGED=>{let r=*(lp as *const RECT);SetWindowPos(h,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);v.layout(h);},
         WM_PAINT=>{let mut ps:PAINTSTRUCT=zeroed();let dc=BeginPaint(h,&mut ps);paint_buffered(dc,ps.rcPaint,|dc|v.draw(h,dc));EndPaint(h,&ps);},
         pictures::READY=>{v.cache.borrow_mut().drain();InvalidateRect(h,null(),0);},
         CHANGED=>{v.start_ready(h);InvalidateRect(h,null(),0);},
@@ -387,7 +388,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,wp:usize,lp:isize)->isize{
             if failed{v.player.borrow_mut().take();let path=v.started_path.borrow().clone();v.queue_fallback(&path,"Windows не поддерживает этот поток.".into());}
             if redraw{InvalidateRect(h,null(),0);}
         }},
-        WM_LBUTTONUP=>{let g=Viewer::geo(h);v.click(h,g.unit(lp as i16 as i32),g.unit((lp>>16)as i16 as i32));},
+        WM_LBUTTONUP=>{let g=Viewer::geo(h);v.click(h,g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));},
         WM_MOUSEWHEEL if v.caption_expanded.get()=>{
             let g=Viewer::geo(h);let mut p=POINT{x:lp as i16 as i32,y:(lp>>16)as i16 as i32};ScreenToClient(h,&mut p);let y=g.unit(p.y);
             if y>=g.h-77-v.caption_height(g)&&y<g.h-77{v.caption_scroll.set((v.caption_scroll.get()-((wp>>16)as i16 as i32)/2).max(0));InvalidateRect(h,null(),0);}

@@ -226,14 +226,13 @@ fn encode(value: &Value) -> Option<Vec<u8>> {
 
 fn receive(h: HANDLE, ms: u32) -> Option<Value> {
     let mut buf = vec![0; LIMIT];
-    let n = read(h, &mut buf, ms)?;
-    serde_json::from_slice(&buf[..n]).ok()
+    let n=read(h,&mut buf,ms);let value=n.and_then(|n|serde_json::from_slice(&buf[..n]).ok());for b in &mut buf{unsafe{std::ptr::write_volatile(b,0)}}value
 }
 
 const CLIENT_RIGHTS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES;
 
 pub fn request(input: &Value) -> Result<Value, String> {
-    let data = encode(input).ok_or("Запрос превышает 64 КиБ.")?;
+    let data=SecretBytes(encode(input).ok_or("Запрос превышает 64 КиБ.")?);
     let me = Identity::current()?;
     let name = me.name();
     let open = || unsafe {
@@ -262,12 +261,14 @@ pub fn request(input: &Value) -> Result<Value, String> {
     if unsafe { SetNamedPipeHandleState(h, &PIPE_READMODE_MESSAGE, null(), null()) } == 0 {
         return Err(OFFLINE.into());
     }
-    write(h, &data).ok_or(UNKNOWN)?;
+    write(h,&data.0).ok_or(UNKNOWN)?;
     let reply = receive(h, GUI_MS + 2 * IO_MS).ok_or(UNKNOWN)?;
     let _ = write(h, &[1]); // receipt, never another action
     Ok(reply)
 }
 
+struct SecretBytes(Vec<u8>);
+impl Drop for SecretBytes{fn drop(&mut self){for b in &mut self.0{unsafe{std::ptr::write_volatile(b,0)}}}}
 struct Connection {
     pipe: Arc<OwnedHandle>,
     peer: OwnedHandle,
@@ -280,6 +281,7 @@ pub struct Pending {
     reply: SyncSender<Value>,
 }
 
+impl Drop for Pending{fn drop(&mut self){crate::config::clear_value(&mut self.value);}}
 impl Pending {
     pub fn expired(&self) -> bool {
         let Some(c) = self.origin.upgrade() else {
@@ -301,11 +303,7 @@ impl Pending {
         }
     }
 
-    pub fn respond(self, reply: Value) {
-        if !self.expired() {
-            let _ = self.reply.try_send(reply);
-        }
-    }
+    pub fn respond(self,mut reply:Value){if self.expired(){crate::config::clear_value(&mut reply);return}if let Err(e)=self.reply.try_send(reply){let mut value=match e{mpsc::TrySendError::Full(v)|mpsc::TrySendError::Disconnected(v)=>v};crate::config::clear_value(&mut value);}}
 }
 
 fn exchange(
@@ -333,10 +331,7 @@ fn exchange(
     if unsafe { PostMessageW(hwnd as HWND, msg, 0, 0) } == 0 {
         return None;
     }
-    let answer = result
-        .recv_timeout(until.saturating_duration_since(Instant::now()))
-        .ok()?;
-    write(h, &encode(&answer)?)?;
+    let mut answer=result.recv_timeout(until.saturating_duration_since(Instant::now())).ok()?;let encoded=encode(&answer);crate::config::clear_value(&mut answer);let encoded=SecretBytes(encoded?);write(h,&encoded.0)?;
     // DisconnectNamedPipe discards unread bytes. Wait for a bounded receipt
     // instead of an unbounded FlushFileBuffers, then discard any extra data.
     read(h, &mut [0], IO_MS)?;

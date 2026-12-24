@@ -13,7 +13,7 @@ fn excerpt(row: Option<&Line>) -> String {
     if crate::rich_layout::has_spoiler(&msg.format) {
         return crate::rich::preview_message(msg).trim_start().lines().next().unwrap_or("Сообщение").into();
     }
-    body.trim_start().lines().next().unwrap_or("Сообщение").into()
+    crate::rich::preview_excerpt(msg,body).trim_start().lines().next().unwrap_or("Сообщение").into()
 }
 
 unsafe fn bar(p: &Pen, m: &Model, t: &Theme, ui: &crate::interaction::State, a: &App) {
@@ -75,7 +75,7 @@ unsafe fn bar(p: &Pen, m: &Model, t: &Theme, ui: &crate::interaction::State, a: 
             "Ответ"
         };
         excerpt_text=if crate::quote_ui::valid_draft_quote(m,ui,id){
-            ui.format["reply_quote"]["quote"]["text"]["text"].as_str().map(str::to_owned).unwrap_or_else(||excerpt(row))
+            ui.format["reply_quote"]["quote"]["text"]["text"].as_str().map(|quote|row.map_or_else(||crate::preview_privacy::redact(0,0,quote,quote),|r|crate::rich::preview_excerpt(&r.data,quote))).unwrap_or_else(||excerpt(row))
         }else{"Цитата недоступна".into()};
         ("\u{e97a}", heading, excerpt_text.as_str())
     } else {
@@ -83,8 +83,9 @@ unsafe fn bar(p: &Pen, m: &Model, t: &Theme, ui: &crate::interaction::State, a: 
     };
     p.fill(g.side, y, g.w - g.side + 2, 48, t.base);
     p.fill(g.side, y, g.w - g.side + 2, 1, t.line);
-    let x = g.side + 69;
-    let width = g.w - x - if toggle.is_some() { 170 } else { 64 };
+    let (left,right)=g.axis();
+    let x = left + 69;
+    let width = right - x - if toggle.is_some() { 170 } else { 64 };
     let thumb = ui.edit.is_none()
         && ui.uploads.last().is_some_and(|u| {
             u.kind==crate::media_input::Kind::Photo
@@ -95,20 +96,20 @@ unsafe fn bar(p: &Pen, m: &Model, t: &Theme, ui: &crate::interaction::State, a: 
                         path: u.path.clone(),
                         ..Default::default()
                     },
-                    [g.side + 27, y + 6, 36, 36],
+                    [left + 27, y + 6, 36, 36],
                     7,
                 )
         });
     if !thumb {
-        p.text(g.side + 21, y, 48, 48, icon, ICON, t.secondary, DT_CENTER);
+        p.text(left + 21, y, 48, 48, icon, ICON, t.secondary, DT_CENTER);
     }
     p.text(x, y + 4, width, 20, heading, BOLD, t.ink, DT_LEFT);
     p.text(x, y + 24, width, 20, detail, SUB, t.secondary, DT_LEFT);
     if let Some(label) = toggle {
-        p.pill(g.w - 162, y + 9, 104, 30, 10, t.picked, t.base);
-        p.text(g.w - 158, y + 9, 70, 30, label, SUB, t.ink, DT_CENTER);
+        p.pill(right - 162, y + 9, 104, 30, 10, t.picked, t.base);
+        p.text(right - 158, y + 9, 70, 30, label, SUB, t.ink, DT_CENTER);
         p.text(
-            g.w - 90,
+            right - 90,
             y + 9,
             28,
             30,
@@ -118,7 +119,7 @@ unsafe fn bar(p: &Pen, m: &Model, t: &Theme, ui: &crate::interaction::State, a: 
             DT_CENTER,
         );
     }
-    p.text(g.w - 58, y, 58, 48, CLOSE, TINY_ICON, t.ink, DT_CENTER);
+    p.text(right - 58, y, 58, 48, CLOSE, TINY_ICON, t.ink, DT_CENTER);
 }
 
 /// Keep the link control out of the empty composer. The shortcut is always
@@ -151,7 +152,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, a: &App) {
         let sy=y-if ui.bar(){48}else{0}-26;
         p.fill(s,sy,g.w-s+2,26,t.base);
         p.fill(s,sy,g.w-s+2,1,t.line);
-        p.text(s+16,sy,g.w-s-32,26,&label,SUB,t.ink,DT_LEFT);
+        p.text(g.axis().0+16,sy,g.axis().1-g.axis().0-32,26,&label,SUB,t.ink,DT_LEFT);
     }
     if !ui.selected.is_empty() {
         let label = format!("Выбрано {}", ui.selected.len());
@@ -189,7 +190,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, a: &App) {
     }
     // One flat full-width surface, without a second field capsule or a large
     // detached send button. Native editor and chrome use the same background.
-    let controls=crate::composer_geometry::Composer::new(g.w,g.h,g.side,g.extra);
+    let controls=g.composer();
     let [x,y,w,h]=controls.attach;
     p.text(x,y,w,h,ATTACH,ICON,t.secondary,DT_CENTER);
     if link_control_visible(a,&ui) {
@@ -200,7 +201,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, a: &App) {
         let [x,y,w,h]=controls.preview;
         p.text(x,y,w,h,"\u{e71b}",TINY_ICON,color,DT_CENTER);
         if !enabled {
-            p.fill(g.w - 110, y + 29, 16, 1, color);
+            p.fill(x+10, y + 29, 16, 1, color);
         }
     } else if a.inline_input_ready(){
         let [x,y,w,h]=controls.preview;
@@ -215,7 +216,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, a: &App) {
     let active = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(a.editor) > 0
         || !ui.uploads.is_empty() || ui.edit.is_some();
     if let Some((count,over))=a.input_counter(!ui.uploads.is_empty()||ui.edit.as_ref().is_some_and(|e|e.caption)){
-        p.text(g.w-111,g.h-51,72,16,&count,SMALL,if over{0xff9292}else{t.secondary},DT_CENTER);
+        p.text(g.axis().1-111,g.h-51,72,16,&count,SMALL,if over{0xff9292}else{t.secondary},DT_CENTER);
     }
     let glyph = if ui.edit.is_some() { "\u{e73e}" } else { "\u{e724}" };
     let [x,y,w,h]=controls.send;

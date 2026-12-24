@@ -178,9 +178,9 @@ pub fn dialog(v: &Value, me: i64) -> Option<Dialog> {
         let text=if !field(&last["restriction_info"]["restriction_reason"]).is_empty(){raw}
         else {
             let content=if last["ephemeral_content"].is_null(){&last["content"]}else{&last["ephemeral_content"]["content"]};
-            crate::rich::preview_content(content)
+            crate::rich::preview_content_for(id,number(&last["sender_id"]["user_id"]).or_else(||number(&last["sender_id"]["chat_id"])).unwrap_or_default(),content)
         };
-        text.replace(['\n','\r','\t']," ")
+        crate::preview_privacy::redact(id,number(&last["sender_id"]["user_id"]).unwrap_or_default(),&text,&text).replace(['\n','\r','\t']," ")
     };
     Some(Dialog {
         id,

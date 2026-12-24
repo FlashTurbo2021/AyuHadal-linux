@@ -240,6 +240,7 @@ impl App{
                 let edit=live::number(&r["edit_date"]);let at=if edit>0{edit}else{live::number(&r["observed"])};
                 let date=crate::live::day(at).map(|(y,m,d)|format!("{d:02}.{m:02}.{y}")).unwrap_or_default();
                 let text=r["previous"].as_str().filter(|s|!s.is_empty()).or_else(||r["summary"].as_str()).unwrap_or("Медиа");
+                let text=crate::preview_privacy::redact(chat,live::number(&r["sender"]),text,text);
                 (10000+i,format!("{date} {} · {}",live::time(at),text.replace('\n'," ").chars().take(55).collect::<String>()))
             }).collect::<Vec<_>>();
             if page>0{items.push((1,"← Новее".into()));}if (page+1)*18<count{items.push((2,"Старее →".into()));}

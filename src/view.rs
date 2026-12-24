@@ -355,11 +355,12 @@ unsafe fn header(p: &Pen, m: &Model, t: &Theme, app: &App) {
     p.fill(s, 0, g.w - s + 2, HEAD, t.base);
     p.fill(s, HEAD - 1, g.w - s + 2, 1, t.line);
     if let Some(chat) = m.selected() {
+        let nav_room=if app.history_header_available(m){38}else{0};
         avatar(p, app, m, m.active, [s + 21, 16, 42], t.base);
         p.text(
             s + 76,
             13,
-            g.w - s - 235,
+            (g.w-s-235-nav_room).max(20),
             25,
             if m.stream { "Чат" } else { &chat.name },
             NAME,
@@ -385,8 +386,9 @@ unsafe fn header(p: &Pen, m: &Model, t: &Theme, app: &App) {
             let name=if m.stream {if channel{"Чат".into()}else{"Профиль".into()}}else if channel{m.ids.get(&id).and_then(|i|m.chats.get(*i)).map(|c|c.name.clone()).unwrap_or_else(||"Чат".into())}else{m.users.get(&id).cloned().unwrap_or_else(||"Личный профиль".into())};
             format!("От имени: {name}")
         });
+        app.history_header_draw(p,m,t);
         if let Some(scope)=&chat.forum.scope{
-            p.text(s+76,36,g.w-s-211,22,&scope.title,SUB,t.secondary,0);
+            p.text(s+76,36,(g.w-s-211-nav_room).max(20),22,&scope.title,SUB,t.secondary,0);
             p.text(g.w-115,18,96,38,if scope.saved{"Источники"}else{"← Назад"},BOLD,t.ink,DT_CENTER);
             return;
         }
@@ -399,7 +401,7 @@ unsafe fn header(p: &Pen, m: &Model, t: &Theme, app: &App) {
             p.text(
                 s + 76,
                 36,
-                g.w - s - 211,
+                (g.w-s-211-nav_room).max(20),
                 22,
                 &if m.stream{format!("#  {name}")}else{
                     let status=app.contact_status(m,chat,"");
@@ -431,7 +433,7 @@ unsafe fn header(p: &Pen, m: &Model, t: &Theme, app: &App) {
         } else {
             app.contact_status(m,chat,kind)
         };
-        p.text(s + 76, 36, g.w - s - 235, 22, &label, SUB, t.soft, 0);
+        p.text(s + 76, 36, (g.w-s-235-nav_room).max(20), 22, &label, SUB, t.soft, 0);
     } else {
         p.text(s + 21, 0, g.w - s - 255, HEAD, "Hadal", NAME, t.ink, 0);
     }

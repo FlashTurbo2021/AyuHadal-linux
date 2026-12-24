@@ -423,3 +423,117 @@ mod tests{
         assert!(!overlaps_date(&f,0,4,true));
     }
 }
+
+/// Applied style state of a normalized UTF-16 selection. A block with a language
+/// and a plain preformatted block share the same menu item.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum StyleState { Off, On, Mixed }
+pub fn style_kind(choice:usize,kind:&str)->bool {
+    match choice {
+        1=>kind=="textEntityTypeBold", 2=>kind=="textEntityTypeItalic",
+        3=>kind=="textEntityTypeUnderline", 4=>kind=="textEntityTypeSpoiler",
+        5=>kind=="textEntityTypeStrikethrough", 6=>kind=="textEntityTypeCode",
+        7=>matches!(kind,"textEntityTypePre"|"textEntityTypePreCode"),
+        8=>kind=="textEntityTypeBlockQuote", 9=>kind=="textEntityTypeTextUrl",
+        10=>kind=="textEntityTypeExpandableBlockQuote",11=>kind=="textEntityTypeDateTime",
+        _=>false
+    }
+}
+pub fn selection_range(text:&str,mut start:usize,mut end:usize)->Range<usize>{
+    let mut at=0;
+    for cluster in text.graphemes(true){
+        let next=at+cluster.encode_utf16().count();
+        if start>at&&start<next{start=at}
+        if end>at&&end<next{end=next}
+        at=next;
+    }
+    start.min(at)..end.min(at)
+}
+pub fn style_state(fmt:&Value,range:Range<usize>,choice:usize)->StyleState{
+    if range.is_empty(){return StyleState::Off}
+    let mut ranges:Vec<_>=entities(fmt,range.end).into_iter()
+        .filter(|e|style_kind(choice,&e.kind)&&overlaps(&e.range,&range))
+        .map(|e|e.range.start.max(range.start)..e.range.end).collect();
+    ranges.sort_by_key(|r|r.start);
+    if ranges.is_empty(){return StyleState::Off}
+    let mut cursor=range.start;
+    for r in ranges {
+        if r.start>cursor{return StyleState::Mixed}
+        cursor=cursor.max(r.end);
+    }
+    if cursor==range.end{StyleState::On}else{StyleState::Mixed}
+}
+/// Clear explicitly applied styles, preserving unrelated Telegram entities
+/// (e.g. custom emoji, mentions, automatic URL recognition). Atomic date
+/// entities are removed whole when intersected; splitting one would produce
+/// two independent timestamps. Continuous character styles are split.
+pub fn clear_styles(fmt:&mut Value,range:Range<usize>,choice:Option<usize>){
+    if range.is_empty(){return}
+    let Some(list)=fmt["entities"].as_array_mut()else{return};
+    let mut next=Vec::new();
+    for e in list.drain(..){
+        let a=number_default(&e["offset"]).max(0) as usize;
+        let b=a.saturating_add(number_default(&e["length"]).max(0) as usize);
+        let kind=e["type"]["@type"].as_str().unwrap_or("");
+        let matches=choice.map_or_else(||(1..=11).any(|n|style_kind(n,kind)),|n|style_kind(n,kind));
+        if !matches||!overlaps(&(a..b),&range){next.push(e);continue}
+        if kind=="textEntityTypeDateTime"{continue}
+        for (p,q) in [(a,b.min(range.start)),(a.max(range.end),b)]{
+            if p<q{let mut e=e.clone();e["offset"]=json!(p);e["length"]=json!(q-p);next.push(e);}
+        }
+    }
+    next.sort_by_key(|v|(number_default(&v["offset"]),-number_default(&v["length"])));
+    *list=next;
+}
+
+#[cfg(test)]
+mod format_selection_tests {
+    use super::*;
+    #[test] fn mixed_and_active_cover_union_not_overlap(){
+        let f=json!({"text":"abcde","entities":[
+            {"offset":0,"length":2,"type":{"@type":"textEntityTypeBold"}},
+            {"offset":2,"length":2,"type":{"@type":"textEntityTypeBold"}}]});
+        assert_eq!(style_state(&f,0..4,1),StyleState::On);
+        assert_eq!(style_state(&f,1..5,1),StyleState::Mixed);
+        assert_eq!(style_state(&f,4..5,1),StyleState::Off);
+    }
+    #[test] fn metadata_style_groups_and_atomic_dates(){
+        let mut f=json!({"text":"abcd\nefgh","entities":[
+            {"offset":0,"length":2,"type":{"@type":"textEntityTypePre"}},
+            {"offset":2,"length":2,"type":{"@type":"textEntityTypePreCode","language":"rust"}},
+            {"offset":5,"length":4,"type":{"@type":"textEntityTypeDateTime"}},
+            {"offset":0,"length":9,"type":{"@type":"textEntityTypeItalic"}}]});
+        assert_eq!(style_state(&f,0..4,7),StyleState::On);
+        assert_eq!(style_state(&f,2..5,7),StyleState::Mixed);
+        clear_styles(&mut f,6..7,None);
+        assert_eq!(f["text"],"abcd\nefgh");
+        assert_eq!(style_state(&f,5..9,11),StyleState::Off);
+        assert_eq!(style_state(&f,0..6,2),StyleState::On);
+        assert_eq!(style_state(&f,6..7,2),StyleState::Off);
+        assert_eq!(style_state(&f,7..9,2),StyleState::On);
+        clear_styles(&mut f,1..3,Some(7));
+        assert_eq!(style_state(&f,0..1,7),StyleState::On);
+        assert_eq!(style_state(&f,1..3,7),StyleState::Off);
+        assert_eq!(style_state(&f,3..4,7),StyleState::On);
+        assert!(f["entities"].as_array().unwrap().iter().any(|e|e["offset"]==3&&e["type"]["language"]=="rust"));
+
+    }
+    #[test] fn clear_preserves_unicode_and_semantic_custom_emoji(){
+        let text="a👩🏿‍💻\nb";
+        let n=text.encode_utf16().count();
+        let range=selection_range(text,2,n-1);
+        assert_eq!(range,1..n-1);
+        let mut f=json!({"text":text,"entities":[
+            {"offset":0,"length":n,"type":{"@type":"textEntityTypeSpoiler"}},
+            {"offset":1,"length":7,"type":{"@type":"textEntityTypeCustomEmoji","custom_emoji_id":42}},
+            {"offset":0,"length":1,"type":{"@type":"textEntityTypeDateTime"}}]});
+        clear_styles(&mut f,range,None);
+        assert_eq!(f["text"],text);
+        let e=f["entities"].as_array().unwrap();
+        assert_eq!(e.len(),4);
+        assert_eq!(style_state(&f,1..n-1,4),StyleState::Off);
+        assert!(e.iter().any(|e|e["type"]["custom_emoji_id"]==42));
+        clear_styles(&mut f,0..1,None);
+        assert!(!f["entities"].as_array().unwrap().iter().any(|e|e["type"]["@type"]=="textEntityTypeDateTime"));
+    }
+}

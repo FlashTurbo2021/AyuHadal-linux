@@ -233,12 +233,12 @@ impl State {
 struct Panel { x:i32,y:i32,w:i32,h:i32 }
 impl Panel {
     fn new(g: Geo, expanded:bool) -> Self {
-        let avail=(g.w-g.side-20).max(240);
+        let (left,right)=g.axis();let avail=(right-left-20).max(240);
         let w=if expanded{avail.min(560)}else{avail.min(348)};
         let bottom=g.h-BOTTOM-g.extra-7;
         let avail_h=(bottom-HEAD-4).max(120);
         let h=if expanded{avail_h.min(800)}else{avail_h.min(478)};
-        Self{x:g.w-w-12,y:bottom-h,w,h}
+        Self{x:(right-w-12).max(g.side),y:bottom-h,w,h}
     }
     fn footer(self)->i32 {self.h-layout::BAR}
     fn view(self)->i32 {(self.footer()-layout::HEADER).max(1)}
@@ -531,6 +531,7 @@ impl App {
     }
     /// Visible semantic run only. Does not wait for TDLib or open media on UI thread.
     pub fn reaction_label(&self,key:&str)->String {
+        if key==crate::social::PAID_KEY{return "⭐".into();}
         let Some(id)=crate::social::custom_id(key) else{return key.into()};
         self.stickers.borrow().cache.get(&id).map(|s|s.emoji.clone())
             .filter(|s|!s.is_empty()).unwrap_or_else(||"◈".into())
@@ -853,7 +854,7 @@ impl App {
     pub unsafe fn picker_click(&self,x:i32,y:i32)->bool {
         let g=self.geo.get();
         // Emoji button lies next to the send button; editor geometry excludes it.
-        if self.show_editor() && (g.w-84..g.w-44).contains(&x) && (g.h-48..g.h-4).contains(&y) {
+        if self.show_editor() && crate::composer_geometry::contains(g.composer().emoji,x,y) && (g.h-48..g.h-4).contains(&y) {
             self.picker_toggle(); return true
         }
         if !self.picker_open(){return false}
@@ -1148,5 +1149,49 @@ mod tests{
         s.query="thumbs up".into();s.search_unicode("b");assert!(s.filtered.contains(&"👍🏽".into()));
         s.recent("a".into(),"🐙".into());s.query.clear();s.search_unicode("a");assert_eq!(s.filtered.first().unwrap(),"🐙");
         s.search_unicode("b");assert_ne!(s.filtered.first().unwrap(),"🐙");
+    }
+}
+
+impl App{
+    pub(crate) fn accessible_picker(&self)->Vec<(String,String,[i32;4])>{
+        let s=self.stickers.borrow();if !s.open{return vec![]}
+        let p=Panel::new(self.geo.get(),s.expanded);let mut out=Vec::new();
+        let mut add=|key:String,name:String,r:[i32;4]|out.push((format!("picker:{}:{key}",s.generation),name,r));
+        let tw=(p.w-48)/3;
+        for (i,label) in ["Эмодзи","Стикеры","GIF"].iter().enumerate(){add(format!("tab:{i}"),(*label).into(),[p.x+6+i as i32*tw,p.y+4,tw,33]);}
+        add("expand".into(),if s.expanded{"Свернуть панель"}else{"Развернуть панель"}.into(),[p.x+p.w-36,p.y+4,30,32]);
+        if !s.query.is_empty(){add("clear".into(),"Очистить поиск".into(),[p.x+p.w-34,p.y+42,25,30]);}
+        let (sections,_)=s.sections(p);
+        let [vx,vy,vw,vh]=p.content_rect();
+        for section in &sections{
+            for i in section.band.visible(s.scroll,p.view()){
+                if let Some(item)=s.cell(section.kind,i){
+                    let name=match item {
+                        CellItem::Emoji(text)=>format!("Эмодзи {text}"),
+                        CellItem::Sticker(st)=>format!("Стикер {}",st.emoji),
+                        CellItem::Pack(pack)=>format!("Набор {}",pack.title),
+                        CellItem::Gif(gif)=>format!("GIF, {} секунд",gif.duration),
+                        CellItem::More=>"Загрузить ещё".into()
+                    };
+                    let [x,y,w,h]=p.item_rect(section.band,i,s.scroll);
+                    let l=x.max(vx);let t=y.max(vy);let r=(x+w).min(vx+vw);let b=(y+h).min(vy+vh);
+                    if l<r&&t<b{add(format!("cell:{:?}:{i}",section.kind),name,[l,t,r-l,b-t]);}
+                }
+            }
+        }
+        for (i,(rect,choice,label)) in self.picker_strip(p,s.tab,s.source,&s.packs,s.installed).into_iter().enumerate(){
+            let name=match choice{
+                Strip::Jump(Section::Recent)|Strip::Recent=>"Недавние".into(),
+                Strip::Jump(Section::Category(i))=>CATEGORY_NAMES.get(i).copied().unwrap_or("Категория").into(),
+                Strip::Jump(_)=>"Перейти к набору".into(),
+                Strip::Favorite=>"Избранное".into(),Strip::Pack(_)=>label,
+                Strip::Manage=>"Управление набором".into(),Strip::Menu=>"Источники".into(),
+                Strip::GifQuery(q)=>format!("Поиск GIF: {q}"),Strip::Trending=>"Популярные наборы".into(),
+                Strip::Archived=>"Архив наборов".into(),Strip::BackCatalog=>"Назад к каталогу".into()
+            };add(format!("strip:{i}"),name,rect);
+        }
+        let g=self.geo.get();let emoji=g.composer().emoji;
+        if !s.pack_view{add("close".into(),"Закрыть панель эмодзи".into(),emoji);}
+        out
     }
 }

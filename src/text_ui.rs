@@ -72,7 +72,7 @@ impl App{
         }
         if items.is_empty(){self.alert("Текст превышает лимит Telegram. Разбиение или файл недоступны в этом чате.");return true}
         let topic=self.current_topic();
-        let g=self.geo.get();let r=crate::composer_geometry::Composer::new(g.w,g.h,g.side,g.extra).send;
+        let g=self.geo.get();let r=g.composer().send;
         self.busy.set(true);
         let choice=popup::show(self.hwnd,&items,g.s(r[0]),g.s(r[1]));
         self.busy.set(self.locked.get());
@@ -141,7 +141,7 @@ impl App{
         !m.bot&&m.ready&&m.can_write()&&m.selected().and_then(|c|c.real.as_ref()).is_some_and(|d|d.kind!="secret")
     }
     pub unsafe fn send_mode_menu(&self,x:i32,y:i32)->bool{
-        let g=self.geo.get();let [l,t,w,h]=crate::composer_geometry::Composer::new(g.w,g.h,g.side,g.extra).send;
+        let g=self.geo.get();let [l,t,w,h]=g.composer().send;
         if self.locked.get()||self.busy.get()||!(l..l+w).contains(&x)||!(t..t+h).contains(&y)||!self.show_editor(){return false}
         if self.ui.borrow().edit.is_some(){return true}
         let mut items=vec![(1,"Отправить без звука".into())];
@@ -199,7 +199,7 @@ impl App{
                 let items=rows.iter().enumerate().map(|(i,m)|{
                     let when=text_data::num(&m["scheduling_state"]["send_date"]).and_then(|v|i32::try_from(v).ok())
                         .and_then(|unix_time|crate::date_ui::formatted(crate::date_data::DateEntity{unix_time,style:crate::date_data::Style::Absolute{date:crate::date_data::Precision::Short,time:crate::date_data::Precision::Short,weekday:false}})).unwrap_or_else(||"Когда онлайн / обработка".into());
-                    (i+1,format!("{when} · {}",crate::rich::preview_content(&m["content"]).chars().take(80).collect::<String>()))
+                    (i+1,format!("{when} · {}",crate::rich::preview_content_for(chat,crate::live::number(&m["sender_id"]["user_id"]),&m["content"]).chars().take(80).collect::<String>()))
                 }).collect::<Vec<_>>();
                 let g=self.geo.get();
                 self.busy.set(true);let n=popup::show(self.hwnd,&items,g.s(g.side+40),g.s(g.h-260));self.busy.set(self.locked.get());
@@ -212,7 +212,7 @@ impl App{
             "scheduled_item"=>{
                 let id=text_data::num(&ex["id"]).unwrap_or(0);
                 if v["@type"]=="message"&&text_data::num(&v["id"])==Some(id)&&text_data::num(&v["chat_id"])==Some(chat)&&v["scheduling_state"].is_object()&&text_data::in_topic(&ex["target"],v){
-                    let preview=crate::rich::preview_content(&v["content"]);
+                    let preview=crate::rich::preview_content_for(chat,crate::live::number(&v["sender_id"]["user_id"]),&v["content"]);
                     let mut e=ex.clone();e["op"]=json!("scheduled_properties");e["preview"]=json!(preview.chars().take(240).collect::<String>());e["state"]=v["scheduling_state"].clone();e["album"]=v["media_album_id"].clone();
                     self.send(json!({"@type":"getMessageProperties","chat_id":chat,"message_id":id,"@extra":e}));
                 }else{self.alert("Сообщение больше не запланировано.");}

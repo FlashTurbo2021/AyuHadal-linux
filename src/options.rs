@@ -10,10 +10,16 @@ impl App {
         let set = |key: i32, value: u32| {
             DwmSetWindowAttribute(self.hwnd, key as u32, (&value as *const u32).cast(), 4);
         };
-        set(DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
-        set(DWMWA_CAPTION_COLOR, rgb(0x191919));
-        set(DWMWA_TEXT_COLOR, rgb(0xe4e4e4));
-        set(DWMWA_BORDER_COLOR, rgb(0x343434));
+        set(DWMWA_USE_IMMERSIVE_DARK_MODE, crate::visual_system::wallpaper_allowed() as u32);
+        if crate::visual_system::high_contrast(){
+            set(DWMWA_CAPTION_COLOR,0xffffffff);
+            set(DWMWA_TEXT_COLOR,0xffffffff);
+            set(DWMWA_BORDER_COLOR,0xffffffff);
+        }else{
+            set(DWMWA_CAPTION_COLOR, rgb(0x191919));
+            set(DWMWA_TEXT_COLOR, rgb(0xe4e4e4));
+            set(DWMWA_BORDER_COLOR, rgb(0x343434));
+        }
     }
     #[cfg(test)]
     pub unsafe fn change_wall(&self) {
@@ -30,10 +36,10 @@ impl App {
     pub unsafe fn sync_motion(&self) {
         self.sync_tgs();
         let active = !self.locked.get() && !self.panel.open() && !self.contact_is_open()
-            && self.preferences.get().motion
+            && crate::visual_system::motion_enabled(self.preferences.get().motion)
             && self.ui.borrow().zoom.is_none()
             && self.model.borrow().selected().is_some()
-            && self.model.borrow().wallpaper != 0
+            && crate::visual_system::wallpaper_allowed() && self.model.borrow().wallpaper != 0
             && (self.bench_motion.get()
                 || (self.active.get()
                     && IsWindowVisible(self.hwnd) != 0

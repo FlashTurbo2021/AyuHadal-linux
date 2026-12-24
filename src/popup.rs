@@ -74,6 +74,7 @@ struct Menu<'a> {
     offset: Cell<i32>,
     hot: Cell<usize>,
     closed: Cell<bool>,
+    access_choice:Cell<Option<usize>>,
     fonts: Fonts,
 }
 
@@ -156,6 +157,7 @@ impl<'a> Menu<'a> {
                 side: 0,
                 dpi,
                 extra: 0,
+                channel_width:0,
             },
             slots,
             reactions,
@@ -164,6 +166,7 @@ impl<'a> Menu<'a> {
             offset: Cell::new(0),
             hot: Cell::new(NONE),
             closed: Cell::new(false),
+            access_choice:Cell::new(None),
         }
     }
 
@@ -323,6 +326,7 @@ impl<'a> Menu<'a> {
         let mut msg: MSG = zeroed();
         let mut pressed = NONE;
         while !self.closed.get() && GetCapture() == hwnd {
+            if let Some(choice)=self.access_choice.take(){return choice}
             match GetMessageW(&mut msg, null_mut(), 0, 0) {
                 -1 => break,
                 0 => {
@@ -331,6 +335,7 @@ impl<'a> Menu<'a> {
                 }
                 _ => {}
             }
+            if let Some(choice)=self.access_choice.take(){return choice}
             if self.closed.get() || GetCapture() != hwnd {
                 DispatchMessageW(&msg);
                 break;
@@ -344,9 +349,10 @@ impl<'a> Menu<'a> {
                         }
                     }
                     key => {
-                        let next = self.next(key);
+                        let next = self.next(if key==VK_TAB&&GetKeyState(VK_SHIFT as i32)<0{VK_UP}else{key});
                         if next != self.hot.get() {
                             self.focus(next);
+                            crate::accessibility::popup_event(hwnd,0x8005,(next+1)as i32);
                             InvalidateRect(hwnd, null(), 0);
                         }
                     }
@@ -402,6 +408,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
     match msg {
+        WM_GETOBJECT=>crate::accessibility::popup_object(hwnd,wp,lp).unwrap_or_else(||DefWindowProcW(hwnd,msg,wp,lp)),
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps = zeroed();
@@ -542,7 +549,10 @@ pub unsafe fn show(owner: HWND, items: &[(usize, String)], x: i32, y: i32) -> us
         UpdateWindow(hwnd);
         SetCapture(hwnd);
         SetCursor(arrow);
-        menu.track(hwnd)
+        crate::accessibility::popup_event(hwnd,0x0006,0);
+        let choice=menu.track(hwnd);
+        crate::accessibility::popup_event(hwnd,0x0007,0);
+        choice
     } else {
         0
     };
@@ -594,4 +604,30 @@ pub unsafe fn draw_for_test(dc: HDC, dpi: i32, x: i32, y: i32) {
         RestoreDC(dc, saved);
         GdiFlush();
     });
+}
+
+pub(crate) unsafe fn accessible_geo(hwnd:HWND)->Option<Geo>{
+    let menu=(GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Menu).as_ref()?;
+    if menu.closed.get(){None}else{Some(menu.g)}
+}
+pub(crate) unsafe fn accessible_nodes(hwnd:HWND)->Option<Vec<crate::accessibility::Node>>{
+    let menu=(GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Menu).as_ref()?;
+    if menu.closed.get(){return None}
+    Some(menu.slots.iter().enumerate().map(|(i,s)|crate::accessibility::Node::new(format!("slot:{i}"),s.label,
+        [s.x,s.y-menu.offset.get(),s.w,ROW],0x0c,false,crate::accessibility::Action::Popup(i))).collect())
+}
+pub(crate) unsafe fn accessible_focus_key(hwnd:HWND)->Option<String>{
+    let menu=(GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Menu).as_ref()?;
+    if menu.closed.get()||menu.hot.get()==NONE{None}else{Some(format!("slot:{}",menu.hot.get()))}
+}
+pub(crate) unsafe fn accessible_focus(hwnd:HWND,i:usize)->bool{
+    let Some(menu)=(GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Menu).as_ref()else{return false};
+    if menu.closed.get()||i>=menu.slots.len(){return false}
+    menu.focus(i);crate::accessibility::popup_event(hwnd,0x8005,(i+1)as i32);InvalidateRect(hwnd,null(),0);true
+}
+pub(crate) unsafe fn accessible_action(hwnd:HWND,i:usize)->bool{
+    let Some(menu)=(GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Menu).as_ref()else{return false};
+    if menu.closed.get()||GetCapture()!=hwnd{return false}
+    let Some(slot)=menu.slots.get(i)else{return false};
+    menu.access_choice.set(Some(slot.id));PostMessageW(hwnd,WM_NULL,0,0)!=0
 }

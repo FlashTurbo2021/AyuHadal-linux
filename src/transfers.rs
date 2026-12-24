@@ -33,6 +33,7 @@ struct Waiting {
     chat: i64,
     id: i64,
     goal: Goal,
+    initiated:bool,
 }
 #[derive(Default)]
 pub struct Files {
@@ -49,7 +50,7 @@ pub struct Files {
     paused: HashSet<i64>,
     manual: HashMap<i64, Waiting>,
     manual_ack:HashSet<i64>,
-    copies: Vec<Receiver<bool>>,
+    copies: Vec<(Receiver<bool>,i64,String)>,
     ready: Vec<(Waiting, i64, String)>,
     verifying: HashMap<u64, (Waiting, i64, String)>,
     serial: u64,
@@ -346,6 +347,7 @@ impl App {
                         chat: msg.chat_id,
                         id: msg.id,
                         goal,
+                        initiated:false,
                     },
                     file.id,
                     file.path,
@@ -385,6 +387,7 @@ impl App {
                     chat: msg.chat_id,
                     id: msg.id,
                     goal,
+                    initiated:!joined,
                 },
             );
             self.redraw();
@@ -428,6 +431,7 @@ impl App {
         if msg.protected || !self.export_allowed(msg.chat_id) {
             return;
         }
+        let profile=self.profile();
         self.busy.set(true);
         let result = if goal == Goal::Copy {
             pictures::copy_image(self.hwnd, path)
@@ -437,40 +441,50 @@ impl App {
             } else {
                 media.name.clone()
             };
-            file_ui::destination(self.gallery.owner(self.hwnd), &name).and_then(|dest| {
+            let initial=self.save_directory(msg.chat_id,&name);
+            file_ui::destination_in(self.gallery.owner(self.hwnd), &name,initial.as_deref()).and_then(|dest| {
                 let Some(dest) = dest else { return Ok(()) };
-                if !self.export_allowed(msg.chat_id) {
+                if self.locked.get()||self.profile()!=profile||!self.export_allowed(msg.chat_id) {
                     return Err("Нет разрешения на сохранение.".into());
                 }
+                let existing=match std::fs::symlink_metadata(&dest){
+                    Ok(_)=>{let fp=crate::file_tools::fingerprint(&dest).ok_or("Файл назначения недоступен или является ссылкой.")?;
+                        if !modal::confirm(self.hwnd,"Заменить существующий файл?",&format!("{dest}\nСуществующий файл будет заменён только после полного копирования."),"Заменить"){return Ok(())}Some(fp)},
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
+                    Err(e)=>return Err(e.to_string())
+                };
+                if self.locked.get()||self.profile()!=profile||!self.export_allowed(msg.chat_id){return Err("Доступ к сохранению изменился.".into())}
                 let source = path.to_owned();
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 let handle = self.hwnd as isize;
                 std::thread::Builder::new()
                     .name("hadal-save".into())
                     .spawn(move || {
-                        let ok = save_copy(&source, &dest).is_ok();
+                        let ok = save_copy(&source, &dest,existing).is_ok();
                         if tx.send(ok).is_ok() {
                             PostMessageW(handle as HWND, SAVED, 0, 0);
                         }
                     })
                     .map_err(|_| "Не удалось начать сохранение.")?;
-                self.files.borrow_mut().copies.push(rx);
+                self.files.borrow_mut().copies.push((rx,msg.chat_id,self.profile().map(|p|p.id).unwrap_or_default()));
                 Ok(())
             })
         };
-        self.busy.set(false);
+        self.busy.set(self.locked.get());
         if let Err(e) = result {
             self.alert(&e);
         }
     }
     pub unsafe fn saved(&self) {
         let mut failed = false;
+        let mut completed=Vec::new();
         self.files
             .borrow_mut()
             .copies
-            .retain(|c| match c.try_recv() {
+            .retain(|(c,chat,profile)| match c.try_recv() {
                 Ok(ok) => {
                     failed |= !ok;
+                    if ok{completed.push((*chat,profile.clone()));}
                     false
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -479,13 +493,14 @@ impl App {
                 }
                 _ => true,
             });
+        for (chat,p) in completed{if self.profile().is_some_and(|x|x.id==p){self.count_export(chat);}}
         if failed {
             self.alert("Не удалось сохранить файл. Проверь свободное место и доступ к папке.");
         }
     }
     fn export_allowed(&self, chat: i64) -> bool {
         let m = self.model.borrow();
-        m.demo || m.ready && m.ids.get(&chat).is_some_and(|&i| !m.chats[i].private)
+        m.demo || m.ready && !self.locked.get() && !self.resume.borrow().dev_archive.policy.denied(chat) && m.ids.get(&chat).is_some_and(|&i| !m.chats[i].private)
     }
     pub unsafe fn finish_waiting(&self) {
         if self.busy.get() {
@@ -521,6 +536,7 @@ impl App {
                         && self.export_allowed(task.chat)
                 }) {
                     if let Some(media) = msg.attachment.as_ref().filter(|a| a.file.id == id) {
+                        if task.initiated{self.count_download(&msg,&path);}
                         self.finish_file(&msg, media, task.goal, &path);
                         return true;
                     }
@@ -598,6 +614,7 @@ impl App {
             };
             if let Some(msg) = message {
                 if let Some(a) = msg.attachment.as_ref().filter(|a| a.file.id == id) {
+                    if task.initiated{self.count_download(&msg,&path);}
                     self.finish_file(&msg, a, task.goal, &path);
                 }
             }
@@ -608,12 +625,13 @@ impl App {
 
 // Write a fresh file in the chosen directory, then replace only after a complete copy.
 // Even a hard link to the source must never truncate the original.
-fn save_copy(source: &str, dest: &str) -> std::io::Result<()> {
+fn save_copy(source: &str, dest: &str,existing:Option<(u64,u64)>) -> std::io::Result<()> {
     use std::{fs, io, os::windows::ffi::OsStrExt, path::Path};
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
     let dst = Path::new(dest);
+    if !crate::file_tools::local(dest)||!crate::file_tools::local(source){return Err(io::Error::other("Локальный безопасный путь обязателен"));}
     if fs::canonicalize(source)
         .ok()
         .is_some_and(|p| Some(p) == fs::canonicalize(dst).ok())
@@ -622,6 +640,7 @@ fn save_copy(source: &str, dest: &str) -> std::io::Result<()> {
     }
     let mut input = fs::File::open(source)?;
     let dir = dst.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let _dirs=crate::update_winfile::lock_dirs(dir).map_err(io::Error::other)?;
     let temp = dir.join(format!(
         ".hadal-{}-{}.tmp",
         std::process::id(),
@@ -639,11 +658,12 @@ fn save_copy(source: &str, dest: &str) -> std::io::Result<()> {
         out.sync_all()?;
         drop(out);
         let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        if existing.is_some()&&crate::file_tools::fingerprint(dest)!=existing{return Err(io::Error::other("Файл назначения изменился"));}
         if unsafe {
             MoveFileExW(
                 wide(&temp).as_ptr(),
                 wide(dst).as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                (if existing.is_some(){MOVEFILE_REPLACE_EXISTING}else{0}) | MOVEFILE_WRITE_THROUGH,
             )
         } == 0
         {
@@ -655,4 +675,21 @@ fn save_copy(source: &str, dest: &str) -> std::io::Result<()> {
         let _ = fs::remove_file(temp);
     }
     result
+}
+
+
+#[cfg(test)]
+mod save_tests{
+ use super::*;
+ #[test] fn explicit_conflict_and_atomic_copy(){
+  let root=std::env::temp_dir().join(format!("hadal-save-test-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+  std::fs::create_dir(&root).unwrap();
+  let source=root.join("a.txt");let dest=root.join("b.txt");let src=source.to_str().unwrap();let dst=dest.to_str().unwrap();
+  std::fs::write(&source,b"payload").unwrap();std::fs::write(&dest,b"original").unwrap();
+  assert!(save_copy(src,dst,None).is_err());assert_eq!(std::fs::read(&dest).unwrap(),b"original");
+  let fp=crate::file_tools::fingerprint(dst).unwrap();std::fs::write(&dest,b"different bytes").unwrap();
+  assert!(save_copy(src,dst,Some(fp)).is_err());assert_eq!(std::fs::read(&dest).unwrap(),b"different bytes");
+  let fp=crate::file_tools::fingerprint(dst).unwrap();assert!(save_copy(src,dst,Some(fp)).is_ok());assert_eq!(std::fs::read(&dest).unwrap(),b"payload");
+  std::fs::remove_dir_all(root).unwrap();
+ }
 }

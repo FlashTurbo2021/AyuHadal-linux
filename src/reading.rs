@@ -33,9 +33,7 @@ impl App {
         }
         if let Some(id) = active {
             let now = self.invisible(id);
-            if old != now {
-                self.send(json!({"@type":if now{"closeChat"}else{"openChat"},"chat_id":id}));
-            }
+            if old != now {self.sync_open_chat(Some(id));}
         }
         self.redraw();
     }
