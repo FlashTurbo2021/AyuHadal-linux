@@ -241,7 +241,8 @@ impl App {
             &&msg.attachment.as_ref().is_some_and(|a|a.is_video()&&!self.files.borrow().secret_excluded(a.file.id))&&self.media_visible(msg)
     }
     unsafe fn open_gallery_player(&self,path:&str)->Result<(),String>{
-        let v=&self.gallery;v.close_video();
+        if self.gallery_message().is_none(){return Err("Доступ к медиа изменился.".into())}
+        let v=&self.gallery;let expected=v.identity.borrow().clone();let expected_file=v.file.get();v.close_video();
         let h=v.win.get();if h.is_null(){return Err("Окно просмотра закрыто.".into())}
         let [x,y,w,height]=v.bounds.get();let b=geometry(h).rect(x,y,w,height);
         let child=CreateWindowExW(0,w!("Hadal.Media"),null(),WS_CHILD,b.left,b.top,b.right-b.left,b.bottom-b.top,h,null_mut(),GetModuleHandleW(null()),null());
@@ -249,8 +250,14 @@ impl App {
         SetWindowLongPtrW(child,GWLP_USERDATA,self as *const _ as isize);v.video.set(child);
         v.com.set(CoInitializeEx(null_mut(),2)>=0);
         match Player::open(child,std::path::Path::new(path)){
-            Ok(p)=>{if v.video.get()!=child{return Err("Окно просмотра закрыто.".into())}p.mute(v.muted.get());v.player.replace(Some(p));v.started.set(Some(std::time::Instant::now()));v.error.borrow_mut().clear();ShowWindow(child,SW_SHOWNA);SetTimer(h,crate::timer_ids::GALLERY,200,None);Ok(())}
-            Err(e)=>{v.close_video();Err(e)}
+            Ok(p)=>{
+                if v.video.get()!=child||v.win.get()!=h||v.file.get()!=expected_file||*v.identity.borrow()!=expected||self.gallery_message().is_none(){
+                    drop(p);
+                    if v.video.get()==child&&v.win.get()==h&&*v.identity.borrow()==expected{v.close_video();}
+                    return Err("Доступ к медиа или окно просмотра изменились.".into())
+                }
+                p.mute(v.muted.get());v.player.replace(Some(p));v.started.set(Some(std::time::Instant::now()));v.error.borrow_mut().clear();ShowWindow(child,SW_SHOWNA);SetTimer(h,crate::timer_ids::GALLERY,200,None);Ok(())}
+            Err(e)=>{if v.video.get()==child&&v.win.get()==h&&*v.identity.borrow()==expected{v.close_video();}Err(e)}
         }
     }
     unsafe fn gallery_fallback(&self,ordinary:bool,why:String){
@@ -267,6 +274,7 @@ impl App {
     unsafe fn media_ready(&self){
         let v=&self.gallery;v.repaint();
         let Some(msg)=self.gallery_message()else{return};
+        let identity=v.identity.borrow().clone();
         let Some(media)=msg.attachment.as_ref().filter(|a|a.is_video())else{return};
         if !v.video.get().is_null()||v.gif.borrow().is_some()||v.original.borrow().is_some(){return}
         let path=self.files.borrow().latest(&media.file).path.clone();if path.is_empty(){return}
@@ -277,7 +285,9 @@ impl App {
                 Err(e)=>{v.error.replace(e);v.repaint();}
             }return
         }
-        if let Err(err)=self.open_gallery_player(&path){self.gallery_fallback(self.ordinary_gallery(&msg),err);}
+        if let Err(err)=self.open_gallery_player(&path){
+            if *v.identity.borrow()==identity&&self.gallery_message().is_some(){self.gallery_fallback(self.ordinary_gallery(&msg),err);}
+        }
     }
     unsafe fn gallery_playback_tick(&self){
         let v=&self.gallery;
@@ -291,7 +301,8 @@ impl App {
             v.fallback.take();
             match result{
                 Ok(file)=>{let path=file.0.to_str().unwrap_or_default().to_owned();
-                    match self.open_gallery_player(&path){Ok(())=>{v.converted.replace(Some(file));},Err(e)=>{v.error.replace(e);}}
+                    let identity=v.identity.borrow().clone();
+                    match self.open_gallery_player(&path){Ok(())=>{v.converted.replace(Some(file));},Err(e)=>{if *v.identity.borrow()==identity{v.error.replace(e);}}}
                 },Err(e)=>{v.error.replace(e);}
             }
             v.repaint();
@@ -305,6 +316,7 @@ impl App {
         if v.player.borrow().is_none()&&v.fallback.borrow().is_none(){KillTimer(v.win.get(),crate::timer_ids::GALLERY);}
     }
     unsafe fn move_gallery(&self, delta: isize) {
+        if self.gallery_message().is_none(){self.gallery_reconcile();return}
         let ids = gallery_ids(self,&self.model.borrow());
         let Some(at) = ids.iter().position(|&id| Some(id) == self.ui.borrow().zoom) else {
             return;
@@ -337,6 +349,7 @@ impl App {
         if self.busy.get() {
             return true;
         }
+        if self.gallery_message().is_none(){self.gallery_reconcile();return true}
         let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
         match key {
             VK_ESCAPE => {
@@ -550,6 +563,7 @@ impl App {
         if self.busy.get() {
             return;
         }
+        if self.gallery_message().is_none(){self.gallery_reconcile();return}
         if h == v.dim.get() {
             self.dismiss();
             return;

@@ -63,6 +63,23 @@ pub fn latest(v:&Value,current:Version)->Result<Option<Release>, &'static str> {
     if a.get("browser_download_url").and_then(Value::as_str)!=Some(rel.download_url().as_str()){return Err("Адрес пакета не соответствует официальному релизу")}
     Ok(Some(rel))
 }
+/// Only previously released unsigned 0.0.1 builds may be used for ownership
+/// recovery, not for updates or new installations. A release carrying either
+/// signature asset must be validated by the signed path, even if malformed.
+pub fn legacy_unsigned_allowed(version:Version)->bool{
+    version.0[..3]==[0,0,1] && (1..=18).contains(&version.0[3])
+}
+pub fn legacy_unsigned_release(v:&Value,version:Version)->Option<Release>{
+    if !legacy_unsigned_allowed(version){return None}
+    let rel=latest(v,Version([0,0,0,0])).ok()??;
+    if rel.version!=version{return None}
+    for asset in v.get("assets")?.as_array()?{
+        let name=asset.get("name")?.as_str()?;
+        if name.eq_ignore_ascii_case("Hadal-update-Windows-x64.manifest")||
+            name.eq_ignore_ascii_case("Hadal-update-Windows-x64.sig"){return None}
+    }
+    Some(rel)
+}
 // Redirects only to the exact HTTPS release CDN hostnames GitHub uses; never
 // follow redirects for metadata or redirect to another repository.
 pub fn cdn(url:&str)->Option<(&str,&str)>{
@@ -156,6 +173,11 @@ pub fn stored_entries(r:&mut (impl Read+Seek))->Option<Vec<StoredEntry>>{
     (cursor==central).then_some(result)
 }
 impl StoredEntry{
+    /// Re-read the bounded extent of a previously CRC-validated member to
+    /// hash it. The caller must retain the exact same locked archive handle.
+    pub fn payload<'a,R:Read+Seek>(&self,r:&'a mut R)->io::Result<io::Take<&'a mut R>>{
+        r.seek(SeekFrom::Start(self.body))?;Ok(r.take(self.size))
+    }
     /// Copy only into an unpublished staging file. Caller must compare its
     /// signed SHA-256 before publication; failure/cancellation discards stage.
     pub fn copy_to(&self,r:&mut (impl Read+Seek),out:&mut impl Write,mut cancelled:impl FnMut()->bool)->io::Result<()>{
@@ -199,6 +221,22 @@ mod tests{
     #[test] fn versions(){assert!(Version::parse_tag("v0.0.1-build.16")>Version::parse_tag("v0.0.1-build.9"));assert_eq!(Version::installed("0.0.1.build.16"),Version::parse_tag("v0.0.1-build.16"));for s in ["v0.0.1-build.016","v0.0.1-build.0","0.0.1-build.16","v0.0.1-build.65536","v0.0.1-build.16-rc","v0.0.1.1-build.16","v+0.0.1-build.1"]{assert!(Version::parse_tag(s).is_none(),"{s}");}}
     fn release()->Value{json!({"draft":false,"prerelease":false,"tag_name":"v0.0.1-build.17","assets":[{"name":ASSET,"state":"uploaded","size":1000,"digest":format!("sha256:{}","ab".repeat(32)),"browser_download_url":format!("https://github.com/{REPOSITORY}/releases/download/v0.0.1-build.17/{ASSET}")}]})}
     #[test]fn release_guard(){let current=Version([0,0,1,16]);let v=release();assert_eq!(latest(&v,current).unwrap().unwrap().digest,[0xab;32]);assert_eq!(latest(&v,Version([0,0,1,17])).unwrap(),None);for (key,bad) in [("digest",json!(null)),("digest",json!("sha256:ABC")),("browser_download_url",json!("https://evil.invalid/x")),("size",json!(MAX_PACKAGE+1)),("state",json!("new"))]{let mut v=release();v["assets"][0][key]=bad;assert!(latest(&v,current).is_err());}let mut x=release();x["prerelease"]=json!(true);assert!(latest(&x,current).is_err());}
+    #[test]fn unsigned_legacy_ownership_only(){
+        let v=release();let old=Version([0,0,1,17]);
+        assert_eq!(legacy_unsigned_release(&v,old).unwrap().version,old);
+        for bad in [Version([0,0,1,19]),Version([0,0,1,20]),Version([0,0,2,1]),Version([0,0,1,0])]{assert!(!legacy_unsigned_allowed(bad));assert!(legacy_unsigned_release(&v,bad).is_none());}
+        let mut newer=v.clone();newer["tag_name"]=json!("v0.0.1-build.19");
+        newer["assets"][0]["browser_download_url"]=json!(format!("https://github.com/{REPOSITORY}/releases/download/v0.0.1-build.19/{ASSET}"));
+        assert!(latest(&newer,Version([0,0,0,0])).unwrap().is_some());
+        assert!(legacy_unsigned_release(&newer,Version([0,0,1,19])).is_none());
+        for name in ["Hadal-update-Windows-x64.sig","Hadal-update-Windows-x64.manifest","HADAL-UPDATE-WINDOWS-X64.SIG"]{
+            let mut signed=v.clone();signed["assets"].as_array_mut().unwrap().push(json!({"name":name}));
+            assert!(legacy_unsigned_release(&signed,old).is_none());
+        }
+        let mut wrong=v.clone();wrong["assets"][0]["browser_download_url"]=json!("https://evil.invalid/x");
+        assert!(legacy_unsigned_release(&wrong,old).is_none());
+        assert!(legacy_unsigned_release(&v,Version([0,0,1,18])).is_none());
+    }
     #[test]fn redirect_guard(){assert!(cdn("https://release-assets.githubusercontent.com/github-production-release-asset/x?sig=abc%2F123").is_some());for bad in ["http://release-assets.githubusercontent.com/a","https://release-assets.githubusercontent.com.evil/a","https://release-assets.githubusercontent.com:443/a","https://evil@release-assets.githubusercontent.com/a","https://github.com/other/evil","https://objects.githubusercontent.com//evil","https://objects.githubusercontent.com/a#x","https://objects.githubusercontent.com/a%","https://objects.githubusercontent.com/a%zz","https://objects.githubusercontent.com/a<evil>"]{assert!(cdn(bad).is_none(),"{bad}");}}
     fn pe(dll:bool)->Vec<u8>{let mut b=vec![0u8;128];b[..2].copy_from_slice(b"MZ");b[60..64].copy_from_slice(&64u32.to_le_bytes());b[64..68].copy_from_slice(b"PE\0\0");b[68..70].copy_from_slice(&0x8664u16.to_le_bytes());b[86..88].copy_from_slice(&(if dll{0x2002u16}else{2u16}).to_le_bytes());b[88..90].copy_from_slice(&0x20bu16.to_le_bytes());b}
     fn put16(b:&mut Vec<u8>,n:u16){b.extend_from_slice(&n.to_le_bytes());}
@@ -213,6 +251,7 @@ mod tests{
         assert_eq!(entries[0].copy_to(&mut cursor,&mut io::sink(),||true).unwrap_err().kind(),io::ErrorKind::Interrupted);
         let mut result=Vec::new();entries[0].copy_to(&mut cursor,&mut result,||false).unwrap();
         assert_eq!(result,pe(false));
+        let mut payload=entries[0].payload(&mut cursor).unwrap();let mut reread=Vec::new();payload.read_to_end(&mut reread).unwrap();assert_eq!(payload.limit(),0);assert_eq!(reread,result);
         data[entries[0].body as usize+5]^=1;
         let mut cursor=io::Cursor::new(&data);
         assert!(entries[0].copy_to(&mut cursor,&mut io::sink(),||false).is_err());

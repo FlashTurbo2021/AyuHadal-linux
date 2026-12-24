@@ -77,14 +77,22 @@ pub fn latest(current:Version)->Result<Option<Release>,String>{
     let v=serde_json::from_slice(&bytes).map_err(|_|"Некорректные данные GitHub")?;
     update_data::latest(&v,current).map_err(str::to_owned)
 }
-pub fn exact(version:Version)->Result<Release,String>{
+fn exact_metadata(version:Version)->Result<serde_json::Value,String>{
     let now=Instant::now();
     let r=get("api.github.com",&format!("/repos/{REPOSITORY}/releases/tags/{}",version.tag()),true)?;
     if r.request.status()?!=200{return Err("Официальный релиз установленной версии недоступен.".into())}
     let mut bytes=Vec::new();body(&r,&mut bytes,2*1024*1024,false,now,&AtomicU64::new(0),&AtomicBool::new(false),Duration::from_secs(60))?;
-    let v=serde_json::from_slice(&bytes).map_err(|_|"Некорректные данные GitHub")?;
+    serde_json::from_slice(&bytes).map_err(|_|"Некорректные данные GitHub".into())
+}
+pub fn exact(version:Version)->Result<Release,String>{
+    let v=exact_metadata(version)?;
     let rel=update_data::latest(&v,Version([0,0,0,0])).map_err(str::to_owned)?.ok_or("Некорректный релиз")?;
     if rel.version!=version{return Err("GitHub вернул другую версию.".into())}Ok(rel)
+}
+pub fn exact_unsigned_legacy(version:Version)->Result<Release,String>{
+    if !update_data::legacy_unsigned_allowed(version){return Err("Устаревший неподписанный формат для этой версии запрещён.".into())}
+    let v=exact_metadata(version)?;
+    update_data::legacy_unsigned_release(&v,version).ok_or("Нет точного официального неподписанного архива; восстановите клиент вручную из проверенного источника.".into())
 }
 pub fn download(rel:&Release,out:&mut dyn Write,progress:&AtomicU64,cancel:&AtomicBool)->Result<(),String>{
     let url=rel.download_url();

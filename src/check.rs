@@ -559,6 +559,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
             story_state:RefCell::default(),
             reader_media_state:RefCell::default(),
             article_map:RefCell::default(),
+            article_cache:RefCell::default(),
             banner: Default::default(),
             nav: Default::default(),
             gallery: Default::default(),

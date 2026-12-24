@@ -109,7 +109,6 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
     if a.panel.open(){
         history_epoch(None);
         for (id,name,r,checked) in a.accessible_settings(){add(&mut out,format!("setting:{id}"),name,r,BUTTON,checked);}
-        if let Some((label,_,rect))=a.transfer_header(&m){add(&mut out,"transfer-manager",label,rect,BUTTON,false);}
     if a.call_control_visible(){add(&mut out,"call","Управление звонком",[g.w-144,9,138,HEAD-16],BUTTON,false);}
         return clipped(out,g)
     }
@@ -182,6 +181,7 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
             if !m.query.is_empty(){add(&mut out,"global-search","Поиск Telegram",[g.side/2,m.more_y(g.h),g.side/2,40],BUTTON,false);}
         }
     }
+    if let Some((label,_,rect))=a.transfer_header(&m){add(&mut out,"transfer-manager",label,rect,BUTTON,false);}
     if a.call_control_visible(){add(&mut out,"call","Управление звонком",[g.w-144,9,138,HEAD-16],BUTTON,false);}
     if let Some(c)=m.selected(){
         if a.accessible_chat_profile(){add(&mut out,"profile","Профиль чата",[g.side+8,8,(g.w-g.side-184).max(20),HEAD-16],BUTTON,false);}

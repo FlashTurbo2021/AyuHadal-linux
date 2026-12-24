@@ -1,7 +1,7 @@
 //! Explicit per-user uninstall, neither a shell script nor a recursive folder
 //! deletion. Only exact runtime hashes and managed links can be removed.
-use crate::{installer_fs, runtime_ownership::{self,Ownership},update_data::{self,FILES,Version},update_http,update_winfile,shortcuts};
-use std::{fs::{self,File,OpenOptions},io::Read,path::{Path,PathBuf},os::windows::{ffi::OsStringExt,io::AsRawHandle,fs::{MetadataExt,OpenOptionsExt}},sync::atomic::AtomicBool,time::{Duration,Instant},thread};
+use crate::{installer_fs, runtime_ownership::{self,Ownership},update_data::{self,FILES,Version},update_winfile,shortcuts};
+use std::{fs::{self,File,OpenOptions},io::Read,path::{Path,PathBuf},os::windows::{ffi::OsStringExt,io::AsRawHandle,fs::{MetadataExt,OpenOptionsExt}},time::{Duration,Instant},thread};
 use windows_sys::Win32::{Foundation::{HANDLE,CloseHandle,GENERIC_READ},System::Threading::{OpenProcess,QueryFullProcessImageNameW,PROCESS_QUERY_LIMITED_INFORMATION},Storage::FileSystem::{DELETE,FILE_FLAG_OPEN_REPARSE_POINT,FILE_ATTRIBUTE_REPARSE_POINT,FILE_DISPOSITION_INFO,FileDispositionInfo,SetFileInformationByHandle}};
 type Result<T>=std::result::Result<T,String>;
 #[link(name="psapi")]extern "system"{fn EnumProcesses(ids:*mut u32,size:u32,used:*mut u32)->i32;}
@@ -33,9 +33,7 @@ fn guard_journal(root:&Path)->Result<()>{
  crate::update_install::inspect_stages(root)
 }
 fn verify_official(version:Version)->Result<Ownership>{
- let rel=update_http::exact(version)?;
- let hashes=update_http::signed(&rel,&AtomicBool::new(false))?.check(&rel)?.files;
- Ok(Ownership{version,hashes})
+ runtime_ownership::official_ownership(version)
 }
 fn lock_delete(path:&Path)->Result<File>{
  let f=OpenOptions::new().access_mode(GENERIC_READ|DELETE).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).map_err(|e|format!("{}: {e}",path.display()))?;

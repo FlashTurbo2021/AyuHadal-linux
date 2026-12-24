@@ -152,7 +152,7 @@ unsafe fn run(url:String,host:String,dir:std::path::PathBuf,stop:Arc<AtomicBool>
     let w18=web.cast::<ICoreWebView2_18>().map_err(|_|())?;
     w18.add_LaunchingExternalUriScheme(&LaunchingExternalUriSchemeEventHandler::create(Box::new(|_,args|{if let Some(a)=args{a.SetCancel(true)?;}Ok(())})),&mut tok).map_err(|_|())?;
     let frame_origin=host.clone();
-    web.add_FrameNavigationStarting(&FrameNavigationStartingEventHandler::create(Box::new(move|_,args|{if let Some(a)=args{
+    web.add_FrameNavigationStarting(&NavigationStartingEventHandler::create(Box::new(move|_,args|{if let Some(a)=args{
         let uri=text_param(|p|a.Uri(p));if origin(&uri).as_deref()!=Some(&frame_origin){a.SetCancel(true)?;}
     }Ok(())})),&mut tok).map_err(|_|())?;
     web.add_NewWindowRequested(&NewWindowRequestedEventHandler::create(Box::new(|_,args|{if let Some(a)=args{a.SetHandled(true)?;}Ok(())})),&mut tok).map_err(|_|())?;

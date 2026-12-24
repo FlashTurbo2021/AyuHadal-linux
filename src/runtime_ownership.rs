@@ -1,8 +1,8 @@
 //! Installation ownership receipt: exact eight validated files only. Shared
 //! by native installer, updater and uninstaller; never stores profile data.
 use crate::{update_data::{FILES,Version},update_winfile};
-use std::{fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},os::windows::{fs::{OpenOptionsExt,MetadataExt},ffi::OsStrExt,io::AsRawHandle},time::{SystemTime,UNIX_EPOCH}};
-use windows_sys::Win32::{Foundation::{HANDLE,CloseHandle,WAIT_OBJECT_0,WAIT_ABANDONED,GENERIC_READ},System::Threading::{CreateMutexW,ReleaseMutex,WaitForSingleObject},Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT,FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,MoveFileExW,MOVEFILE_WRITE_THROUGH,DELETE,SetFileInformationByHandle,FILE_RENAME_INFO,FileRenameInfo,FILE_DISPOSITION_INFO,FileDispositionInfo}};
+use std::{fs::{self,File,OpenOptions},io::{Read,Write,Seek,SeekFrom},path::{Path,PathBuf},os::windows::{fs::{OpenOptionsExt,MetadataExt},ffi::OsStrExt,io::AsRawHandle},time::{SystemTime,UNIX_EPOCH}};
+use windows_sys::Win32::{Foundation::{HANDLE,CloseHandle,WAIT_OBJECT_0,WAIT_ABANDONED,GENERIC_READ},System::Threading::{CreateMutexW,ReleaseMutex,WaitForSingleObject},Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_DELETE_ON_CLOSE,FILE_SHARE_READ,MoveFileExW,MOVEFILE_WRITE_THROUGH,DELETE,SetFileInformationByHandle,FILE_RENAME_INFO,FileRenameInfo,FILE_DISPOSITION_INFO,FileDispositionInfo}};
 #[path="runtime_ownership_data.rs"] mod data;
 pub use data::{NAME,Hashes,Ownership,profile_id,target_record,profile_record,draft_dir,draft_blob};
 type Result<T>=std::result::Result<T,String>;
@@ -70,16 +70,53 @@ impl Operation{
   Ok(Self(h))
  }
 }
+/// Historical runtime ownership, never authorization for installing bytes.
+pub fn official_ownership(version:Version)->Result<Ownership>{
+    let rel=crate::update_http::exact(version)?;
+    match crate::update_http::signed(&rel,&std::sync::atomic::AtomicBool::new(false)).and_then(|s|s.check(&rel)){
+        Ok(signed)=>return Ok(Ownership{version,hashes:signed.files}),
+        Err(e) if !crate::update_data::legacy_unsigned_allowed(version)=>return Err(e),
+        Err(_)=>{}
+    }
+    // A second exact metadata request must prove both signature assets absent
+    // and the archive digest/size unchanged. Never downgrade a signed release.
+    if crate::update_http::exact_unsigned_legacy(version)?!=rel{
+        return Err("Исторический релиз изменился; файлы сохранены. Восстановите клиент вручную.".into())
+    }
+    let dir=std::env::temp_dir();let _dirs=update_winfile::lock_dirs(&dir)?;
+    let stamp=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
+    let path=dir.join(format!(".hadal-legacy-{}-{stamp}.zip",std::process::id()));
+    // Exclusive create/no sharing/reparse, delete-on-close on every exit.
+    let mut f=OpenOptions::new().read(true).write(true).create_new(true).share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE|FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path).map_err(|e|format!("Не удалось открыть временный архив: {e}"))?;
+    if !good(&f.metadata().map_err(|e|e.to_string())?){return Err("Небезопасный временный архив".into())}
+    crate::update_http::download(&rel,&mut f,&std::sync::atomic::AtomicU64::new(0),&std::sync::atomic::AtomicBool::new(false))?;
+    f.sync_all().map_err(|e|e.to_string())?;
+    if f.metadata().map_err(|e|e.to_string())?.len()!=rel.size{return Err("Размер архивной версии не совпал.".into())}
+    f.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;
+    if update_winfile::sha256(&mut f)?!=rel.digest{return Err("SHA-256 архивной версии не совпал.".into())}
+    let entries=crate::update_data::stored_entries(&mut f).ok_or("Не распознан исторический ZIP Hadal; файлы сохранены.")?;
+    let mut hashes=Hashes::new();
+    for entry in entries{
+        entry.copy_to(&mut f,&mut std::io::sink(),||false).map_err(|e|e.to_string())?;
+        let mut payload=entry.payload(&mut f).map_err(|e|e.to_string())?;
+        let digest=update_winfile::sha256(&mut payload)?;
+        if payload.limit()!=0{return Err("Исторический ZIP усечён.".into())}
+        hashes.insert(entry.name,digest);
+    }
+    Ok(Ownership{version,hashes})
+}
 /// Match actual members to a receipt, or to the exact historical portable
 /// release if not yet installed through a receipt-aware installer.
 pub fn verify_existing(root:&Path,version:Version,allow_missing:bool)->Result<Ownership>{
  let receipt=match read(root)?{
  Some(r)if r.version==version=>r,Some(_)=>return Err("Запись владения другой версии.".into()),None=>{
- let rel=crate::update_http::exact(version)?;
- // Historical ownership can be established directly from the signed manifest;
- // downloading (and buffering) the entire historical archive is unnecessary.
- let hashes=crate::update_http::signed(&rel,&std::sync::atomic::AtomicBool::new(false))?.check(&rel)?.files;
- Ownership{version,hashes}
+ // The caller already protects the root and actual PE version must match.
+ if update_winfile::file_product(&root.join("Hadal.exe"))?!="Hadal"||update_winfile::file_version(&root.join("Hadal.exe"))?!=version{
+     return Err("Версия или продукт установленного Hadal.exe не совпали.".into())
+ }
+ official_ownership(version)?
  }};
  let mut foreign=Vec::new();for name in FILES{let path=root.join(name);match fs::symlink_metadata(&path){Err(e)if allow_missing&&e.kind()==std::io::ErrorKind::NotFound=>{},Ok(m)if good(&m)=>{let mut f=open(&path)?;if update_winfile::sha256(&mut f)?!=receipt.hashes[name]{foreign.push(name)}},_=>foreign.push(name)}}
  if !foreign.is_empty(){return Err(format!("Неподтверждённые файлы сохранены: {}. Выбери новую папку или восстанови исходный комплект.",foreign.join(", ")))}Ok(receipt)

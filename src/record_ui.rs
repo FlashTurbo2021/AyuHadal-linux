@@ -131,14 +131,20 @@ unsafe extern "system" fn preview_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize)->isi
             }
             0
         }
-        WM_CLOSE=>{if !ptr.is_null(){if let Ok(mut ui)=(*ptr).ui.try_borrow_mut(){let old=ui.recording.as_mut().and_then(|r|if r.preview.as_ref().is_some_and(|p|p.window==hwnd){r.preview.take()}else{None});drop(ui);drop(old);(*ptr).redraw();}else{PostMessageW(hwnd,WM_CLOSE,0,0);}}0}
+        WM_CLOSE=>{if !ptr.is_null(){if let Ok(mut ui)=(*ptr).ui.try_borrow_mut(){let old=ui.recording.as_mut().and_then(|r|if r.preview.as_ref().is_some_and(|p|p.window==hwnd){r.preview.take()}else{None});drop(ui);if old.is_none(){
+            // The COM factory may pump messages before the player is
+            // installed. Mark this pending HWND cancelled, but leave its
+            // lifetime to the opener's RAII guard, after player shutdown.
+            SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);ShowWindow(hwnd,SW_HIDE);
+        }drop(old);(*ptr).redraw();}else{PostMessageW(hwnd,WM_CLOSE,0,0);}}0}
         WM_NCDESTROY=>{SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);DefWindowProcW(hwnd,msg,wp,lp)}
         _=>DefWindowProcW(hwnd,msg,wp,lp),
     }
 }
 enum Phase{Waiting,Recording(Instant),Finishing,Ready(Upload),Error(String)}
+static NEXT_RECORDER:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
 pub struct Recorder{
-    chat:i64,topic:i32,kind:Kind,
+    serial:u64,chat:i64,topic:i32,kind:Kind,
     commands:SyncSender<Command>,events:Receiver<Event>,
     phase:Phase,preview:Option<LocalPreview>,
 }
@@ -200,29 +206,30 @@ impl App{
         if !self.attachment_wait(){return}
         let (chat,allowed)={let m=self.model.borrow();(m.current_id(),m.can_media(kind))};
         let Some(chat)=chat.filter(|_|allowed) else{self.alert("Запись в этом чате недоступна.");return};
-        let topic=self.current_topic();
+        let topic=self.current_topic();let profile=self.profile();
         {
             let ui=self.ui.borrow();
             if ui.recording.is_some()||ui.edit.is_some()||!ui.uploads.is_empty()||!ui.selected.is_empty()||!ui.forward.is_empty(){return}
         }
         let message=if kind==Kind::Voice{"Включить микрофон для записи? Пока не нажмёшь «Отправить», файл остаётся на компьютере."}
         else{"Включить камеру и микрофон для записи до 58 секунд? После записи будет подготовлено круговое видео; файл остаётся на компьютере."};
-        if !self.approve("Начать запись",message,"Записать")||self.model.borrow().current_id()!=Some(chat)||self.current_topic()!=topic{return}
+        if !self.approve("Начать запись",message,"Записать")||self.locked.get()||self.profile()!=profile||self.model.borrow().current_id()!=Some(chat)||self.current_topic()!=topic||!self.model.borrow().can_media(kind)||self.ui.borrow().recording.is_some(){return}
         let (tx,rx)=mpsc::sync_channel(2);let (etx,erx)=mpsc::sync_channel(3);
         let thread=std::thread::Builder::new().name("hadal-capture".into()).spawn(move||{
             let result=run(kind,rx,etx.clone());
             let _=etx.send(match result{Ok(Some(file))=>Event::Ready(file),Ok(None)=>Event::Cancelled,Err(e)=>Event::Error(e)});
         });
         if thread.is_err(){self.alert("Не удалось запустить запись.");return}
-        self.ui.borrow_mut().recording=Some(Recorder{chat,topic,kind,commands:tx,events:erx,phase:Phase::Waiting,preview:None});
+        self.ui.borrow_mut().recording=Some(Recorder{serial:NEXT_RECORDER.fetch_add(1,std::sync::atomic::Ordering::Relaxed),chat,topic,kind,commands:tx,events:erx,phase:Phase::Waiting,preview:None});
         SetTimer(self.hwnd,RECORD_TIMER,160,None);
         self.refresh_ui();
     }
     pub unsafe fn record_confirm_leave(&self)->bool{
-        let state={let ui=self.ui.borrow();let Some(r)=ui.recording.as_ref()else{return true};match r.phase{Phase::Recording(_)=>1,Phase::Ready(_)=>2,_=>0}};
+        let (serial,state)={let ui=self.ui.borrow();let Some(r)=ui.recording.as_ref()else{return true};(r.serial,match r.phase{Phase::Recording(_)=>1,Phase::Ready(_)=>2,_=>0})};
+        let same_recording=||!self.locked.get()&&self.ui.borrow().recording.as_ref().is_some_and(|r|r.serial==serial);
         let mut options=vec![(1,"Остаться в чате".into()),(2,"Удалить запись и продолжить".into())];if state==1{options.push((3,"Остановить запись и остаться".into()));}if state==2{options.push((4,"Сохранить в черновике и продолжить".into()));}
-        let g=self.geo.get();self.busy.set(true);let choice=popup::show(self.hwnd,&options,g.s(g.side+20),g.s(g.h-100));self.busy.set(self.locked.get());if self.locked.get(){return false}
-        match choice{2=>{if !self.approve("Удалить запись?","Неотправленная запись будет удалена.","Удалить"){return false}self.record_cancel();true},3=>{if let Some(r)=self.ui.borrow_mut().recording.as_mut(){if matches!(r.phase,Phase::Recording(_))&&r.commands.try_send(Command::Stop).is_ok(){r.phase=Phase::Finishing;}}self.redraw();false},4=>{let file={let ui=self.ui.borrow();ui.recording.as_ref().and_then(|r|if let Phase::Ready(f)=&r.phase{Some(f.clone())}else{None})};let Some(file)=file else{return false};if let Err(e)=self.check_temp_budget(std::slice::from_ref(&file)){self.alert(&e);return false}self.ui.borrow_mut().uploads.push(file);self.record_cancel();if let Err(e)=self.stash(){self.alert(&e);return false}true},_=>false}
+        let g=self.geo.get();self.busy.set(true);let choice=popup::show(self.hwnd,&options,g.s(g.side+20),g.s(g.h-100));self.busy.set(self.locked.get());if !same_recording(){return false}
+        match choice{2=>{if !self.approve("Удалить запись?","Неотправленная запись будет удалена.","Удалить")||!same_recording(){return false}self.record_cancel();true},3=>{if let Some(r)=self.ui.borrow_mut().recording.as_mut(){if matches!(r.phase,Phase::Recording(_))&&r.commands.try_send(Command::Stop).is_ok(){r.phase=Phase::Finishing;}}self.redraw();false},4=>{let file={let ui=self.ui.borrow();ui.recording.as_ref().and_then(|r|if let Phase::Ready(f)=&r.phase{Some(f.clone())}else{None})};let Some(file)=file else{return false};if let Err(e)=self.check_temp_budget(std::slice::from_ref(&file)){self.alert(&e);return false}self.ui.borrow_mut().uploads.push(file);self.record_cancel();if let Err(e)=self.stash(){self.alert(&e);return false}true},_=>false}
     }
     pub unsafe fn record_cancel(&self){
         let old=self.ui.borrow_mut().recording.take();
@@ -280,11 +287,12 @@ impl App{
         self.redraw();true
     }
     unsafe fn record_preview(&self){
-        let (path,video)={
+        let profile=self.profile();
+        let (path,video,serial,chat,topic)={
             let mut ui=self.ui.borrow_mut();let Some(r)=ui.recording.as_mut()else{return};
             if let Some(preview)=r.preview.take(){drop(ui);drop(preview);return}
             let Phase::Ready(f)=&r.phase else{return};
-            (f.path.clone(),r.kind==Kind::VideoNote)
+            (f.path.clone(),r.kind==Kind::VideoNote,r.serial,r.chat,r.topic)
         };
         let title=if video{w!("Hadal · просмотр видеосообщения")}else{w!("Hadal · звучание записи")};
         let class=w!("Hadal.RecordPreview");
@@ -298,9 +306,17 @@ impl App{
         let com=CoInitializeEx(null_mut(),2)>=0;
         match Player::open(hwnd,Path::new(&path)){
             Ok(player)=>{
-                let mut ui=self.ui.borrow_mut();
-                if let Some(r)=ui.recording.as_mut(){r.preview=Some(LocalPreview{player:Some(player),window:hwnd,com});SetTimer(self.hwnd,RECORD_TIMER,160,None);}
-                else{drop(LocalPreview{player:Some(player),window:hwnd,com});}
+                let valid=!self.locked.get()&&self.profile()==profile&&self.model.borrow().current_id()==Some(chat)&&self.current_topic()==topic&&IsWindow(hwnd)!=0&&GetWindowLongPtrW(hwnd,GWLP_USERDATA)==self as *const _ as isize;
+                let mut preview=Some(LocalPreview{player:Some(player),window:hwnd,com});
+                if valid{
+                    let mut ui=self.ui.borrow_mut();
+                    if let Some(r)=ui.recording.as_mut().filter(|r|r.serial==serial&&r.chat==chat&&r.topic==topic&&r.preview.is_none()&&matches!(&r.phase,Phase::Ready(f) if f.path==path)){
+                        r.preview=preview.take();SetTimer(self.hwnd,RECORD_TIMER,160,None);
+                    }
+                }
+                // Failed scope or a close during creation: shutdown the
+                // player before destroying HWND/COM, outside RefCell borrow.
+                drop(preview);
             }
             Err(e)=>{
                 drop(LocalPreview{player:None,window:hwnd,com});
@@ -309,17 +325,19 @@ impl App{
         }
     }
     unsafe fn record_send(&self){
-        let (file,chat,topic,reply)={
+        let profile=self.profile();let (file,chat,topic,reply,serial)={
             let ui=self.ui.borrow();let Some(r)=ui.recording.as_ref()else{return};
             let Phase::Ready(file)=&r.phase else{return};
-            (file.clone(),r.chat,r.topic,ui.reply)
+            (file.clone(),r.chat,r.topic,ui.reply,r.serial)
         };
         if self.model.borrow().current_id()!=Some(chat)||self.current_topic()!=topic||!self.model.borrow().can_media(file.kind){return}
         if let Err(e)=self.check_temp_budget(std::slice::from_ref(&file)){self.alert(&e);return}
         // A video note is a local square MP4; keep default private until the user
         // approves the exact recipient and full frame.
         if file.kind==Kind::VideoNote && !self.approve("Отправить видеосообщение?","Проверь подготовленное видео и получателя. Вне круга кадр закрыт чёрной маской.","Отправить"){return}
-        if self.model.borrow().current_id()!=Some(chat)||self.current_topic()!=topic{return}
+        if self.locked.get()||self.profile()!=profile||self.model.borrow().current_id()!=Some(chat)||self.current_topic()!=topic||!self.model.borrow().can_media(file.kind)||{
+            let ui=self.ui.borrow();ui.reply!=reply||ui.recording.as_ref().is_none_or(|r|r.serial!=serial||!matches!(&r.phase,Phase::Ready(f) if f.path==file.path))
+        }{return}
         if let Err(e)=file.verify_bytes(){self.alert(&e);return}
         let seq={let mut book=self.book.borrow_mut();match book.allocate_upload(chat,file.clone(),"",reply){
             Ok(n)=>{book.set_topic(n,topic);n},Err(e)=>{drop(book);self.alert(&e);return}
