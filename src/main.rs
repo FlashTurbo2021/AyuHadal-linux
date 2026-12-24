@@ -412,9 +412,8 @@ impl App {
     pub(crate) unsafe fn schedule_resize(&self){if !self.resize_pending.replace(true){if PostMessageW(self.hwnd,RESIZE_INPUT,0,0)==0{self.resize_pending.set(false);}else{ui_bench::resize_post();}}}
     fn visual_channel_width(&self)->i32{
         let Ok(model)=self.model.try_borrow()else{return self.geo.get().channel_width};
-        if model.selected().and_then(|c|c.real.as_ref()).is_some_and(|d|d.kind=="channel"){
-            if self.preferences.get().wide_channel{850}else{590}
-        }else if self.preferences.get().wide_channel&&model.selected().is_some(){850}else{0}
+        let p=self.preferences.get();let selected=model.selected();
+        crate::composer_geometry::reading_width(selected.is_some(),selected.and_then(|c|c.real.as_ref()).is_some_and(|d|d.kind=="channel"),p.wide_channel,p.center_chats)
     }
     unsafe fn visual_sync_axis(&self){
         if self.geo.get().channel_width!=self.visual_channel_width(){self.relayout();}

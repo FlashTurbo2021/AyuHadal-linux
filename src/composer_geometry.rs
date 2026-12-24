@@ -10,6 +10,11 @@ pub fn hit_unit(n:i32,dpi:i32)->i32{
     while scale(dip,dpi)>n{dip-=1}
     dip
 }
+// Preserve the previously separate channel-width preference. Ordinary chats
+// get a centered reading column only through the new explicit opt-in.
+pub fn reading_width(selected:bool,channel:bool,wide_channel:bool,center_chats:bool)->i32{
+    if !selected{return 0}if channel{if wide_channel{850}else{590}}else if center_chats{850}else{0}
+}
 // Centered reading column, retaining a gutter for sharing and the scrollbar.
 pub fn axis(w:i32,side:i32,channel_width:i32)->(i32,i32){
     if channel_width==0{return(side,w)}
@@ -43,6 +48,9 @@ impl Composer {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn legacy_wide_channel_never_enables_centered_ordinary_chats(){
+        assert_eq!(reading_width(true,false,true,false),0);assert_eq!(reading_width(true,true,true,false),850);assert_eq!(reading_width(true,true,false,true),590);assert_eq!(reading_width(true,false,false,true),850);assert_eq!(reading_width(false,false,true,true),0);
+    }
     #[test]fn centered_channel_axis_matches_composer_at_real_widths(){
         for w in [710, 1366,1920,2560]{
             let side=(w*29/100).clamp(265,345);

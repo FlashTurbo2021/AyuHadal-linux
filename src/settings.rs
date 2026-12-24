@@ -453,14 +453,14 @@ impl App {
                     } else { self.open_own_profile(); }
                 }
             }
-            300..=303 | 430 | 431 | 432..=435 | 448 | 460 | 401 | 402 | 405 | 416 | 417 => {
+            300..=303 | 430..=436 | 448 | 460 | 401 | 402 | 405 | 416 | 417 => {
                 let mut s = self.preferences.get();
                 match id {
                     303 => s.motion = !s.motion,
                     448=>s.emoji_sound=!s.emoji_sound,
                     460=>s.compact_density=!s.compact_density,
                     430=>s.theme=(s.theme+1)%3,
-                    431=>s.wide_channel=!s.wide_channel,
+                    431=>s.wide_channel=!s.wide_channel,436=>s.center_chats=!s.center_chats,
                     432=>s.text_scale=crate::visual_data::next_scale(s.text_scale),433=>s.sidebar_width=0,434=>s.resource_profile=(s.resource_profile+1)%4,435=>s.build_quiet=!s.build_quiet,
                     405 => s.ctrl_enter = !s.ctrl_enter,
                     416=>s.minimize_to_tray=!s.minimize_to_tray,417=>s.close_to_tray=!s.close_to_tray,
@@ -679,7 +679,8 @@ impl App {
                 let (label,checked)=match id{
                     303=>(label.into(),prefs.motion),
                     430=>(format!("{label}: {}",match prefs.theme{0=>"По Windows",1=>"Тёмная монохромная",_=>"Светлая монохромная"}),false),
-                    431=>(format!("{label}: {}",if prefs.wide_channel{"850 · все чаты"}else{"Каналы 590 · чаты свободно"}),prefs.wide_channel),
+                    431=>(format!("{label}: {}",if prefs.wide_channel{"850 DIP"}else{"590 DIP"}),prefs.wide_channel),
+                    436=>(format!("{label}: {}",if prefs.center_chats{"850 DIP по центру"}else{"Свободная ширина"}),prefs.center_chats),
                     432=>(format!("{label}: {}%",prefs.text_scale),false),433=>(format!("{label}: {} DIP, нажать для сброса",self.geo.get().side),false),434=>(format!("{label}: {}",crate::visual_data::profile_label(prefs.resource_profile)),false),435=>(format!("{label}: скрыть окно и приостановить автоматические медиа"),prefs.build_quiet),
                     _=>(label.into(),prefs.wallpaper as usize==id-300),
                 };
