@@ -100,8 +100,22 @@ pub struct Attachment {
     pub spoiler:bool,
     pub sticker_tgs: bool,
     pub speech:Speech,
+    pub waveform:Vec<u8>,
+    pub emoji_sound:Option<File>,
 }
 
+/// TDLib JSON bytes are base64; each consecutive value is a packed
+/// little-endian five-bit sample. Never invent amplitudes for missing data.
+pub(crate) fn decode_waveform(encoded:&str)->Vec<u8>{
+    let Some(bytes)=crate::calls_data::b64_decode(encoded,256)else{return Vec::new()};
+    let mut samples=Vec::with_capacity(bytes.len()*8/5);
+    for i in 0..bytes.len()*8/5{let bit=i*5;let q=u16::from(bytes[bit/8])|(u16::from(*bytes.get(bit/8+1).unwrap_or(&0))<<8);samples.push(((q>>(bit%8))&31)as u8);}
+    samples
+}
+pub(crate) fn pack_waveform(samples:&[u8;100])->[u8;63]{
+    let mut bytes=[0u8;63];for (i,&sample) in samples.iter().enumerate(){let bit=i*5;let word=u16::from(sample.min(31))<<(bit%8);bytes[bit/8]|=word as u8;if bit/8+1<bytes.len(){bytes[bit/8+1]|=(word>>8)as u8;}}
+    bytes
+}
 fn photo_files(photo: &Value) -> Option<(File, Option<File>, i32, i32)> {
     // Don't assume TDLib orders the JPEG variants. Prefer a full-frame thumbnail
     // over a cropped square, then the longest edge nearest to 350 logical px.
@@ -159,7 +173,7 @@ impl Attachment {
                 sticker_webp:false,
                 sticker_webm:false,
                 duration:0,spoiler:content["has_spoiler"]==true,
-                sticker_tgs:false,speech:Speech::None,
+                sticker_tgs:false,speech:Speech::None,waveform:Vec::new(),emoji_sound:None,
             });
         }
 
@@ -172,7 +186,8 @@ impl Attachment {
                 kind: if st.custom!=0 {"custom_emoji"} else if ty=="messageAnimatedEmoji" {"animated_emoji"} else {"sticker"}.into(),
                 width: st.width,height: st.height,sticker_set:st.set,sticker_webp:st.webp,sticker_webm:st.webm,sticker_tgs:st.tgs,
                 caption:String::new(), editable_caption:false,
-                duration:0,spoiler:false,speech:Speech::None,
+                duration:0,spoiler:false,speech:Speech::None,waveform:Vec::new(),
+                emoji_sound:if ty=="messageAnimatedEmoji"{File::parse(&content["animated_emoji"]["sound"]).filter(|f|f.size>0&&f.size<=2*1024*1024)}else{None},
             });
         }
         let (kind, container, field, fallback) = match ty {
@@ -222,6 +237,7 @@ impl Attachment {
                 duration:dimension(&data["duration"]),
                 spoiler:content["has_spoiler"]==true,
                 sticker_tgs:false,speech:if matches!(kind,"voice"|"video_note"){Speech::parse(&data["speech_recognition_result"])}else{Speech::None},
+                waveform:if kind=="voice"{decode_waveform(text(&data["waveform"]))}else{Vec::new()},emoji_sound:None,
         })
     }
 }
@@ -487,5 +503,17 @@ mod tests {
         assert_eq!(a.speech,Speech::Text("готово".into()));
         assert!(matches!(Speech::parse(&json!({"@type":"speechRecognitionResultError","error":{"code":429,"message":"FLOOD_WAIT"}})),Speech::Error(e) if e.contains("Лимит")));
         assert!(Attachment::parse(&json!({"@type":"messageVoiceNote","is_secret":true,"voice_note":{"voice":{"id":7}}})).is_none());
+    }
+}
+
+
+#[cfg(test)]mod authorized_sound_tests{
+    use super::*;
+    #[test]fn wire_sound_keeps_the_exact_typed_file_only_for_animated_emoji(){
+        let mut v=json!({"@type":"messageAnimatedEmoji","animated_emoji":{"sticker":{"sticker":{"id":51},"width":96,"height":96,"emoji":"😀","format":{"@type":"stickerFormatTgs"}},"sound":{"@type":"file","id":52,"size":44,"local":{"is_downloading_completed":false}}}});
+        let a=Attachment::parse(&v).unwrap();assert_eq!(a.file.id,51);assert_eq!(a.emoji_sound.as_ref().unwrap().id,52);assert_eq!(a.kind,"animated_emoji");assert!(a.emoji_sound.unwrap().path.is_empty());
+        v["animated_emoji"]["sound"]["size"]=json!(2*1024*1024+1);assert!(Attachment::parse(&v).unwrap().emoji_sound.is_none());
+        v["animated_emoji"]["sound"]["size"]=json!(44);v["is_secret"]=json!(true);assert!(Attachment::parse(&v).is_none());
+        let a=Attachment::parse(&json!({"@type":"messageVoiceNote","voice_note":{"voice":{"id":9},"waveform":"HwQ="}})).unwrap();assert_eq!(a.waveform,vec![31,0,1]);assert!(a.emoji_sound.is_none());
     }
 }

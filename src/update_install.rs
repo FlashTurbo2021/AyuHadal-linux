@@ -18,7 +18,7 @@ const STAGE:&str=".hadal-update-";
 const PACKAGE:&str="package.zip";
 const WORKER:&str="Updater.exe";
 const RECOVERY:&str="Recovery.exe";
-const MARKERS:[&str;8]=["ready","commit","backup-complete","started","done","recover-ready","operation.lock","error"];
+const MARKERS:[&str;9]=["ready","commit","backup-complete","started","done","recover-ready","operation.lock","error","owner"];
 type Result<T>=std::result::Result<T,String>;
 pub fn current()->Version{Version::installed(env!("HADAL_BUILD")).expect("Hadal build version")}
 fn wide(p:&Path)->Vec<u16>{p.as_os_str().encode_wide().chain([0]).collect()}
@@ -65,7 +65,7 @@ fn write_new(p:&Path,b:&[u8])->Result<()>{
     let mut f=create_file(p)?;f.write_all(b).and_then(|_|f.sync_all()).map_err(|e|ioerr("Не удалось записать файл обновления",e))
 }
 fn marker(stage:&Path,name:&str)->Result<()>{write_new(&stage.join(name),b"Hadal native updater v1\n")}
-fn has(stage:&Path,name:&str)->bool{regular(&stage.join(name))}
+fn has(stage:&Path,name:&str)->bool{read_bounded(&stage.join(name),64).is_ok_and(|b|b==b"Hadal native updater v1\n")}
 fn lock(stage:&Path)->Result<File>{
     let f=OpenOptions::new().read(true).write(true).create(true).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(stage.join("operation.lock")).map_err(|e|ioerr("Обновление уже выполняется или папка недоступна",e))?;
     let m=f.metadata().map_err(|e|ioerr("Не удалось проверить блокировку обновления",e))?;
@@ -77,13 +77,15 @@ fn safe_remove(p:&Path){if regular(p){let _=fs::remove_file(p);}}
 /// arbitrary directory or follow links.
 pub fn clean(stage:&Path){
     let Some(root)=stage.parent()else{return};if validate_stage(root,stage).is_err(){return}
+    if !has(stage,"owner")&&!has(stage,"ready")&&!has(stage,"commit")&&!has(stage,"done"){return}
     if has(stage,"backup-complete")&&!has(stage,"done"){return}
     let Ok(dirs)=crate::update_winfile::lock_dirs(stage)else{return};
     let Ok(operation)=lock(stage)else{return};
     for d in ["new","backup","restore"]{
         let d=stage.join(d);if let Ok(locks)=crate::update_winfile::lock_dirs(&d){for name in FILES{safe_remove(&d.join(name));}drop(locks);let _=fs::remove_dir(&d);}
     }
-    for n in [PACKAGE,WORKER,RECOVERY]{safe_remove(&stage.join(n));}
+    for n in [PACKAGE,WORKER,RECOVERY,"manifest","signature","journal.json"]{safe_remove(&stage.join(n));}
+    if [PACKAGE,WORKER,RECOVERY,"manifest","signature","journal.json","new","backup","restore"].into_iter().any(|n|stage.join(n).exists()){return}
     for n in MARKERS {if n!="operation.lock"{safe_remove(&stage.join(n));}}
     drop(operation);safe_remove(&stage.join("operation.lock"));drop(dirs);
     let _=fs::remove_dir(stage);
@@ -97,6 +99,7 @@ fn copy_locked(source:&Path,dest:&Path,max:u64)->Result<()>{
     if n!=len{return Err("Размер копии изменился".into())}
     out.sync_all().map_err(|e|ioerr("Не удалось сохранить копию",e))
 }
+fn read_bounded(p:&Path,cap:u64)->Result<Vec<u8>>{let mut b=Vec::new();open_read(p)?.take(cap+1).read_to_end(&mut b).map_err(|e|e.to_string())?;if b.len()as u64>cap{return Err("Слишком большой служебный файл.".into())}Ok(b)}
 fn hash(f:&mut File)->Result<[u8;32]>{f.seek(SeekFrom::Start(0)).map_err(|e|ioerr("Не удалось перечитать файл",e))?;crate::update_winfile::sha256(f)}
 fn verify_zip(stage:&Path,rel:&Release)->Result<File>{
     let mut f=open_read(&stage.join(PACKAGE))?;
@@ -105,7 +108,10 @@ fn verify_zip(stage:&Path,rel:&Release)->Result<File>{
     Ok(f)
 }
 pub fn prepare(rel:&Release,progress:&AtomicU64,cancel:&AtomicBool)->Result<PathBuf>{
+    crate::prerequisites::ensure()?;
     let root=install_root()?;
+    let _runtime=crate::runtime_ownership::Operation::acquire(&root)?;
+    crate::runtime_ownership::verify_existing(&root,current(),false)?;
     // Require a complete portable installation, otherwise refuse to replace
     // anything (including a possibly unrelated file of the same name).
     if FILES.iter().any(|name|!regular(&root.join(name))){return Err("Распакуй полный комплект Hadal в обычную папку перед обновлением".into())}
@@ -114,8 +120,10 @@ pub fn prepare(rel:&Release,progress:&AtomicU64,cancel:&AtomicBool)->Result<Path
     fs::create_dir(&stage).map_err(|e|ioerr("Папка Hadal недоступна для обновления",e))?;
     let result=(||->Result<()>{
         validate_stage(&root,&stage)?;
+        marker(&stage,"owner")?;
         let _dirs=crate::update_winfile::lock_dirs(&stage)?;
         let _operation=lock(&stage)?;
+        let signed=update_http::signed(rel,cancel)?;write_new(&stage.join("manifest"),&signed.manifest)?;write_new(&stage.join("signature"),&signed.signature)?;
         let mut f=create_file(&stage.join(PACKAGE))?;
         update_http::download(rel,&mut f,progress,cancel)?;
         f.sync_all().map_err(|e|ioerr("Не удалось завершить загрузку",e))?;drop(f);
@@ -176,22 +184,32 @@ fn wait_exit(parent:&Parent,stage:&Path,require_commit:bool)->Result<()>{
     }
 }
 fn extract(stage:&Path,rel:&Release)->Result<crate::runtime_ownership::Ownership>{
-    let f=verify_zip(stage,rel)?;
-    let mut bytes=Vec::new();f.take(rel.size+1).read_to_end(&mut bytes).map_err(|e|ioerr("Не удалось прочитать пакет",e))?;
-    if bytes.len()as u64!=rel.size{return Err("Неполный пакет обновления".into())}
-    let entries=update_data::entries(&bytes).ok_or("Пакет обновления повреждён или содержит неподдерживаемые файлы")?;
+    let signature=crate::release_signature::Signed{manifest:read_bounded(&stage.join("manifest"),8192)?,signature:read_bounded(&stage.join("signature"),384)?}.check(rel)?;
+    let mut f=verify_zip(stage,rel)?;
+    let entries=update_data::stored_entries(&mut f).ok_or("Недопустимый формат ZIP обновления")?;
     let dest=stage.join("new");fs::create_dir(&dest).map_err(|e|ioerr("Не удалось создать папку извлечения",e))?;
     let _dest=crate::update_winfile::lock_dirs(&dest)?;
-    let mut hashes=crate::runtime_ownership::Hashes::new();for entry in entries{write_new(&dest.join(entry.name),entry.bytes)?;hashes.insert(entry.name,crate::update_winfile::sha256(&mut &entry.bytes[..])?);}
+    let mut hashes=crate::runtime_ownership::Hashes::new();
+    for entry in entries{
+        if signature.sizes[entry.name]!=entry.size{return Err("Размер файла не совпал с подписью.".into())}
+        let path=dest.join(entry.name);let mut out=create_file(&path)?;
+        entry.copy_to(&mut f,&mut out,||false).map_err(|e|ioerr("Не удалось извлечь ZIP",e))?;
+        out.sync_all().map_err(|e|ioerr("Не удалось сохранить файл обновления",e))?;drop(out);
+        hashes.insert(entry.name,file_hash(&path)?);
+    }
+    if hashes!=signature.files{return Err("Хэши файлов не совпали с подписью.".into())}
     if crate::update_winfile::file_version(&dest.join("Hadal.exe"))?!=rel.version||crate::update_winfile::file_product(&dest.join("Hadal.exe"))?!="Hadal"{return Err("Версия или имя Hadal.exe не совпали с релизом GitHub".into())}
+    crate::update_winfile::probe_runtime(&dest)?;
     Ok(crate::runtime_ownership::Ownership{version:rel.version,hashes})
 }
-fn backup(root:&Path,stage:&Path)->Result<()>{
+fn backup(root:&Path,stage:&Path,receipt:&crate::runtime_ownership::Ownership)->Result<crate::installer_data::Journal>{
+    let original=crate::runtime_ownership::verify_existing(root,current(),false)?;
     let backup=stage.join("backup");fs::create_dir(&backup).map_err(|e|ioerr("Не удалось создать резервную копию",e))?;
     let _backup=crate::update_winfile::lock_dirs(&backup)?;
     // Copy and flush every original BEFORE touching a single runtime file.
-    for name in FILES{copy_locked(&root.join(name),&backup.join(name),update_data::MAX_PACKAGE)?;}
-    marker(stage,"backup-complete")
+    for name in FILES{copy_locked(&root.join(name),&backup.join(name),update_data::MAX_PACKAGE)?;if file_hash(&backup.join(name))?!=original.hashes[name]{return Err(format!("Резерв {name} повреждён."))}}
+    let journal=crate::installer_data::Journal{stage:stage.file_name().unwrap().to_string_lossy().into_owned(),version:receipt.version,before:original.hashes.iter().map(|(n,h)|(*n,Some(*h))).collect(),after:receipt.hashes.clone()};
+    write_new(&stage.join("journal.json"),&journal.encode())?;marker(stage,"backup-complete")?;Ok(journal)
 }
 fn move_replace(source:&Path,target:&Path)->Result<()>{
     if !regular(source){return Err("Исходный файл обновления отсутствует или является ссылкой".into())}
@@ -206,8 +224,23 @@ fn move_replace(source:&Path,target:&Path)->Result<()>{
     }
     Ok(())
 }
-fn restore_file(root:&Path,stage:&Path,name:&str)->Result<()>{
-    let backup=stage.join("backup");let restore=stage.join("restore");
+fn file_hash(p:&Path)->Result<[u8;32]>{hash(&mut open_read(p)?)}
+fn current_hash(p:&Path)->Result<Option<[u8;32]>>{match fs::symlink_metadata(p){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),Ok(_)=>file_hash(p).map(Some),Err(e)=>Err(e.to_string())}}
+fn read_journal(stage:&Path)->Result<crate::installer_data::Journal>{
+ let j=crate::installer_data::Journal::parse(&read_bounded(&stage.join("journal.json"),16384)?).ok_or("Не распознан журнал; резерв сохранён.")?;
+ if stage.file_name().and_then(|s|s.to_str())!=Some(j.stage.as_str())||j.before.values().any(Option::is_none){return Err("Журнал не соответствует папке.".into())}
+ let signed=crate::release_signature::Signed{manifest:read_bounded(&stage.join("manifest"),8192)?,signature:read_bounded(&stage.join("signature"),384)?};let rel=signed.release()?;let verified=signed.check(&rel)?;
+ if j.version!=rel.version||j.after!=verified.files{return Err("Журнал не соответствует подписанному релизу.".into())}Ok(j)
+}
+fn check_recovery(root:&Path,stage:&Path,j:&crate::installer_data::Journal)->Result<()>{
+ let _backup=crate::update_winfile::lock_dirs(&stage.join("backup"))?;
+ for n in FILES{if Some(file_hash(&stage.join("backup").join(n))?)!=j.before[n]{return Err(format!("Резерв {n} повреждён; файлы сохранены."))}
+ if !crate::installer_data::recoverable(j.before[n],j.after[n],current_hash(&root.join(n))?){return Err(format!("Файл {n} изменён извне; файлы сохранены."))}}
+ Ok(())
+}
+fn restore_file(root:&Path,stage:&Path,name:&'static str,j:&crate::installer_data::Journal)->Result<()>{
+    if !crate::installer_data::recoverable(j.before[name],j.after[name],current_hash(&root.join(name))?){return Err(format!("Файл {name} изменён извне."))}
+    let backup=stage.join("backup");let restore=stage.join("restore");if Some(file_hash(&backup.join(name))?)!=j.before[name]{return Err(format!("Резерв {name} повреждён."))}
     let _backup=crate::update_winfile::lock_dirs(&backup)?;
     if !dir(&restore){fs::create_dir(&restore).map_err(|e|ioerr("Не удалось создать папку восстановления",e))?;}
     let _restore=crate::update_winfile::lock_dirs(&restore)?;
@@ -222,9 +255,10 @@ fn restore_file(root:&Path,stage:&Path,name:&str)->Result<()>{
     // Keep originals in backup untouched until successful recovery, so even
     // interrupted rollback is repeatable.
     copy_locked(&backup.join(name),&dest,update_data::MAX_PACKAGE)?;
+    if Some(file_hash(&dest)?)!=j.before[name]{return Err("Резерв изменился.".into())}
     move_replace(&dest,&root.join(name))
 }
-fn restore(root:&Path,stage:&Path)->bool{update_data::restore_group(|name|restore_file(root,stage,name))}
+fn restore(root:&Path,stage:&Path,j:&crate::installer_data::Journal)->Result<()>{check_recovery(root,stage,j)?;for n in update_data::install_order(){restore_file(root,stage,n,j)?;}Ok(())}
 fn restart_old(root:&Path)->Result<()>{
     Command::new(root.join("Hadal.exe")).current_dir(root).spawn().map(|_|()).map_err(|e|ioerr("Не удалось перезапустить Hadal",e))
 }
@@ -245,24 +279,16 @@ fn restart_new(root:&Path,stage:&Path)->Result<()>{
 fn install(root:&Path,stage:&Path,receipt:crate::runtime_ownership::Ownership)->Result<()>{
     let _op=crate::runtime_ownership::Operation::acquire(root)?;
     let _new=crate::update_winfile::lock_dirs(&stage.join("new"))?;
-    if let Err(e)=backup(root,stage){
-        // No original was changed if the full backup failed.
-        if marker(stage,"done").is_ok(){drop(_op);let _=restart_old(root);}
-        return Err(format!("Обновление не начато, предыдущие файлы не изменены. {e}"))
-    }
-    match update_data::replace_group(|name|{
-        let source=stage.join("new").join(name);let mut f=open_read(&source)?;
-        if hash(&mut f)?!=receipt.hashes[name]{return Err("Проверенный файл обновления изменился.".into())}drop(f);
-        move_replace(&source,&root.join(name))
-    },|name|restore_file(root,stage,name)){
-        Ok(())=>{},
-        Err((e,true))=>{marker(stage,"done")?;drop(_op);let _=restart_old(root);return Err(format!("Обновление отменено, восстановлена предыдущая версия. {e}"))}
-        Err((e,false))=>return Err(format!("Обновление прервано. Не все файлы восстановлены; резервная копия сохранена. Повторный запуск Hadal восстановит предыдущую версию. {e}"))
-    }
+    if !crate::prerequisites::vc_ready()||!crate::prerequisites::media_ready(){return Err("Системные компоненты недоступны.".into())}
+    let journal=match backup(root,stage,&receipt){Ok(j)=>j,Err(e)=>{if marker(stage,"done").is_ok(){drop(_op);let _=restart_old(root);}return Err(format!("Обновление не начато. {e}"))}};
+    let apply=(||->Result<()>{check_recovery(root,stage,&journal)?;
+    for name in update_data::install_order(){if current_hash(&root.join(name))?!=journal.before[name]{return Err(format!("Файл {name} изменился."))}let source=stage.join("new").join(name);if file_hash(&source)?!=receipt.hashes[name]{return Err("Проверенный файл изменился.".into())}move_replace(&source,&root.join(name))?;}
+    if crate::runtime_ownership::collect(root,receipt.version)?!=receipt{return Err("Установленные файлы изменились.".into())}Ok(())})();
+    if let Err(e)=apply{if restore(root,stage,&journal).is_ok(){marker(stage,"done")?;drop(_op);let _=restart_old(root);return Err(format!("Восстановлена прежняя версия. {e}"))}return Err(format!("Резерв сохранён, восстановление требует проверки. {e}"))}
     match restart_new(root,stage){
-        Ok(())=>{if crate::runtime_ownership::collect(root,receipt.version).ok().as_ref()==Some(&receipt){let _=crate::runtime_ownership::publish(root,&receipt);}marker(stage,"done")?;Ok(())}
+        Ok(())=>{if crate::runtime_ownership::collect(root,receipt.version)?!=receipt{return Err("Файлы изменились после проверки запуска.".into())}crate::runtime_ownership::publish(root,&receipt)?;marker(stage,"done")?;Ok(())}
         Err(e)=>{
-            if restore(root,stage){marker(stage,"done")?;drop(_op);let _=restart_old(root);Err(format!("Новая версия не запустилась, восстановлена предыдущая. {e}"))}
+            if restore(root,stage,&journal).is_ok(){marker(stage,"done")?;drop(_op);let _=restart_old(root);Err(format!("Новая версия не запустилась, восстановлена предыдущая. {e}"))}
             else{Err(format!("Новая версия не запустилась; резервная копия сохранена. Повторный запуск Hadal продолжит восстановление. {e}"))}
         }
     }
@@ -298,30 +324,51 @@ pub fn post_start(name:&std::ffi::OsStr)->Result<()>{
     if !name.to_str().is_some_and(stage_name){return Err("Некорректный идентификатор обновления".into())}
     let root=install_root()?;let stage=root.join(name);validate_stage(&root,&stage)?;
     if !has(&stage,"commit")||!has(&stage,"backup-complete")||has(&stage,"done"){return Err("Нет активной операции обновления".into())}
-    marker(&stage,"started")
+    let after=if !stage.join("journal.json").exists(){
+      let helper=stage.join(WORKER);let _helper=open_read(&helper)?;let v=crate::update_winfile::file_version(&helper)?;
+      if v>Version([0,0,1,18])||crate::update_winfile::file_product(&helper)?!="Hadal"{return Err("Нет журнала нового обновления.".into())}
+      let cancel=AtomicBool::new(false);let rel=update_http::exact(current())?;update_http::signed(&rel,&cancel)?.check(&rel)?.files
+    }else{let j=read_journal(&stage)?;if j.version!=current(){return Err("Версия не совпала с журналом.".into())}j.after};
+    if crate::runtime_ownership::collect(&root,current())?.hashes!=after{return Err("Комплект новой версии изменился.".into())}
+    marker(&stage,"started")?;let start=Instant::now();while !has(&stage,"done"){if start.elapsed()>Duration::from_secs(60){return Err("Помощник не завершил транзакцию; профиль не открыт.".into())}thread::sleep(Duration::from_millis(100));}Ok(())
 }
 /// Repair current-user Start Menu integration only after successful update
 /// startup. A Shell failure is non-fatal and never rolls back client files.
 pub fn repair_start_menu()->Result<()> {
     let root=install_root()?;
-    crate::shortcuts::ensure_start_menu(&root).map(|_| ())
+    crate::install_integration::refresh(&root,current())?;if crate::install_integration::start_menu_repair_allowed(&root)?{crate::shortcuts::repair_start_menu(&root)?;}Ok(())
 }
-fn stages(root:&Path)->Vec<PathBuf>{
-    fs::read_dir(root).into_iter().flatten().filter_map(|e|e.ok()).filter(|e|e.file_name().to_str().is_some_and(stage_name)&&e.file_type().is_ok_and(|t|t.is_dir())).take(64).map(|e|e.path()).filter(|p|validate_stage(root,p).is_ok()).collect()
+fn stages(root:&Path)->Result<Vec<PathBuf>>{
+ let mut found=Vec::new();for result in fs::read_dir(root).map_err(|e|e.to_string())?{let e=result.map_err(|e|e.to_string())?;if !e.file_name().to_str().is_some_and(stage_name){continue}if !e.file_type().map_err(|e|e.to_string())?.is_dir(){continue}let p=e.path();validate_stage(root,&p)?;if found.len()>=64{return Err("Слишком много папок обновления.".into())}found.push(p)}Ok(found)
 }
-pub fn cleanup_finished(){if let Ok(root)=install_root(){for p in stages(&root){
-    let abandoned=!has(&p,"commit")&&!has(&p,"backup-complete")&&fs::metadata(&p).ok().and_then(|m|m.modified().ok()).and_then(|t|t.elapsed().ok()).is_some_and(|age|age>Duration::from_secs(24*60*60));
-    if has(&p,"done")||abandoned{clean(&p);}
-}}}
-
+pub fn maintenance(root:&Path)->Result<()>{
+ for p in stages(root)?{if !has(&p,"owner")&&!has(&p,"ready")&&!has(&p,"commit")&&!has(&p,"done"){continue}
+ let guard=lock(&p)?;if has(&p,"backup-complete")&&!has(&p,"done"){return Err("Есть незавершённое обновление.".into())}drop(guard);clean(&p);
+ if has(&p,"owner")||has(&p,"ready")||has(&p,"commit")||has(&p,"done"){return Err("Не удалось очистить папку обновления.".into())}}
+ Ok(())
+}
+pub fn inspect_stages(root:&Path)->Result<()>{for p in stages(root)?{if has(&p,"backup-complete")&&!has(&p,"done"){return Err("Есть незавершённое обновление. Сначала восстанови его.".into())}}Ok(())}
+pub fn cleanup_finished(){if let Ok(root)=install_root(){if let Ok(_op)=crate::runtime_ownership::Operation::acquire(&root){if let Ok(paths)=stages(&root){for p in paths{let same=p.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with(&format!("{STAGE}{}-",process::id())));if has(&p,"done")||!same&&!has(&p,"commit")&&!has(&p,"backup-complete"){clean(&p)}}}}}}
+pub fn ensure_closed(root:&Path)->Result<()>{
+ let _dirs=crate::update_winfile::lock_dirs(root)?;
+ for n in FILES{let p=root.join(n);match fs::symlink_metadata(&p){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},Ok(m)if m.is_file()&&no_reparse(&m)=>{let f=OpenOptions::new().read(true).write(true).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&p).map_err(|_|format!("Файл {n} используется; полностью закрой Hadal, включая трей."))?;if !no_reparse(&f.metadata().map_err(|e|e.to_string())?){return Err("Файл изменился.".into())}},_=>return Err(format!("Небезопасный файл {n}."))}}Ok(())
+}
+fn recover_transaction(root:&Path,stage:&Path)->Result<()>{
+ let j=read_journal(stage)?;if has(stage,"started"){let receipt=crate::runtime_ownership::Ownership{version:j.version,hashes:j.after.clone()};if crate::runtime_ownership::collect(root,j.version)?!=receipt{return Err("Подтверждённый комплект новой версии изменился; резерв сохранён.".into())}crate::runtime_ownership::publish(root,&receipt)?;}else{restore(root,stage,&j)?;}marker(stage,"done")
+}
+pub fn recover_stages(root:&Path)->Result<()>{
+ let _runtime=crate::runtime_ownership::Operation::acquire(root)?;ensure_closed(root)?;
+ for stage in stages(root)?{if has(&stage,"done")||!has(&stage,"backup-complete"){continue}let _dirs=crate::update_winfile::lock_dirs(&stage)?;let _guard=lock(&stage)?;recover_transaction(root,&stage)?;}maintenance(root)
+}
 /// Recover on ordinary startup if an earlier installer was forcibly stopped
 /// between atomic moves. Use a copy of the currently executing EXE, never
 /// execute leftover staged content selected by a directory name.
 pub fn preflight()->bool{
     let Ok(root)=install_root()else{return true};
-    for stage in stages(&root){
+    let stages=match stages(&root){Ok(v)=>v,Err(e)=>{alert(&e);return false}};
+    for stage in stages{
         if has(&stage,"done"){clean(&stage);continue}
-        if !has(&stage,"commit"){continue}
+        if !has(&stage,"commit"){clean(&stage);continue}
         let dirs=match crate::update_winfile::lock_dirs(&stage){Ok(v)=>v,Err(e)=>{alert(&e);return false}};
         let operation=match lock(&stage){Ok(x)=>x,Err(_)=>{unsafe{MessageBoxW(std::ptr::null_mut(),w!("Hadal ещё обновляется. Повтори запуск после завершения."),w!("Hadal"),MB_ICONWARNING);}return false}};
         if !has(&stage,"backup-complete"){drop(operation);drop(dirs);clean(&stage);continue}
@@ -352,9 +399,25 @@ fn recover_inner()->Result<()>{
     marker(&stage,"recover-ready")?;
     wait_exit(&p,&stage,false)?;
     let runtime=crate::runtime_ownership::Operation::acquire(&root)?;
-    if !restore(&root,&stage){return Err("Не все файлы предыдущей версии восстановлены. Резервная копия сохранена.".into())}
-    marker(&stage,"done")?;
+    recover_transaction(&root,&stage)?;
     drop(runtime);
     restart_old(&root)
 }
 pub fn recovery()->i32{match recover_inner(){Ok(())=>0,Err(e)=>{alert(&e);2}}}
+#[cfg(test)]mod recovery_tests{
+ use super::*;
+ fn temp()->PathBuf{let p=std::env::temp_dir().join(format!("hadal-updater-fixture-{}-{}",process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&p).unwrap();p}
+ fn fixture(root:&Path)->(PathBuf,crate::installer_data::Journal){
+ let stage=root.join(".hadal-update-123-456");fs::create_dir(&stage).unwrap();fs::create_dir(stage.join("backup")).unwrap();marker(&stage,"owner").unwrap();marker(&stage,"commit").unwrap();marker(&stage,"backup-complete").unwrap();
+ let mut before=std::collections::BTreeMap::new();let mut after=std::collections::BTreeMap::new();for n in FILES{fs::write(stage.join("backup").join(n),format!("original {n}")).unwrap();fs::write(root.join(n),format!("update {n}")).unwrap();before.insert(n,Some(file_hash(&stage.join("backup").join(n)).unwrap()));after.insert(n,file_hash(&root.join(n)).unwrap());}
+ (stage,crate::installer_data::Journal{stage:".hadal-update-123-456".into(),version:Version([0,0,1,19]),before,after})
+ }
+ #[test]fn rollback_checks_entire_backup_before_touching_any_file(){
+ let root=temp();let(stage,j)=fixture(&root);fs::write(stage.join("backup").join("ffmpeg.exe"),b"corrupt").unwrap();assert!(restore(&root,&stage,&j).is_err());for n in FILES{assert_eq!(file_hash(&root.join(n)).unwrap(),j.after[n]);}
+ fs::write(stage.join("backup").join("ffmpeg.exe"),b"original ffmpeg.exe").unwrap();fs::write(root.join("tdjson.dll"),b"foreign").unwrap();assert!(restore(&root,&stage,&j).is_err());assert_eq!(fs::read(root.join("tdjson.dll")).unwrap(),b"foreign");assert_eq!(file_hash(&root.join("Hadal.exe")).unwrap(),j.after["Hadal.exe"]);
+ fs::write(root.join("tdjson.dll"),b"update tdjson.dll").unwrap();restore(&root,&stage,&j).unwrap();restore(&root,&stage,&j).unwrap();for n in FILES{assert_eq!(Some(file_hash(&root.join(n)).unwrap()),j.before[n]);fs::remove_file(root.join(n)).unwrap();}marker(&stage,"done").unwrap();clean(&stage);fs::remove_dir(root).unwrap();
+ }
+ #[test]fn stages_clean_orphan_and_done_but_preserve_unknown(){
+ let root=temp();let orphan=root.join(".hadal-update-1-1");let done=root.join(".hadal-update-2-2");let unknown=root.join(".hadal-update-3-3");for p in [&orphan,&done,&unknown]{fs::create_dir(p).unwrap();}marker(&orphan,"owner").unwrap();fs::write(orphan.join(PACKAGE),b"partial").unwrap();marker(&done,"owner").unwrap();marker(&done,"backup-complete").unwrap();marker(&done,"done").unwrap();fs::write(unknown.join("personal.txt"),b"preserve").unwrap();maintenance(&root).unwrap();assert!(!orphan.exists()&&!done.exists());assert_eq!(fs::read(unknown.join("personal.txt")).unwrap(),b"preserve");fs::remove_file(unknown.join("personal.txt")).unwrap();fs::remove_dir(unknown).unwrap();fs::remove_dir(root).unwrap();
+ }
+}

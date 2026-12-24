@@ -7,77 +7,13 @@ use crate::{
 use serde_json::json;
 use std::path::Path;
 
-impl App {
-    pub unsafe fn compose_on(&self, msg: &Message, edit: bool) {
-        if !self.model.borrow().can_write() {
-            return;
-        }
-        let current = get_text(self.editor);
-        let mut ui = self.ui.borrow_mut();
-        if ui.edit.as_ref().is_some_and(|e| e.sending) {
-            return;
-        }
-        let draft = ui.edit.take().map(|e| e.draft).unwrap_or(current);
-        ui.forward.clear();
-        ui.selected.clear();
-        ui.zoom = None;
-        let text = if edit {
-            ui.editing = msg.format.clone();
-            ui.edit = Some(Edit {
-                id: msg.id,
-                draft,
-                caption: !msg.plain,
-                sending: false,
-            });
-            msg.format["text"].as_str().map(str::to_owned).unwrap_or_else(||msg.attachment.as_ref().map(|a|a.caption.clone()).unwrap_or_else(||msg.text.clone()))
-        } else {
-            if let Some(o)=ui.format.as_object_mut(){o.remove("reply_quote");}
-            ui.reply = Some(msg.id);
-            draft
-        };
-        drop(ui);
-        self.update_input(&wide(&text));
-        self.refresh_ui();
-        SetFocus(self.editor);
-        editor_end(self.editor);
-    }
-    pub unsafe fn pick_file(&self) {
-        if self.busy.get() || !self.model.borrow().can_write() {
-            return;
-        }
-        if self.ui.borrow().recording.is_some(){self.alert("Заверши запись.");return}
-        if self.ui.borrow().edit.is_some() {
-            self.alert("Заверши редактирование перед прикреплением файла.");
-            return;
-        }
-        if !self.model.borrow().can_write(){
-            self.alert("В этом чате запрещены вложения.");return;
-        }
-        let chat = self.model.borrow().current_id();let profile=self.profile();let topic=self.current_topic();
-        self.busy.set(true);
-        let answer = file_ui::pick(self.hwnd);
-        self.busy.set(self.locked.get());
-        let path = match answer {
-            Ok(Some(path)) => path,
-            Err(e) => {
-                self.alert(&e);
-                return;
-            }
-            _ => return,
-        };
-        if self.locked.get()||!self.show_editor()||self.profile()!=profile||self.current_topic()!=topic||self.model.borrow().current_id() != chat {return;}
-        self.add_paths(path);
-    }
-    pub fn prepare_upload(
-        &self,
-        path: String,
-        temp: Option<std::sync::Arc<paste::Temporary>>,
-    ) -> Result<Upload, String> {
+#[derive(Clone,Copy)]pub(crate) struct UploadCaps{allowed:[bool;5]}
+impl UploadCaps{pub(crate) fn from_model(m:&Model)->Self{use crate::media_input::Kind;Self{allowed:[m.can_media(Kind::Photo),m.can_media(Kind::Animation),m.can_media(Kind::Video),m.can_media(Kind::Audio),m.can_media(Kind::Document)]}}fn allows(self,k:crate::media_input::Kind)->bool{use crate::media_input::Kind;match k{Kind::Photo=>self.allowed[0],Kind::Animation=>self.allowed[1],Kind::Video=>self.allowed[2],Kind::Audio=>self.allowed[3],_=>self.allowed[4]}}}
+pub(crate) fn prepare_upload_worker(path:String,temp:Option<std::sync::Arc<paste::Temporary>>,caps:UploadCaps)->Result<Upload,String>{
         use crate::media_input::{Kind,Info};
-        let m=self.model.borrow();
         let p=Path::new(&path);
         if !p.is_absolute()||path.starts_with(r"\\")||path.starts_with("//"){return Err("Выбери локальный файл.".into())}
-        let lock=crate::file_tools::LockedFile::capture(&path,temp.is_none())?;
+        let lock=match &temp{Some(t)=>crate::file_tools::LockedFile::capture_temp(&path,t.clone())?,None=>crate::file_tools::LockedFile::capture(&path,true)?};
         let meta=p.metadata().map_err(|_|"Не удалось прочитать файл.")?;
         if !meta.is_file()||meta.len()==0{return Err("Выбери непустой файл.".into())}
         let name=p.file_name().unwrap_or_default().to_string_lossy().to_string();
@@ -104,12 +40,77 @@ impl App {
             }
             _=>Kind::Document,
         };
-        let can_photo=kind!=Kind::Document&&m.can_media(kind);
-        let can_convert=crate::media_input::video_demuxer(&path).is_some()&&temp.is_none()&&m.can_media(Kind::Video);
-        if !can_photo&&!can_convert&&!m.can_media(Kind::Document){return Err("Этот тип вложения запрещён в чате.".into())}
+        let can_photo=kind!=Kind::Document&&caps.allows(kind);
+        let can_convert=crate::media_input::video_demuxer(&path).is_some()&&temp.is_none()&&caps.allows(Kind::Video);
+        if !can_photo&&!can_convert&&!caps.allows(Kind::Document){return Err("Этот тип вложения запрещён в чате.".into())}
         Ok(Upload{path,name,photo:can_photo,can_photo,temp,kind,info,spoiler:false,strip_metadata:false,conversion:None,recent_lock:Some(lock),recent_digest:None})
     }
+
+impl App {
+    pub unsafe fn compose_on(&self, msg: &Message, edit: bool) {
+        if self.resume.borrow().load_failed||!self.model.borrow().can_write() {
+            return;
+        }
+        let current = get_text(self.editor);
+        let mut ui = self.ui.borrow_mut();
+        if ui.edit.as_ref().is_some_and(|e| e.sending) {
+            return;
+        }
+        let draft = ui.edit.take().map(|e| e.draft).unwrap_or(current);
+        ui.forward.clear();
+        ui.selected.clear();
+        ui.zoom = None;
+        let text = if edit {
+            ui.editing = msg.format.clone();
+            ui.edit = Some(Edit {
+                id: msg.id,
+                draft,
+                caption: !msg.plain,
+                sending: false,
+            });
+            msg.format["text"].as_str().map(str::to_owned).unwrap_or_else(||msg.attachment.as_ref().map(|a|a.caption.clone()).unwrap_or_else(||msg.text.clone()))
+        } else {
+            if let Some(o)=ui.format.as_object_mut(){o.remove("reply_quote");o.remove("_hadal_send_route");o.remove("_hadal_inline_expected_bot");}
+            ui.reply = Some(msg.id);
+            draft
+        };
+        drop(ui);
+        self.update_input(&wide(&text));
+        self.refresh_ui();
+        SetFocus(self.editor);
+        editor_end(self.editor);
+    }
+    pub unsafe fn pick_file(&self) {
+        if self.resume.borrow().load_failed||self.busy.get() || !self.model.borrow().can_write() {
+            return;
+        }
+        if self.ui.borrow().recording.is_some(){self.alert("Заверши запись.");return}
+        if self.ui.borrow().edit.is_some() {
+            self.alert("Заверши редактирование перед прикреплением файла.");
+            return;
+        }
+        if !self.model.borrow().can_write(){
+            self.alert("В этом чате запрещены вложения.");return;
+        }
+        let chat = self.model.borrow().current_id();let profile=self.profile();let topic=self.current_topic();
+        self.busy.set(true);
+        let answer = file_ui::pick(self.hwnd);
+        self.busy.set(self.locked.get());
+        let path = match answer {
+            Ok(Some(path)) => path,
+            Err(e) => {
+                self.alert(&e);
+                return;
+            }
+            _ => return,
+        };
+        if self.locked.get()||!self.show_editor()||self.profile()!=profile||self.current_topic()!=topic||self.model.borrow().current_id() != chat {return;}
+        self.add_paths(path);
+    }
+    pub fn prepare_upload(&self,path:String,temp:Option<std::sync::Arc<paste::Temporary>>)->Result<Upload,String>{prepare_upload_worker(path,temp,UploadCaps::from_model(&self.model.borrow()))}
     pub unsafe fn submit(&self) {
+        if !self.attachment_wait(){return}
+        if self.resume.borrow().load_failed{return}if self.resume.borrow().restoring_files(){self.alert("Идёт восстановление вложений. Дождись результата.");return}if self.resume.borrow().missing_count()>0{self.alert("Есть недоступные сохранённые вложения. Сначала восстанови или явно удали их в меню вложений.");return}
         if self.locked.get() || self.busy.get()
             || self.ui.borrow().recording.is_some()
             || !self.model.borrow().can_write()
@@ -246,7 +247,7 @@ impl App {
                             duration:u.info.duration,spoiler:u.spoiler&&kind.spoiler(),
                             sticker_set:0,
                             sticker_webp:false,
-                            sticker_webm:false,sticker_tgs:false,speech:Default::default(),
+                            sticker_webm:false,sticker_tgs:false,speech:Default::default(),waveform:u.info.waveform.map(|v|media::decode_waveform(&crate::calls_data::b64_encode(&v))).unwrap_or_default(),emoji_sound:None,
                         });
                         row.data.plain = false;
                     }
@@ -280,6 +281,24 @@ impl App {
         }
         self.refresh_ui();
         SetFocus(self.editor);
+    }
+    pub fn composition_target(&self,chat:i64,reply:Option<i64>)->Result<serde_json::Value,String>{
+        let m=self.model.borrow();let current=m.selected().ok_or("Чат недоступен.")?;
+        if m.current_id()!=Some(chat){return Err("Чат изменился.".into())}
+        let mut target=current.forum.target();
+        let ui=self.ui.borrow();let marker=&ui.format["_hadal_send_route"];
+        if marker.is_object() {
+            if crate::live::number(&marker["chat"])!=chat||!target.is_null()&&target!=marker["target"]{return Err("Маршрут черновика изменился.".into())}
+            target=marker["target"].clone();
+        }
+        if let Some(id)=reply {
+            let row=m.row(id).filter(|r|r.data.chat_id==chat&&!r.data.failed&&!r.data.pending&&!r.data.local_deleted);
+            if let Some(row)=row {
+                if target.is_null(){target=row.data.topic.clone();}
+                else if !crate::text_data::in_topic(&target,&json!({"id":id,"topic_id":row.data.topic})){return Err("Ответ относится к другой теме.".into())}
+            }else if !marker.is_object()||!self.recovered_reply_valid(chat,id,&target,&ui.format["reply_quote"]){return Err("Источник ответа не загружен или доступ не подтверждён. Повтори отправку после проверки.".into())}
+        }
+        Ok(target)
     }
     pub fn bind_reply(&self, request: &mut serde_json::Value, id: i64) {
         request["reply_to"] = actions::reply(id);
@@ -367,6 +386,10 @@ impl App {
         body: &str,
         reply: Option<i64>,
     ) -> Result<(), String> {
+        let target=self.composition_target(chat,reply)?;
+        self.send_files_to(chat,files,body,reply,&target)
+    }
+    pub(crate) unsafe fn send_files_to(&self,chat:i64,files:&[Upload],body:&str,reply:Option<i64>,target:&serde_json::Value)->Result<(),String>{
         let original_files=files;
         let mut prepared=files.to_vec();
         let original_profile=self.profile();let original_topic=self.current_topic();
@@ -380,14 +403,14 @@ impl App {
                 }
                 f.path=video.file.0.to_str().ok_or("Недопустимый путь.")?.to_owned();
                 f.name=format!("{}.mp4",Path::new(&f.name).file_stem().and_then(|s|s.to_str()).unwrap_or("video"));
-                f.info=video.info;f.temp=Some(video.file);f.kind=crate::media_input::Kind::Video;f.can_photo=true;f.photo=true;f.conversion=None;f.recent_lock=Some(crate::file_tools::LockedFile::capture(&f.path,false)?);f.recent_digest=None;
+                f.info=video.info;f.temp=Some(video.file);f.kind=crate::media_input::Kind::Video;f.can_photo=true;f.photo=true;f.conversion=None;f.recent_lock=Some(crate::file_tools::LockedFile::capture_temp(&f.path,f.temp.as_ref().ok_or("Временный файл недоступен.")?.clone())?);f.recent_digest=None;
             }
             if f.strip_metadata{
                 if !std::fs::metadata(&f.path).is_ok_and(|m|m.len()<=32*1024*1024){return Err("Изображение слишком большое для очистки метаданных.".into())}
                 let bytes=std::fs::read(&f.path).map_err(|_|"Не удалось прочитать изображение.")?;
                 let cleaned=crate::media_input::strip_metadata(&bytes).ok_or("Не удалось безопасно удалить метаданные; файл не отправлен.")?;
                 let temp=crate::paste::snapshot_named(&cleaned,&f.name)?;
-                f.path=temp.0.to_str().ok_or("Недопустимый путь.")?.to_owned();f.temp=Some(temp);f.strip_metadata=false;f.recent_lock=Some(crate::file_tools::LockedFile::capture(&f.path,false)?);f.recent_digest=None;
+                f.path=temp.0.to_str().ok_or("Недопустимый путь.")?.to_owned();f.temp=Some(temp);f.strip_metadata=false;f.recent_lock=Some(crate::file_tools::LockedFile::capture_temp(&f.path,f.temp.as_ref().ok_or("Временный файл недоступен.")?.clone())?);f.recent_digest=None;
             }
         }
         let files=&prepared;
@@ -439,7 +462,8 @@ impl App {
                 {
                     let fmt=crate::rich::adjust(&self.ui.borrow().format,caption);
                     if !caption.is_empty(){part["input_message_content"]["caption"]["entities"]=fmt["entities"].clone();}
-                    if !caption.is_empty()||fmt["reply_quote"].is_object(){book.format(seq,fmt);}
+                    book.format(seq,fmt);
+                    book.destination(seq,chat,topic,target);
                 }
                 if n == 1 {
                     request = part;
@@ -455,6 +479,7 @@ impl App {
             if let Some(id) = reply {
                 self.bind_reply(&mut request, id);
             }
+            request["topic_id"]=target.clone();
             self.apply_send_mode(&mut request);
             if !self.send(request) {
                 let mut book = self.book.borrow_mut();

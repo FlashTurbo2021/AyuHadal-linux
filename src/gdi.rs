@@ -57,6 +57,7 @@ pub fn scale(n: i32, dpi: i32) -> i32 {
 pub struct Fonts(pub [HFONT; 8]);
 impl Fonts {
     pub unsafe fn new(dpi: i32) -> Self {
+        crate::ui_bench::gdi_font_set();
         let spec = [
             (16, 400),
             (16, 600),
@@ -70,7 +71,7 @@ impl Fonts {
         Self(std::array::from_fn(|i| {
             let (h, weight) = spec[i];
             CreateFontW(
-                -scale(h, dpi),
+                -scale(if i<ICON{((h*crate::visual_system::text_scale()as i32+50)/100).max(12)}else{h},dpi),
                 0,
                 0,
                 0,
@@ -208,11 +209,13 @@ unsafe fn sprite_label(dc:HDC,rect:RECT,text:&str,align:u32)->bool{
 
 impl Pen<'_> {
     pub unsafe fn fill(&self, x: i32, y: i32, w: i32, h: i32, c: u32) {
+        crate::ui_bench::gdi_fill();
         let color=if crate::visual_system::high_contrast()&&(w==1||h==1){0xffffff}else{c};
         SetDCBrushColor(self.dc, rgb(color));
         FillRect(self.dc, &self.g.rect(x, y, w, h), GetStockObject(DC_BRUSH));
     }
     pub unsafe fn pill(&self, x: i32, y: i32, w: i32, h: i32, r: i32, c: u32, bg: u32) {
+        let _measure=crate::ui_bench::measure(crate::ui_bench::Phase::Corner);crate::ui_bench::gdi_pill();
         let b = self.g.rect(x, y, w, h);
         let r = self
             .g
@@ -302,6 +305,7 @@ impl Pen<'_> {
                     tile[(j * r + i) as usize] = if remap{crate::visual_system::resolve(px)}else{px};
                 }
             }
+            crate::ui_bench::gdi_corner_tile();
             StretchDIBits(
                 self.dc,
                 x0,
@@ -353,40 +357,39 @@ impl Pen<'_> {
     }
 }
 
-// Limit the lifetime and size of the bitmap to the dirty rectangle.
-// The window uses WS_CLIPCHILDREN. Native edit controls paint independently.
-pub unsafe fn paint_buffered(target: HDC, area: RECT, draw: impl FnOnce(HDC)) {
-    let (w, h) = (area.right - area.left, area.bottom - area.top);
-    if w < 1 || h < 1 || target.is_null() {
-        return;
-    }
-    let mem = CreateCompatibleDC(target);
-    let bitmap = CreateCompatibleBitmap(target, w, h);
-    let use_buffer = !mem.is_null() && !bitmap.is_null();
-    let dc = if use_buffer { mem } else { target };
-    let saved = SaveDC(dc);
-    if use_buffer {
-        SelectObject(dc, bitmap);
-        SetViewportOrgEx(dc, -area.left, -area.top, null_mut());
-    }
-    SelectObject(dc, GetStockObject(DC_BRUSH));
-    SelectObject(dc, GetStockObject(NULL_PEN));
-    SetBkMode(dc, TRANSPARENT as i32);
-    draw(dc);
-    if use_buffer {
-        BitBlt(
-            target, area.left, area.top, w, h, dc, area.left, area.top, SRCCOPY,
-        );
-    }
-    RestoreDC(dc, saved);
-    if !mem.is_null() {
-        DeleteDC(mem);
-    }
-    if !bitmap.is_null() {
-        DeleteObject(bitmap);
-    }
+/// Reused main-window scratch raster, initialized from destination for every
+/// dirty paint and bounded to 32MiB. Native clip is still authoritative.
+#[derive(Default)]pub struct BackBuffer{dc:HDC,bitmap:HBITMAP,original:HGDIOBJ,width:i32,height:i32,device:[i32;3]}
+impl Drop for BackBuffer{fn drop(&mut self){unsafe{self.release()}}}
+impl BackBuffer{
+ pub unsafe fn release(&mut self){if !self.dc.is_null()&&!self.original.is_null(){SelectObject(self.dc,self.original);}if !self.bitmap.is_null(){DeleteObject(self.bitmap);}if !self.dc.is_null(){DeleteDC(self.dc);}self.dc=null_mut();self.bitmap=null_mut();self.original=null_mut();self.width=0;self.height=0;self.device=[0;3];}
+ unsafe fn fit(&mut self,target:HDC,w:i32,h:i32)->bool{
+ let device=[GetDeviceCaps(target,TECHNOLOGY as i32),GetDeviceCaps(target,BITSPIXEL as i32),GetDeviceCaps(target,PLANES as i32)];
+ if self.device!=device{self.release()}if !self.bitmap.is_null()&&self.width>=w&&self.height>=h{return true}
+ let round=|n:i32|n.saturating_add(127)/128*128;let(width,height)=(round(w.max(self.width)),round(h.max(self.height)));
+ if width>4096||height>4096||i64::from(width)*i64::from(height)>8_388_608{self.release();return false}
+ if self.dc.is_null(){self.dc=CreateCompatibleDC(target);if self.dc.is_null(){return false}}
+ let bitmap=CreateCompatibleBitmap(target,width,height);if bitmap.is_null(){return false}let old=SelectObject(self.dc,bitmap);
+ if old.is_null()||old as isize == -1{DeleteObject(bitmap);return false}if self.original.is_null(){self.original=old}else{DeleteObject(old);}
+ self.bitmap=bitmap;self.width=width;self.height=height;self.device=device;crate::ui_bench::backing_alloc();true
+ }
+ pub unsafe fn paint(&mut self,target:HDC,area:RECT,draw:impl FnOnce(HDC)){
+ let(w,h)=(area.right-area.left,area.bottom-area.top);if w<1||h<1||target.is_null(){return}
+ if !self.fit(target,w,h){paint_buffered(target,area,draw);return}
+ let mem=self.dc;let saved=SaveDC(mem);if saved==0{paint_buffered(target,area,draw);return}
+ if BitBlt(mem,0,0,w,h,target,area.left,area.top,SRCCOPY)==0{RestoreDC(mem,saved);paint_buffered(target,area,draw);return}
+ SetViewportOrgEx(mem,-area.left,-area.top,null_mut());IntersectClipRect(mem,area.left,area.top,area.right,area.bottom);SelectObject(mem,GetStockObject(DC_BRUSH));SelectObject(mem,GetStockObject(NULL_PEN));SetBkMode(mem,TRANSPARENT as i32);
+ draw(mem);BitBlt(target,area.left,area.top,w,h,mem,area.left,area.top,SRCCOPY);RestoreDC(mem,saved);
+ }
 }
-
+pub unsafe fn paint_buffered(target:HDC,area:RECT,draw:impl FnOnce(HDC)){
+ let(w,h)=(area.right-area.left,area.bottom-area.top);if w<1||h<1||target.is_null(){return}
+ let mem=CreateCompatibleDC(target);let bitmap=CreateCompatibleBitmap(target,w,h);let mut use_buffer=!mem.is_null()&&!bitmap.is_null();let mut old=null_mut();
+ if use_buffer{old=SelectObject(mem,bitmap);use_buffer=!old.is_null()&&old as isize != -1&&BitBlt(mem,0,0,w,h,target,area.left,area.top,SRCCOPY)!=0;if use_buffer{SetViewportOrgEx(mem,-area.left,-area.top,null_mut());}}
+ let dc=if use_buffer{mem}else{target};let saved=SaveDC(dc);IntersectClipRect(dc,area.left,area.top,area.right,area.bottom);SelectObject(dc,GetStockObject(DC_BRUSH));SelectObject(dc,GetStockObject(NULL_PEN));SetBkMode(dc,TRANSPARENT as i32);draw(dc);
+ if use_buffer{BitBlt(target,area.left,area.top,w,h,dc,area.left,area.top,SRCCOPY);}RestoreDC(dc,saved);
+ if !mem.is_null(){if !old.is_null()&&old as isize != -1{SelectObject(mem,old);}DeleteDC(mem);}if !bitmap.is_null(){DeleteObject(bitmap);}
+}
 /// Composite a whole local-history message (text, bubble and thumbnail) at
 /// exactly 50% constant opacity against the already painted chat background.
 /// No server state or hit targets are created by this draw path.
@@ -400,3 +403,11 @@ pub unsafe fn paint_faded(target:HDC,area:RECT,draw:impl FnOnce(HDC))->bool{
     let blend=BLENDFUNCTION{BlendOp:AC_SRC_OVER as u8,BlendFlags:0,SourceConstantAlpha:ARCHIVE_ALPHA,AlphaFormat:0};let result=copied&&GdiAlphaBlend(target,area.left,area.top,w,h,mem,area.left,area.top,w,h,blend)!=0;
     SelectObject(mem,old);DeleteObject(bmp);DeleteDC(mem);result
 }
+
+#[cfg(test)]mod retained_buffer_tests{use super::*;
+#[test]fn reused_back_buffer_preserves_uncovered_dirty_pixels_and_native_clip(){unsafe{
+ let screen=GetDC(null_mut());assert!(!screen.is_null());let dc=CreateCompatibleDC(screen);let bmp=CreateCompatibleBitmap(screen,160,100);let old=SelectObject(dc,bmp);let area=RECT{left:0,top:0,right:160,bottom:100};let dirty=RECT{left:30,top:20,right:120,bottom:80};
+ let fill=|dc:HDC,r:&RECT,c:u32|{SetDCBrushColor(dc,rgb(c));FillRect(dc,r,GetStockObject(DC_BRUSH));};fill(dc,&area,0x202020);let mut buffer=BackBuffer::default();buffer.paint(dc,area,|mem|fill(mem,&area,0x336699));let handle=buffer.bitmap;assert!(!handle.is_null());
+ fill(dc,&dirty,0x884422);let changed=RECT{left:30,top:20,right:50,bottom:80};let saved=SaveDC(dc);IntersectClipRect(dc,30,35,120,80);buffer.paint(dc,dirty,|mem|fill(mem,&changed,0x22bb77));RestoreDC(dc,saved);GdiFlush();
+ assert_eq!(buffer.bitmap,handle);assert_eq!(GetPixel(dc,40,25),rgb(0x884422));assert_eq!(GetPixel(dc,40,45),rgb(0x22bb77));assert_eq!(GetPixel(dc,80,50),rgb(0x884422));assert_eq!(GetPixel(dc,5,5),rgb(0x336699));buffer.release();SelectObject(dc,old);DeleteObject(bmp);DeleteDC(dc);ReleaseDC(null_mut(),screen);
+}}}

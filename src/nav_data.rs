@@ -15,10 +15,18 @@ impl Range{
     pub fn track(self,pointer:i32,min:i32)->i32{let (top,h)=self.thumb(min);if pointer<top{self.offset.saturating_add(self.page()).min(self.max)}else if pointer>=top+h{self.offset.saturating_sub(self.page()).max(0)}else{self.offset}}
     pub fn show_latest(self)->bool{self.newer||self.offset>12}
 }
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]pub enum PageIntent{Edge(bool),Projected(bool)}
+pub fn scroll_intent(range:Range,previous:i32,requested:i32,edge:bool)->Option<PageIntent>{
+ let old=previous.clamp(0,range.max);let next=requested.clamp(0,range.max);
+ if edge&&next==0&&requested<=previous&&range.newer{return Some(PageIntent::Edge(true))}
+ if edge&&next==range.max&&requested>=previous&&range.older{return Some(PageIntent::Edge(false))}
+ if next>old{Some(PageIntent::Projected(false))}else if next<old{Some(PageIntent::Projected(true))}else{None}
+}
+#[test]fn deferred_scroll_uses_exact_geometry(){let r=Range::new(100,500,1200,1200,true,true);assert_eq!(scroll_intent(r,0,2_000_000,true),Some(PageIntent::Edge(false)));assert_eq!(scroll_intent(r,900,1100,true),Some(PageIntent::Projected(false)));assert_eq!(scroll_intent(r,1200,-1,true),Some(PageIntent::Edge(true)));}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]pub struct AnchorRow{pub id:i64,pub top:i32,pub size:i32}
 /// Match the oldest actually intersecting visual message, including a long
 /// message whose top is off-screen. Distances (`top`) use bottom-origin layout.
-pub fn anchor_at(rows:&[AnchorRow],origin:i32,viewport_top:i32,viewport_bottom:i32,offset:i32)->Option<(i64,i32)>{let base=origin.saturating_add(offset);rows.iter().rev().find_map(|r|{let y=base.saturating_sub(r.top);(r.id>0&&y<viewport_bottom&&y.saturating_add(r.size)>viewport_top).then_some((r.id,y))})}
+pub fn anchor_at(rows:&[AnchorRow],origin:i32,viewport_top:i32,viewport_bottom:i32,offset:i32)->Option<(i64,i32)>{let base=origin.saturating_add(offset);let end=rows.partition_point(|r|r.top.saturating_sub(r.size)<base.saturating_sub(viewport_top));rows[..end].iter().rev().take_while(|r|r.top>base.saturating_sub(viewport_bottom)).find_map(|r|{let y=base.saturating_sub(r.top);(r.id>0&&y<viewport_bottom&&y.saturating_add(r.size)>viewport_top).then_some((r.id,y))})}
 /// Trim a contiguous page without losing the currently visible anchor. Returns
 /// start/end indices and retained-more markers. No guess at absent IDs.
 pub fn keep_window(len:usize,limit:usize,forward:bool,anchor:Option<usize>)->(usize,usize){if len<=limit{return(0,len)}let last=len-limit;let preferred=if forward{last}else{0};let start=anchor.filter(|i|*i<len).map_or(preferred,|i|preferred.clamp(i.saturating_add(1).saturating_sub(limit),i.min(last)));(start,start+limit)}

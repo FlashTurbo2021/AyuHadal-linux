@@ -213,7 +213,7 @@ impl App {
                     if choice!=5 && choice!=15{return}choice==15
                 }else{everyone};
                 let label=if revoke{"у всех"}else{"только у меня"};
-                if !self.approve("Удалить сообщения",&format!("Удалить {label} выбранные сообщения ({})?\n\nОтменить удаление будет нельзя.",b.ids.len()),"Удалить") || !self.batch_current(&b){return}
+                if !self.approve_danger("Удалить сообщения",&format!("Удалить {label} выбранные сообщения ({})?\n\nОтменить удаление будет нельзя.",b.ids.len()),"Удалить") || !self.batch_current(&b){return}
                 // The user may spend time in confirmation. Refresh exact IDs
                 // again, then act without relying on pre-dialog rights.
                 self.request_batch(&b.ids,Purpose::DeleteCommit{revoke});

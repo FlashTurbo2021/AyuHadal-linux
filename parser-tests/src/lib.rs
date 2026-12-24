@@ -35,6 +35,7 @@ mod spoiler_data;
 
 #[path="../../src/draft_data.rs"]
 mod draft_data;
+#[path="../../src/resume_data.rs"] mod resume_data;
 #[path="../../src/group_data.rs"]
 mod group_data;
 #[path="../../src/service_messages.rs"]
@@ -121,3 +122,11 @@ mod local_extras_data;
 
 #[path="../../src/hotkey_data.rs"] mod hotkey_data;
 #[path="../../src/prefs_bundle.rs"] mod prefs_bundle;
+
+#[path="../../src/wake_data.rs"]
+mod wake_data;
+
+#[path = "../../src/work_events.rs"]
+mod work_events;
+
+#[path="../../src/visual_data.rs"]mod visual_data;

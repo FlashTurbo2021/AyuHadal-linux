@@ -42,7 +42,7 @@ impl App{
         Page::Report(_)=>{rows.push(row("Пожаловаться на чат","Выбор причин и материалов Telegram",Action::ReportContinue));},_=>{}
     }rows}
     pub(super) unsafe fn extra_row_icon(&self,p:&Pen,s:&State,r:&Row,rect:[i32;4])->bool{
-        if let Some(f)=r.thumb.as_ref(){if self.preferences.get().thumbnails&&self.preview(p,f,rect,6){return true}}
+        if let Some(f)=r.thumb.as_ref(){if self.preferences.get().effective_thumbnails()&&self.preview(p,f,rect,6){return true}}
         let v=match r.action{Action::StatusSelect(i)|Action::ReactionSelect(i)=>s.extras.get(i),_=>None};if let Some(v)=v{let id=if matches!(r.action,Action::StatusSelect(_)){status_custom(v)}else{reaction_custom(v)};if id!=0{return self.custom_emoji_preview(p,id,rect,view::theme().field)}if let Some(em)=v["emoji"].as_str(){if let Some(asset)=emoji_art::lookup(em){return emoji_art::draw(p.dc,p.g.rect(rect[0],rect[1],rect[2],rect[3]),asset,p.g.s(rect[2]),None)}}}false
     }
     fn status_geometry([x,y,w,h]:[i32;4])->(i32,i32,usize,usize){let cols=((w-28)/58).max(2) as usize;let rows=((h-124)/58).max(1) as usize;(x+(w-cols as i32*58)/2,y+108,cols,rows)}

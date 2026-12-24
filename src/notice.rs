@@ -12,6 +12,7 @@ pub fn preview(chat:i64,text:&str)->String{
 use crate::notice_data::{self,Decision,Target,Topic};
 use std::time::{Duration,Instant};
 pub const DISMISS:u32=WM_APP+194;
+#[link(name="user32")]extern "system"{fn MessageBeep(utype:u32)->i32;}
 const STACK:usize=3;
 const QUEUE:usize=32;const TRAY_PENDING:usize=128;const TRAY_QUEUE:usize=512;
 #[derive(Clone)]struct Entry{
@@ -26,6 +27,7 @@ struct Window{hwnd:HWND,data:Box<PaintData>,placement:Placement}
 #[derive(Default)]pub struct Banner{
     pub tray:crate::tray::State,
     pub(crate) session_locked:Cell<bool>,
+    last_signal:Cell<Option<Instant>>,
     rules:RefCell<notice_data::Rules>,pending:RefCell<Vec<Entry>>,shown:RefCell<Vec<Entry>>,tray_rows:RefCell<Vec<Entry>>,windows:RefCell<Vec<Window>>,
     requests:RefCell<HashMap<String,Instant>>,route:RefCell<Option<Route>>,serial:Cell<u64>,tray_clear_before:Cell<Option<Instant>>,tray_cleared:RefCell<std::collections::BTreeSet<(i64,i64)>>,
 }
@@ -63,7 +65,7 @@ impl App {
         let on=!m.bot&&m.ready&&r.notices.active()&&!stream&&!self.locked.get()&&!self.banner.session_locked.get();
         if !m.bot&&m.ready{self.send(json!({"@type":"setOption","name":"notification_group_count_max","value":{"@type":"optionValueInteger","value":if on{10}else{0}}}));}
         self.banner.tray.notice_enabled.set(r.loaded&&!m.bot&&m.ready&&r.notices.grouped_tray&&self.profile().is_some());drop(m);drop(r);if on{for scope in notice_data::Scope::ALL{self.send(notice_data::scope_request(scope));}}
-        if stream{self.audio_stop();if self.ui.borrow().zoom.is_some(){self.dismiss();}}
+        if stream{self.audio_stop();self.gallery_reconcile();self.transfer_cancel_exports();self.file_tip_hide();}
         self.tray_sync();self.tray_refresh(true);
     }
     fn notice_pref_profile(&self)->Option<String>{if self.locked.get()||!self.resume.borrow().loaded{return None}let m=self.model.borrow();if !m.ready||m.bot||m.demo{return None}self.profile().map(|p|p.id)}
@@ -71,7 +73,7 @@ impl App {
     pub unsafe fn notice_pref(&self,action:usize,chat:Option<i64>){
         if self.notice_pref_profile().is_none()&&!(action==407&&!self.locked.get()&&self.resume.borrow().loaded&&self.profile().is_some()){return}if action==419{self.notice_quiet_menu();return}if action==422{self.notice_selected_menu();return}
         let old=self.resume.borrow().notices.clone();let changed={let mut r=self.resume.borrow_mut();let n=&mut r.notices;match action{
-            406=>{n.enabled=!n.enabled;true},407=>{n.stream=!n.stream;true},418=>{n.content=!n.content;true},420=>{n.only_selected=!n.only_selected;true},421=>{n.grouped_tray=!n.grouped_tray;true},
+            406=>{n.enabled=!n.enabled;true},407=>{n.stream=!n.stream;true},418=>{n.content=!n.content;true},420=>{n.only_selected=!n.only_selected;true},421=>{n.grouped_tray=!n.grouped_tray;true},459=>{n.signal=!n.signal;true},
             1..=3=>chat.is_some_and(|id|n.set_mode(id,(action-1)as u8)),4=>chat.is_some_and(|id|n.toggle(id)),_=>false
         }};if changed{self.notice_commit_prefs(old);}
     }
@@ -130,6 +132,13 @@ impl App {
         if !self.notice_allowed(){self.hide_notice();return}
         let now=Instant::now();let entries=self.banner.pending.replace(vec![]);let mut waiting=vec![];let mut accepted=vec![];let mut group_rows=vec![];
         for e in entries{let local=self.notice_delivery(&e);if now.saturating_duration_since(e.at)>=pending_ttl()||(local.popup.is_none()&&!local.tray)||self.notice_visible_here(e.target){continue}let decision=self.banner.rules.borrow().decision(e.target,e.settings_chat,e.server_preview,now);match decision{Decision::Deny=>{},Decision::Pending=>{self.notice_requests(&e,now);waiting.push(e)},Decision::Allow{..}=>{if local.tray&&self.banner.tray_clear_before.get().is_none_or(|at|e.at>at){group_rows.push(e.metadata());}if local.popup.is_some(){if self.model.borrow().ids.contains_key(&e.target.chat){accepted.push(e)}else{self.notice_requests(&e,now);waiting.push(e)}}}}}
+        // Sound only after the same server/local authorization used for live banners.
+        // Never replay shown rows, coalesce bursts, respect per-chat mute/quiet hours.
+        if accepted.iter().any(|e|e.popup&&self.notice_mode(e)==Some(false)&&self.resume.borrow().notices.signal_for(e.target.chat,e.silent,local_minute(),self.active.get()))
+            &&self.banner.last_signal.get().is_none_or(|last|now.saturating_duration_since(last)>=Duration::from_secs(3)){
+            self.banner.last_signal.set(Some(now));
+            let _=MessageBeep(MB_OK);
+        }
         self.banner.pending.replace(waiting);let mut shown=self.banner.shown.borrow_mut();shown.retain(|e|now.saturating_duration_since(e.at)<ttl()&&self.notice_mode(e).is_some()&&!self.notice_visible_here(e.target)&&matches!(self.banner.rules.borrow().decision(e.target,e.settings_chat,e.server_preview,now),Decision::Allow{..}));shown.extend(accepted);if shown.len()>QUEUE{let n=shown.len()-QUEUE;shown.drain(..n);}drop(shown);
         // Only metadata of verified live events. Retain until Telegram removes
         // them, local dismissal or policy change. Never replay old groups.

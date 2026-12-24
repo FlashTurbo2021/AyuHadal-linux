@@ -122,7 +122,7 @@ unsafe fn attachment(p: &Pen, a: &App,msg:&Message,item: &Attachment, rect: BoxD
         if item.sticker_tgs && a.tgs_preview(p,&item.file,rect,None,true){return;}
         if item.sticker_webm && a.webm_preview(p,&item.file,rect,None,true){return;}
         let f=if item.sticker_webp {Some(&item.file)}else{item.thumb.as_ref()};
-        if !a.preferences.get().thumbnails || !f.is_some_and(|f| a.sticker_image_preview(p,f,rect,0)) {
+        if !a.preferences.get().effective_thumbnails() || !f.is_some_and(|f| a.sticker_image_preview(p,f,rect,0)) {
             if !(item.sticker_webp && a.decode_failed(&item.file) && item.thumb.as_ref().is_some_and(|f|a.sticker_image_preview(p,f,rect,0))) {
                 a.draw_sticker_fallback(p,rect,&item.name,bg);
             }
@@ -131,7 +131,7 @@ unsafe fn attachment(p: &Pen, a: &App,msg:&Message,item: &Attachment, rect: BoxD
     }
     if item.is_video() {
         let radius = 9.min(w / 2).min(h / 2);
-        if !a.preferences.get().thumbnails
+        if !a.preferences.get().effective_thumbnails()
             || !item
                 .thumb
                 .as_ref()
@@ -162,7 +162,7 @@ unsafe fn attachment(p: &Pen, a: &App,msg:&Message,item: &Attachment, rect: BoxD
     if item.kind == "photo" {
         let preview = item.thumb.as_ref().unwrap_or(&item.file);
         let radius = 9.min(w / 2).min(h / 2);
-        let drawn=if !a.preferences.get().thumbnails{false}
+        let drawn=if !a.preferences.get().effective_thumbnails(){false}
         else if preview.id==item.file.id{a.photo_file_preview(p,preview,rect,radius,!msg.protected&&!msg.restricted&&msg.archive_safe)}
         else{a.preview(p,preview,rect,radius)};
         if !drawn {
@@ -192,8 +192,17 @@ unsafe fn attachment(p: &Pen, a: &App,msg:&Message,item: &Attachment, rect: BoxD
         }
         return;
     }
+    if item.kind=="document"{
+        let t=crate::view::theme();let icon=44.min(h-8).max(24);let left=x+icon+10;let room=(w-icon-14).max(1);
+        p.pill(x+2,y+3,icon,icon,8,t.field,bg);p.text(x+2,y+3,icon,icon,"",ICON,t.accent,DT_CENTER);
+        let (detail,action,enabled)=a.document_status(msg,item);
+        p.text(left,y,room,21,&item.name,NAME,t.ink,DT_LEFT);
+        p.text(left,y+21,room,17,&detail,SMALL,t.secondary,DT_LEFT);
+        p.pill(left,y+40,room,24,6,t.field,bg);p.text(left+6,y+40,(room-12).max(1),24,&action,SUB,if enabled{t.accent}else{t.secondary},DT_LEFT);
+        return;
+    }
     let inset = [x, y, h, h];
-    if !a.preferences.get().thumbnails
+    if !a.preferences.get().effective_thumbnails()
         || !item
             .thumb
             .as_ref()
@@ -236,7 +245,7 @@ unsafe fn quote(p:&Pen,m:&Model,a:&App,msg:&Message,[x,y,w,h]:BoxDip,bg:u32)->Op
     p.pill(x, y, w, h, 7, fill, bg);
     p.pill(x, y + 2, 3, h - 4, 1, color, fill);
     let mut left = x + 11;
-    if let Some(f) = thumb.filter(|_| a.preferences.get().thumbnails) {
+    if let Some(f) = thumb.filter(|_| a.preferences.get().effective_thumbnails()) {
         let size = h - 10;
         if !a.preview(p, f, [left, y + 5, size, size], 5) {
             p.pill(left, y + 5, size, size, 5, 0x212121, fill);
@@ -293,7 +302,7 @@ unsafe fn date_chip(p: &Pen, t: &Theme, y: i32, date: Day, year: u16)->BoxDip {
     [x,y,w,26]
 }
 unsafe fn avatar(p: &Pen, a: &App, m: &Model, msg: &Message, name: &str, x: i32, y: i32) {
-    if a.preferences.get().avatars
+    if a.preferences.get().effective_avatars()
         && m.author_photo(msg)
             .is_some_and(|f| a.avatar_preview(p, f, [x, y, 34, 34]))
     {
@@ -321,6 +330,16 @@ fn views(count: i64) -> String {
     }
 }
 
+pub fn delivery_status(m:&Model,c:&crate::model::Chat,msg:&Message)->Option<(&'static str,Option<bool>)>{
+    if !msg.out||msg.local_deleted||m.demo||m.bot{return None}
+    if msg.failed{return Some(("Не отправлено · восстановить вручную",None))}
+    if msg.pending{return Some(("Ожидает подтверждения Telegram",None))}
+    if msg.id<=0{return Some(("Статус неизвестен",None))}
+    if msg.channel_post||c.real.as_ref().is_none_or(|d|!matches!(d.kind.as_str(),"private"|"group")){return Some(("Отправлено",None))}
+    let topic=msg.topic["forum_topic_id"].as_i64().or_else(||msg.topic["forum_topic_id"].as_str()?.parse().ok()).unwrap_or(0);
+    let outbox=if topic>0 {c.forum.topics.iter().find(|t|i64::from(t.id)==topic).map_or(0,|t|t.outbox)}else if c.forum.scope.is_none(){c.outbox}else{0};
+    if outbox>=msg.id{Some(("Прочитано",Some(true)))}else{Some(("Отправлено · прочтение не подтверждено",Some(false)))}
+}
 unsafe fn footer(
     p: &Pen,
     msg: &Message,
@@ -352,7 +371,7 @@ unsafe fn footer(
         }
         edge -= 24;
     }
-    let stamp = if msg.failed { 54 } else { 43 };
+    let stamp = if msg.failed || msg.pending { 62 } else { 43 };
     p.text(
         edge - stamp,
         y + h - 28,
@@ -478,15 +497,31 @@ unsafe fn footer(
 #[derive(Default)]
 pub struct Cache {
     rows: HashMap<i64, Row>,
-    sums: Vec<Position>,
+    sums: Vec<Position>,plan:Option<PlanKey>,visuals:Vec<VisualIndex>,ghosts:crate::dev_archive::GhostSlice,
+    anchors:std::rc::Rc<Vec<crate::nav_data::AnchorRow>>,total:i32,last_day:Option<Day>,first_unread:Option<i64>,
+    previous:Option<(bool,i64)>,pending_anchor:Option<(i64,i32)>,dirty:bool,
 }
+#[derive(PartialEq,Eq)]struct PlanKey{compact_density:bool,archive_revision:u64,archive_blocked:bool,version:u64,profile:String,chat:usize,topic:i32,scope:String,width:i32,dpi:i32,side:i32,channel:i32,stream:bool,filter:bool,private:bool,locked:bool,first:i64,last:i64,len:usize,divider:Option<i64>,outbox:i64,older:bool,newer:bool}
+#[derive(Clone,Copy)]enum LineIndex{Live(usize),Ghost(usize),Ad}
+struct VisualIndex{main:LineIndex,time:LineIndex,members:Vec<LineIndex>}
+impl LineIndex{fn line<'a>(self,chat:&'a Chat,ghosts:&'a crate::dev_archive::GhostSlice)->Option<&'a Line>{match self{Self::Live(i)=>chat.recent.get(i),Self::Ghost(i)=>ghosts.lines.get(i),Self::Ad=>None}}}
+impl VisualIndex{fn resolve<'a>(&self,chat:&'a Chat,ghosts:&'a crate::dev_archive::GhostSlice,ad:&'a Message)->Visual<'a>{let line=self.main.line(chat,ghosts);Visual{msg:line.map_or(ad,|l|&l.data),time:self.time.line(chat,ghosts).map_or("",|l|l.time.as_str()),body:line.map_or_else(||chat.sponsored.as_ref().map_or("",|(_,s)|s.as_str()),|l|l.body.as_str()),members:self.members.iter().filter_map(|r|r.line(chat,ghosts).map(|l|&l.data)).collect()}}}
+impl Cache{
+ pub fn invalidate(&mut self){self.dirty=true;self.ghosts=Default::default();self.visuals.clear();}
+ pub fn ghost_page_info(&self)->(Option<((i64,i64),(i64,i64))>,bool,bool){(self.ghosts.range,self.ghosts.older,self.ghosts.newer)}
+ pub fn pending(&self)->bool{self.dirty||self.plan.is_some()&&self.sums.len()<self.visuals.len()}
+ pub fn cancel_pending_anchor(&mut self){self.pending_anchor=None;}
+ #[cfg(test)]pub fn test_progress(&self)->(usize,usize){(self.sums.len(),self.visuals.len())}
+ #[cfg(test)]pub fn test_anchor_top(&self,id:i64)->Option<i32>{self.anchors.iter().find(|r|r.id==id).map(|r|r.top)}
+}
+
 struct Position {
     // Distances from the bottom before the gap, at the bubble top and after the divider.
     start: i32,
     top: i32,
     end: i32,
     date: Option<Day>,
-    show_avatar: bool,
+    show_avatar: bool,avatar_gutter:bool,
     share: bool,
     post: bool,
     receipt: Option<bool>,
@@ -528,6 +563,9 @@ fn forward_label(m:&Model,msg:&Message)->Option<String>{
 fn forward_accessible(m:&Model,o:&crate::text_data::ForwardOrigin)->bool{
     use crate::text_data::ForwardOrigin::*;
     match o{User(id)=>m.users.contains_key(id),Chat(id,_)|Channel(id,_,_)=>m.ids.contains_key(id),_=>false}
+}
+fn same_author_series(msg:&Message,o:&Message)->bool{
+ msg.sender==o.sender&&msg.out==o.out&&msg.chat_id==o.chat_id&&crate::live::day(msg.date)==crate::live::day(o.date)&&msg.forwarded==o.forwarded&&msg.sender_tag==o.sender_tag&&!msg.restricted&&!o.restricted&&!msg.local_deleted&&!o.local_deleted&&msg.id!=0&&o.id!=0&&msg.special.as_ref().is_none_or(|s|!s.service)&&o.special.as_ref().is_none_or(|s|!s.service)&&!msg.pending&&!o.pending&&!msg.failed&&!o.failed
 }
 struct Visual<'a>{msg:&'a Message,time:&'a str,body:&'a str,members:Vec<&'a Message>}
 fn album_compatible(a:&Message,b:&Message)->bool{
@@ -581,7 +619,7 @@ unsafe fn archive_attachment(p:&Pen,a:&App,msg:&Message,item:&Attachment,rect:Bo
     if RectVisible(p.dc,&p.g.rect(x,y,w,h))==0{return}
     if item.spoiler{p.pill(x,y,w,h,9,0x262626,bg);p.text(x+4,y+h/2-22,w-8,20,"\u{e72e}",ICON,0xcacaca,DT_CENTER);p.text(x+4,y+h/2,w-8,22,"Скрытое медиа",SUB,0xe0e0e0,DT_CENTER);return}
     let key=format!("dev-archive:{}:{}",msg.chat_id,msg.id);
-    let memory=|b:BoxDip,rad:i32|->bool{if !a.preferences.get().thumbnails{return false}let mut files=a.files.borrow_mut();let area=p.g.rect(b[0],b[1],b[2],b[3]);let shape=crate::pictures::Shape::Image(p.g.s(rad));(!msg.local_preview.is_empty()&&files.pictures.paint_memory_arc(a.hwnd,p.dc,&key,&msg.local_preview,area,shape))||(!msg.local_fallback.is_empty()&&files.pictures.paint_memory_arc(a.hwnd,p.dc,&format!("{key}:thumb"),&msg.local_fallback,area,shape))};
+    let memory=|b:BoxDip,rad:i32|->bool{if !a.preferences.get().effective_thumbnails(){return false}let mut files=a.files.borrow_mut();let area=p.g.rect(b[0],b[1],b[2],b[3]);let shape=crate::pictures::Shape::Image(p.g.s(rad));(!msg.local_preview.is_empty()&&files.pictures.paint_memory_arc(a.hwnd,p.dc,&key,&msg.local_preview,area,shape))||(!msg.local_fallback.is_empty()&&files.pictures.paint_memory_arc(a.hwnd,p.dc,&format!("{key}:thumb"),&msg.local_fallback,area,shape))};
     if item.is_sticker(){if !memory(rect,0){a.draw_sticker_fallback(p,rect,&item.name,bg);}return}
     if item.is_audio(){
         p.pill(x+4,y+4,44,44,22,t.accent,bg);p.text(x+4,y+4,44,44,"\u{e768}",ICON,t.base,DT_CENTER);
@@ -602,7 +640,7 @@ unsafe fn archive_article(p:&Pen,a:&App,msg:&Message,v:&crate::articles::Preview
     p.fill(x,y+5,2,h-10,t.accent);let image=!msg.local_article_preview.is_empty()&&w>=170;let width=w-if image{83}else{13};
     p.text(x+9,y+4,width,18,&v.site,SMALL,t.secondary,0);p.text(x+9,y+22,width,22,&v.title,BOLD,t.ink,0);
     if width>0&&!v.description.is_empty(){let words:Vec<u16>=v.description.encode_utf16().collect();SelectObject(p.dc,p.fonts.0[SUB]);SetTextColor(p.dc,rgb(t.ink));DrawTextW(p.dc,words.as_ptr(),words.len() as i32,&mut p.g.rect(x+9,y+44,width,44),DT_WORDBREAK|DT_NOPREFIX|DT_END_ELLIPSIS|DT_EDITCONTROL);}
-    if image{let r=[x+w-70,y+6,64,64];p.pill(r[0],r[1],r[2],r[3],7,t.field,bg);if a.preferences.get().thumbnails{let _=a.files.borrow_mut().pictures.paint_memory_arc(a.hwnd,p.dc,&format!("dev-archive:article:{}:{}",msg.chat_id,msg.id),&msg.local_article_preview,p.g.rect(r[0],r[1],r[2],r[3]),crate::pictures::Shape::Image(p.g.s(7)));}}
+    if image{let r=[x+w-70,y+6,64,64];p.pill(r[0],r[1],r[2],r[3],7,t.field,bg);if a.preferences.get().effective_thumbnails(){let _=a.files.borrow_mut().pictures.paint_memory_arc(a.hwnd,p.dc,&format!("dev-archive:article:{}:{}",msg.chat_id,msg.id),&msg.local_article_preview,p.g.rect(r[0],r[1],r[2],r[3]),crate::pictures::Shape::Image(p.g.s(7)));}}
     p.text(x+9,y+90,w-18,30,if v.instant{"Читать статью · Instant View ›"}else{"Открыть ссылку ›"},BOLD,t.accent,0);
 }
 fn archive_social_height(msg:&Message)->i32{
@@ -648,14 +686,14 @@ unsafe fn draw_ghost(p:&Pen,a:&App,m:&Model,t:&Theme,msg:&Message,time:&str,row:
 /// Coordinates stored for interaction are clipped to the actual history viewport,
 /// independent of the dirty region Windows chose to repaint.
 pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i32 {
+    let _measure=crate::ui_bench::measure(crate::ui_bench::Phase::History);
     let g = p.g;
     let dc = p.dc;
     let filter=a.reading_filter_active_for(m);
     let viewport_top=HEAD+a.pinned_height(m)+a.chat_tabs_height(m)+a.reading_filter_height(m);
     a.ui.borrow_mut().clear_hits();
     let Some(chat) = m.selected() else {a.nav.scroll.borrow_mut().clear();return 0 };
-    let bar = (if a.ui.borrow().bar() { 48 } else { 0 }) + a.sender_strip();
-    let bottom = g.h - BOTTOM - g.extra - bar;
+    let bands=a.composer_bands(m);let bottom=bands.sender_top;let bar=bands.body_top-bottom;
     if bottom <= viewport_top || g.w - g.side < 150 {
         a.nav.scroll.borrow_mut().clear();return 0;
     }
@@ -674,17 +712,23 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
     let ad = Message::default();
 
     let mut cache = std::mem::take(&mut a.ui.borrow_mut().history);
-    cache.sums.clear();
-    let mut total = 0;
-    let origin = bottom - 21;
-    let anchor = chat.anchor.take();
-    let mut previous = None;
-    let mut previous_day: Option<Day> = None;
+    let origin=bottom-21;
+    let mut anchor=chat.anchor.take();
+    let deferred=a.nav.scroll.borrow().deferred_for(m);if deferred{anchor=None;cache.pending_anchor=None;}
+    let (archive_revision,archive_blocked)={let r=a.resume.borrow();(r.dev_archive.revision(),r.aux_blocked)};
+    let key=PlanKey{compact_density:crate::visual_system::compact_density(),archive_revision,archive_blocked,version:m.history_version,profile:m.profile.clone(),chat:m.active,topic:chat.forum.active,scope:format!("{:?}",chat.forum.scope),width:g.w,dpi:g.dpi,side:g.side,channel:g.channel_width,stream:m.stream,filter,private:chat.private,locked:a.locked.get(),first:chat.recent.first().map_or(0,|r|r.data.id),last:chat.recent.last().map_or(0,|r|r.data.id),len:chat.recent.len(),divider:chat.divider,outbox:chat.outbox,older:chat.has_more,newer:chat.newer};
+    if !deferred&&anchor.is_none()&&offset>0&&!archive_blocked&&cache.plan.as_ref().is_some_and(|old|old.profile==key.profile&&old.chat==key.chat&&old.topic==key.topic&&old.scope==key.scope&&old.archive_revision!=key.archive_revision){
+        let base=origin+offset;anchor=cache.visuals.iter().zip(cache.sums.iter()).find_map(|(v,pos)|{let ghost=match v.main{LineIndex::Ghost(i)=>cache.ghosts.lines.get(i),_=>None}?;let h=cache.rows.get(&ghost.data.id)?.h;let y=base-pos.top;(y<bottom&&y.saturating_add(h)>viewport_top).then_some((ghost.data.id,y))});
+    }
+    if cache.dirty||cache.plan.as_ref()!=Some(&key)||anchor.is_some(){
+    let same_scope=cache.plan.as_ref().is_some_and(|old|old.profile==key.profile&&old.chat==key.chat&&old.topic==key.topic&&old.scope==key.scope);
+    let anchor=anchor.or_else(||if same_scope{cache.pending_anchor}else{None});cache.sums.clear();for row in cache.rows.values_mut(){row.seen=false;}
+    cache.total=0;cache.previous=None;cache.last_day=None;cache.pending_anchor=anchor;cache.anchors=Default::default();
     let sponsored = chat
         .sponsored.as_ref().filter(|_|!filter&&chat.forum.scope.is_none())
         .map(|(_, text)| (&ad, "", text.as_str()));
-    let ghosts=if !filter&&!m.stream&&!a.locked.get()&&!m.bot&&!m.demo{a.resume.borrow().dev_archive.deleted_lines(chat,m.me)}else{Vec::new()};
-    let mut merged=chat.recent.iter().chain(ghosts.iter()).collect::<Vec<_>>();
+    let ghosts=if !filter&&!m.stream&&!a.locked.get()&&!m.bot&&!m.demo&&!archive_blocked{a.resume.borrow().dev_archive.deleted_slice(chat,m.me,anchor.map(|x|x.0))}else{crate::dev_archive::GhostSlice::default()};
+    let mut merged=chat.recent.iter().filter(|r|ghosts.range.is_none_or(|(lo,hi)|{let k=(r.data.date,r.data.id);k>=lo&&k<=hi})).chain(ghosts.lines.iter()).collect::<Vec<_>>();
     merged.sort_by_key(|l|std::cmp::Reverse((l.data.date,l.data.id)));
     if filter{merged.retain(|l|a.reading_filter_matches(m,&l.data));}
     let rows=merged.iter().map(|l|(&l.data,l.time.as_str(),l.body.as_str()));
@@ -699,26 +743,29 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
             .map(|r| r.data.id)
     });
 
-    let outbox = if chat.forum.active == 0 {
-        chat.outbox
-    } else {
-        chat.forum
-            .topics
-            .iter()
-            .find(|t| t.id == chat.forum.active)
-            .map_or(0, |t| t.outbox)
-    };
     let rows=visual_rows(sponsored.into_iter().chain(rows));
-    for visual in &rows {
+    let mut sources=HashMap::new();for(i,l)in chat.recent.iter().enumerate(){sources.insert((&l.data as *const Message)as usize,LineIndex::Live(i));}for(i,l)in ghosts.lines.iter().enumerate(){sources.insert((&l.data as *const Message)as usize,LineIndex::Ghost(i));}
+    let source=|m:&Message|sources.get(&((m as *const Message)as usize)).copied().unwrap_or(LineIndex::Ad);
+    let times=chat.recent.iter().enumerate().map(|(i,l)|(l.time.as_ptr(),LineIndex::Live(i))).chain(ghosts.lines.iter().enumerate().map(|(i,l)|(l.time.as_ptr(),LineIndex::Ghost(i)))).collect::<HashMap<_,_>>();
+    cache.visuals=rows.iter().map(|r|VisualIndex{main:source(r.msg),time:times.get(&r.time.as_ptr()).copied().unwrap_or(LineIndex::Ad),members:r.members.iter().map(|m|source(m)).collect()}).collect();
+    drop(rows);cache.ghosts=ghosts;cache.first_unread=first_unread;cache.plan=Some(key);cache.dirty=false;
+    }
+
+    let first_unread=cache.first_unread;let mut total=cache.total;let mut previous=cache.previous;let mut previous_day=cache.last_day;
+    let build_start=std::time::Instant::now();let first_index=cache.sums.len();
+    for index in first_index..cache.visuals.len(){
+        if index>first_index&&(index-first_index>=12||build_start.elapsed()>=std::time::Duration::from_millis(5)){break}
+        let visual=cache.visuals[index].resolve(chat,&cache.ghosts,&ad);
         let (msg,body)=(visual.msg,visual.body);
         let album=&visual.members;
         let item=msg.attachment.as_ref();
         let service=msg.special.as_ref().is_some_and(|s|s.service)&&item.is_none()&&msg.card.is_none();
         let post = broadcast || m.author_is_channel(msg);
         let chat_author=Model::author_is_chat(msg);
-        let named = !service && msg.id != 0 && (!msg.out || post || chat_author) && (group || post || chat_author);
+        let same_older=cache.visuals.get(index+1).map(|v|v.resolve(chat,&cache.ghosts,&ad)).is_some_and(|older|same_author_series(msg,older.msg));
+        let named = !service && msg.id != 0 && (!msg.out || post || chat_author) && (group || post || chat_author)&&!same_older;
         let forward_label=forward_label(m,msg);
-        let show_avatar = named && group && !msg.out;
+        let avatar_gutter=!service&&msg.id!=0&&group&&!msg.out;let show_avatar=named&&avatar_gutter;
         let share = !msg.local_deleted&&!service && post
             && !msg.out
             && msg.id != 0
@@ -728,25 +775,10 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
             && !msg.restricted
             && a.ui.borrow().share_allowed(msg.id);
         let max_w = if broadcast {max_w}else{max_w
-            .min(g.w - g.side - 48 - if show_avatar { 44 } else { 0 } - if share { 37 } else { 0 })
+            .min(g.w - g.side - 48 - if avatar_gutter { 44 } else { 0 } - if share { 37 } else { 0 })
             .max(110)};
         let author = named.then(|| m.author(msg));
-        let receipt = if msg.local_deleted{msg.local_receipt}else if !service && msg.out
-            && msg.id > 0
-            && !msg.pending
-            && !msg.failed
-            && !post
-            && !m.bot
-            && !m.demo
-            && chat
-                .real
-                .as_ref()
-                .is_some_and(|d| matches!(d.kind.as_str(), "private" | "group"))
-        {
-            Some(outbox >= msg.id)
-        } else {
-            None
-        };
+        let receipt=if msg.local_deleted{msg.local_receipt}else if !service&&!post{delivery_status(m,chat,msg).and_then(|(_,tick)|tick)}else{None};
         let extra = if receipt.is_some() { 24 } else { 0 };
         let article = msg.article.as_ref().filter(|_| !m.stream);
         let article_h = if article.is_some() { crate::articles::CARD_H } else { 0 };
@@ -763,6 +795,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         let (mw,mut mh)=if msg.card.is_some(){((max_w-24).min(312),68)}else if !album.is_empty(){album_size(album.len(),max_w-16)}else{match item {
             Some(media) if media.is_sticker() => photo_size(media.width,media.height,(max_w-16).min(144)),
             Some(media) if media.viewable() => photo_size(media.width, media.height, max_w - 16),
+            Some(a) if a.kind=="document"=>((max_w-24).min(380),68),
             Some(_) => ((max_w - 24).min(324), 52),
             None => (0, 0),
         }};
@@ -823,7 +856,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         let revealed=if m.stream||msg.local_deleted{Default::default()}else{a.ui.borrow().revealed.get(&msg.id).filter(|(fingerprint,_)|*fingerprint==spoiler_key).map(|(_,keys)|keys.clone()).unwrap_or_default()};
         revealed.hash(&mut hash);
         crate::date_ui::cache_stamp(&msg.format).hash(&mut hash);
-        let key = (max_w, g.dpi, hash.finish());
+        crate::visual_system::text_scale().hash(&mut hash);let key = (max_w, g.dpi, hash.finish());
         let row = cache.rows.entry(msg.id).or_default();
         if row.key != Some(key) {
             let text = if m.stream && crate::rich::preview_sensitive(msg) {
@@ -840,7 +873,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
                 max_w - 30
             }.max(1);
             SelectObject(dc, p.fonts.0[BODY]);
-            let layout = (!text.is_empty() && !large_visual).then(|| crate::rich_layout::Layout::new(dc,text,layout_format,g.s(wrap),g.dpi,&revealed,msg.restricted,msg.protected));
+            let layout = (!text.is_empty() && !large_visual).then(|| {let mut layout=crate::rich_layout::Layout::new(dc,text,layout_format,g.s(wrap),g.dpi,&revealed,msg.restricted,msg.protected);if msg.local_deleted{layout.disable_raster_cache();}layout});
             let tw=if large_visual{(max_w-30).min(130)}else{layout.as_ref().map_or(0,|l|((l.width*96+g.dpi-1)/g.dpi).min(wrap))};
             let th=if large_visual{if msg.format["dice"].is_object(){112}else{84}}else if text.is_empty() && (item.is_some()||msg.card.is_some()){0}else{layout.as_ref().map_or(20,|l|((l.height*96+g.dpi-1)/g.dpi).max(20))};
             let header=(if named{24}else{0})+(if forward_label.is_some(){22}else{0});
@@ -920,7 +953,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         if date.is_some() {
             total += 44;
         } else if let Some(last) = previous {
-            total += if last == (msg.out, msg.sender) { 6 } else { 13 };
+            total += crate::visual_system::history_gap(last == (msg.out, msg.sender));
         }
         let top = total + row.h;
         total = top + if first_unread == Some(msg.id)||album.iter().any(|m|Some(m.id)==first_unread){42}else{0};
@@ -929,28 +962,30 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
             top,
             end: total,
             date,
-            show_avatar,
+            show_avatar,avatar_gutter,
             share,
             post,
             receipt,
         });
         previous = Some((msg.out, msg.sender));
         previous_day = row.day;
-        if let Some((id, y)) = anchor {
-            if id == msg.id||album.iter().any(|m|m.id==id) {
-                offset = y + top - origin;
-            }
-        }
+        if let Some((id,y))=cache.pending_anchor{if id==msg.id||album.iter().any(|m|m.id==id){offset=y+top-origin;cache.pending_anchor=None;}}
     }
-    cache.rows.retain(|_, row| std::mem::take(&mut row.seen));
-    let max_offset=(total+viewport_top+62-origin).clamp(0,2_000_000);
-    offset=offset.clamp(0,max_offset);
-    let anchors=rows.iter().zip(cache.sums.iter()).filter_map(|(visual,pos)|{let msg=if visual.msg.id>0&&!visual.msg.local_deleted{visual.msg}else{*visual.members.iter().find(|m|m.id>0&&!m.local_deleted)?};let row=cache.rows.get(&visual.msg.id)?;Some(crate::nav_data::AnchorRow{id:msg.id,top:pos.top,size:row.h})}).collect();
-    a.nav.scroll.borrow_mut().publish(m,g,crate::nav_data::Range::new(viewport_top,bottom,max_offset,offset,chat.has_more,chat.newer),origin,anchors);
+    cache.total=total;cache.previous=previous;cache.last_day=previous_day;
+    let building=cache.sums.len()<cache.visuals.len();
+    if building{windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(a.hwnd,crate::timer_ids::HISTORY_LAYOUT,15,None);a.nav.scroll.borrow_mut().clear_partial();offset=offset.clamp(0,2_000_000);}
+    else{
+        windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(a.hwnd,crate::timer_ids::HISTORY_LAYOUT);
+        if first_index<cache.visuals.len()||cache.visuals.is_empty(){cache.rows.retain(|_,row|std::mem::take(&mut row.seen));cache.anchors=std::rc::Rc::new(cache.visuals.iter().zip(cache.sums.iter()).filter_map(|(i,pos)|{let visual=i.resolve(chat,&cache.ghosts,&ad);let msg=if visual.msg.id>0&&!visual.msg.local_deleted{visual.msg}else{*visual.members.iter().find(|m|m.id>0&&!m.local_deleted)?};let row=cache.rows.get(&visual.msg.id)?;Some(crate::nav_data::AnchorRow{id:msg.id,top:pos.top,size:row.h})}).collect());}
+        cache.pending_anchor=None;let max_offset=(total+viewport_top+62-origin).clamp(0,2_000_000);offset=offset.clamp(0,max_offset);
+        a.nav.scroll.borrow_mut().publish(m,g,crate::nav_data::Range::new(viewport_top,bottom,max_offset,offset,chat.has_more||cache.ghosts.older,chat.newer||cache.ghosts.newer),origin,cache.anchors.clone());
+        if a.nav.scroll.borrow_mut().deferred_ready(m,offset){if windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(a.hwnd,crate::history_scroll::LAYOUT_READY,0,0)==0{a.nav.scroll.borrow_mut().deferred_post_failed();windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(a.hwnd,crate::timer_ids::HISTORY_LAYOUT,15,None);}}
+    }
+    let pending_anchor=cache.pending_anchor.is_some();
     let base = origin + offset;
     // Include partially visible date and unread separators in the interval.
-    let first = cache.sums.partition_point(|r| r.end <= base - bottom);
-    let last = cache.sums.partition_point(|r| r.start < base - viewport_top);
+    let first=if pending_anchor{0}else{cache.sums.partition_point(|r|r.end<=base-bottom)};
+    let last=if pending_anchor{0}else{cache.sums.partition_point(|r|r.start<base-viewport_top)};
     chat.visible.set(None);
     if let Some(frame) = p.underlay {
         frame.paint(dc);
@@ -961,7 +996,8 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         p.fill(g.side, viewport_top, g.w - g.side + 2, bottom - viewport_top, t.wall);
     }
 
-    for (visual,pos) in rows.iter().skip(first).zip(&cache.sums[first..last]) {
+    for (index,pos) in cache.sums[first..last].iter().enumerate(){
+        let visual=cache.visuals[first+index].resolve(chat,&cache.ghosts,&ad);
         let (msg,time,album,body)=(visual.msg,visual.time,&visual.members,visual.body);
         let row = cache.rows.get_mut(&msg.id).unwrap();
         let Row {
@@ -979,7 +1015,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
             ..
         } = *row;
         let Position {
-            show_avatar,
+            show_avatar,avatar_gutter,
             share,
             post,
             receipt,
@@ -997,7 +1033,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
             g.side+(g.w-g.side-w)/2
         } else if msg.out {
             g.w - 25 - w
-        } else if show_avatar {
+        } else if avatar_gutter {
             g.side + 62
         } else {
             g.side + 25
@@ -1024,7 +1060,9 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         let all_deleted=msg.local_deleted&&album.iter().all(|member|member.local_deleted);
         let media_y = y + 10 + header + reply;
         let media=(item.is_some()||msg.card.is_some()).then_some([x+(w-mw)/2,media_y,mw,mh]);
+        if let (Some(file),Some(media))=(item,media){if let Some([x,y,w,h])=visible_from(media,bottom,viewport_top){a.files.borrow_mut().track_file(file.file.id,g.rect(x,y,w,h));}}
         if all_deleted{
+            if let Some(frame)=p.underlay{frame.remember(g.rect(x-if show_avatar{44}else{0},y,w+if show_avatar{44}else{0},h),0,t.wall);}
             let mut ui=a.ui.borrow_mut();
             if let Some(box_)=media{for (member,r) in album.iter().zip(album_cells(album.len(),box_)){if let Some(r)=visible_from(r,bottom,viewport_top){ui.archive_hits.push((r,member.id));}}}
             ui.archive_hits.push((rect,msg.id));drop(ui);draw_ghost(p,a,m,t,msg,time,row,bounds,region,show_avatar,album,receipt,bottom,viewport_top);continue
@@ -1060,7 +1098,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         };
         let bare_sticker=item.is_some_and(|f|f.is_sticker()) && !selected && !msg.restricted;
         if !bare_sticker {p.pill(x, y, w, h, 14, bg, t.wall);}
-        else {p.pill(x+w-92,y+h-30,90,23,11,0x353535,t.wall);}
+        else {if let Some(frame)=p.underlay{frame.remember(g.rect(x,y,w,h),0,bg);}p.pill(x+w-92,y+h-30,90,23,11,0x353535,t.wall);}
         if selected {
             let cx = if msg.out { x - 24 } else { x + w + 6 };
             let cy = (y + h - 23).min(bottom - 21).max(viewport_top + 2);
@@ -1099,6 +1137,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
                 );
             }
             if show_avatar {
+                if let Some(frame)=p.underlay{frame.remember(g.rect(x-43,y+h-34,34,34),0,t.wall);}
                 if msg.local_deleted{inner.pill(x-43,y+h-34,34,34,17,t.field,t.wall);inner.text(x-43,y+h-34,34,34,&crate::live::initials(name),SUB,t.ink,DT_CENTER);}else{avatar(p,a,m,msg,name,x-43,y+h-34);}
             }
         }
@@ -1174,7 +1213,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
             let mut links=Vec::new();
             let mut spoilers=Vec::new();
             let mut covers=Vec::new();let mut dates=Vec::new();
-            let phase=crate::spoiler::phase(a.active.get()&&crate::visual_system::motion_enabled(a.preferences.get().motion));
+            let phase=crate::spoiler::phase(a.active.get()&&crate::visual_system::motion_enabled(a.preferences.get().effective_motion()));
             let customs=layout.draw(&inner,text_rect,region,if service{t.secondary}else if msg.out{0xffffff}else{t.ink},bg,&mut links,&mut spoilers,&mut covers,&mut dates,msg.id as u64,phase);
             {
                 let mut ui=a.ui.borrow_mut();
@@ -1203,7 +1242,8 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
     a.ui.borrow_mut().history = cache;
     a.reaction_rendered(m,chat);
     let y = base - total;
-    if y > viewport_top {
+    if building&&(pending_anchor||y>viewport_top){let cy=if pending_anchor{(viewport_top+bottom)/2}else{(y-30).clamp(viewport_top,bottom-26)};let x=g.side+(g.w-g.side-184)/2;p.pill(x,cy,184,26,13,t.field,t.wall);p.text(x,cy,184,26,"Разметка истории…",SMALL,t.secondary,DT_CENTER);}
+    else if !building&&y>viewport_top{
         if let Some(date) = previous_day {
             let hit=date_chip(p,t,y-39,date,today.wYear);
             if let Some(r)=visible_from(hit,bottom,viewport_top){a.ui.borrow_mut().day_hits.push((r,date));}
@@ -1227,17 +1267,18 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         }
     }
     if chat.retry.is_some() {
-        let x = g.side + (g.w - g.side - 256) / 2;
-        p.pill(x, viewport_top + 8, 256, 32, 14, t.field, t.wall);
+        let [x,y,w,h]=crate::composer_geometry::retry_rect(g.w,g.side,viewport_top);
+        p.pill(x,y,w,h,14,t.field,t.wall);
+        let label=format!("Ошибка истории · Повторить ({})",a.shortcut_label(crate::hotkey_data::Action::Refresh));
         p.text(
             x,
-            viewport_top + 8,
-            256,
-            32,
+            y,
+            w,
+            h,
             if chat.loading {
                 "Загрузка…"
             } else {
-                "Ошибка истории · Повторить (F5)"
+                &label
             },
             SUB,
             t.ink,
@@ -1245,6 +1286,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         );
     }
     crate::unread::draw(p,m,a,bottom);
+    if a.nav.scroll.borrow().has_track(){if let Some(frame)=p.underlay{frame.remember(g.rect(g.w-18,viewport_top,18,bottom-viewport_top),0,t.wall);}}
     a.history_scroll_draw(p,t);
     RestoreDC(dc, saved);
     offset
@@ -1253,6 +1295,11 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn author_series_never_crosses_date_sender_or_origin(){
+        let a=Message{id:1,chat_id:8,sender:7,date:1700000000,..Default::default()};let mut b=a.clone();b.id=2;assert!(same_author_series(&a,&b));
+        b.sender=9;assert!(!same_author_series(&a,&b));b.sender=7;b.date+=3*86400;assert!(!same_author_series(&a,&b));b.date=a.date;b.forwarded=crate::text_data::ForwardOrigin::User(11);assert!(!same_author_series(&a,&b));b.forwarded=a.forwarded.clone();b.local_deleted=true;assert!(!same_author_series(&a,&b));
+    }
     #[test]
     fn album_cells_keep_independent_message_tiles(){
         let (w,h)=album_size(5,344);

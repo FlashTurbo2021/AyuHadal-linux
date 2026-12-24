@@ -20,6 +20,40 @@ impl Limits{
 pub fn num(v:&Value)->Option<i64>{v.as_i64().or_else(||v.as_str()?.parse().ok())}
 /// Exact server-supplied topic, not the signed local navigation key. A
 /// discussion root may have no topic_id of its own.
+/// TDLib MessageId scheduled server marker is 0b100 (low three bits).
+/// Never cancel a temporary/ordinary ID which could resolve to a sent message.
+pub fn scheduled_server_id(id:i64)->bool{id>0&&id&7==4}
+pub fn cancellable_scheduled(id:i64,state:&Value,now:i64)->bool{
+    scheduled_server_id(id)&&match state["@type"].as_str(){
+        Some("messageSchedulingStateSendAtDate")=>num(&state["send_date"]).is_some_and(|ts|ts>now+5),
+        Some("messageSchedulingStateSendWhenOnline"|"messageSchedulingStateSendWhenVideoProcessed")=>true,
+        _=>false
+    }
+}
+/// A queued server event may overtake the properties result while a modal
+/// dialog pumps the UI. Invalidate the current list/operation on any observed
+/// non-cache mutation of a scheduled server ID in this chat. No attempt is
+/// made to translate the old ID to the delivered ordinary message.
+pub fn schedule_invalidated(event:&Value,chat:i64)->bool{
+    let id=|v:&Value|num(v).is_some_and(scheduled_server_id);
+    match event["@type"].as_str(){
+        Some("updateDeleteMessages")=>event["from_cache"]==false&&num(&event["chat_id"])==Some(chat)&&event["message_ids"].as_array().is_some_and(|ids|ids.iter().any(id)),
+        Some("updateMessageSendSucceeded"|"updateMessageSendFailed")=>num(&event["message"]["chat_id"])==Some(chat)&&id(&event["old_message_id"]),
+        Some("updateMessageContent"|"updateMessageEdited")=>num(&event["chat_id"])==Some(chat)&&id(&event["message_id"]),
+        _=>false,
+    }
+}
+#[cfg(test)]mod scheduled_mutation_tests{
+    use super::*;
+    #[test]fn no_late_properties_action_after_observed_scheduled_mutation(){
+        assert!(schedule_invalidated(&json!({"@type":"updateMessageSendSucceeded","old_message_id":1028,"message":{"id":2048,"chat_id":7}}),7));
+        let deletion=json!({"@type":"updateDeleteMessages","chat_id":7,"from_cache":false,"message_ids":[1028]});
+        assert!(schedule_invalidated(&deletion,7));assert!(!schedule_invalidated(&deletion,8));
+        assert!(!schedule_invalidated(&json!({"@type":"updateDeleteMessages","chat_id":7,"from_cache":true,"message_ids":[1028]}),7));
+        assert!(!schedule_invalidated(&json!({"@type":"updateMessageContent","chat_id":7,"message_id":2048}),7));
+        assert!(schedule_invalidated(&json!({"@type":"updateMessageEdited","chat_id":7,"message_id":1028}),7));
+    }
+}
 pub fn in_topic(target:&Value,msg:&Value)->bool{
     if target.is_null(){return true}
     let actual=&msg["topic_id"];
@@ -258,3 +292,8 @@ mod scope_tests{
 }
 
 #[cfg(test)] mod schedule_edit_tests{use super::*;#[test]fn move_recurring_and_send_now(){let old=serde_json::json!({"@type":"messageSchedulingStateSendAtDate","send_date":200,"repeat_period":86400});assert_eq!(reschedule_state(&old,Some(300),100).unwrap()["repeat_period"],86400);assert_eq!(reschedule_state(&old,None,100),Some(Value::Null));assert!(reschedule_state(&old,Some(100),100).is_none());let video=serde_json::json!({"@type":"messageSchedulingStateSendWhenVideoProcessed"});assert!(reschedule_state(&video,Some(300),100).is_none());assert_eq!(reschedule_state(&video,None,100),Some(Value::Null));}}
+#[test]fn cancellation_never_targets_ordinary_or_local_message_id(){
+    let online=json!({"@type":"messageSchedulingStateSendWhenOnline"});assert!(cancellable_scheduled(1028,&online,1234));assert!(!cancellable_scheduled(1024,&online,1234));assert!(!cancellable_scheduled(-4,&online,1234));assert!(!cancellable_scheduled(1029,&online,1234));
+    let date=json!({"@type":"messageSchedulingStateSendAtDate","send_date":1240});assert!(cancellable_scheduled(1028,&date,1234));assert!(!cancellable_scheduled(1028,&date,1235));
+    assert!(cancellable_scheduled(1028,&json!({"@type":"messageSchedulingStateSendWhenVideoProcessed"}),1234));
+}

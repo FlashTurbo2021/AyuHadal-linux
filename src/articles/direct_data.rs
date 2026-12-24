@@ -322,3 +322,37 @@ impl AnimationPlan{
         let zero=AnimationPlan::new(&[0,0,15],1).unwrap();assert_eq!(zero.frame(0),(0,false));assert_eq!(zero.frame(1),(1,false));assert_eq!(zero.frame(2),(2,false));assert_eq!(zero.frame(17),(2,true));
     }
 }
+
+
+// Globally routable unicast only, excluding special-purpose allocations.
+pub(crate) fn public_endpoint(ip:std::net::IpAddr)->bool{
+    match ip{
+        std::net::IpAddr::V4(ip)=>{
+            let [a,b,c,_]=ip.octets();
+            !matches!(a,0|10|127|224..=255)
+                && !(a==100&&(64..=127).contains(&b))
+                && !(a==169&&b==254)
+                && !(a==172&&(16..=31).contains(&b))
+                && !(a==192&&(b==168||b==0||b==88&&c==99))
+                && !(a==198&&(b==18||b==19||b==51&&c==100))
+                && !(a==203&&b==0&&c==113)
+        }
+        std::net::IpAddr::V6(ip)=>{
+            let s=ip.segments();
+            (s[0]&0xe000)==0x2000 && !(s[0]==0x2001&&(s[1]<0x200||s[1]==0xdb8)) && s[0]!=0x2002 && (s[0]&0xfff0)!=0x3ff0
+        }
+    }
+}
+pub(crate) fn pinned_endpoint<I:IntoIterator<Item=std::net::SocketAddr>>(addresses:I)->Option<std::net::IpAddr>{
+    let mut first=None;for address in addresses{if !public_endpoint(address.ip()){return None}if first.is_none(){first=Some(address.ip());}}first
+}
+#[cfg(test)]
+mod endpoint_tests{
+    use super::*;
+    #[test]fn dns_answers_must_all_be_public(){
+        for raw in ["127.0.0.1","10.1.2.3","169.254.169.254","192.168.1.1","172.16.1.1","100.64.0.1","::1","::ffff:8.8.8.8","fc00::1","fe80::1","64:ff9b::7f00:1","2002:7f00:1::","2001:db8::1"]{assert!(!public_endpoint(raw.parse().unwrap()),"{raw}");}
+        assert!(public_endpoint("8.8.8.8".parse().unwrap()));assert!(public_endpoint("2606:4700:4700::1111".parse().unwrap()));
+        assert!(pinned_endpoint(["8.8.8.8:443","127.0.0.1:443"].map(|s|s.parse().unwrap())).is_none());
+        assert_eq!(pinned_endpoint(["8.8.8.8:443"].map(|s|s.parse().unwrap())),Some("8.8.8.8".parse().unwrap()));
+    }
+}

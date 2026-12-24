@@ -49,28 +49,16 @@ struct Vtable {
     shutdown: Action,
 }
 
-pub struct Player(Object);
+pub struct Player(Object,crate::tgs::codec::Locked);
 
 impl Player {
     /// # Safety
     /// Initialize COM on this thread and keep the video HWND alive through Drop.
     pub unsafe fn open(hwnd: HWND, path: &Path) -> Result<Self, String> {
         let invalid = "Медиафайл недоступен в кэше.";
-        let name = path.to_str().ok_or(invalid)?;
-        let name = name.strip_prefix(r"\\?\").unwrap_or(name);
-        let b = name.as_bytes();
-        if b.len() < 4
-            || !b[0].is_ascii_alphabetic()
-            || &b[1..3] != b":\\"
-            || name[3..].contains([':', '\0'])
-        {
-            return Err(invalid.into());
-        }
-        let local = Path::new(name);
-        if !local.is_file() || local.is_symlink() || hwnd.is_null() {
-            return Err(invalid.into());
-        }
-        let file: Vec<_> = local.as_os_str().encode_wide().chain([0]).collect();
+        if hwnd.is_null(){return Err(invalid.into())}
+        let locked=crate::tgs::codec::lock_local(path,u64::MAX).ok_or(invalid)?;
+        let file: Vec<_> = locked.path.as_os_str().encode_wide().chain([0]).collect();
         // Keep one module reference for the process. Media Foundation may
         // finish background work after the last COM reference is released.
         static FACTORY: OnceLock<Option<Create>> = OnceLock::new();
@@ -93,7 +81,7 @@ impl Player {
         if hr < 0 || obj.is_null() {
             return Err(format!("Windows не удалось открыть медиафайл (0x{hr:08X})."));
         }
-        Ok(Self(obj))
+        Ok(Self(obj,locked))
     }
 
     fn vt(&self) -> &Vtable {

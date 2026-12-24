@@ -25,6 +25,17 @@ pub struct Panel {
     hot: Cell<usize>,
     offset: Cell<usize>,
     list: RefCell<Vec<Profile>>,
+    detail_tip:RefCell<DetailTip>,
+}
+#[derive(Default)]struct DetailTip{hwnd:HWND,owner:HWND,active:bool,text:Vec<u16>}
+impl Drop for DetailTip{fn drop(&mut self){unsafe{if !self.hwnd.is_null(){DestroyWindow(self.hwnd);}}}}
+impl DetailTip{
+ unsafe fn info(&mut self)->windows_sys::Win32::UI::Controls::TTTOOLINFOW{use windows_sys::Win32::UI::Controls::*;let mut t:TTTOOLINFOW=zeroed();t.cbSize=size_of::<TTTOOLINFOW>() as u32;t.uFlags=TTF_TRACK|TTF_ABSOLUTE;t.hwnd=self.owner;t.uId=1;t.lpszText=self.text.as_mut_ptr();t}
+ unsafe fn hide(&mut self){use windows_sys::Win32::UI::Controls::*;if self.active&&!self.hwnd.is_null(){let mut t=self.info();SendMessageW(self.hwnd,TTM_TRACKACTIVATE,0,(&mut t as *mut TTTOOLINFOW)as isize);SendMessageW(self.hwnd,TTM_DELTOOLW,0,(&mut t as *mut TTTOOLINFOW)as isize);}self.active=false;self.text.clear();}
+ unsafe fn show(&mut self,owner:HWND,text:&str,point:POINT,dpi:i32){use windows_sys::Win32::UI::Controls::*;if self.active&&self.owner==owner&&self.text==accounts::wide(text){return}self.hide();if self.hwnd.is_null(){self.hwnd=CreateWindowExW(WS_EX_TOPMOST,w!("tooltips_class32"),null(),WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,0,0,0,0,owner,null_mut(),GetModuleHandleW(null()),null());self.owner=owner;}
+ if self.hwnd.is_null(){return}self.text=accounts::wide(text);let mut t=self.info();if SendMessageW(self.hwnd,TTM_ADDTOOLW,0,(&mut t as *mut TTTOOLINFOW)as isize)==0{return}
+ self.active=true;SendMessageW(self.hwnd,TTM_SETMAXTIPWIDTH,0,scale(420,dpi)as isize);SendMessageW(self.hwnd,TTM_TRACKPOSITION,0,((point.x as u16 as usize)|((point.y as u16 as usize)<<16))as isize);SendMessageW(self.hwnd,TTM_TRACKACTIVATE,1,(&mut t as *mut TTTOOLINFOW)as isize);
+ }
 }
 struct Item {
     id: usize,
@@ -58,6 +69,7 @@ impl Panel {
         self.hot.get()
     }
     pub fn reset(&self) {
+        unsafe{self.detail_tip.borrow_mut().hide();}
         self.tab.set(0);
         self.hot.set(0);
         self.list.borrow_mut().clear();
@@ -70,6 +82,7 @@ impl App {
         match self.panel.tab.get() {
             ACCOUNTS => {
                 let active = self.profile();
+                rows.push(row(0,"\u{e77b}","Выбор профиля (сохранить сеанс)","Личные аккаунты и боты этого устройства"));
                 for (i, account) in self.panel.list.borrow().iter().enumerate() {
                     let current = active.as_ref() == Some(account);
                     let tag = if account.bot {
@@ -78,16 +91,9 @@ impl App {
                         "Личный аккаунт"
                     };
                     let detail = if current {
-                        format!(
-                            "{tag}  ·  {}",
-                            if m.ready {
-                                "Выбран"
-                            } else {
-                                "Продолжить вход"
-                            }
-                        )
+                        format!("{tag} · {}",if m.ready&&m.connected{"Активен"}else if m.ready{"Активный профиль, без сети"}else{"Подключение"})
                     } else {
-                        tag.into()
+                        format!("{tag} · Не подключён")
                     };
                     rows.push(row(
                         1000 + i,
@@ -118,8 +124,8 @@ impl App {
                     rows.push(row(
                         107,
                         "\u{e8a7}",
-                        "Экран входа",
-                        "Оставить сохранённые сеансы на устройстве",
+                        "Выбор другого профиля",
+                        "Перейти на экран входа; сохранить сеанс",
                     ));
                 }
                 if m.ready && m.bot {
@@ -158,6 +164,8 @@ impl App {
                 );
                 enter.checked = Some(s.ctrl_enter);
                 rows.extend([avatars, previews, enter]);
+                let mut emoji_sound=row(448,"","Звуки анимированных эмодзи","Только после нажатия на эмодзи, если включена анимация");emoji_sound.checked=Some(s.emoji_sound);rows.push(emoji_sound);
+                let mut density=row(460,"\u{e8fd}","Компактная плотность","Меньше пространства между чатами и сообщениями; размер текста не меняется.");density.checked=Some(s.compact_density);rows.push(density);
                 rows.push(row(455,"","Горячие клавиши","Поиск, переназначение и конфликты сочетаний"));
                 rows.push(row(456,"","Экспорт интерфейса","JSON: вид, ресурсы, клавиатура — без личных данных"));
                 rows.push(row(457,"","Импорт интерфейса","Предпросмотр и выбор применяемых настроек"));
@@ -188,6 +196,7 @@ impl App {
                         );
                         banners.checked = Some(r.notices.enabled);
                         rows.push(banners);
+                        let mut signal=row(459,"\u{e767}","Звук новых уведомлений","Системный сигнал Windows; только разрешённые баннеры, не в тихие часы и не чаще одного раза в 3 секунды.");signal.checked=Some(r.notices.signal);rows.push(signal);
                         let mut content=row(418,"\u{e8bd}","Содержание уведомлений","Имена, чаты и текст только если Telegram разрешает превью; без защищённых данных");content.checked=Some(r.notices.content);rows.push(content);
                         let quiet=r.notices.quiet.map(|q|format!("{} · время Windows",q.display())).unwrap_or_else(||"Выключены · ежедневное расписание".into());rows.push(row(419,"\u{e823}","Тихие часы",&quiet));
                         let mut selected=row(420,"\u{e8b5}","Только выбранные чаты","Фильтр баннеров и групп событий; пустой список отключает их");selected.checked=Some(r.notices.only_selected);rows.push(selected);
@@ -238,6 +247,10 @@ impl App {
                         if !m.bot{rows.push(row(602,"\u{e734}","Разрешить приложение для Избранного","Отдельный ключ и точный маршрут"));}
                         let scope=self.mcp_scope.borrow();if let Some(store)=&scope.store{for(i,g)in store.grants.iter().enumerate(){let detail=format!("{} · {} · тема {} · {}",g.integration,g.chat_name,g.topic,if crate::date_ui::now()>=g.until{"истекло"}else if g.reply{"ответы включены"}else{"уведомления"});rows.push(row(700+i,"\u{e715}",&g.alias,&detail));}if !store.grants.is_empty(){rows.push(row(603,"\u{e7ba}","Отозвать все разрешения MCP","Ключи отправок останутся в журнале"));}}
                         rows.push(row(604,"\u{e946}","Настройка ключа и маршрута MCP","Без адресатов по умолчанию, 30 дней, лимиты"));
+                        rows.push(row(605,"\u{e81c}","Журнал уведомлений MCP","Статус и маршруты без содержимого сообщений"));
+                        rows.push(row(606,"\u{e713}","Рабочие контексты и уведомления","События, папки задач и помощь с текстом"));
+                        rows.push(row(607,"\u{e8d2}","Освободить истёкшие разрешения","Ключи уведомлений остаются в журнале"));
+                        rows.push(row(608,"\u{e8bd}","Результат помощи с текстом","Вставляется в черновик только по подтверждению"));
                     }
                 }
             }
@@ -248,6 +261,12 @@ impl App {
                     concat!("Hadal ", env!("CARGO_PKG_VERSION")),
                     concat!("Сборка ", env!("HADAL_BUILD"), "  ·  Windows x64"),
                 ));
+                rows.push(row(507,"\u{e8c8}","Скопировать версию",env!("HADAL_BUILD")));
+                rows.push(row(509,"\u{e8c8}","Лицензии и исходники","Скопировать полный комплект уведомлений этой сборки"));
+                let profile_status=crate::ui_bench::live_status();
+                rows.push(row(508,"\u{e946}","\u{41f}\u{440}\u{43e}\u{444}\u{438}\u{43b}\u{44c} \u{43f}\u{440}\u{43e}\u{438}\u{437}\u{432}\u{43e}\u{434}\u{438}\u{442}\u{435}\u{43b}\u{44c}\u{43d}\u{43e}\u{441}\u{442}\u{438} (30 \u{441})",if profile_status==1{"\u{421}\u{431}\u{43e}\u{440} \u{430}\u{433}\u{440}\u{435}\u{433}\u{430}\u{442}\u{43e}\u{432} \u{432}\u{44b}\u{43f}\u{43e}\u{43b}\u{43d}\u{44f}\u{435}\u{442}\u{441}\u{44f}"}else{"\u{411}\u{435}\u{437} \u{442}\u{435}\u{43a}\u{441}\u{442}\u{430} \u{438} \u{438}\u{434}\u{435}\u{43d}\u{442}\u{438}\u{444}\u{438}\u{43a}\u{430}\u{442}\u{43e}\u{440}\u{43e}\u{432}; \u{44d}\u{43a}\u{441}\u{43f}\u{43e}\u{440}\u{442} \u{432}\u{440}\u{443}\u{447}\u{43d}\u{443}\u{44e}"}));
+                if profile_status==2{rows.push(row(510,"\u{e8b5}","\u{42d}\u{43a}\u{441}\u{43f}\u{43e}\u{440}\u{442} \u{43f}\u{440}\u{43e}\u{444}\u{438}\u{43b}\u{44f} JSON","\u{422}\u{43e}\u{43b}\u{44c}\u{43a}\u{43e} \u{43b}\u{43e}\u{43a}\u{430}\u{43b}\u{44c}\u{43d}\u{44b}\u{435} \u{447}\u{438}\u{441}\u{43b}\u{43e}\u{432}\u{44b}\u{435} \u{430}\u{433}\u{440}\u{435}\u{433}\u{430}\u{442}\u{44b}"));}
+                if crate::startup_timing::available(){rows.push(row(511,"\u{e946}","\u{42d}\u{43a}\u{441}\u{43f}\u{43e}\u{440}\u{442} \u{437}\u{430}\u{43c}\u{435}\u{440}\u{43e}\u{432} \u{437}\u{430}\u{43f}\u{443}\u{441}\u{43a}\u{430}","\u{422}\u{43e}\u{43b}\u{44c}\u{43a}\u{43e} \u{43b}\u{43e}\u{43a}\u{430}\u{43b}\u{44c}\u{43d}\u{44b}\u{435} \u{447}\u{438}\u{441}\u{43b}\u{43e}\u{432}\u{44b}\u{435} \u{44d}\u{442}\u{430}\u{43f}\u{44b} \u{442}\u{435}\u{43a}\u{443}\u{449}\u{435}\u{433}\u{43e} \u{437}\u{430}\u{43f}\u{443}\u{441}\u{43a}\u{430}"));}
                 let (label,detail)=self.update_setting();
                 rows.push(row(506,"\u{e896}",&label,&detail));
                 rows.push(row(
@@ -277,6 +296,7 @@ impl App {
         self.show_settings((self.panel.tab.get() as i32 - 1 + n).rem_euclid(5) as usize + 1);
     }
     pub unsafe fn show_settings(&self, tab: usize) {
+        self.settings_tip_hide();
         if self.busy.get() || !(1..=5).contains(&tab) {
             return;
         }
@@ -338,6 +358,7 @@ impl App {
             .map_or(0, |r| r.id)
     }
     pub unsafe fn settings_scroll(&self, delta: i32) {
+        self.settings_tip_hide();
         if self.panel.tab.get()==LOOK{
             let max=(appearance::CONTENT-(self.geo.get().h-START-10)).max(0);
             self.panel.offset.set((self.panel.offset.get() as i32-delta.signum()*48).clamp(0,max) as usize);
@@ -354,6 +375,24 @@ impl App {
         self.panel.hot.set(0);
         self.redraw();
     }
+    pub(crate) unsafe fn settings_tip_hide(&self){self.panel.detail_tip.borrow_mut().hide();}
+    pub(crate) unsafe fn settings_focus_detail(&self,id:usize){
+        self.settings_tip_hide();if !self.panel.open()||self.panel.tab.get()==LOOK{return}
+        let g=self.geo.get();let (_,left,w)=area(g);let rows=self.settings_rows();let Some((i,item))=rows.iter().enumerate().skip(self.panel.offset.get()).take(visible(g)).find(|(_,r)|r.id==id)else{return};
+        let text_w=w-if item.checked.is_some(){125}else{96};let dc=GetDC(self.hwnd);if dc.is_null(){return}
+        let fonts=self.fonts.borrow();let exceeds=|text:&str,font:usize|{let units:Vec<u16>=text.encode_utf16().collect();if units.len()>96{return true}SelectObject(dc,fonts.0[font]);let mut size:SIZE=zeroed();GetTextExtentPoint32W(dc,units.as_ptr(),units.len()as i32,&mut size)!=0&&size.cx>g.s(text_w)};
+        let saved=SaveDC(dc);let clipped=exceeds(&item.label,NAME)||exceeds(&item.detail,SUB);RestoreDC(dc,saved);drop(fonts);ReleaseDC(self.hwnd,dc);
+        if clipped{let y=START+STEP*(i-self.panel.offset.get())as i32;let mut point=POINT{x:g.s(left+53),y:g.s(y+59)};ClientToScreen(self.hwnd,&mut point);self.panel.detail_tip.borrow_mut().show(self.hwnd,&format!("{}
+{}",item.label,item.detail),point,g.dpi);}
+    }
+    unsafe fn sidebar_title_tip(&self,x:i32,y:i32){
+        if self.panel.open()||self.locked.get()||self.busy.get()||self.nav.open.get()||self.picker_open(){self.settings_tip_hide();return}
+        let g=self.geo.get();if !(75..g.side-65).contains(&x)||y<TOP||((y-TOP)%crate::model::chat_row_height())>35{self.settings_tip_hide();return}
+        let m=self.model.borrow();if m.stream||m.find.active{drop(m);self.settings_tip_hide();return}
+        let Some(i)=m.filtered().skip(m.first).nth(((y-TOP)/crate::model::chat_row_height())as usize)else{drop(m);self.settings_tip_hide();return};let title=m.chats[i].name.clone();drop(m);
+        let dc=GetDC(self.hwnd);if dc.is_null(){return}let saved=SaveDC(dc);SelectObject(dc,self.fonts.borrow().0[NAME]);let wide:Vec<u16>=title.encode_utf16().collect();let mut extent:SIZE=zeroed();let truncated=wide.len()>96||GetTextExtentPoint32W(dc,wide.as_ptr(),wide.len()as i32,&mut extent)!=0&&extent.cx>g.s(g.side-145);RestoreDC(dc,saved);ReleaseDC(self.hwnd,dc);
+        if truncated{let row=TOP+(y-TOP)/crate::model::chat_row_height()*crate::model::chat_row_height();let mut point=POINT{x:g.s(75),y:g.s(row+34)};ClientToScreen(self.hwnd,&mut point);self.panel.detail_tip.borrow_mut().show(self.hwnd,&title,point,g.dpi);let mut event:TRACKMOUSEEVENT=zeroed();event.cbSize=size_of::<TRACKMOUSEEVENT>()as u32;event.dwFlags=TME_LEAVE;event.hwndTrack=self.hwnd;TrackMouseEvent(&mut event);}
+    }
     pub unsafe fn pointer(&self, x: i32, y: i32) {
         let g = self.geo.get();
         let hit = if self.panel.open() {
@@ -363,7 +402,9 @@ impl App {
         } else {
             0
         };
+        if !self.panel.open(){self.sidebar_title_tip(x,y);}
         if self.panel.hot.replace(hit) != hit {
+            if self.panel.open(){self.settings_focus_detail(hit);let mut event:TRACKMOUSEEVENT=zeroed();event.cbSize=size_of::<TRACKMOUSEEVENT>()as u32;event.dwFlags=TME_LEAVE;event.hwndTrack=self.hwnd;TrackMouseEvent(&mut event);}else{self.settings_tip_hide();}
             if self.panel.open() {
                 self.redraw();
             } else {
@@ -372,11 +413,17 @@ impl App {
         }
     }
     pub unsafe fn settings_click(&self, id: usize) {
+        self.settings_tip_hide();
         match id {
             1..=5 => self.show_settings(id),
             9 => self.close_settings(),
             119=>{self.close_settings();self.own_bot_info();},
             506=> self.update_action(),
+            509=>match file_ui::clipboard(self.hwnd,include_str!(concat!(env!("OUT_DIR"),"/hadal-notices.txt"))){Ok(())=>self.alert("Уведомления и ссылки этой сборки скопированы."),Err(e)=>self.alert(&e)},
+            508=>if !self.locked.get()&&crate::ui_bench::live_status()!=1{self.close_settings();crate::ui_bench::live_start();},
+            510=>crate::ui_bench::live_export(self),
+            511=>crate::startup_timing::export(self),
+            507=>if let Err(e)=file_ui::clipboard(self.hwnd,env!("HADAL_BUILD")){self.alert(&e);},
             455=>self.shortcut_settings(),
             456=>self.prefs_export(),
             457=>self.prefs_import(),
@@ -406,12 +453,15 @@ impl App {
                     } else { self.open_own_profile(); }
                 }
             }
-            300..=303 | 430 | 431 | 401 | 402 | 405 | 416 | 417 => {
+            300..=303 | 430..=436 | 448 | 460 | 401 | 402 | 405 | 416 | 417 => {
                 let mut s = self.preferences.get();
                 match id {
                     303 => s.motion = !s.motion,
+                    448=>s.emoji_sound=!s.emoji_sound,
+                    460=>s.compact_density=!s.compact_density,
                     430=>s.theme=(s.theme+1)%3,
-                    431=>s.wide_channel=!s.wide_channel,
+                    431=>s.wide_channel=!s.wide_channel,436=>s.center_chats=!s.center_chats,
+                    432=>s.text_scale=crate::visual_data::next_scale(s.text_scale),433=>s.sidebar_width=0,434=>s.resource_profile=(s.resource_profile+1)%4,435=>s.build_quiet=!s.build_quiet,
                     405 => s.ctrl_enter = !s.ctrl_enter,
                     416=>s.minimize_to_tray=!s.minimize_to_tray,417=>s.close_to_tray=!s.close_to_tray,
                     401 => s.avatars = !s.avatars,
@@ -423,12 +473,13 @@ impl App {
                     return;
                 }
                 self.apply_settings(s);
+                if id==435&&s.build_quiet{self.close_settings();if !self.tray_build_hide(){self.alert("Ресурсный режим включён, но значок в трее недоступен; окно оставлено видимым.");}}
             }
             404 => {
                 let enabled = !self.resume.borrow().ghost;
                 self.configure_read(None, Some(enabled));
             }
-            406 | 407 | 418 | 419 | 420 | 421 | 422 => self.notice_pref(id, None),
+            406 | 407 | 418 | 419 | 420 | 421 | 422 | 459 => self.notice_pref(id, None),
             423=>self.reading_safe_scene_toggle(),
             424=>self.chat_tabs_menu(),
             425=>self.reading_filter_menu(),
@@ -447,19 +498,30 @@ impl App {
             }
             501 => self.show_settings(ACCOUNTS),
             505 => self.shortcut_settings(),
+            605=>self.work_journal(),606=>self.work_settings(),607=>self.work_prune_routes(),608=>{self.close_settings();self.work_help_result();},
             601..=604 | 700..=731 => self.astra_action(id - 600),
             _ => {}
         }
     }
     pub unsafe fn apply_settings(&self, s: Settings) {
-        self.preferences.set(s);
+        let previous=self.preferences.replace(s);
+        if previous.compact_density!=s.compact_density{
+            if self.scroll.get()>0{
+                let anchor=self.nav_scroll_anchor().or_else(||self.model.borrow().selected().and_then(|c|c.visible.get()));
+                if let Some(c)=self.model.borrow().selected(){if anchor.is_some(){c.anchor.set(anchor);}}
+            }
+        }
+        crate::visual_system::set_compact_density(s.compact_density);
+        crate::visual_system::set_text_scale(s.text_scale);
+        if previous.text_scale!=s.text_scale{self.update_fonts();crate::rich_layout::release_text_rasters();}
+        self.audio_reconcile();
         crate::visual_system::refresh(s.theme);
         self.titlebar();
         self.apply_editor_format();
-        self.visual_sync_axis();
+        if previous.sidebar_width!=s.sidebar_width||previous.text_scale!=s.text_scale{self.relayout();}else{self.visual_sync_axis();}
         InvalidateRect(self.editor,null(),1);
         InvalidateRect(self.search,null(),1);
-        self.tray_sync();
+        self.tray_sync();if s.build_quiet{self.files.borrow_mut().hide_targets();}self.autoload_enforce();
         self.model.borrow_mut().wallpaper = s.wallpaper;
         self.frame.borrow_mut().release();
         self.sync_motion();
@@ -514,7 +576,7 @@ pub unsafe fn draw(p: &Pen, a: &App) {
         g.h - 52,
         side - 54,
         32,
-        concat!("Hadal  ", env!("CARGO_PKG_VERSION")),
+        concat!("Hadal  ", env!("HADAL_BUILD")),
         SUB,
         GRAY,
         0,
@@ -617,7 +679,9 @@ impl App {
                 let (label,checked)=match id{
                     303=>(label.into(),prefs.motion),
                     430=>(format!("{label}: {}",match prefs.theme{0=>"По Windows",1=>"Тёмная монохромная",_=>"Светлая монохромная"}),false),
-                    431=>(format!("{label}: {}",if prefs.wide_channel{"Широкая"}else{"Компактная"}),prefs.wide_channel),
+                    431=>(format!("{label}: {}",if prefs.wide_channel{"850 DIP"}else{"590 DIP"}),prefs.wide_channel),
+                    436=>(format!("{label}: {}",if prefs.center_chats{"850 DIP по центру"}else{"Свободная ширина"}),prefs.center_chats),
+                    432=>(format!("{label}: {}%",prefs.text_scale),false),433=>(format!("{label}: {} DIP, нажать для сброса",self.geo.get().side),false),434=>(format!("{label}: {}",crate::visual_data::profile_label(prefs.resource_profile)),false),435=>(format!("{label}: скрыть окно и приостановить автоматические медиа"),prefs.build_quiet),
                     _=>(label.into(),prefs.wallpaper as usize==id-300),
                 };
                 out.push((id,label,rect,checked));

@@ -24,8 +24,8 @@ const WEBM_FPS:u32=15;
 const WEBM_FRAMES:usize=48;
 const CREATE_NO_WINDOW:u32=0x0800_0000;
 const CODEC_ERR:&str="Нативный FFmpeg отсутствует или не прошёл проверку. Используй полный комплект Hadal.";
-struct Locked{path:PathBuf,_file:File,_dirs:Vec<File>}
-fn lock_local(path:&Path,max:u64)->Option<Locked>{
+pub(crate) struct Locked{pub(crate) path:PathBuf,pub(crate) _file:File,_dirs:Vec<File>}
+pub(crate) fn lock_local(path:&Path,max:u64)->Option<Locked>{
     let name=crate::pictures::local_name(path.to_str()?)?;
     let root=[name.as_bytes()[0] as u16,58,92,0];
     if !matches!(unsafe{GetDriveTypeW(root.as_ptr())},3|6){return None}

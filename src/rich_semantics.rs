@@ -10,6 +10,8 @@ pub struct Entity {
     pub custom: Option<i64>,
     pub user:Option<i64>,
     pub date: Option<crate::date_data::DateEntity>,
+    // Native article-only geometry; never emitted to Telegram.
+    pub article_icon:Option<(i64,i32,i32)>,
 }
 fn number(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| v.as_str()?.parse().ok())
@@ -27,6 +29,7 @@ pub fn entities(fmt: &Value, len: usize) -> Vec<Entity> {
             custom:number(&v["type"]["custom_emoji_id"]),
             user:number(&v["type"]["user_id"]),
             date:crate::date_data::DateEntity::parse(&v["type"]),
+            article_icon:if v["type"]["@type"]=="hadalArticleInlineIcon"{number(&v["type"]["id"]).filter(|id|*id>0).map(|id|(id,number(&v["type"]["width"]).unwrap_or(16).clamp(4,64) as i32,number(&v["type"]["height"]).unwrap_or(16).clamp(4,64)as i32))}else{None},
         })
     }).collect()
 }
@@ -164,7 +167,7 @@ pub fn display_with_dates(text:&str,fmt:&Value,revealed:&std::collections::BTree
         let mut ranges=map(&e.range);
         // Keep semantic styles across a collapsed quote, but never turn
         // a clipped link/custom emoji into an accidental actionable object.
-        let actionable=matches!(e.kind.as_str(),"textEntityTypeTextUrl"|"textEntityTypeUrl"|"textEntityTypeMention"|"textEntityTypeMentionName"|"textEntityTypeCustomEmoji"|"textEntityTypeDateTime");
+        let actionable=matches!(e.kind.as_str(),"textEntityTypeTextUrl"|"textEntityTypeUrl"|"textEntityTypeMention"|"textEntityTypeMentionName"|"textEntityTypeCustomEmoji"|"textEntityTypeDateTime"|"hadalArticleInlineIcon");
         if !actionable {
             for (raw,replaced) in &replaced_dates{
                 if e.range.start<=raw.start && e.range.end>=raw.end {ranges.push(replaced.range.clone());}

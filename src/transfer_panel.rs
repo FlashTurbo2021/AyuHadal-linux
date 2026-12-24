@@ -24,6 +24,9 @@ unsafe fn details(d:&Dialog,hwnd:HWND){
 }
 unsafe fn refresh(d:&Dialog,hwnd:HWND){
  if d.building.get(){return}
+ let sending=d.app.book.borrow().upload_pending_count();
+ let title=if sending>0{format!("Менеджер передач · {sending} отправляются в чате")}else{"Менеджер передач · Hadal".into()};
+ SetWindowTextW(hwnd,accounts::wide(&title).as_ptr());
  let query=get_text(GetDlgItem(hwnd,SEARCH));let rows=d.app.transfer_rows().into_iter().filter(|r|r.found(&query,&date(r.date))).collect::<Vec<_>>();
  if rows==*d.rows.borrow(){return}
  let old=selected(d,hwnd).map(|r|r.key);let list=GetDlgItem(hwnd,LIST);let top=SendMessageW(list,LB_GETTOPINDEX,0,0);d.building.set(true);SendMessageW(list,WM_SETREDRAW,0,0);SendMessageW(list,LB_RESETCONTENT,0,0);
@@ -59,6 +62,20 @@ unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:usize,lp:isize)->isize{
  }
 }
 impl App{
+ pub(crate) fn transfer_header(&self,m:&Model)->Option<(String,String,[i32;4])>{
+    let g=self.geo.get();if g.w-g.side<405||self.locked.get()||!m.ready||m.demo||m.bot||m.stream||m.me<=0{return None}
+    let r=self.resume.try_borrow().ok()?;if !r.loaded||r.aux_blocked{return None}
+    let now=date_ui::now();
+    let errors=r.file_tools.data.transfer_history.iter().filter(|row|row.phase==Phase::Error&&r.dev_archive.policy.allowed(row.chat)&&now>=row.date&&now.saturating_sub(row.date)<=600).count();drop(r);
+    let active=self.transfer_pending_count()+self.book.try_borrow().ok()?.upload_pending_count();
+    if active+errors==0{return None}
+    Some((format!("Передачи: {active} активных, {errors} недавних ошибок"),if errors>0{"!".into()}else if active>99{"99+".into()}else{active.to_string()},[g.w-273,18,34,38]))
+ }
+ pub(crate) unsafe fn transfer_header_click(&self,x:i32,y:i32)->bool{
+    if self.panel.open()||self.picker_open()||self.contact_is_open(){return false}
+    let hit=self.model.try_borrow().ok().and_then(|m|self.transfer_header(&m)).is_some_and(|(_,_,r)|crate::composer_geometry::contains(r,x,y));
+    if hit{self.transfer_manager();}hit
+ }
  pub unsafe fn transfer_manager(&self){
   let Some(scope)=self.transfers_scope()else{self.alert("Менеджер передач доступен в авторизованном обычном профиле.");return};
   loop{

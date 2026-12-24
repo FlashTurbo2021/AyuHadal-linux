@@ -42,12 +42,17 @@ pub struct Settings {
     pub avatars: bool,
     pub thumbnails: bool,
     pub motion: bool,
+    pub emoji_sound:bool,
+    pub compact_density:bool,
     pub theme:u8,
+    pub text_scale:u16,pub sidebar_width:u16,pub resource_profile:u8,pub build_quiet:bool,
     pub wide_channel:bool,
+    pub center_chats:bool,
     pub minimize_to_tray:bool,
     pub close_to_tray:bool,
 }
 
+impl Settings{pub fn effective_motion(self)->bool{crate::visual_data::profile_policy(self.resource_profile,self.build_quiet,self.motion,self.avatars,self.thumbnails).0}pub fn effective_avatars(self)->bool{crate::visual_data::profile_policy(self.resource_profile,self.build_quiet,self.motion,self.avatars,self.thumbnails).1}pub fn effective_thumbnails(self)->bool{crate::visual_data::profile_policy(self.resource_profile,self.build_quiet,self.motion,self.avatars,self.thumbnails).2}}
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -56,8 +61,8 @@ impl Default for Settings {
             hotkeys:Default::default(),
             avatars: true,
             thumbnails: true,
-            motion: true,
-            theme:0,wide_channel:false,
+            motion: true,emoji_sound:false,compact_density:false,
+            theme:0,text_scale:100,sidebar_width:0,resource_profile:0,build_quiet:false,wide_channel:false,center_chats:false,
             minimize_to_tray:false,close_to_tray:true,
         }
     }
@@ -197,6 +202,10 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
             || s.ends_with(".qr-proxy-restore.dpapi")
             || s.ends_with(".secret-media-cleanup.dpapi")
             || s.ends_with(".mcp.dpapi")
+            || s.ends_with(".local-extras.dpapi")
+            || s.ends_with(".snippets.dpapi")
+            || s.ends_with(".aux.dpapi")
+            || s.ends_with(".aux-fence.dpapi")
     }) {
         flags |= MOVEFILE_REPLACE_EXISTING;
     }
@@ -223,15 +232,17 @@ fn decode_settings(bytes: &[u8]) -> Option<Settings> {
         hotkeys:if value.get("hotkeys").is_none(){Default::default()}else{crate::hotkey_data::Bindings::parse(&value["hotkeys"],value["ctrl_enter"].as_bool().unwrap_or(false)).ok()?},
         avatars: value["avatars"].as_bool()?,
         thumbnails: value["thumbnails"].as_bool()?,
-        motion: value["motion"].as_bool()?,
+        motion: value["motion"].as_bool()?,emoji_sound:value["emoji_sound"]==true,compact_density:value["compact_density"]==true,
         theme:value["theme"].as_u64().filter(|n|*n<=2).unwrap_or(1) as u8,
-        wide_channel:value["wide_channel"]==true,
+        text_scale:value["text_scale"].as_u64().filter(|v|crate::visual_data::TEXT_SCALES.contains(&(*v as u16))&&*v<=125).unwrap_or(100)as u16,sidebar_width:value["sidebar_width"].as_u64().filter(|v|*v==0||(180..=600).contains(v)).unwrap_or(0)as u16,resource_profile:value["resource_profile"].as_u64().filter(|v|*v<=3).unwrap_or(0)as u8,build_quiet:value["build_quiet"]==true,
+        wide_channel:value["wide_channel"]==true,center_chats:value["center_chats"]==true,
         minimize_to_tray:value["minimize_to_tray"]==true,close_to_tray:crate::tray_policy::close_preference(version,value["close_to_tray"].as_bool()),
     })
 }
 
 fn encode_settings(s: Settings) -> Result<String> {
     s.hotkeys.validate(s.ctrl_enter)?;
+    if !crate::visual_data::TEXT_SCALES.contains(&s.text_scale)||s.sidebar_width!=0&&!(180..=600).contains(&s.sidebar_width)||s.resource_profile>3{return Err("Недопустимый масштаб или ресурсный режим.".into())}
     if s.theme>2{return Err("Неизвестная тема оформления.".into())}
     if s.wallpaper > MAX_WALLPAPER {
         return Err("Неизвестный вариант обоев.".into());
@@ -241,7 +252,7 @@ fn encode_settings(s: Settings) -> Result<String> {
         "wallpaper": s.wallpaper,
         "ctrl_enter":s.ctrl_enter,"hotkeys":s.hotkeys.json(),"avatars": s.avatars,
         "thumbnails": s.thumbnails,
-        "motion": s.motion,"theme":s.theme,"wide_channel":s.wide_channel,"minimize_to_tray":s.minimize_to_tray,"close_to_tray":s.close_to_tray,
+        "motion": s.motion,"emoji_sound":s.emoji_sound,"compact_density":s.compact_density,"theme":s.theme,"text_scale":s.text_scale,"sidebar_width":s.sidebar_width,"resource_profile":s.resource_profile,"build_quiet":s.build_quiet,"wide_channel":s.wide_channel,"center_chats":s.center_chats,"minimize_to_tray":s.minimize_to_tray,"close_to_tray":s.close_to_tray,
     })
     .to_string())
 }
@@ -662,7 +673,7 @@ mod tests {
                 hotkeys:Default::default(),
                 avatars: false,
                 thumbnails: true,
-                motion: false,theme:2,wide_channel:true,minimize_to_tray:true,close_to_tray:false,
+                motion: false,emoji_sound:true,compact_density:true,theme:2,text_scale:125,sidebar_width:420,resource_profile:3,build_quiet:true,wide_channel:true,center_chats:true,minimize_to_tray:true,close_to_tray:false,
             };
             assert_eq!(
                 decode_settings(encode_settings(s).unwrap().as_bytes()),
@@ -897,5 +908,36 @@ pub fn local_extras(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{
 
 #[cfg(test)]mod local_extra_native_test{
  use super::*;
- #[test]fn local_metadata_dpapi_account_binding_roundtrip(){let dir=std::env::temp_dir().join(format!("Hadal-local-extra-{}",nonce().unwrap()));fs::create_dir(&dir).unwrap();let path=dir.join("extras.dpapi");let mut d=crate::local_extras_data::Data::default();assert!(d.set(9,crate::local_extras_data::Row{label:Some(crate::local_extras_data::Label::Project),note:"synthetic private note".into()}));let v=d.packet("p",42);mcp_store_at(&path,"Hadal/test/local-extra/p/42",Some(&v)).unwrap();let blob=fs::read(&path).unwrap();assert!(!blob.windows(b"synthetic private note".len()).any(|w|w==b"synthetic private note"));assert_eq!(mcp_store_at(&path,"Hadal/test/local-extra/p/42",None).unwrap(),v);assert!(mcp_store_at(&path,"Hadal/test/local-extra/p/43",None).is_err());fs::remove_file(path).unwrap();fs::remove_dir(dir).unwrap();}
+ #[test]fn local_metadata_dpapi_account_binding_roundtrip(){let dir=std::env::temp_dir().join(format!("Hadal-local-extra-{}",nonce().unwrap()));fs::create_dir(&dir).unwrap();let path=dir.join("synthetic.local-extras.dpapi");let mut d=crate::local_extras_data::Data::default();assert!(d.set(9,crate::local_extras_data::Row{label:Some(crate::local_extras_data::Label::Project),note:"synthetic private note".into()}));let v=d.packet("p",42);mcp_store_at(&path,"Hadal/test/local-extra/p/42",Some(&v)).unwrap();let blob=fs::read(&path).unwrap();assert!(!blob.windows(b"synthetic private note".len()).any(|w|w==b"synthetic private note"));assert_eq!(mcp_store_at(&path,"Hadal/test/local-extra/p/42",None).unwrap(),v);assert!(mcp_store_at(&path,"Hadal/test/local-extra/p/43",None).is_err());assert!(d.set(9,crate::local_extras_data::Row::default()));let v=d.packet("p",42);mcp_store_at(&path,"Hadal/test/local-extra/p/42",Some(&v)).unwrap();assert_eq!(mcp_store_at(&path,"Hadal/test/local-extra/p/42",None).unwrap(),v);let snippets=dir.join("synthetic.snippets.dpapi");mcp_store_at(&snippets,"Hadal/test/snippets",Some(&json!([1]))).unwrap();mcp_store_at(&snippets,"Hadal/test/snippets",Some(&json!([2]))).unwrap();assert_eq!(mcp_store_at(&snippets,"Hadal/test/snippets",None).unwrap(),json!([2]));fs::remove_file(snippets).unwrap();fs::remove_file(path).unwrap();fs::remove_dir(dir).unwrap();}
+}
+
+/// Separate account-bound atomic DPAPI envelopes.
+fn resume_section(p:&Profile,me:i64,name:&str,max:usize,data:Option<&Value>)->Result<Value>{
+ let (old,context)=target_location(p,me,true)?;let path=old.with_extension(format!("{name}.dpapi"));let context=format!("{context}/{name}/v1");
+ match fs::symlink_metadata(&path){Ok(m)if m.is_file()&&m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT==0=>{},Err(e)if e.kind()==ErrorKind::NotFound=>{if data.is_none(){return Ok(Value::Null)}},_=>return Err(UNSAFE_PATH.into())}
+ if let Some(v)=data{let mut b=serde_json::to_vec(v).map_err(|_|IO_ERROR)?;if b.len()>max{wipe(&mut b);return Err(IO_ERROR.into())}let enc=dpapi(&b,&context,true);wipe(&mut b);publish(&path,enc?.bytes())?;return Ok(Value::Null)}
+ let b=read_small(&path,max+65536)?;let d=dpapi(&b,&context,false)?;if d.bytes().len()>max{return Err(PROFILE_ERROR.into())}serde_json::from_slice(d.bytes()).map_err(|_|PROFILE_ERROR.into())
+}
+pub fn resume_aux(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{resume_section(p,me,"aux",112*1024*1024,data)}
+pub fn resume_fence(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{resume_section(p,me,"aux-fence",8192,data)}
+fn draft_blob_dir(p:&Profile,me:i64)->Result<(PathBuf,String)>{let (old,context)=target_location(p,me,true)?;Ok((folder(old.with_extension("draft-blobs"),true)?,format!("{context}/draft-blob/v1")))}
+pub fn draft_blob_put(p:&Profile,me:i64,bytes:&[u8])->Result<String>{
+ if bytes.is_empty()||bytes.len()as u64>crate::resume_data::MAX_TEMP_BYTES{return Err(IO_ERROR.into())}let id=mcp_hash_bytes(bytes)?;let (dir,ctx)=draft_blob_dir(p,me)?;let path=dir.join(format!("{id}.snapshot.dpapi"));
+ match fs::symlink_metadata(&path){Ok(m)if m.is_file()&&m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT==0=>{if draft_blob_get(p,me,&id)?!=bytes{return Err(PROFILE_ERROR.into())}return Ok(id)},Err(e)if e.kind()==ErrorKind::NotFound=>{},_=>return Err(UNSAFE_PATH.into())}
+ let enc=dpapi(bytes,&format!("{ctx}/{id}"),true)?;publish(&path,enc.bytes())?;Ok(id)
+}
+pub fn draft_blob_get(p:&Profile,me:i64,id:&str)->Result<Vec<u8>>{
+ if !crate::mcp_scope::token(id){return Err(PROFILE_ERROR.into())}let (dir,ctx)=draft_blob_dir(p,me)?;let b=read_small(&dir.join(format!("{id}.snapshot.dpapi")),crate::resume_data::MAX_TEMP_BYTES as usize+65536)?;let plain=dpapi(&b,&format!("{ctx}/{id}"),false)?;if plain.bytes().len()as u64>crate::resume_data::MAX_TEMP_BYTES||mcp_hash_bytes(plain.bytes())?!=id{return Err(PROFILE_ERROR.into())}Ok(plain.bytes().to_vec())
+}
+// Only exact owned content-addressed names, never symlinks.
+pub fn draft_blob_gc(p:&Profile,me:i64,live:&std::collections::BTreeSet<String>){let Ok((dir,_))=draft_blob_dir(p,me)else{return};let Ok(entries)=fs::read_dir(dir)else{return};for entry in entries.flatten(){let name=entry.file_name();let Some(id)=name.to_str().and_then(|n|n.strip_suffix(".snapshot.dpapi"))else{continue};if crate::mcp_scope::token(id)&&!live.contains(id)&&entry.metadata().is_ok_and(|m|m.is_file()&&m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT==0){let _=fs::remove_file(entry.path());}}}
+
+
+// Encrypted warning only: no media, file ID or path is transferred across sessions.
+pub(crate) fn reader_cleanup_notice(p:&Profile,data:Option<bool>)->Result<bool>{
+    let base=verify(p)?;let path=base.join(format!("{}.reader-cleanup-notice.dpapi",p.id));
+    let context=format!("Hadal/reader-cleanup-notice/v1/{}",p.id);
+    if let Some(value)=data{let enc=dpapi(if value{b"1"}else{b"0"},&context,true)?;publish(&path,enc.bytes())?;return Ok(value)}
+    match fs::symlink_metadata(&path){Err(e)if e.kind()==ErrorKind::NotFound=>return Ok(false),Err(_)=>return Err(PROFILE_ERROR.into()),Ok(_)=>{}}
+    let bytes=read_small(&path,1024)?;let clear=dpapi(&bytes,&context,false)?;match clear.bytes(){b"0"=>Ok(false),b"1"=>Ok(true),_=>Err(PROFILE_ERROR.into())}
 }

@@ -71,6 +71,12 @@ pub fn lock_dirs(dir:&Path)->Result<Vec<std::fs::File>,String>{
     }
     Ok(locks)
 }
+pub fn probe_runtime(dir:&Path)->Result<(),String>{
+ use std::{process::{Command,Stdio},os::windows::process::CommandExt,time::{Duration,Instant}};
+ let mut child=Command::new(dir.join("Hadal.exe")).current_dir(dir).arg("--runtime-probe").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW).spawn().map_err(|e|e.to_string())?;
+ let start=Instant::now();loop{match child.try_wait(){Ok(Some(s))if s.success()=>return Ok(()),Ok(Some(s))=>return Err(format!("Локальная проверка сборки не прошла: {s}")),Ok(None)=>{},Err(e)=>{let _=child.kill();let _=child.wait();return Err(e.to_string())}}
+ if start.elapsed()>Duration::from_secs(30){let _=child.kill();let _=child.wait();return Err("Локальная проверка не завершилась.".into())}std::thread::sleep(Duration::from_millis(100));}
+}
 #[cfg(test)]mod native_tests{
     use super::*;
     #[test]fn cng_sha256_known_vector(){

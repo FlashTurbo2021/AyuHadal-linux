@@ -97,7 +97,7 @@ impl App {
     }
     unsafe fn local_sync_draft(&self)->Option<Value>{
         let ui=self.ui.borrow();
-        if !ui.uploads.is_empty()||ui.edit.is_some()||!ui.forward.is_empty(){return None}
+        if self.resume.borrow().missing_count()>0||!ui.uploads.is_empty()||ui.edit.is_some()||!ui.forward.is_empty()||ui.format["reply_quote"].is_object(){return None}
         let text=get_text(self.editor);let fmt=crate::rich::adjust(&ui.format,&text);
         Some(draft_data::normalize(&text,&fmt,ui.reply))
     }
@@ -182,7 +182,7 @@ impl App {
                 let Some(v)=s.dirty.get(&k).cloned()else{continue};v};
             // Never flush an obsolete snapshot for an active composer with an
             // edit, reply/attachment or forward operation in progress.
-            if current==Some(k)&&self.local_sync_draft().is_none(){continue}
+            if (current==Some(k)&&self.local_sync_draft().is_none())||(current!=Some(k)&&!self.resume.borrow().sync_draft_supported(k)){continue}
             let planned={let mut r=self.resume.borrow_mut();let s=&mut r.draft_sync;
                 if s.base.len()>=CAP&&!s.base.contains_key(&k){
                     if let Some(old)=s.base.iter().find(|(old,_v)|!s.conflict.contains_key(old)&&!s.pending.contains_key(old)&&!s.dirty.contains_key(old)).map(|(old,_)|*old){s.base.remove(&old);s.remote.remove(&old);s.lookup.remove(&old);s.failed.remove(&old);}else{continue}
@@ -210,7 +210,7 @@ impl App {
                 Plan::Conflict=>{let mut r=self.resume.borrow_mut();let s=&mut r.draft_sync;if s.conflict.len()<CAP||s.conflict.contains_key(&k){s.conflict.insert(k,(local,remote));drop(r);self.alert("Есть два разных черновика. Оба сохранены: выбери вариант в Настройки → Данные и чтение.");let _=self.checkpoint();}}
             }
         }
-        if processed>0{let _=self.checkpoint();}
+        if processed>0{let _=self.checkpoint_later();}
         // Retry timed-out lookups/writes and queued chats without requiring them
         // to be selected again. Failures blocked on a new edit don't busy-loop.
         let retry={let r=self.resume.borrow();let s=&r.draft_sync;s.dirty.iter().any(|(k,v)|!s.conflict.contains_key(k)&&s.failed.get(k)!=Some(v))};
@@ -250,10 +250,18 @@ impl App {
                     drop(r);let _=self.checkpoint();
                     self.alert("Серверный черновик изменился. Предыдущая версия сохранена, повтори выбор.");
                 }else{drop(r);self.alert("Серверный черновик изменился. Сначала сохрани существующую альтернативную копию.");}
-            }else{self.alert("Новая серверная версия ещё не получена. Снова открой диалог после синхронизации.");}
+            }else{
+                let mut r=self.resume.borrow_mut();let s=&mut r.draft_sync;
+                if s.lookup.get(&k).is_none_or(|(at,_)|at.elapsed()>Duration::from_secs(20)){let seq=s.next_seq();let mut req=if k.1>0{json!({"@type":"getForumTopic","chat_id":k.0,"forum_topic_id":k.1})}else{json!({"@type":"getChat","chat_id":k.0})};req["@extra"]=json!({"op":"draft_sync_lookup","chat":k.0,"topic":k.1,"seq":seq});if self.send(req){s.lookup.insert(k,(Instant::now(),seq));}}
+                drop(r);self.alert("Запрошена свежая серверная версия. Если её формат не поддерживается, черновик останется локальным. Повтори выбор после ответа.");
+            }
             return
         }
+        let scope=(self.profile().map(|p|p.id),self.model.borrow().me,k,self.current_topic_target());
+        let original={let r=self.resume.borrow();(r.draft_sync.conflict.get(&k).cloned(),r.draft_sync.alternate.get(&k).cloned())};
+        let valid=|expected_alt:Option<Value>|{if self.locked.get()||self.draft_key()!=Some(k)||scope!=(self.profile().map(|p|p.id),self.model.borrow().me,k,self.current_topic_target())||self.local_sync_draft()!=Some(local.clone()){return false}let r=self.resume.borrow();r.draft_sync.remote.get(&k).and_then(|x|x.as_ref())==Some(&remote)&&r.draft_sync.conflict.get(&k).cloned()==original.0&&r.draft_sync.alternate.get(&k).cloned()==expected_alt};
         if !self.approve("Выбор черновика",if remote_choice{"Использовать серверный черновик? Локальная версия останется в сохранённой копии."}else{"Отправить локальный черновик в Telegram? Предыдущая серверная версия останется в сохранённой копии."},"Подтвердить"){return}
+        if !valid(original.1.clone()){self.alert("Черновик изменился. Повтори выбор.");return}
         {
             let mut r=self.resume.borrow_mut();let s=&mut r.draft_sync;
             let backup=if remote_choice{local.clone()}else{remote.clone()};
@@ -264,6 +272,7 @@ impl App {
             // Do not remove the conflict until the backup is written successfully.
         }
         if let Err(e)=self.checkpoint(){self.alert(&e);return;}
+        if !valid(Some(if remote_choice{local.clone()}else{remote.clone()})){self.alert("Черновик изменился. Выбор отменён.");return}
         {
             let mut r=self.resume.borrow_mut();let s=&mut r.draft_sync;
             s.conflict.remove(&k);s.remember_base(k,remote.clone());

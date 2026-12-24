@@ -38,7 +38,7 @@ struct Response{request:Handle,_connection:Handle,_session:Handle}
 fn get(host:&str,path:&str,api:bool)->Result<Response,String>{
     // No HTTP fallback, credentials, cookies, automatic redirects or
     // certificate/hostname bypass. Requests use no inherited OAuth tokens.
-    let session=Handle::new(unsafe{WinHttpOpen(wide("Hadal Native Updater").as_ptr(),1,null(),null(),0)},"Не удалось открыть WinHTTP")?;
+    let session=Handle::new(unsafe{WinHttpOpen(wide("Hadal Native Updater").as_ptr(),4,null(),null(),0)},"Не удалось открыть WinHTTP")?;
     if unsafe{WinHttpSetTimeouts(session.0,5000,10000,15000,15000)}==0
         || !session.opt(84,0x800|0x2000)&&!session.opt(84,0x800){return Err(err("Не удалось настроить TLS"))}
     let host=wide(host);let path=wide(path);
@@ -77,28 +77,61 @@ pub fn latest(current:Version)->Result<Option<Release>,String>{
     let v=serde_json::from_slice(&bytes).map_err(|_|"Некорректные данные GitHub")?;
     update_data::latest(&v,current).map_err(str::to_owned)
 }
-pub fn exact(version:Version)->Result<Release,String>{
+fn exact_metadata(version:Version)->Result<serde_json::Value,String>{
     let now=Instant::now();
     let r=get("api.github.com",&format!("/repos/{REPOSITORY}/releases/tags/{}",version.tag()),true)?;
     if r.request.status()?!=200{return Err("Официальный релиз установленной версии недоступен.".into())}
     let mut bytes=Vec::new();body(&r,&mut bytes,2*1024*1024,false,now,&AtomicU64::new(0),&AtomicBool::new(false),Duration::from_secs(60))?;
-    let v=serde_json::from_slice(&bytes).map_err(|_|"Некорректные данные GitHub")?;
+    serde_json::from_slice(&bytes).map_err(|_|"Некорректные данные GitHub".into())
+}
+pub fn exact(version:Version)->Result<Release,String>{
+    let v=exact_metadata(version)?;
     let rel=update_data::latest(&v,Version([0,0,0,0])).map_err(str::to_owned)?.ok_or("Некорректный релиз")?;
     if rel.version!=version{return Err("GitHub вернул другую версию.".into())}Ok(rel)
 }
+pub fn exact_unsigned_legacy(version:Version)->Result<Release,String>{
+    if !update_data::legacy_unsigned_allowed(version){return Err("Устаревший неподписанный формат для этой версии запрещён.".into())}
+    let v=exact_metadata(version)?;
+    update_data::legacy_unsigned_release(&v,version).ok_or("Нет точного официального неподписанного архива; восстановите клиент вручную из проверенного источника.".into())
+}
 pub fn download(rel:&Release,out:&mut dyn Write,progress:&AtomicU64,cancel:&AtomicBool)->Result<(),String>{
-    let start=Instant::now();
     let url=rel.download_url();
     let path=url.strip_prefix("https://github.com").ok_or("Неверный официальный URL")?;
-    let mut r=get("github.com",path,false)?;
+    download_path(path,out,rel.size,true,progress,cancel)
+}
+fn download_path(path:&str,out:&mut dyn Write,limit:u64,exact:bool,progress:&AtomicU64,cancel:&AtomicBool)->Result<(),String>{
+    let start=Instant::now();let mut r=get("github.com",path,false)?;
     for _ in 0..4{
         if cancel.load(Ordering::Acquire)||start.elapsed()>Duration::from_secs(600){return Err("Загрузка остановлена".into())}
         let status=r.request.status()?;
-        if status==200{return body(&r,out,rel.size,true,start,progress,cancel,Duration::from_secs(600))}
+        if status==200{return body(&r,out,limit,exact,start,progress,cancel,Duration::from_secs(600))}
         if !matches!(status,301|302|303|307|308){return Err(format!("GitHub вернул HTTP {status}"))}
         let redirect=r.request.header(33)?.ok_or("Нет адреса перенаправления GitHub")?;
         let (host,path)=update_data::cdn(&redirect).ok_or("Перенаправление за пределы GitHub заблокировано")?;
         r=get(host,path,false)?;
     }
     Err("Слишком много перенаправлений GitHub".into())
+}
+
+pub fn signed(rel:&Release,cancel:&AtomicBool)->Result<crate::release_signature::Signed,String>{
+ use crate::release_signature::*;let mut manifest=Vec::new();let mut signature=Vec::new();let progress=AtomicU64::new(0);
+ let prefix=format!("/{REPOSITORY}/releases/download/{}",rel.version.tag());
+ download_path(&format!("{prefix}/{MANIFEST}"),&mut manifest,MAX_MANIFEST,false,&progress,cancel)?;
+ download_path(&format!("{prefix}/{SIGNATURE}"),&mut signature,SIG_BYTES,true,&progress,cancel)?;
+ let signed=Signed{manifest,signature};signed.check(rel)?;Ok(signed)
+}
+pub fn vc_redist(out:&mut dyn Write)->Result<(),String>{
+ let mut r=get("aka.ms","/vs/17/release/vc_redist.x64.exe",false)?;let start=Instant::now();let progress=AtomicU64::new(0);let cancel=AtomicBool::new(false);
+ for _ in 0..5{let status=r.request.status()?;
+ if status==200{return body(&r,out,128*1024*1024,false,start,&progress,&cancel,Duration::from_secs(600))}
+ if !matches!(status,301|302|303|307|308){return Err(format!("Microsoft вернула HTTP {status}"))}
+ let url=r.request.header(33)?.ok_or("Нет адреса Microsoft")?;let(host,path)=url.strip_prefix("https://").and_then(|s|s.split_once('/')).ok_or("Недопустимый URL Microsoft")?;
+ if !matches!(host,"download.visualstudio.microsoft.com"|"download.microsoft.com"|"aka.ms")||path.len()>16000||path.is_empty()||!path.bytes().all(|b|b.is_ascii_alphanumeric()||b"-._~!$&'()*+,;=:@/?%".contains(&b)){return Err("Перенаправление за пределы Microsoft заблокировано.".into())}
+ r=get(host,&format!("/{path}"),false)?;
+ }Err("Слишком много перенаправлений Microsoft.".into())
+}
+pub fn installer_asset(rel:&Release,manifest:&crate::release_signature::Manifest,out:&mut dyn Write,cancel:&AtomicBool)->Result<(),String>{
+ if &manifest.release!=rel{return Err("Манифест другого релиза.".into())}
+ let path=format!("/{REPOSITORY}/releases/download/{}/HadalInstaller.exe",rel.version.tag());
+ download_path(&path,out,manifest.installer_size,true,&AtomicU64::new(0),cancel)
 }

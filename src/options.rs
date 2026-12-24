@@ -7,6 +7,7 @@ const INTERVAL: u32 = 48;
 
 impl App {
     pub unsafe fn titlebar(&self) {
+        crate::visual_system::native_theme(self.search);crate::visual_system::native_theme(self.editor);
         let set = |key: i32, value: u32| {
             DwmSetWindowAttribute(self.hwnd, key as u32, (&value as *const u32).cast(), 4);
         };
@@ -34,10 +35,10 @@ impl App {
         InvalidateRect(self.hwnd, null(), 0);
     }
     pub unsafe fn sync_motion(&self) {
-        self.sync_tgs();
+        self.sync_tgs();if self.locked.get()||IsWindowVisible(self.hwnd)==0||IsIconic(self.hwnd)!=0{if let Ok(mut files)=self.files.try_borrow_mut(){files.hide_targets();}}
         let active = !self.locked.get() && !self.panel.open() && !self.contact_is_open()
-            && crate::visual_system::motion_enabled(self.preferences.get().motion)
-            && self.ui.borrow().zoom.is_none()
+            && crate::visual_system::motion_enabled(self.preferences.get().effective_motion())
+            && self.ui.borrow().zoom.is_none()&&!self.picker_open()&&!self.reading_scene_active()
             && self.model.borrow().selected().is_some()
             && crate::visual_system::wallpaper_allowed() && self.model.borrow().wallpaper != 0
             && (self.bench_motion.get()
@@ -54,15 +55,16 @@ impl App {
                 KillTimer(self.hwnd, WALL_CLOCK);
             }
             self.clock.borrow_mut().last = None;
-            self.frame.borrow_mut().release();
+            if self.locked.get()||IsWindowVisible(self.hwnd)==0||IsIconic(self.hwnd)!=0||self.model.borrow().wallpaper==0{self.frame.borrow_mut().release();}
         }
     }
     pub unsafe fn step(&self) {
+        if self.locked.get()||self.panel.open()||self.contact_is_open()||self.picker_open()||self.reading_scene_active()||self.ui.borrow().zoom.is_some()||IsWindowVisible(self.hwnd)==0||IsIconic(self.hwnd)!=0{self.sync_motion();return;}
         if self.clock.borrow().last.is_none() {
             return;
         }
         self.clock.borrow_mut().advance();
-        let area = motion::area(self.geo.get());
+        let area=self.history_region(&self.model.borrow());
         let bench = self.bench_motion.get();
         if !bench && GetUpdateRect(self.hwnd, null_mut(), 0) != 0 {
             return;
@@ -71,9 +73,9 @@ impl App {
         if dc.is_null() {
             return;
         }
-        let updated = self.frame.borrow_mut().animate(
+        let updated = self.frame.borrow_mut().animate_area(
             dc,
-            self.geo.get(),
+            area,
             self.model.borrow().wallpaper,
             self.clock.borrow().time,
         );

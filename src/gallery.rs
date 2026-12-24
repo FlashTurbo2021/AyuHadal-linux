@@ -18,6 +18,7 @@ pub struct Gallery {
     win: Cell<HWND>,
     video: Cell<HWND>,
     pub file: Cell<i64>,
+    identity:RefCell<Option<(i64,i64,String,bool,bool,u64)>>,
     pub audio:RefCell<crate::audio_ui::Inline>,
     player: RefCell<Option<Player>>,
     gif:RefCell<Option<crate::gif_player::GifPlayer>>,
@@ -100,7 +101,7 @@ unsafe fn geometry(h: HWND) -> Geo {
 impl App {
     pub unsafe fn hide_gallery(&self) {
         let v = &self.gallery;
-        let old = v.file.replace(0);
+        let old = v.file.replace(0);v.identity.take();
         if old != 0 {
             self.forget_view(old);
         }
@@ -171,6 +172,7 @@ impl App {
         true
     }
     pub unsafe fn show_gallery(&self, msg: &Message, media: &Attachment) -> bool {
+        if self.locked.get()||self.model.borrow().stream{return false}
         let v = &self.gallery;
         if v.win.get().is_null() && !self.create_gallery() {
             self.alert("Не удалось открыть просмотр.");
@@ -181,6 +183,7 @@ impl App {
             self.forget_view(old);
         }
         v.stop();
+        let private=self.model.borrow().selected().is_some_and(|c|c.private);v.identity.replace(Some((msg.chat_id,msg.id,media.kind.clone(),msg.protected,private,self.transfer_revision(msg.chat_id,msg.id))));
         self.ui.borrow_mut().zoom = Some(msg.id);
         self.sync_motion();
         self.input_visible();
@@ -219,14 +222,16 @@ impl App {
         v.repaint();
         true
     }
+    pub(crate) unsafe fn gallery_reconcile(&self){if !self.gallery.win.get().is_null()&&self.gallery_message().is_none(){let file=self.gallery.file.get();self.ui.borrow_mut().zoom=None;self.gallery.stop();ShowWindow(self.gallery.win.get(),SW_HIDE);ShowWindow(self.gallery.dim.get(),SW_HIDE);self.cancel_gallery_view(file);self.hide_gallery();self.refresh_ui();}}
     fn gallery_message(&self) -> Option<Message> {
         let id = self.ui.borrow().zoom?;
         let m = self.model.borrow();
+        if self.locked.get()||m.stream{return None}
         let msg = &m.row(id)?.data;
         if !self.media_visible(msg)||msg.attachment.as_ref().is_some_and(|a|self.files.borrow().secret_excluded(a.file.id)){return None;}
         msg.attachment
             .as_ref()
-            .filter(|a| a.file.id == self.gallery.file.get() && a.viewable())
+            .filter(|a| a.file.id == self.gallery.file.get() && a.viewable()&&self.gallery.identity.borrow().as_ref().is_some_and(|(chat,id,kind,protected,private,revision)|*chat==msg.chat_id&&*id==msg.id&&kind==&a.kind&&*protected==msg.protected&&*private==m.selected().is_some_and(|c|c.private)&&*revision==self.transfer_revision(msg.chat_id,msg.id)))
             .map(|_| msg.clone())
     }
     fn ordinary_gallery(&self,msg:&Message)->bool{
@@ -236,7 +241,8 @@ impl App {
             &&msg.attachment.as_ref().is_some_and(|a|a.is_video()&&!self.files.borrow().secret_excluded(a.file.id))&&self.media_visible(msg)
     }
     unsafe fn open_gallery_player(&self,path:&str)->Result<(),String>{
-        let v=&self.gallery;v.close_video();
+        if self.gallery_message().is_none(){return Err("Доступ к медиа изменился.".into())}
+        let v=&self.gallery;let expected=v.identity.borrow().clone();let expected_file=v.file.get();v.close_video();
         let h=v.win.get();if h.is_null(){return Err("Окно просмотра закрыто.".into())}
         let [x,y,w,height]=v.bounds.get();let b=geometry(h).rect(x,y,w,height);
         let child=CreateWindowExW(0,w!("Hadal.Media"),null(),WS_CHILD,b.left,b.top,b.right-b.left,b.bottom-b.top,h,null_mut(),GetModuleHandleW(null()),null());
@@ -244,8 +250,14 @@ impl App {
         SetWindowLongPtrW(child,GWLP_USERDATA,self as *const _ as isize);v.video.set(child);
         v.com.set(CoInitializeEx(null_mut(),2)>=0);
         match Player::open(child,std::path::Path::new(path)){
-            Ok(p)=>{if v.video.get()!=child{return Err("Окно просмотра закрыто.".into())}p.mute(v.muted.get());v.player.replace(Some(p));v.started.set(Some(std::time::Instant::now()));v.error.borrow_mut().clear();ShowWindow(child,SW_SHOWNA);SetTimer(h,crate::timer_ids::GALLERY,200,None);Ok(())}
-            Err(e)=>{v.close_video();Err(e)}
+            Ok(p)=>{
+                if v.video.get()!=child||v.win.get()!=h||v.file.get()!=expected_file||*v.identity.borrow()!=expected||self.gallery_message().is_none(){
+                    drop(p);
+                    if v.video.get()==child&&v.win.get()==h&&*v.identity.borrow()==expected{v.close_video();}
+                    return Err("Доступ к медиа или окно просмотра изменились.".into())
+                }
+                p.mute(v.muted.get());v.player.replace(Some(p));v.started.set(Some(std::time::Instant::now()));v.error.borrow_mut().clear();ShowWindow(child,SW_SHOWNA);SetTimer(h,crate::timer_ids::GALLERY,200,None);Ok(())}
+            Err(e)=>{if v.video.get()==child&&v.win.get()==h&&*v.identity.borrow()==expected{v.close_video();}Err(e)}
         }
     }
     unsafe fn gallery_fallback(&self,ordinary:bool,why:String){
@@ -262,22 +274,25 @@ impl App {
     unsafe fn media_ready(&self){
         let v=&self.gallery;v.repaint();
         let Some(msg)=self.gallery_message()else{return};
+        let identity=v.identity.borrow().clone();
         let Some(media)=msg.attachment.as_ref().filter(|a|a.is_video())else{return};
         if !v.video.get().is_null()||v.gif.borrow().is_some()||v.original.borrow().is_some(){return}
         let path=self.files.borrow().latest(&media.file).path.clone();if path.is_empty(){return}
         v.original.replace(Some(path.clone()));
         if media.kind=="animation"&&crate::gif_player::is_gif(&path){
-            match crate::gif_player::GifPlayer::open(&path,crate::visual_system::motion_enabled(self.preferences.get().motion)){
+            match crate::gif_player::GifPlayer::open(&path,crate::visual_system::motion_enabled(self.preferences.get().effective_motion())){
                 Ok(player)=>{let play=player.playing();v.gif.replace(Some(player));if play{SetTimer(v.win.get(),crate::timer_ids::GALLERY,20,None);}v.repaint();},
                 Err(e)=>{v.error.replace(e);v.repaint();}
             }return
         }
-        if let Err(err)=self.open_gallery_player(&path){self.gallery_fallback(self.ordinary_gallery(&msg),err);}
+        if let Err(err)=self.open_gallery_player(&path){
+            if *v.identity.borrow()==identity&&self.gallery_message().is_some(){self.gallery_fallback(self.ordinary_gallery(&msg),err);}
+        }
     }
     unsafe fn gallery_playback_tick(&self){
         let v=&self.gallery;
         if self.files.borrow().secret_excluded(v.file.get()){self.dismiss();return}
-        let ordinary=self.gallery_message().is_some_and(|m|self.ordinary_gallery(&m));
+        let Some(msg)=self.gallery_message()else{self.gallery_reconcile();return};let ordinary=self.ordinary_gallery(&msg);
         if !ordinary&&(v.fallback.borrow().is_some()||v.converted.borrow().is_some()){
             v.fallback.take();v.close_video();v.error.replace("Доступ к медиа изменился.".into());KillTimer(v.win.get(),crate::timer_ids::GALLERY);v.repaint();return
         }
@@ -286,7 +301,8 @@ impl App {
             v.fallback.take();
             match result{
                 Ok(file)=>{let path=file.0.to_str().unwrap_or_default().to_owned();
-                    match self.open_gallery_player(&path){Ok(())=>{v.converted.replace(Some(file));},Err(e)=>{v.error.replace(e);}}
+                    let identity=v.identity.borrow().clone();
+                    match self.open_gallery_player(&path){Ok(())=>{v.converted.replace(Some(file));},Err(e)=>{if *v.identity.borrow()==identity{v.error.replace(e);}}}
                 },Err(e)=>{v.error.replace(e);}
             }
             v.repaint();
@@ -300,6 +316,7 @@ impl App {
         if v.player.borrow().is_none()&&v.fallback.borrow().is_none(){KillTimer(v.win.get(),crate::timer_ids::GALLERY);}
     }
     unsafe fn move_gallery(&self, delta: isize) {
+        if self.gallery_message().is_none(){self.gallery_reconcile();return}
         let ids = gallery_ids(self,&self.model.borrow());
         let Some(at) = ids.iter().position(|&id| Some(id) == self.ui.borrow().zoom) else {
             return;
@@ -332,6 +349,7 @@ impl App {
         if self.busy.get() {
             return true;
         }
+        if self.gallery_message().is_none(){self.gallery_reconcile();return true}
         let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
         match key {
             VK_ESCAPE => {
@@ -388,7 +406,7 @@ impl App {
                 if let Some(t) = a
                     .thumb
                     .as_ref()
-                    .filter(|_| self.preferences.get().thumbnails)
+                    .filter(|_| self.preferences.get().effective_thumbnails())
                 {
                     self.preview(p, t, [x, y, w, h], 0);
                 }
@@ -465,7 +483,7 @@ impl App {
         if ready && !msg.protected && !chat.private {
             p.text(g.w - 65, bottom, 58, BAR, "\u{e896}", ICON, FG, DT_CENTER);
         }
-        let caption = a.caption.replace(['\r', '\n'], " ");
+        let caption = crate::rich_semantics::masked(&a.caption,&msg.format).replace(['\r', '\n'], " ");
         if let Some(player) = v.player.borrow().as_ref() {
             let (time, len) = player.time();
             let start = 288;
@@ -545,6 +563,7 @@ impl App {
         if self.busy.get() {
             return;
         }
+        if self.gallery_message().is_none(){self.gallery_reconcile();return}
         if h == v.dim.get() {
             self.dismiss();
             return;
@@ -627,6 +646,7 @@ unsafe extern "system" fn window(h: HWND, msg: u32, wp: usize, lp: isize) -> isi
         }
         READY if h == v.win.get() => a.media_ready(),
         WM_TIMER if h == v.win.get() && wp == crate::timer_ids::GALLERY => {
+            if a.gallery_message().is_none(){a.gallery_reconcile();return 0}
             if let Some(gif)=v.gif.borrow_mut().as_mut(){
                 if gif.tick(){InvalidateRect(h,null(),0);}
                 if !gif.playing(){KillTimer(h,crate::timer_ids::GALLERY);}

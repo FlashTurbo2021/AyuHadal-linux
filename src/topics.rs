@@ -11,6 +11,7 @@ pub struct Topic {
     pub closed: bool,
     pub pinned: bool,
     order: i64,
+    epoch:u64,
     last: i64,
     pub(crate) read: i64,
     pub outbox: i64,
@@ -23,6 +24,10 @@ pub struct Forum {
     pub topics: Vec<Topic>,
     pub next: Option<(i64, i64, i32)>,
     pub loading: bool,
+    pub refresh_due:bool,
+    pub refresh_last:Option<std::time::Instant>,
+    pub refresh_remaining:usize,
+    epoch:u64,
 }
 
 fn id(v: &Value) -> i32 {
@@ -103,7 +108,7 @@ impl Forum {
         if let Some(row) = full {
             topic.events=crate::unread::Counts::from(row);
             topic.pinned = row["is_pinned"] == true;
-            topic.order = number(&row["order"]);
+            topic.order = number(&row["order"]);topic.epoch=self.epoch;
             topic.last = number(&row["last_message"]["id"]);
             topic.outbox = topic
                 .outbox
@@ -124,7 +129,8 @@ impl Forum {
             number(&offset[2]) as i32,
         );
         if previous == (0, 0, 0) {
-            self.topics.retain(|t| t.id == self.active);
+            self.epoch=self.epoch.wrapping_add(1);
+            if v["@extra"]["refresh"]==true {self.refresh_remaining=self.topics.len();}else{self.refresh_remaining=0;self.topics.retain(|t| t.id == self.active);}
         } else if self.next != Some(previous) {
             return;
         }
@@ -142,6 +148,7 @@ impl Forum {
             number(&v["next_offset_forum_topic_id"]) as i32,
         );
         self.next = (!items.is_empty() && next != (0, 0, 0) && next != previous).then_some(next);
+        if self.refresh_remaining>0{self.refresh_remaining=self.refresh_remaining.saturating_sub(items.len());if self.refresh_remaining==0||self.next.is_none(){self.refresh_remaining=0;self.topics.retain(|t|t.id==self.active||t.epoch==self.epoch);}}
     }
 }
 
@@ -230,6 +237,7 @@ impl Model {
                 let info = &v["info"];
                 let chat = number(&info["chat_id"]);
                 if let Some(f) = self.forum_mut(chat) {
+                    f.refresh_due=true;
                     f.merge(chat, info, (v["@type"] == "forumTopic").then_some(v));
                 }
                 true
@@ -238,7 +246,7 @@ impl Model {
                 let chat = number(&v["chat_id"]);
                 if let Some(t) = self
                     .forum_mut(chat)
-                    .and_then(|f| f.topics.iter_mut().find(|t| t.id == id(v)))
+                    .and_then(|f| {f.refresh_due=true;f.topics.iter_mut().find(|t| t.id == id(v))})
                 {
                     t.events=crate::unread::Counts::from(v);
                     t.pinned = v["is_pinned"] == true;
@@ -255,6 +263,7 @@ impl Model {
                 let topic = &msg["topic_id"];
                 if topic["@type"] == "messageTopicForum" {
                     if let Some(f) = self.forum_mut(number(&msg["chat_id"])) {
+                        f.refresh_due=true;
                         if let Some(t) = f.topics.iter_mut().find(|t| t.id == id(topic)) {
                             let message = number(&msg["id"]);
                             if message > t.last && msg["sending_state"].is_null() {

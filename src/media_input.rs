@@ -14,10 +14,10 @@ impl Kind {
     pub fn spoiler(self)->bool{matches!(self,Self::Photo|Self::Video|Self::Animation)}
 }
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-pub struct Info{pub width:i32,pub height:i32,pub duration:i32,pub h264:bool}
+pub struct Info{pub width:i32,pub height:i32,pub duration:i32,pub h264:bool,pub waveform:Option<[u8;63]>}
 impl Info {
-    pub fn from_json(v:&Value)->Self{Self{width:v["w"].as_i64().unwrap_or_default().clamp(0,16384) as i32,height:v["h"].as_i64().unwrap_or_default().clamp(0,16384) as i32,duration:v["duration"].as_i64().unwrap_or_default().clamp(0,86400) as i32,h264:v["h264"]==true}}
-    pub fn json(self)->Value{json!({"w":self.width,"h":self.height,"duration":self.duration,"h264":self.h264})}
+    pub fn from_json(v:&Value)->Self{Self{width:v["w"].as_i64().unwrap_or_default().clamp(0,16384) as i32,height:v["h"].as_i64().unwrap_or_default().clamp(0,16384) as i32,duration:v["duration"].as_i64().unwrap_or_default().clamp(0,86400) as i32,h264:v["h264"]==true,waveform:v["waveform"].as_str().and_then(|s|crate::calls_data::b64_decode(s,63)).and_then(|b|b.try_into().ok())}}
+    pub fn json(self)->Value{json!({"w":self.width,"h":self.height,"duration":self.duration,"h264":self.h264,"waveform":self.waveform.map(|w|crate::calls_data::b64_encode(&w))})}
 }
 pub fn request(chat:i64,path:&str,caption:&str,kind:Kind,info:Info,spoiler:bool,seq:u64,reply:i64)->Value{
     let f=json!({"@type":"inputFileLocal","path":path});
@@ -30,7 +30,7 @@ pub fn request(chat:i64,path:&str,caption:&str,kind:Kind,info:Info,spoiler:bool,
         Kind::Animation=>json!({"@type":"inputMessageAnimation","animation":{"@type":"inputAnimation","animation":f,"thumbnail":null,"added_sticker_file_ids":[],"duration":info.duration,"width":info.width,"height":info.height},
             "caption":caption,"show_caption_above_media":false,"has_spoiler":spoiler}),
         Kind::Audio=>json!({"@type":"inputMessageAudio","audio":{"@type":"inputAudio","audio":f,"album_cover_thumbnail":null,"duration":info.duration,"title":"","performer":""},"caption":caption}),
-        Kind::Voice=>json!({"@type":"inputMessageVoiceNote","voice_note":{"@type":"inputVoiceNote","voice_note":f,"duration":info.duration,"waveform":""},"caption":caption,"self_destruct_type":null}),
+        Kind::Voice=>json!({"@type":"inputMessageVoiceNote","voice_note":{"@type":"inputVoiceNote","voice_note":f,"duration":info.duration,"waveform":info.waveform.map(|w|crate::calls_data::b64_encode(&w)).unwrap_or_default()},"caption":caption,"self_destruct_type":null}),
         Kind::VideoNote=>json!({"@type":"inputMessageVideoNote","video_note":{"@type":"inputVideoNote","video_note":f,"thumbnail":null,"duration":info.duration,"length":info.width},"self_destruct_type":null}),
         Kind::Document=>json!({"@type":"inputMessageDocument","document":{"@type":"inputDocument","document":f,"thumbnail":null,"disable_content_type_detection":true},"caption":caption}),
     };
@@ -129,7 +129,7 @@ fn mp4<R:Read+Seek>(r:&mut R,len:u64)->Option<Info>{
         assert!(!Kind::Photo.compatible(Kind::Audio));
         assert!(!Kind::Animation.compatible(Kind::Animation));
         for (k,ty) in [(Kind::Video,"inputMessageVideo"),(Kind::Voice,"inputMessageVoiceNote"),(Kind::VideoNote,"inputMessageVideoNote"),(Kind::Audio,"inputMessageAudio"),(Kind::Animation,"inputMessageAnimation"),(Kind::Document,"inputMessageDocument")]{
-            let r=request(7,"C:\\actual\\original.mp4","caption",k,Info{width:480,height:480,duration:3,h264:true},true,9,10);
+            let r=request(7,"C:\\actual\\original.mp4","caption",k,Info{width:480,height:480,duration:3,h264:true,..Default::default()},true,9,10);
             assert_eq!(r["input_message_content"]["@type"],ty);
             assert_eq!(r["@extra"]["seq"],9);assert_eq!(r["reply_to"]["message_id"],10);
         }
@@ -403,5 +403,46 @@ fn wav_seconds<R:Read+Seek>(r:&mut R,len:u64)->Option<f64>{
         let mut b=vec![];b.extend_from_slice(b"RIFF");b.extend_from_slice(&(44+4u32-8).to_le_bytes());b.extend_from_slice(b"WAVEfmt ");b.extend_from_slice(&16u32.to_le_bytes());b.extend_from_slice(&1u16.to_le_bytes());b.extend_from_slice(&2u16.to_le_bytes());b.extend_from_slice(&48000u32.to_le_bytes());b.extend_from_slice(&192000u32.to_le_bytes());b.extend_from_slice(&4u16.to_le_bytes());b.extend_from_slice(&16u16.to_le_bytes());b.extend_from_slice(b"data");b.extend_from_slice(&4u32.to_le_bytes());b.extend_from_slice(&[0;4]);
         let len=b.len()as u64;assert_eq!(wav_seconds(&mut std::io::Cursor::new(b.clone()),len),Some(1./48000.));
         b.pop();assert!(wav_seconds(&mut std::io::Cursor::new(b),len-1).is_none());
+    }
+}
+
+
+// Measured waveform for a user's own decoded recording. Reads only bounded
+// conventional PCM16 WAV and computes peak magnitude per 1/100 of the clip.
+pub fn waveform_pcm_wav(path:impl AsRef<std::path::Path>)->Option<[u8;63]>{
+    let mut file=std::fs::File::open(path).ok()?;let len=file.metadata().ok()?.len();waveform_from_pcm(&mut file,len)
+}
+fn waveform_from_pcm<R:Read+Seek>(r:&mut R,len:u64)->Option<[u8;63]>{
+    if len<44||len>128*1024*1024{return None}
+    let mut header=[0u8;12];r.read_exact(&mut header).ok()?;
+    if &header[..4]!=b"RIFF"||&header[8..]!=b"WAVE"||u64::from(u32::from_le_bytes(header[4..8].try_into().ok()?))+8!=len{return None}
+    let mut at=12;let mut channels=None;let mut data=None;
+    for _ in 0..128{if at+8>len{break}r.seek(SeekFrom::Start(at)).ok()?;let mut c=[0u8;8];r.read_exact(&mut c).ok()?;let count=u64::from(u32::from_le_bytes(c[4..].try_into().ok()?));let end=at.checked_add(8)?.checked_add(count)?;if end>len{return None}
+        if &c[..4]==b"fmt "&&count>=16{let mut f=[0u8;16];r.read_exact(&mut f).ok()?;let format=u16::from_le_bytes(f[..2].try_into().ok()?);let ch=u16::from_le_bytes(f[2..4].try_into().ok()?);let align=u16::from_le_bytes(f[12..14].try_into().ok()?);let bits=u16::from_le_bytes(f[14..16].try_into().ok()?);if format!=1||bits!=16||!(1..=2).contains(&ch)||align!=ch*2{return None}channels=Some(u64::from(ch));}
+        else if &c[..4]==b"data"{data=Some((at+8,count));}
+        at=end.checked_add(count%2)?;
+    }
+    let channels=channels?;let (offset,bytes)=data?;let align=channels*2;if bytes==0||bytes%align!=0{return None}
+    let frames=bytes/align;r.seek(SeekFrom::Start(offset)).ok()?;let mut peaks=[0u16;100];let mut block=vec![0u8;65536];let mut frame=0u64;
+    while frame<frames{let n=(frames-frame).min(block.len()as u64/align)as usize;let bytes=n*align as usize;r.read_exact(&mut block[..bytes]).ok()?;
+        for samples in block[..bytes].chunks_exact(align as usize){let i=(frame*100/frames).min(99)as usize;for v in samples.chunks_exact(2){let x=i16::from_le_bytes([v[0],v[1]]).unsigned_abs();peaks[i]=peaks[i].max(x);}frame+=1;}
+    }
+    let max=peaks.iter().copied().max().unwrap_or(0).max(1);let samples=peaks.map(|p|((u32::from(p)*31+u32::from(max)/2)/u32::from(max))as u8);
+    Some(crate::media::pack_waveform(&samples))
+}
+#[cfg(test)]mod waveform_tests{
+    use super::*;
+    #[test]fn pcm_peaks_measure_the_source_instead_of_inventing_samples(){
+        let mut b=Vec::new();b.extend_from_slice(b"RIFF");b.extend_from_slice(&236u32.to_le_bytes());b.extend_from_slice(b"WAVEfmt ");b.extend_from_slice(&16u32.to_le_bytes());b.extend_from_slice(&1u16.to_le_bytes());b.extend_from_slice(&1u16.to_le_bytes());b.extend_from_slice(&48000u32.to_le_bytes());b.extend_from_slice(&96000u32.to_le_bytes());b.extend_from_slice(&2u16.to_le_bytes());b.extend_from_slice(&16u16.to_le_bytes());b.extend_from_slice(b"data");b.extend_from_slice(&200u32.to_le_bytes());
+        for i in 0i16..100{let sample=if i==7{32767i16}else if i==22{16384}else{0};b.extend_from_slice(&sample.to_le_bytes());}
+        let len=b.len()as u64;let packed=waveform_from_pcm(&mut std::io::Cursor::new(b),len).unwrap();let samples=crate::media::decode_waveform(&crate::calls_data::b64_encode(&packed));assert_eq!(samples.len(),100);assert_eq!(samples[7],31);assert_eq!(samples[22],16);assert!(samples.iter().enumerate().all(|(i,p)|i==7||i==22||*p==0));
+    }
+    #[test]fn packed_real_peaks_and_wire_roundtrip(){
+        let mut peaks=[0;100];for (i,p) in peaks.iter_mut().enumerate(){*p=(i%32)as u8}
+        let wave=crate::media::pack_waveform(&peaks);let coded=crate::calls_data::b64_encode(&wave);
+        assert_eq!(crate::media::decode_waveform(&coded),peaks);
+        let info=Info{waveform:Some(wave),..Default::default()};assert_eq!(Info::from_json(&info.json()),info);
+        assert_eq!(request(1,"C:/voice.wav","",Kind::Voice,info,false,1,0)["input_message_content"]["voice_note"]["waveform"],coded);
+        assert!(crate::media::decode_waveform("invalid!").is_empty());assert_eq!(crate::media::decode_waveform("HwQ="),vec![31,0,1]);
     }
 }

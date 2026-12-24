@@ -39,6 +39,7 @@ impl App {
         self.loading.set(self.send(json!({"@type":"loadChats","chat_list":folders::list(folder),"limit":60,"@extra":{"op":"load","folder":folder}})));
     }
     pub unsafe fn refresh(&self) {
+        if self.resume.borrow().load_failed{if let Some(p)=self.profile(){let me=self.model.borrow().me;self.restore_session(&p,me);if self.resume.borrow().load_failed{return}self.recall();}return}
         if self.model.borrow().demo {
             return;
         }
@@ -60,7 +61,7 @@ impl App {
         let bot = self.model.borrow().bot;
         let _=old; // Open/close ownership is centralised; refresh is not a new open.
         if !bot{self.sync_open_chat(new);}
-        let Some(id) = new else { return };
+        let Some(id) = new else { return };if !bot&&self.resume.borrow().dev_archive.policy.access_revoked(id){return}
         let mut m = self.model.borrow_mut();
         let idx = m.active;
         let c = &mut m.chats[idx];
@@ -117,13 +118,21 @@ impl App {
         }
     }
     pub fn load_older(&self) {
-        self.page(false,false)
+        self.page(false,false,None)
     }
     pub fn load_newer(&self) {
-        self.page(true,false)
+        self.page(true,false,None)
     }
-    pub fn load_history_edge(&self,forward:bool){self.page(forward,true)}
-    fn page(&self, forward: bool,edge:bool) {
+    pub fn load_history_edge(&self,forward:bool){
+        let (range,older,newer)=self.ui.borrow().history.ghost_page_info();
+        if if forward{newer}else{older}{
+            let key={let m=self.model.borrow();m.selected().and_then(|c|c.real.as_ref().map(|d|(d.id,c.forum.active)))};
+            if let Some((chat,topic))=key{let moved={let r=self.resume.borrow();!r.aux_blocked&&r.dev_archive.ghost_page(chat,topic,range,forward)};if moved{self.nav_preserve_anchor();self.ui.borrow_mut().history.invalidate();unsafe{self.redraw();}return}}
+        }
+        self.page(forward,true,None)
+    }
+    pub fn load_history_projected(&self,forward:bool,projected:Option<i64>){self.page(forward,false,projected)}
+    fn page(&self, forward: bool,edge:bool,projected:Option<i64>) {
         let mut m = self.model.borrow_mut();
         let idx = m.active;
         let bot = m.bot;
@@ -137,7 +146,7 @@ impl App {
             return;
         }
         let n = c.recent.len();
-        if !edge{if let Some((id, _)) = c.visible.get() {
+        if !edge{if let Some(id) = projected.or_else(||c.visible.get().map(|v|v.0)) {
             if let Some(pos) = c.recent.iter().position(|l| l.data.id == id) {
                 if (!forward && pos > 14) || (forward && n - pos > 36 && self.scroll.get() > 0) {
                     return;
@@ -199,7 +208,7 @@ impl App {
         let reset = ex["reset"] == true;
         let layout_anchor=self.nav_scroll_anchor();
         let mut m = self.model.borrow_mut();
-        if m.current_id() != Some(id) {
+        if self.resume.borrow().dev_archive.policy.access_revoked(id)||m.current_id() != Some(id) {
             return;
         }
         let idx = m.active;
@@ -353,6 +362,7 @@ impl App {
                 dialogs::person(v)
             );
             if let Some(&idx) = m.ids.get(&me) {
+                m.invalidate_chat_filter();
                 let c = &mut m.chats[idx];
                 if let Some(d) = c.real.as_mut() {
                     d.kind = "saved".into();
@@ -362,6 +372,7 @@ impl App {
                 }
             }
         }
+        crate::startup_timing::identified();
         self.restore_session(&p, me);
         self.secret_restore_cleanup();
         self.request_text_limits();
@@ -384,6 +395,7 @@ impl App {
     }
     unsafe fn event(&self, mut v: Value) {
         if self.secret_event(&mut v){return;}
+        if self.recovery_reply_event(&v){return;}
         if self.chat_tabs_event(&v){config::clear_value(&mut v);return;}
         if self.reading_extras_event(&v){config::clear_value(&mut v);return;}
         if self.nav_unread_event(&v)||self.nav_restore_event(&v){return;}
@@ -397,6 +409,8 @@ impl App {
         self.dev_archive_event(&v);
         self.file_tools_event(&v);
         self.transfer_policy_event(&v);
+        if matches!(v["@type"].as_str(),Some("updateNewMessage"|"updateMessageSendSucceeded"|"updateMessageSendFailed"))&&self.resume.borrow().dev_archive.policy.access_revoked(number(&v["message"]["chat_id"])){config::clear_value(&mut v);return}
+
         if self.last_download_event(&v)||self.local_stats_event(&v){return;}
         self.draft_event(&v);
         if self.contact_event(&v){return;}
@@ -608,7 +622,9 @@ impl App {
         let reconnect = ty == "updateConnectionState"
             && !self.model.borrow().connected
             && v["state"]["@type"] == "connectionStateReady";
-        self.model.borrow_mut().handle(&v);
+        let anchor=(op=="topics").then(||self.topic_anchor()).flatten();
+        self.model.borrow_mut().handle(&v);self.restore_topic_anchor(anchor);
+        self.gallery_reconcile();
         if reconnect {
             self.retry_page();
         }
@@ -682,30 +698,30 @@ impl App {
         }
     }
     pub unsafe fn drain(&self) {
-        let mut changed = false;
-        for _ in 0..96 {
-            let item = self
-                .session
-                .borrow()
-                .as_ref()
-                .and_then(|s| s.receiver.try_recv().ok());
-            let Some(v) = item else {
-                break;
-            };
-            changed = true;
+        let Some(wake)=self.session.borrow().as_ref().map(|s|s.wake.clone())else{return};
+        let slice=std::time::Instant::now();let mut changed=false;let mut structural=false;let mut header=false;let mut count=0;
+        let mut coalescer=crate::wake_data::Coalescer::default();
+        let mut apply=|v:Value|{if !self.session.borrow().as_ref().is_some_and(|s|std::sync::Arc::ptr_eq(&s.wake,&wake)){return}
+            changed=true;let typ=v["@type"].as_str().unwrap_or("");let op=v["@extra"]["op"].as_str().unwrap_or("");
+            if typ=="updateFile"||matches!(op,"download"|"cancel_download"|"autoload"|"autoload_cancel"){}else if matches!(typ,"updateChatAction"|"updateUserStatus"){header=true}else{structural=true}
             self.event(v);
+        };
+        loop{if count>=96||count>0&&slice.elapsed()>=std::time::Duration::from_millis(6){break}
+            let item=self.session.borrow().as_ref().filter(|s|std::sync::Arc::ptr_eq(&s.wake,&wake)).and_then(|s|s.next_event());let Some(v)=item else{break};count+=1;if let Some(v)=coalescer.push(v){apply(v)}
         }
+        if let Some(v)=coalescer.finish(){apply(v);}drop(apply);
+        let exhausted=count>=96||count>0&&slice.elapsed()>=std::time::Duration::from_millis(6);
+        if let Some(s)=self.session.borrow().as_ref().filter(|s|std::sync::Arc::ptr_eq(&s.wake,&wake)){s.finish_drain(self.hwnd,exhausted);}
+        self.poll_draft_restore();self.archive_capture_poll();self.persist_aux_now();
+        if !changed{return}
         self.pump_bot_restore();
         self.dev_archive_verify();
-        if self.resume.borrow().dev_archive.dirty {let _=self.checkpoint();}
         // One bounded DPAPI rewrite per batch after restrictive events,
         // never one full snapshot per deletion.
         if self.resume.borrow().bot_revoked {
             let _ = self.flush_bot_cache();
         }
-        if !changed {
-            return;
-        }
+        if !structural{if header{let g=self.geo.get();if self.contact_is_open(){self.redraw()}else{InvalidateRect(self.hwnd,&g.rect(g.side,0,g.w-g.side,HEAD),0);}}return}
         let restore_more = {
             let mut m = self.model.borrow_mut();
             m.sort_live();

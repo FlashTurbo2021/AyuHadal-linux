@@ -4,6 +4,7 @@ use super::*;
 use crate::{dialogs::Message,media::Attachment,player::Player,transfers::Goal};
 use std::time::{Duration,Instant};
 pub const AUDIO_TIMER:usize=crate::timer_ids::AUDIO;
+static SOUND_SERIAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
 #[link(name="ole32")]
 extern "system"{
     fn CoInitializeEx(p:*mut std::ffi::c_void,mode:u32)->i32;
@@ -12,6 +13,15 @@ extern "system"{
 #[derive(Default)]
 pub struct Inline {
     requested:Option<(i64,i64)>,
+    file:i64,
+    revision:u64,
+    profile:String,
+    initially_ordinary:bool,
+    emoji:bool,
+    emoji_token:u64,
+    emoji_pending:bool,
+    emoji_owned:bool,
+    emoji_since:Option<Instant>,
     player:Option<Player>,
     window:HWND,
     initialized:bool,
@@ -53,6 +63,35 @@ impl Inline{
 impl Drop for Inline{
     fn drop(&mut self){unsafe{self.close();}}
 }
+/// Shared file updates must continue through the rest of the transfer pipeline.
+/// Explicit responses are owned by this session, but a stale token cannot
+/// begin playback even if the returned file ID happens to match.
+fn emoji_event_route(v:&serde_json::Value,pending:bool,token:u64)->(bool,bool){
+    let op=v["@extra"]["op"].as_str().unwrap_or("");
+    let shared=v["@type"]=="updateFile";
+    if shared{return (pending,false)}
+    match op{
+        "emoji_sound_cancel"=>(false,true),
+        "emoji_sound"=>(pending&&v["@extra"]["token"].as_u64()==Some(token),true),
+        _=>(false,false),
+    }
+}
+#[cfg(test)]
+mod emoji_event_tests{
+    use super::*;
+    use serde_json::json;
+    #[test]fn only_exact_emoji_reply_is_consumed_and_shared_updates_propagate(){
+        let update=json!({"@type":"updateFile","file":{"id":7}});
+        assert_eq!(emoji_event_route(&update,true,9),(true,false));
+        assert_eq!(emoji_event_route(&update,false,9),(false,false));
+        let reply=json!({"@type":"file","id":7,"@extra":{"op":"emoji_sound","token":9}});
+        assert_eq!(emoji_event_route(&reply,true,9),(true,true));
+        assert_eq!(emoji_event_route(&reply,true,10),(false,true));
+        assert_eq!(emoji_event_route(&reply,false,9),(false,true));
+        assert_eq!(emoji_event_route(&json!({"@type":"ok","@extra":{"op":"emoji_sound_cancel"}}),true,9),(false,true));
+        assert_eq!(emoji_event_route(&json!({"@type":"file","id":7,"@extra":{"op":"attachment","token":9}}),true,9),(false,false));
+    }
+}
 fn stamp(value:f64)->String{
     let sec=value.clamp(0.,86400.) as u64;
     format!("{}:{:02}",sec/60,sec%60)
@@ -62,20 +101,82 @@ impl App{
         if self.locked.get(){return false}
         let m=self.model.borrow();
         m.current_id()==Some(chat)&&!m.stream&&m.selected().is_some_and(|c|!c.private&&c.real.as_ref().is_some_and(|d|d.kind!="secret"))
-            &&m.row(id).is_some_and(|r|r.data.chat_id==chat&&!r.data.protected&&!r.data.restricted&&r.data.archive_safe
+            &&!self.resume.borrow().dev_archive.policy.denied(chat)&&m.row(id).is_some_and(|r|r.data.chat_id==chat&&!r.data.protected&&!r.data.restricted&&r.data.archive_safe
                 &&r.data.attachment.as_ref().is_some_and(|a|a.is_audio()&&!self.files.borrow().secret_excluded(a.file.id))&&self.media_visible(&r.data))
     }
     pub fn audio_requested(&self,chat:i64,id:i64)->bool{self.gallery.audio.borrow().requested==Some((chat,id))}
+    fn audio_valid(&self)->bool{
+        let s=self.gallery.audio.borrow();let Some((chat,id))=s.requested else{return false};
+        if self.locked.get()||self.profile().map(|p|p.id).unwrap_or_default()!=s.profile||self.transfer_revision(chat,id)!=s.revision||(if s.initially_ordinary{self.resume.borrow().dev_archive.policy.denied(chat)}else{self.resume.borrow().dev_archive.policy.view_denied(chat)}){return false}
+        if s.emoji&&(!self.preferences.get().emoji_sound||!crate::visual_system::motion_enabled(self.preferences.get().effective_motion())){return false}
+        let m=self.model.borrow();
+        m.current_id()==Some(chat)&&!m.stream&&m.row(id).is_some_and(|r|r.data.chat_id==chat&&!r.data.restricted&&!r.data.local_deleted&&(!s.initially_ordinary||!r.data.protected&&r.data.archive_safe)&&r.data.attachment.as_ref().is_some_and(|a|if s.emoji{a.kind=="animated_emoji"&&a.emoji_sound.as_ref().is_some_and(|f|f.id==s.file&&!self.files.borrow().secret_excluded(f.id))}else{a.file.id==s.file&&a.is_audio()&&!self.files.borrow().secret_excluded(a.file.id)})&&self.media_visible(&r.data))
+    }
+    pub(crate) unsafe fn audio_reconcile(&self){if self.gallery.audio.borrow().requested.is_some()&&!self.audio_valid(){self.audio_stop();self.redraw();}}
+    pub(crate) fn audio_waiting(&self,chat:i64,id:i64)->bool{let s=self.gallery.audio.borrow();!s.emoji&&s.requested==Some((chat,id))&&s.player.is_none()&&s.fallback.is_none()&&s.error.is_empty()}
+    pub(crate) unsafe fn audio_fail(&self,chat:i64,id:i64){if self.audio_requested(chat,id){self.audio_stop();self.redraw();}}
     pub unsafe fn audio_stop(&self){
         KillTimer(self.hwnd,AUDIO_TIMER);
         let mut old=self.gallery.audio.replace(Inline::default());
+        if old.emoji_pending&&old.emoji_owned&&self.profile().map(|p|p.id).unwrap_or_default()==old.profile{
+            let _=self.send(serde_json::json!({"@type":"cancelDownloadFile","file_id":old.file,"only_if_pending":false,"@extra":{"op":"emoji_sound_cancel","token":old.emoji_token}}));
+        }
         old.close();
+    }
+    /// An explicit click on an ordinary animated-emoji message only. No
+    /// playback, transfer or decoding during painting or scrolling.
+    pub unsafe fn animated_sound(&self,msg:&Message){
+        if !self.preferences.get().emoji_sound||!crate::visual_system::motion_enabled(self.preferences.get().effective_motion())||self.locked.get()||msg.protected||msg.restricted||!msg.archive_safe||!self.media_visible(msg)||!self.file_tools_allowed(msg.chat_id){return}
+        if !self.model.borrow().current_id().is_some_and(|c|c==msg.chat_id)||self.model.borrow().stream{return}
+        let Some(sound)=msg.attachment.as_ref().and_then(|a|a.emoji_sound.as_ref())else{return};
+        let sound=self.files.borrow().latest(sound).clone();
+        if self.files.borrow().secret_excluded(sound.id){return}
+        self.audio_stop();
+        let token=SOUND_SERIAL.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        {let mut state=self.gallery.audio.borrow_mut();state.requested=Some((msg.chat_id,msg.id));state.file=sound.id;
+         state.revision=self.transfer_revision(msg.chat_id,msg.id);state.profile=self.profile().map(|p|p.id).unwrap_or_default();state.initially_ordinary=true;state.emoji=true;
+         state.emoji_token=token;state.emoji_since=Some(Instant::now());}
+        if !self.audio_valid(){self.audio_stop();return}
+        if !sound.path.is_empty()&&crate::file_tools::fingerprint(&sound.path).is_some_and(|f|f.0>0&&f.0<=2*1024*1024){
+            self.start_emoji_sound(&sound.path);
+        }else{
+            {let mut state=self.gallery.audio.borrow_mut();state.emoji_pending=true;state.emoji_owned=!sound.active;}
+            if !sound.active&&!self.send(serde_json::json!({"@type":"downloadFile","file_id":sound.id,"priority":24,"offset":0,"limit":2*1024*1024,"synchronous":false,"@extra":{"op":"emoji_sound","token":token}})){
+                self.audio_stop();self.alert("Не удалось запросить звук эмодзи.");return
+            }
+        }
+        SetTimer(self.hwnd,AUDIO_TIMER,180,None);self.redraw();
+    }
+    unsafe fn start_emoji_sound(&self,path:&str){
+        if !self.audio_valid()||!self.gallery.audio.borrow().emoji{return}
+        let mut state=self.gallery.audio.borrow_mut();state.emoji_pending=false;state.emoji_owned=false;state.original=Some(path.into());state.fallback_tried=false;
+        // Force the sandboxed local audio demux/decoder first. Only its
+        // self-contained PCM reaches the native player, never embedded URLs.
+        state.fallback(true,"Звук эмодзи не поддерживается.".into());
+    }
+    pub(crate) unsafe fn emoji_sound_event(&self,v:&serde_json::Value)->bool{
+        let update=v["@type"]=="updateFile";
+        let (id,token,pending)={let s=self.gallery.audio.borrow();(s.file,s.emoji_token,s.emoji&&s.emoji_pending)};
+        let (process,consume)=emoji_event_route(v,pending,token);
+        if !process{return consume}
+        if !self.audio_valid(){self.audio_stop();return consume}
+        if v["@type"]=="error"{self.audio_stop();self.alert("Telegram не вернул звук эмодзи.");return true}
+        let Some(f)=crate::media::File::parse(if update{&v["file"]}else{v}).filter(|f|f.id==id)else{return !update};
+        if f.size>2*1024*1024||f.downloaded>2*1024*1024{self.audio_stop();return consume}
+        if !f.path.is_empty(){if crate::file_tools::fingerprint(&f.path).is_some_and(|p|p.0>0&&p.0<=2*1024*1024){self.start_emoji_sound(&f.path);}else{self.audio_stop();self.alert("Файл звука недоступен.");}}
+        else if !f.active&&!update{self.audio_stop();self.alert("Загрузка звука эмодзи не завершилась.");}
+        // A shared TDLib updateFile belongs to all listeners, even when
+        // this emoji finishes. Only consume an explicitly routed response.
+        consume
     }
     pub unsafe fn audio_action(&self,msg:&Message,rect:[i32;4],x:i32,y:i32){
         let Some(media)=msg.attachment.as_ref().filter(|a|a.is_audio())else{return};
-        if !self.media_visible(msg){return}
+        if self.model.borrow().stream||!self.media_visible(msg){return}
         let current=self.audio_requested(msg.chat_id,msg.id);
         if current{
+            // A pointer event can arrive before the idle reconcile timer.
+            // Never toggle/seek a stale native player after access changed.
+            if !self.audio_valid(){self.audio_stop();self.redraw();return}
             let mut s=self.gallery.audio.borrow_mut();
             if let Some(player)=s.player.as_ref(){
                 if x>=rect[0]+54&&(rect[1]+16..rect[1]+39).contains(&y){
@@ -88,16 +189,21 @@ impl App{
             }
             if s.error.is_empty(){
                 let converting=s.fallback.is_some();s.requested=None;drop(s);
-                if !converting{self.cancel_file(media.file.id);}self.audio_stop();self.redraw();return;
+                if !converting{self.cancel_listen(media.file.id,msg.chat_id,msg.id);}self.audio_stop();self.redraw();return;
             }
         }
         self.audio_stop();
-        self.gallery.audio.borrow_mut().requested=Some((msg.chat_id,msg.id));
+        {
+            let mut s=self.gallery.audio.borrow_mut();
+            s.requested=Some((msg.chat_id,msg.id));s.file=media.file.id;s.revision=self.transfer_revision(msg.chat_id,msg.id);
+            s.profile=self.profile().map(|p|p.id).unwrap_or_default();s.initially_ordinary=self.ordinary_audio(msg.chat_id,msg.id);
+        }
+        SetTimer(self.hwnd,AUDIO_TIMER,180,None);
         self.attachment_action(msg,Goal::Listen);
         self.redraw();
     }
     pub unsafe fn start_audio(&self,msg:&Message,_media:&Attachment,path:&str){
-        if !self.audio_requested(msg.chat_id,msg.id)||!self.media_visible(msg){return}
+        if !self.audio_requested(msg.chat_id,msg.id)||!self.audio_valid()||self.gallery.audio.borrow().file!=_media.file.id||!self.media_visible(msg){return}
         let ordinary=self.ordinary_audio(msg.chat_id,msg.id);
         let mut s=self.gallery.audio.borrow_mut();s.close();s.error.clear();
         s.original=Some(path.to_owned());s.fallback_tried=false;s.opened=false;
@@ -110,12 +216,14 @@ impl App{
     pub unsafe fn audio_tick(&self){
         let key=self.gallery.audio.borrow().requested;
         let Some((chat,id))=key else{KillTimer(self.hwnd,AUDIO_TIMER);return};
-        if self.model.borrow().current_id()!=Some(chat)||self.locked.get(){self.audio_stop();return}
+        if !self.audio_valid(){self.audio_stop();self.redraw();return}
         let secret=self.model.borrow().row(id).and_then(|r|r.data.attachment.as_ref()).is_some_and(|a|self.files.borrow().secret_excluded(a.file.id));
         if secret{self.audio_stop();return}
-        let ordinary=self.ordinary_audio(chat,id);
+        let emoji=self.gallery.audio.borrow().emoji;
+        let ordinary=emoji||self.ordinary_audio(chat,id);
         let mut s=self.gallery.audio.borrow_mut();
         if !ordinary&&(s.fallback.is_some()||s.converted.is_some()){s.close();s.error="Доступ к медиа изменился.".into();KillTimer(self.hwnd,AUDIO_TIMER);drop(s);self.redraw();return}
+        if emoji&&s.emoji_since.is_some_and(|t|t.elapsed()>Duration::from_secs(45)){drop(s);self.audio_stop();self.redraw();return}
         let complete=s.fallback.as_ref().and_then(|job|job.poll());
         if let Some(result)=complete{
             s.fallback.take();
@@ -133,9 +241,11 @@ impl App{
             else{s.started.is_some_and(|t|t.elapsed()>Duration::from_secs(8))}
         }else{false};
         if failed{s.close();s.fallback(ordinary,"Windows не поддерживает аудиокодек.".into());}
-        let open_now=s.player.is_some()&&!s.opened;if open_now{s.opened=true;}
-        if s.player.is_none()&&s.fallback.is_none(){KillTimer(self.hwnd,AUDIO_TIMER);}
-        else if s.player.is_some()&&s.started.is_none()&&s.player.as_ref().is_some_and(|p|!p.playing()){KillTimer(self.hwnd,AUDIO_TIMER);}
+        let open_now=!emoji&&s.player.is_some()&&!s.opened;if open_now{s.opened=true;}
+        if emoji&&(s.error.len()>0||s.player.as_ref().is_some_and(|p|{let(now,len)=p.time();!p.playing()&&s.started.is_none()&&len>0.&&now>=len-0.15})){
+            let error=s.error.clone();drop(s);self.audio_stop();if !error.is_empty(){self.alert(&error);}self.redraw();return
+        }
+        // Keep checking all sessions, including paused players.
         drop(s);
         if open_now{self.send(serde_json::json!({"@type":"openMessageContent","chat_id":chat,"message_id":id,"@extra":{"op":"audio_open","chat":chat}}));}
         self.redraw();
@@ -155,9 +265,15 @@ impl App{
         let left=x+54;let room=(w-62).max(1);
         p.text(left,y+1,room,18,if !error.is_empty(){&error}else if converting{"Нативный декодер…"}else if loading{"Загрузка…"}else{&item.name},SUB,t.ink,DT_LEFT);
         let seek_w=(room-48).max(1);
-        p.pill(left,y+25,seek_w,5,2,t.line,bg);
         let done=if duration>0.{(seek_w as f64*time/duration).clamp(0.,seek_w as f64) as i32}else{0};
-        if done>0{p.pill(left,y+25,done,5,2,t.accent,t.line);}
+        if item.waveform.is_empty(){
+            p.pill(left,y+25,seek_w,5,2,t.line,bg);if done>0{p.pill(left,y+25,done,5,2,t.accent,t.line);}
+        }else{
+            let count=(seek_w/3).max(1).min(item.waveform.len()as i32);
+            for i in 0..count{let a=i as usize*item.waveform.len()/count as usize;let b=((i+1)as usize*item.waveform.len()/count as usize).max(a+1).min(item.waveform.len());
+                let peak=item.waveform[a..b].iter().copied().max().unwrap_or(0)as i32;let bar=2+peak*16/31;
+                let px=i*seek_w/count;let bw=((i+1)*seek_w/count-px-1).max(1);p.pill(left+px,y+27-bar/2,bw,bar,1,if px<done{t.accent}else{t.line},bg);}
+        }
         p.text(left+seek_w+3,y+17,45,21,&stamp(if playing||time>0.{time}else{duration}),SMALL,t.secondary,DT_RIGHT);
         p.text(left,y+h-17,room,16,if converting{"Нажми, чтобы отменить подготовку"}else if loading{"Нажми, чтобы отменить загрузку"}else{"Воспроизведение · позиция по полосе"},SMALL,t.secondary,DT_LEFT);
     }

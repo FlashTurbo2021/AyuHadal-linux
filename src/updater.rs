@@ -5,7 +5,7 @@ use crate::{update_data::{Release,Version},update_http,update_install};
 use std::{path::PathBuf,process::Child,sync::{Arc,mpsc,atomic::{AtomicU64,AtomicBool,Ordering}},time::{Instant,Duration}};
 const CHECK_INTERVAL:Duration=Duration::from_secs(10*60);
 struct Download{rel:Release,rx:mpsc::Receiver<Result<PathBuf,String>>,progress:Arc<AtomicU64>,cancel:Arc<AtomicBool>}
-impl Drop for Download{fn drop(&mut self){self.cancel.store(true,Ordering::Release);}}
+impl Drop for Download{fn drop(&mut self){self.cancel.store(true,Ordering::Release);if let Ok(Ok(stage))=self.rx.try_recv(){let _=std::thread::Builder::new().name("Hadal cancelled update cleanup".into()).spawn(move||update_install::clean(&stage));}}}
 struct Installation{stage:PathBuf,child:Child,since:Instant,committed:bool}
 impl Drop for Installation{
     fn drop(&mut self){if !self.committed{let _=self.child.kill();let _=self.child.wait();update_install::clean(&self.stage);}}
@@ -67,7 +67,7 @@ impl App{
         if let Some(caption)=self.updater.borrow().caption(){
             let [x,y,w,h]=self.update_rect(p.g);
             p.pill(x,y,w,h,10,t.accent,t.base);
-            p.text(x+3,y,w-6,h,&caption,SMALL,0xffffff,DT_CENTER);
+            p.text(x+3,y,w-6,h,&caption,SMALL,crate::visual_system::on_accent(t.accent),DT_CENTER);
         }
     }
     fn download_update(&self,rel:Release){
@@ -103,8 +103,8 @@ impl App{
     pub unsafe fn update_tick(&self){
         // Keep cleanup infrequent. It deletes only completed updater-owned
         // staging files, never any profile or unknown directory.
-        let cleanup={let mut s=self.updater.borrow_mut();if s.last_cleanup.is_none_or(|t|t.elapsed()>Duration::from_secs(30)){s.last_cleanup=Some(Instant::now());true}else{false}};
-        if cleanup{update_install::cleanup_finished();}
+        let cleanup={let mut s=self.updater.borrow_mut();if !s.active()&&s.last_cleanup.is_none_or(|t|t.elapsed()>Duration::from_secs(30)){s.last_cleanup=Some(Instant::now());true}else{false}};
+        if cleanup{let _=std::thread::Builder::new().name("Hadal update cleanup".into()).spawn(update_install::cleanup_finished);}
         let check={let s=self.updater.borrow();!s.active()&&s.checking.is_none()&&s.next.is_some_and(|t|t<=Instant::now())};
         if check{self.update_check();}
         let checked={

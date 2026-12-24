@@ -32,6 +32,7 @@ const OPT_DISABLE_FEATURE:u32=63;
 const OPT_MAX_RESPONSE_HEADER:u32=91;
 const OPT_AUTOLOGON:u32=77;
 const OPT_SECURE_PROTOCOLS:u32=84;
+const OPT_RESOLUTION_HOSTNAME:u32=165; // WinHTTP SDK: override DNS destination, preserve HTTPS host
 const NO_COOKIES_REDIRECT_AUTH:u32=1|2|4;
 const AUTOLOGON_HIGH:u32=2;
 const TLS12:u32=0x800;
@@ -97,9 +98,16 @@ fn download(source:Source,progress:&Progress,cancel:&AtomicBool)->Result<Complet
         || !session.option(OPT_SECURE_PROTOCOLS,TLS12|TLS13)&&!session.option(OPT_SECURE_PROTOCOLS,TLS12){
         return Err(win_error("Не удалось настроить безопасное TLS-соединение"))
     }
-    let host=wide(&source.host);let object=wide(&source.request);active(cancel,start)?;
+    use std::net::ToSocketAddrs;
+    let addresses=(source.host.as_str(),443).to_socket_addrs().map_err(|_|"Не удалось разрешить имя источника.")?;
+    let address=super::data::direct_data::pinned_endpoint(addresses).ok_or("Источник разрешается в непубличный или неизвестный сетевой адрес.")?;
+    let endpoint=wide(&address.to_string());let host=wide(&source.host);let object=wide(&source.request);active(cancel,start)?;
     let connection=Handle::new(unsafe{WinHttpConnect(session.0,host.as_ptr(),443,0)},"Не удалось подключиться к источнику")?;
     let request=Handle::new(unsafe{WinHttpOpenRequest(connection.0,wide("GET").as_ptr(),object.as_ptr(),null(),null(),null(),SECURE)},"Не удалось создать запрос медиа")?;
+    // Pin checked numeric address before sending, original host remains for TLS.
+    if unsafe{WinHttpSetOption(request.0,OPT_RESOLUTION_HOSTNAME,endpoint.as_ptr().cast(),((endpoint.len()-1)*2)as u32)}==0{
+        return Err(win_error("Windows не поддерживает закрепление проверенного адреса источника"))
+    }
     // Never auto-authenticate, follow a redirect or persist cookies. TLS
     // certificate/hostname errors are not ignored. There is deliberately no
     // HTTP fallback, custom CA, Referer, Origin or authenticated provider API.

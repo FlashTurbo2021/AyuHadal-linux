@@ -56,6 +56,10 @@ pub fn snippet(reply:&crate::actions::Reply,source:&Message)->String{
     if source.attachment.as_ref().is_some_and(|m|m.kind=="photo")&&text.is_empty(){"Фотография".into()}
     else{crate::rich::preview_message(source)}
 }
+pub fn verified_quote_data(msg:&Message,q:&Value)->bool{
+    !msg.protected&&!msg.restricted&&text_data::num(&q["id"])==Some(msg.id)&&text_data::num(&q["chat"])==Some(msg.chat_id)
+    &&q["fingerprint"].as_str()==Some(crate::rich_layout::fingerprint(&format_of(msg)).to_string().as_str())
+}
 pub fn valid_draft_quote(m:&Model,ui:&crate::interaction::State,id:i64)->bool{
     let q=&ui.format["reply_quote"];
     if q.is_null(){return true}
@@ -102,11 +106,12 @@ impl App{
                 }
             }
         }
-        let block=ty=="updateDeleteMessages"||ty=="updateMessageEphemeralContent"||(ty=="updateChatHasProtectedContent"&&v["has_protected_content"]==true);
+        let eviction=ty=="updateDeleteMessages"&&(v["from_cache"]==true||v["is_permanent"]!=true);
+        let block=ty=="updateDeleteMessages"&&!eviction||ty=="updateMessageEphemeralContent"||(ty=="updateChatHasProtectedContent"&&v["has_protected_content"]==true);
         for (id,r) in affected{
             ui.quotes.remove(&id);ui.quote_pending.remove(&id);ui.quote_targets.remove(&id);
             if block{ui.quote_invalid.insert(r);}
-            if matches!(ty,"updateChatPermissions"|"updateChatBlockList"){ui.quote_revalidate.insert(r);}
+            if eviction||matches!(ty,"updateChatPermissions"|"updateChatBlockList"){ui.quote_revalidate.insert(r);}
             if ty=="updateChatHasProtectedContent"&&v["has_protected_content"]==false{ui.quote_invalid.remove(&r);}
         }
     }
@@ -151,6 +156,10 @@ impl App{
         let ui=self.ui.borrow();
         let Some(id)=ui.reply else{return true};
         let q=&ui.format["reply_quote"];
+        if ui.format["_hadal_send_route"].is_object(){
+            let target=ui.format["_hadal_send_route"]["target"].clone();let chat=text_data::num(&ui.format["_hadal_send_route"]["chat"]).unwrap_or(0);let quote=q.clone();drop(ui);
+            return self.require_recovered_reply(chat,id,&target,&quote)
+        }
         if q.is_null(){return true}
         let m=self.model.borrow();
         let ok=valid_draft_quote(&m,&ui,id);

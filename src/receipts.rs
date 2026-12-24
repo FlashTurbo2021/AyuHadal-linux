@@ -71,9 +71,13 @@ impl Book {
             s.reply = Some(id)
         }
     }
+    pub(crate) fn upload_pending_count(&self)->usize{
+        self.active.iter().filter(|s|s.upload.is_some()&&!crate::secret_data::is_secret(s.chat)).count()
+    }
     pub fn pending(&self) -> usize {
         self.active.len()
     }
+    pub fn temp_holds(&self)->std::collections::BTreeMap<String,Upload>{self.active.iter().filter_map(|s|s.upload.as_ref().map(|(f,_)|f)).filter(|f|f.temp.is_some()).map(|f|(f.path.clone(),f.clone())).collect()}
     pub fn checkpoint(&self) -> Result<Value, String> {
         let mut rows = Vec::new();
         for s in &self.active {
@@ -147,6 +151,13 @@ impl Book {
     pub fn set_topic(&mut self, seq: u64, topic: i32) {
         if let Some(send) = self.active.iter_mut().find(|s| s.seq == seq) {
             send.topic = topic;
+        }
+    }
+    pub fn destination(&mut self,seq:u64,chat:i64,display:i32,target:&Value){
+        if let Some(send)=self.active.iter_mut().find(|s|s.seq==seq){
+            send.topic=if target["@type"]=="messageTopicForum" {crate::text_data::num(&target["forum_topic_id"]).and_then(|n|i32::try_from(n).ok()).unwrap_or(display)}else{display};
+            if !send.format.is_object(){send.format=serde_json::json!({});}
+            send.format["_hadal_send_route"]=serde_json::json!({"chat":chat,"display":display,"target":target});
         }
     }
     pub fn allocate_upload(
@@ -323,7 +334,7 @@ impl Book {
             self.failures.push(FailedSend {
                 chat: send.chat,
                 topic: send.topic,
-                text: send.draft?,
+                text: send.draft.or_else(||send.format["_hadal_remote"].is_object().then(String::new))?,
                 reply: send.reply,
                 format: send.format,
                 seq: send.seq,
@@ -492,4 +503,17 @@ mod tests {
         assert_eq!(b.status("b"), Some("pending"));
         assert!(b.early.is_empty());
     }
+}
+#[test]fn remote_media_and_exact_destination_survive_immediate_failure(){
+    let mut book=Book::default();let seq=book.allocate(-1,None,"").unwrap();book.format(seq,serde_json::json!({"_hadal_remote":{"kind":"sticker","content":{"@type":"inputMessageSticker"}}}));let t=serde_json::json!({"@type":"messageTopicForum","forum_topic_id":7});
+    book.destination(seq,-1,0,&t);book.reply(seq,5);let saved=book.checkpoint().unwrap();assert_eq!(saved["rows"][0]["topic"],7);assert_eq!(saved["rows"][0]["format"]["_hadal_send_route"]["target"],t);
+    book.update(&serde_json::json!({"@type":"error","@extra":{"op":"send","seq":seq,"chat":-1}}));let failed=book.take_failures();assert_eq!(failed.len(),1);assert_eq!(failed[0].topic,7);assert_eq!(failed[0].reply,Some(5));assert_eq!(failed[0].format["_hadal_remote"]["kind"],"sticker");
+}
+#[test]fn remote_media_late_failure_retains_original_typed_payload(){
+    let mut book=Book::default();let seq=book.allocate(2,None,"").unwrap();
+    let payload=serde_json::json!({"kind":"inline","bot":123,"name":"somebot","query":"synthetic","query_id":"456","result":"x"});
+    book.format(seq,serde_json::json!({"_hadal_remote":payload}));book.destination(seq,2,0,&Value::Null);
+    book.update(&serde_json::json!({"@type":"message","id":88,"chat_id":2,"sending_state":{"@type":"messageSendingStatePending"},"@extra":{"op":"send","seq":seq,"chat":2}}));
+    book.update(&serde_json::json!({"@type":"updateMessageSendFailed","old_message_id":88,"message":{"id":89,"chat_id":2}}));
+    let failed=book.take_failures();assert_eq!(failed.len(),1);assert_eq!(failed[0].format["_hadal_remote"],payload);
 }

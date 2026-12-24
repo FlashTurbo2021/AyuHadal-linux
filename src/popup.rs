@@ -28,7 +28,8 @@ fn glyph(id: usize, label: &str) -> &'static str {
         2 => "\u{e70f}",
         3 => "\u{e8c8}",
         4 => "\u{e71b}",
-        5 | 15 => "\u{e74d}",
+        5 => "\u{e74d}",
+        15 => "\u{e8b3}",
         6 if label.starts_with("Снять") => "\u{e739}",
         6 => "\u{e73a}",
         7 => "\u{e792}",
@@ -57,16 +58,29 @@ fn glyph(id: usize, label: &str) -> &'static str {
     }
 }
 
+#[derive(Clone)]
+enum Kind{Action, MessageAction{icon:&'static str,danger:bool}, Reaction(String), Separator}
+#[derive(Clone)]
+struct MenuItem{id:usize,label:String,kind:Kind}
+fn actions(items:&[(usize,String)],message:bool)->Vec<MenuItem>{items.iter().map(|(id,label)|MenuItem{id:*id,label:label.clone(),kind:if *id==0{Kind::Separator}else if message{Kind::MessageAction{icon:glyph(*id,label),danger:matches!(*id,5|4382)}}else{Kind::Action}}).collect()}
+fn reactions(keys:&[String],label:impl Fn(&str)->String)->Vec<MenuItem>{keys.iter().take(6).enumerate().map(|(i,k)|MenuItem{id:100+i,label:label(k),kind:Kind::Reaction(k.clone())}).collect()}
 struct Slot<'a> {
+    kind:&'a Kind,
+    ready:Cell<bool>,
     id: usize,
     label: &'a str,
     x: i32,
     y: i32,
     w: i32,
     line: bool,
+    h: i32,
+    text_h: i32,
 }
 
 struct Menu<'a> {
+    app:Option<&'a crate::App>,
+    scope:Option<(Option<String>,Option<i64>,serde_json::Value)>,
+    opened:std::time::Instant,
     g: Geo,
     slots: Vec<Slot<'a>>,
     reactions: usize,
@@ -79,24 +93,28 @@ struct Menu<'a> {
 }
 
 impl<'a> Menu<'a> {
-    unsafe fn new(items: &'a [(usize, String)], dpi: i32, width: i32, height: i32) -> Self {
-        let w = width.min(264);
+    unsafe fn new(items: &'a [MenuItem], app:Option<&'a crate::App>,dpi: i32, width: i32, height: i32) -> Self {
+        let mut fonts = Fonts::new(dpi);
+        let dc = CreateCompatibleDC(null_mut());
+        let previous=if dc.is_null(){null_mut()}else{SelectObject(dc,fonts.0[SUB])};
+        let measure=|label:&str, limit:Option<i32>| -> (i32,i32) {
+            if dc.is_null(){return (label.chars().count() as i32*9, 18)}
+            let text:Vec<u16>=label.encode_utf16().collect();
+            let mut r=RECT{left:0,top:0,right:limit.map_or(0,|n|scale(n,dpi)),bottom:0};
+            DrawTextW(dc,text.as_ptr(),text.len() as i32,&mut r,DT_CALCRECT|DT_NOPREFIX|if limit.is_some(){DT_WORDBREAK|DT_EDITCONTROL}else{DT_SINGLELINE});
+            let dip=|p:i32|(p*96+dpi-1)/dpi;
+            (dip(r.right-r.left),dip(r.bottom-r.top))
+        };
+        let w=items.iter().filter(|i|matches!(i.kind,Kind::Action|Kind::MessageAction{..}))
+            .map(|i|measure(&i.label,None).0.saturating_add(65))
+            .max().unwrap_or(264).max(264).min(width);
         let inner = w - PAD * 2;
         let mut slots = Vec::new();
         let mut y = PAD;
-        let emoji = |id: usize| (100..110).contains(&id);
-        for (id, label) in items.iter().filter(|(id, _)| emoji(*id)).take(6) {
-            slots.push(Slot {
-                id: *id,
-                label,
-                x: 0,
-                y,
-                w: 0,
-                line: false,
-            });
+        for item in items.iter().filter(|i|matches!(i.kind,Kind::Reaction(_))) {
+            slots.push(Slot {ready:Cell::new(!matches!(&item.kind,Kind::Reaction(k) if crate::social::custom_id(k).is_some())),kind:&item.kind,id:item.id,label:&item.label,x:0,y,w:0,line:false,h:ROW,text_h:ROW});
         }
         let reactions = slots.len();
-        let mut fonts = Fonts::new(dpi);
         if reactions > 0 {
             let face = CreateFontW(
                 -scale(21, dpi),
@@ -126,31 +144,22 @@ impl<'a> Menu<'a> {
             y += ROW;
         }
         let mut line = reactions != 0;
-        for (id, label) in items {
-            if emoji(*id) {
-                continue;
-            }
-            if *id == 0 {
-                line = !slots.is_empty();
-                continue;
-            }
-            if line {
-                y += 9;
-            }
-            slots.push(Slot {
-                id: *id,
-                label,
-                x: PAD,
-                y,
-                w: inner,
-                line,
-            });
-            y += ROW;
-            line = false;
+        for item in items{
+            match item.kind{Kind::Reaction(_)=>continue,Kind::Separator=>{line=!slots.is_empty();continue},_=>{}}
+            if line{y+=9;}
+            let left=if matches!(item.kind,Kind::MessageAction{icon,..} if !icon.is_empty()){49}else{16};
+            let text_h=measure(&item.label,Some(w-left-16)).1.max(18);
+            let h=ROW.max(text_h+12);
+            slots.push(Slot{ready:Cell::new(true),kind:&item.kind,id:item.id,label:&item.label,x:PAD,y,w:inner,line,h,text_h});
+            y+=h;line=false;
         }
+        if !dc.is_null(){SelectObject(dc,previous);DeleteDC(dc);}
         let full = y + PAD;
         let h = height.min(full);
         Self {
+            app,
+            scope:app.map(|a|(a.profile().map(|p|p.id),a.model.borrow().current_id(),a.current_topic_target())),
+            opened:std::time::Instant::now(),
             g: Geo {
                 w,
                 h,
@@ -170,6 +179,7 @@ impl<'a> Menu<'a> {
         }
     }
 
+    fn scope_valid(&self)->bool{self.app.is_none_or(|a|!a.locked.get()&&self.scope.as_ref().is_some_and(|s|*s==(a.profile().map(|p|p.id),a.model.borrow().current_id(),a.current_topic_target())))}
     fn hit(&self, x: i32, y: i32) -> usize {
         if y < self.g.s(PAD) || y >= self.g.s(self.g.h - PAD) {
             return NONE;
@@ -177,7 +187,7 @@ impl<'a> Menu<'a> {
         self.slots
             .iter()
             .position(|s| {
-                let r = self.g.rect(s.x, s.y - self.offset.get(), s.w, ROW);
+                let r = self.g.rect(s.x, s.y - self.offset.get(), s.w, s.h);
                 (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
             })
             .unwrap_or(NONE)
@@ -231,8 +241,8 @@ impl<'a> Menu<'a> {
     fn focus(&self, index: usize) {
         if let Some(slot) = self.slots.get(index) {
             let top = slot.y - PAD;
-            let bottom = slot.y + ROW + PAD - self.g.h;
-            self.offset.set(self.offset.get().max(bottom).min(top));
+            let bottom = slot.y + slot.h + PAD - self.g.h;
+            self.offset.set(self.offset.get().max(bottom).min(top).clamp(0,self.overflow));
             self.hot.set(index);
         }
     }
@@ -252,7 +262,7 @@ impl<'a> Menu<'a> {
             IntersectClipRect(dc, 0, g.s(PAD), g.s(g.w), g.s(g.h - PAD));
             for (i, item) in self.slots.iter().enumerate() {
                 let y = item.y - self.offset.get();
-                if y + ROW <= PAD || y - 9 >= g.h - PAD {
+                if y + item.h <= PAD || y - 9 >= g.h - PAD {
                     continue;
                 }
                 if item.line {
@@ -272,6 +282,11 @@ impl<'a> Menu<'a> {
                             BASE,
                         );
                     }
+                    if let Kind::Reaction(key)=item.kind {
+                        let bg=if active {0x434343}else{BASE};
+                        if let Some(app)=self.app{if self.scope_valid()&&app.popup_reaction_preview(&p,key,[item.x+5,y+3,item.w-10,ROW-6],bg){item.ready.set(true);continue;} }
+                    }
+                    if !crate::social::custom_id(match item.kind{Kind::Reaction(key)=>key,_=>""}).is_none(){item.ready.set(false);p.text(item.x,y,item.w,ROW,if self.opened.elapsed().as_secs()<30{"…"}else{"!"},TITLE,INK,DT_CENTER);continue;}
                     if !crate::rich_layout::draw_emoji(dc,g.rect(item.x,y-1,item.w,ROW),item.label,g.dpi,INK,if active {0x434343} else {BASE}){
                         p.text(
                             item.x,
@@ -286,13 +301,13 @@ impl<'a> Menu<'a> {
                     }
                     continue;
                 }
-                let danger = matches!(item.id, 5 | 15 | 202);
+                let (glyph,danger)=match item.kind{Kind::MessageAction{icon,danger}=>(*icon,*danger),_=>( "",false)};
                 if active {
                     p.pill(
                         item.x,
                         y,
                         item.w,
-                        ROW,
+                        item.h,
                         8,
                         if danger { 0x482d2d } else { 0x393939 },
                         BASE,
@@ -304,13 +319,18 @@ impl<'a> Menu<'a> {
                     10,
                     y,
                     34,
-                    ROW,
-                    glyph(item.id, item.label),
+                    item.h,
+                    glyph,
                     TINY_ICON,
                     icon,
                     DT_CENTER,
                 );
-                p.text(49, y - 1, g.w - 65, ROW, item.label, SUB, ink, DT_LEFT);
+                let left=if glyph.is_empty(){16}else{49};
+                let mut r=g.rect(left,y+(item.h-item.text_h)/2,g.w-left-16,item.text_h);
+                let text:Vec<u16>=item.label.encode_utf16().collect();
+                SelectObject(dc,self.fonts.0[SUB]);
+                SetTextColor(dc,rgb(ink));SetBkMode(dc,TRANSPARENT as i32);
+                DrawTextW(dc,text.as_ptr(),text.len() as i32,&mut r,DT_WORDBREAK|DT_NOPREFIX|DT_EDITCONTROL);
             }
             if self.overflow > 0 {
                 let track = g.h - PAD * 2;
@@ -325,8 +345,8 @@ impl<'a> Menu<'a> {
     unsafe fn track(&self, hwnd: HWND) -> usize {
         let mut msg: MSG = zeroed();
         let mut pressed = NONE;
-        while !self.closed.get() && GetCapture() == hwnd {
-            if let Some(choice)=self.access_choice.take(){return choice}
+        while !self.closed.get() && GetCapture() == hwnd && self.scope_valid() {
+            if let Some(choice)=self.access_choice.take(){if self.scope_valid(){return choice}else{break}}
             match GetMessageW(&mut msg, null_mut(), 0, 0) {
                 -1 => break,
                 0 => {
@@ -335,7 +355,7 @@ impl<'a> Menu<'a> {
                 }
                 _ => {}
             }
-            if let Some(choice)=self.access_choice.take(){return choice}
+            if let Some(choice)=self.access_choice.take(){if self.scope_valid(){return choice}else{break}}
             if self.closed.get() || GetCapture() != hwnd {
                 DispatchMessageW(&msg);
                 break;
@@ -344,7 +364,7 @@ impl<'a> Menu<'a> {
                 WM_KEYDOWN => match msg.wParam as u16 {
                     VK_ESCAPE | VK_APPS => break,
                     VK_RETURN | VK_SPACE => {
-                        if let Some(s) = self.slots.get(self.hot.get()) {
+                        if let Some(s) = self.slots.get(self.hot.get()).filter(|slot|slot.ready.get()&&self.scope_valid()) {
                             return s.id;
                         }
                     }
@@ -386,7 +406,7 @@ impl<'a> Menu<'a> {
                         }
                         pressed = hit;
                     } else if msg.message == WM_LBUTTONUP && pressed != NONE {
-                        return if hit == pressed {
+                        return if hit == pressed && self.slots[hit].ready.get()&&self.scope_valid() {
                             self.slots[hit].id
                         } else {
                             0
@@ -409,6 +429,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
     };
     match msg {
         WM_GETOBJECT=>crate::accessibility::popup_object(hwnd,wp,lp).unwrap_or_else(||DefWindowProcW(hwnd,msg,wp,lp)),
+        WM_TIMER if wp==1=>{if !menu.scope_valid(){menu.closed.set(true);PostMessageW(hwnd,WM_NULL,0,0);}else{InvalidateRect(hwnd,null(),0);}0},
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps = zeroed();
@@ -448,15 +469,22 @@ fn anchor(at: i32, size: i32, lo: i32, hi: i32, gap: i32) -> i32 {
 
 /// Coordinates are client pixels of the owner. Release all RefCell borrows first:
 /// while tracking the menu the owner continues to receive paint and worker messages.
-pub unsafe fn show(owner: HWND, items: &[(usize, String)], x: i32, y: i32) -> usize {
+pub unsafe fn show(owner: HWND, items: &[(usize, String)], x: i32, y: i32) -> usize { show_impl(owner,&actions(items,false),None,x,y) }
+/// A caller explicitly identifies destructive actions in its own namespace.
+pub unsafe fn show_danger(owner:HWND,items:&[(usize,String)],danger:&[usize],x:i32,y:i32)->usize{
+    let mut rows=actions(items,false);for item in &mut rows{if !matches!(item.kind,Kind::Separator)&&danger.contains(&item.id){item.kind=Kind::MessageAction{icon:"\u{e74d}",danger:true};}}show_impl(owner,&rows,None,x,y)
+}
+
+pub unsafe fn message(app:&crate::App,items:&[(usize,String)],keys:&[String],x:i32,y:i32)->usize{let mut rows=reactions(keys,|key|app.reaction_label(key));rows.extend(actions(items,true));show_impl(app.hwnd,&rows,Some(app),x,y)}
+unsafe fn show_impl(owner: HWND, items:&[MenuItem], app:Option<&crate::App>,x: i32, y: i32) -> usize {
     #[cfg(test)]
     if let Some(choice) = TEST_CHOICE.take() {
-        assert!(choice == 0 || items.iter().any(|(id, _)| *id == choice));
+        assert!(choice == 0 || items.iter().any(|i| i.id == choice));
         TEST_MENU.with(|m| *m.borrow_mut() = items.to_vec());
         return choice;
     }
     let mut point = POINT { x, y };
-    if !items.iter().any(|(id, _)| *id != 0)
+    if !items.iter().any(|i|!matches!(i.kind,Kind::Separator))
         || IsWindow(owner) == 0
         || ClientToScreen(owner, &mut point) == 0
     {
@@ -512,7 +540,7 @@ pub unsafe fn show(owner: HWND, items: &[(usize, String)], x: i32, y: i32) -> us
         DestroyWindow(hwnd);
         return 0;
     }
-    let menu = Menu::new(items, dpi, max_w, max_h);
+    let menu = Menu::new(items,app,dpi,max_w,max_h);
     let g = menu.g;
     let (width, height) = (g.s(g.w), g.s(g.h));
     let x = anchor(
@@ -550,7 +578,9 @@ pub unsafe fn show(owner: HWND, items: &[(usize, String)], x: i32, y: i32) -> us
         SetCapture(hwnd);
         SetCursor(arrow);
         crate::accessibility::popup_event(hwnd,0x0006,0);
+        if app.is_some(){SetTimer(hwnd,1,120,None);}
         let choice=menu.track(hwnd);
+        KillTimer(hwnd,1);
         crate::accessibility::popup_event(hwnd,0x0007,0);
         choice
     } else {
@@ -574,7 +604,7 @@ pub unsafe fn show(owner: HWND, items: &[(usize, String)], x: i32, y: i32) -> us
 #[cfg(test)]
 thread_local! {
     static TEST_CHOICE:Cell<Option<usize>>=const{Cell::new(None)};
-    static TEST_MENU:std::cell::RefCell<Vec<(usize,String)>>=const{std::cell::RefCell::new(Vec::new())};
+    static TEST_MENU:std::cell::RefCell<Vec<MenuItem>>=const{std::cell::RefCell::new(Vec::new())};
 }
 #[cfg(test)]
 pub fn choose_for_test(id: usize) {
@@ -584,7 +614,7 @@ pub fn choose_for_test(id: usize) {
 pub unsafe fn draw_for_test(dc: HDC, dpi: i32, x: i32, y: i32) {
     TEST_MENU.with(|list| {
         let items = list.borrow();
-        let menu = Menu::new(&items, dpi, 340, 520);
+        let menu = Menu::new(&items,None,dpi,340,520);
         assert!(menu.slots.iter().any(|s| s.id == 7));
         menu.focus(menu.reactions);
         let g = menu.g;
@@ -613,8 +643,8 @@ pub(crate) unsafe fn accessible_geo(hwnd:HWND)->Option<Geo>{
 pub(crate) unsafe fn accessible_nodes(hwnd:HWND)->Option<Vec<crate::accessibility::Node>>{
     let menu=(GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Menu).as_ref()?;
     if menu.closed.get(){return None}
-    Some(menu.slots.iter().enumerate().map(|(i,s)|crate::accessibility::Node::new(format!("slot:{i}"),s.label,
-        [s.x,s.y-menu.offset.get(),s.w,ROW],0x0c,false,crate::accessibility::Action::Popup(i))).collect())
+    Some(menu.slots.iter().enumerate().map(|(i,s)|crate::accessibility::Node::new(format!("slot:{i}"),&match s.kind{Kind::Reaction(key) if crate::social::custom_id(key).is_some()=>format!("Пользовательская реакция · {key}{}",if s.ready.get(){""}else{" · предпросмотр недоступен"}),_=>s.label.into()},
+        [s.x,s.y-menu.offset.get(),s.w,s.h],0x0c,false,crate::accessibility::Action::Popup(i))).collect())
 }
 pub(crate) unsafe fn accessible_focus_key(hwnd:HWND)->Option<String>{
     let menu=(GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Menu).as_ref()?;
@@ -628,6 +658,40 @@ pub(crate) unsafe fn accessible_focus(hwnd:HWND,i:usize)->bool{
 pub(crate) unsafe fn accessible_action(hwnd:HWND,i:usize)->bool{
     let Some(menu)=(GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Menu).as_ref()else{return false};
     if menu.closed.get()||GetCapture()!=hwnd{return false}
-    let Some(slot)=menu.slots.get(i)else{return false};
+    let Some(slot)=menu.slots.get(i).filter(|s|s.ready.get()&&menu.scope_valid())else{return false};
     menu.access_choice.set(Some(slot.id));PostMessageW(hwnd,WM_NULL,0,0)!=0
 }
+#[test]fn ordinary_menu_ids_never_become_reactions(){
+    unsafe{
+        let items=(100..112).map(|i|(i,format!("item {i}"))).collect::<Vec<_>>();
+        let items=actions(&items,false);let menu=Menu::new(&items,None,96,264,600);
+        assert_eq!(menu.reactions,0);assert_eq!(menu.slots.len(),12);
+        assert_eq!(menu.slots.iter().map(|s|s.id).collect::<Vec<_>>(),(100..112).collect::<Vec<_>>());
+        assert!(menu.slots.iter().all(|s|matches!(s.kind,Kind::Action)));
+    }
+}
+
+#[test]fn explicit_reactions_have_separate_semantics(){unsafe{
+    let keys=["👍","🔥","❤️","🤔","😄","👎"].map(str::to_owned);
+    let mut items=reactions(&keys,str::to_owned);items.extend(actions(&[(15,"Выделить фрагмент".into()),(5,"Удалить".into())],true));
+    let m=Menu::new(&items,None,96,264,600);assert_eq!(m.reactions,6);assert_eq!(m.slots.len(),8);
+    assert!(matches!(m.slots[6].kind,Kind::MessageAction{danger:false,..}));assert!(matches!(m.slots[7].kind,Kind::MessageAction{danger:true,..}));
+}}
+
+#[test]fn long_action_labels_fit_shared_hit_geometry(){unsafe{
+    let label="Копировать безопасное представление сообщения без скрытых данных";
+    let items=actions(&[(3,label.into()),(5,"Удалить".into())],true);
+    for dpi in [96,120,144]{
+        let wide=Menu::new(&items,None,dpi,1000,600);
+        assert!(wide.g.w>264);
+        let narrow=Menu::new(&items,None,dpi,170,600);
+        assert_eq!(narrow.g.w,170);
+        let first=&narrow.slots[0];
+        let second=&narrow.slots[1];
+        assert!(first.h>ROW);
+        assert_eq!(second.y,first.y+first.h);
+        assert_eq!(narrow.hit(narrow.g.s(20),narrow.g.s(first.y+first.h-2)),0);
+        assert_eq!(narrow.hit(narrow.g.s(20),narrow.g.s(second.y+2)),1);
+        assert_eq!(first.label,label);
+    }
+}}

@@ -100,7 +100,7 @@ unsafe extern "C" fn ignore_log(_:LogMessage,_:*mut c_void){} // Native engine d
 #[derive(Clone,Debug,Default)]pub struct Selection{pub microphone:Option<DeviceInfo>,pub speaker:Option<DeviceInfo>,pub camera:Option<DeviceInfo>}
 impl Catalog{
     pub fn select(&self,old:&Selection)->Selection{let pick=|rows:&[DeviceInfo],old:&Option<DeviceInfo>|old.as_ref().and_then(|old|rows.iter().find(|r|r.meta==old.meta)).cloned().or_else(||rows.first().cloned());Selection{microphone:pick(&self.microphones,&old.microphone),speaker:pick(&self.speakers,&old.speaker),camera:pick(&self.cameras,&old.camera)}}
-    pub fn contains(&self,s:&Selection,video:bool,group:bool)->bool{let allowed=|rows:&[DeviceInfo],s:&Option<DeviceInfo>|s.as_ref().is_some_and(|d|rows.iter().any(|r|r.meta==d.meta));allowed(&self.speakers,&s.speaker)&&(group&&s.microphone.is_none()||allowed(&self.microphones,&s.microphone))&&(!video||allowed(&self.cameras,&s.camera))}
+    pub fn contains(&self,s:&Selection,_video:bool,group:bool)->bool{let allowed=|rows:&[DeviceInfo],s:&Option<DeviceInfo>|s.as_ref().is_some_and(|d|rows.iter().any(|r|r.meta==d.meta));allowed(&self.speakers,&s.speaker)&&(group&&s.microphone.is_none()||allowed(&self.microphones,&s.microphone))&&(s.camera.is_none()||allowed(&self.cameras,&s.camera))}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Mode{Private{outgoing:bool,video:bool},Group,Conference}
 #[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]pub struct FrameKey{pub local:bool,pub screen:bool,pub ssrc:i64}
@@ -138,7 +138,7 @@ unsafe fn get_protocol(api:Api)->Result<Value,&'static str>{
 }
 struct SensitiveCString(Vec<u8>);impl SensitiveCString{fn new(s:&str)->Result<Self,&'static str>{Ok(Self(CString::new(s).map_err(|_|"Неверные данные медиасервера.")?.into_bytes_with_nul()))}fn ptr(&mut self)->*mut c_char{self.0.as_mut_ptr().cast()}}impl Drop for SensitiveCString{fn drop(&mut self){for b in &mut self.0{unsafe{std::ptr::write_volatile(b,0)}}}}
 struct Sources{mic:Option<CString>,speaker:CString,camera:Option<CString>,mic_on:bool,cam_on:bool}
-impl Sources{fn new(s:&Selection,mode:Mode)->Result<Self,&'static str>{let err="Устройство недоступно.";let input=|d:&Option<DeviceInfo>|d.as_ref().and_then(|d|CString::new(d.meta.as_str()).ok());Ok(Self{mic:input(&s.microphone),speaker:input(&s.speaker).ok_or(err)?,camera:input(&s.camera),mic_on:matches!(mode,Mode::Private{..}),cam_on:matches!(mode,Mode::Private{video:true,..})})}}
+impl Sources{fn new(s:&Selection,mode:Mode)->Result<Self,&'static str>{let err="Устройство недоступно.";let input=|d:&Option<DeviceInfo>|d.as_ref().and_then(|d|CString::new(d.meta.as_str()).ok());Ok(Self{mic:input(&s.microphone),speaker:input(&s.speaker).ok_or(err)?,camera:input(&s.camera),mic_on:matches!(mode,Mode::Private{..}),cam_on:matches!(mode,Mode::Private{video:true,..})&&s.camera.is_some()})}}
 fn audio(s:&CString)->Audio{Audio{source:4,rate:48000,channels:1,input:s.as_ptr().cast_mut(),keep_open:true}}
 unsafe fn capture(r:&Running,s:&Sources,frames:&FrameStore)->Result<(),&'static str>{
     let mut mic=s.mic.as_ref().filter(|_|s.mic_on).map(audio);if s.mic_on&&mic.is_none(){return Err("Выбранный микрофон недоступен.")}

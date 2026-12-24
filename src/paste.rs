@@ -1,5 +1,6 @@
 //! Clipboard reads only on an explicit paste in the message editor.
 use super::*;
+#[cfg(test)]use std::time::{Instant,Duration};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -122,11 +123,7 @@ unsafe fn read(hwnd: HWND) -> Result<Option<Payload>, String> {
         if fmt == DROP {
             return paths(handle).map(|p| Some(Payload::Files(p)));
         }
-        let mut data = block(handle)?;
-        if fmt == png {
-            let Some(len) = png_size(&data) else { continue };
-            data.truncate(len);
-        }
+        let data = block(handle)?;
         return Ok(Some(Payload::Image(data, fmt == png)));
     }
     Err(INVALID.into())
@@ -141,6 +138,7 @@ pub(crate) fn snapshot(data: &[u8], png: bool) -> Result<Arc<Temporary>, String>
     fs::create_dir(&dir).map_err(|_| err)?;
     let temp = Arc::new(Temporary(dir.join(format!("Hadal-{stamp}.png"))));
     if png {
+        let n=png_size(data).ok_or(INVALID)?;let data=&data[..n];
         use std::io::Write;
         fs::File::create_new(&temp.0)
             .and_then(|mut f| f.write_all(data))
@@ -163,44 +161,24 @@ pub(crate) fn snapshot_named(data:&[u8],name:&str)->Result<Arc<Temporary>,String
     fs::File::create_new(&temp.0).and_then(|mut f|f.write_all(data)).map_err(|_|INVALID)?;
     Ok(temp)
 }
+use std::sync::{mpsc,OnceLock,atomic::{AtomicBool,Ordering}};
+#[derive(Clone,Debug,PartialEq,Eq)]struct Scope{hwnd:usize,profile:Option<String>,chat:Option<i64>,topic:i32}
+struct Pending{scope:Scope,cancel:Arc<AtomicBool>,rx:mpsc::Receiver<Result<Vec<interaction::Upload>,String>>}
+impl Drop for Pending{fn drop(&mut self){self.cancel.store(true,Ordering::Release)}}
+struct Job{payload:Payload,caps:composer::UploadCaps,cancel:Arc<AtomicBool>,result:mpsc::SyncSender<Result<Vec<interaction::Upload>,String>>}
+static WORKER:OnceLock<Option<mpsc::SyncSender<Job>>>=OnceLock::new();
+thread_local!{static PENDING:RefCell<Option<Pending>>=const{RefCell::new(None)};}
+fn worker()->Option<&'static mpsc::SyncSender<Job>>{WORKER.get_or_init(||{let(tx,rx)=mpsc::sync_channel::<Job>(1);std::thread::Builder::new().name("hadal-attachment-prep".into()).spawn(move||{while let Ok(job)=rx.recv(){let result=(||{if job.cancel.load(Ordering::Acquire){return Err("Подготовка отменена.".into())}let mut uploads=vec![];match job.payload{Payload::Files(list)=>for path in list{if job.cancel.load(Ordering::Acquire){return Err("Подготовка отменена.".into())}uploads.push(composer::prepare_upload_worker(path,None,job.caps)?);},Payload::Image(bytes,png)=>{let temp=snapshot(&bytes,png)?;let path=temp.0.to_str().ok_or(INVALID)?.to_owned();uploads.push(composer::prepare_upload_worker(path,Some(temp),job.caps)?);}}if job.cancel.load(Ordering::Acquire){return Err("Подготовка отменена.".into())}Ok(uploads)})();let _=job.result.send(result);}}).ok().map(|_|tx)}).as_ref()}
 impl App {
-    pub unsafe fn add_paths(&self, paths: Vec<String>) {
-        if self.ui.borrow().edit.is_some() || self.ui.borrow().recording.is_some() || !self.show_editor() {
-            return;
-        }
-        if let Err(e) = self.add_payload(Payload::Files(paths)) {
-            self.alert(&e);
-        }
-    }
-    unsafe fn add_payload(&self, data: Payload) -> Result<(), String> {
-        let count = match &data {
-            Payload::Files(v) => v.len(),
-            Payload::Image(..) => 1,
-        };
-        if self.ui.borrow().recording.is_some(){return Err("Заверши текущую запись.".into())}
-        if self.ui.borrow().uploads.len() + count > MAX_FILES {
-            return Err(LIMIT.into());
-        }
-        let mut uploads = Vec::with_capacity(count);
-        match data {
-            Payload::Files(list) => {
-                for path in list {
-                    uploads.push(self.prepare_upload(path, None)?);
-                }
-            }
-            Payload::Image(bytes, png) => {
-                let temp = snapshot(&bytes, png)?;
-                let path = temp.0.to_str().ok_or(INVALID)?.to_owned();
-                uploads.push(self.prepare_upload(path, Some(temp))?);
-            }
-        }
-        self.remember_attachments(&uploads);
-        self.ui.borrow_mut().uploads.extend(uploads);
-        if self.ui.borrow().uploads.iter().any(|u|u.temp.is_none()&&u.recent_lock.as_ref().is_some_and(|g|g.digest().is_none()&&!g.failed())){SetTimer(self.hwnd,crate::timer_ids::LOCAL_RECENT,200,None);}
-        self.refresh_ui();
-        SetFocus(self.editor);
-        Ok(())
-    }
+    fn attachment_context(&self)->Scope{Scope{hwnd:self.hwnd as usize,profile:self.profile().map(|p|p.id),chat:self.model.borrow().current_id(),topic:self.current_topic()}}
+    pub fn attachment_pending(&self)->bool{PENDING.with(|p|p.borrow().as_ref().is_some_and(|p|p.scope.hwnd==self.hwnd as usize))}
+    pub unsafe fn attachment_cancel(&self){PENDING.with(|p|{let mut p=p.borrow_mut();if p.as_ref().is_some_and(|p|p.scope.hwnd==self.hwnd as usize){p.take();}});KillTimer(self.hwnd,crate::timer_ids::ATTACH_PREP);self.redraw()}
+    pub unsafe fn attachment_wait(&self)->bool{if !self.attachment_pending(){return true}let context=self.attachment_context();if modal::guarded_confirm(self.hwnd,"Подготовка вложения","Подготовка ещё выполняется. Можно дождаться её окончания или явно отменить незавершённое вложение.","Отменить подготовку",&||!self.locked.get()&&self.attachment_context()==context){self.attachment_cancel();true}else{false}}
+    pub unsafe fn attachment_tick(&self){let now=self.attachment_context();let result=PENDING.with(|p|{let mut p=p.borrow_mut();if p.as_ref().is_some_and(|p|p.scope!=now||self.locked.get()||!self.show_editor()){p.take();return None}let q=p.as_ref()?;match q.rx.try_recv(){Ok(v)=>{p.take();Some(v)},Err(mpsc::TryRecvError::Disconnected)=>{p.take();Some(Err("Рабочий поток вложения завершился.".into()))},Err(mpsc::TryRecvError::Empty)=>None}});if !self.attachment_pending(){KillTimer(self.hwnd,crate::timer_ids::ATTACH_PREP);}if let Some(result)=result{match result.and_then(|uploads|{let authorized={let m=self.model.borrow();m.can_write()&&uploads.iter().all(|u|m.can_media(u.actual_kind())||m.can_media(media_input::Kind::Document))};if !authorized||self.ui.borrow().edit.is_some()||self.ui.borrow().recording.is_some()||self.ui.borrow().uploads.len()+uploads.len()>MAX_FILES{return Err("Права, редактор или лимит вложений изменились.".into())}self.check_temp_budget(&uploads)?;self.remember_attachments(&uploads);self.ui.borrow_mut().uploads.extend(uploads);if self.ui.borrow().uploads.iter().any(|u|u.temp.is_none()&&u.recent_lock.as_ref().is_some_and(|g|g.digest().is_none()&&!g.failed())){SetTimer(self.hwnd,crate::timer_ids::LOCAL_RECENT,200,None);}Ok(())}){Ok(())=>{self.refresh_ui();if self.active.get(){SetFocus(self.editor);}},Err(e)=>self.alert(&e)}}}
+    pub unsafe fn add_paths(&self,paths:Vec<String>){if self.ui.borrow().edit.is_some()||self.ui.borrow().recording.is_some()||!self.show_editor(){return}if let Err(e)=self.add_payload(Payload::Files(paths)){self.alert(&e);}}
+    unsafe fn add_payload(&self,data:Payload)->Result<(),String>{let count=match &data{Payload::Files(v)=>v.len(),Payload::Image(..)=>1};if self.attachment_pending(){return Err("Дождись подготовки предыдущих вложений.".into())}if self.ui.borrow().recording.is_some(){return Err("Заверши текущую запись.".into())}if self.ui.borrow().uploads.len()+count>MAX_FILES{return Err(LIMIT.into())}let(tx,rx)=mpsc::sync_channel(1);let cancel=Arc::new(AtomicBool::new(false));let scope=self.attachment_context();let job=Job{payload:data,caps:composer::UploadCaps::from_model(&self.model.borrow()),cancel:cancel.clone(),result:tx};worker().ok_or("Рабочий поток недоступен.")?.try_send(job).map_err(|_|"Очередь подготовки занята.")?;PENDING.with(|p|p.replace(Some(Pending{scope,cancel,rx})));if SetTimer(self.hwnd,crate::timer_ids::ATTACH_PREP,50,None)==0{self.attachment_cancel();return Err("Не удалось опрашивать рабочий поток.".into())}self.redraw();
+        #[cfg(test)]{let deadline=Instant::now()+Duration::from_secs(10);while self.attachment_pending()&&Instant::now()<deadline{std::thread::sleep(Duration::from_millis(5));self.attachment_tick();}if self.attachment_pending(){self.attachment_cancel();return Err("Подготовка не завершилась за 10 секунд.".into())}}
+        Ok(())}
     pub unsafe fn paste_attachment(&self) -> bool {
         if self.busy.get() || !self.show_editor() || !self.ui.borrow().forward.is_empty() {
             return false;

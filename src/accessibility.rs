@@ -93,7 +93,13 @@ fn push_native(out:&mut Vec<Node>,a:&App,hwnd:HWND,key:&str){
         out.push(Node::new(key,label,[g.unit(p.x),g.unit(p.y),g.unit(r.right-r.left),g.unit(r.bottom-r.top)],0x2a,false,Action::Native(hwnd)));
     }
 }
-unsafe fn nodes(a:&App)->Vec<Node>{
+unsafe fn nodes(a:&App)->Vec<Node>{nodes_with_detail(a,true)}
+pub(crate) unsafe fn focused_message(a:&App)->Option<i64>{
+    if GetFocus()!=a.hwnd{return None}
+    let key=focused()?;
+    nodes_with_detail(a,false).into_iter().find_map(|n|if n.key==key&&n.key.starts_with("msg:"){if let Action::Message(id)=n.action{Some(id)}else{None}}else{None})
+}
+unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
     let g=a.geo.get();let mut out=Vec::new();
     if a.locked.get(){
         history_epoch(None);
@@ -103,7 +109,7 @@ unsafe fn nodes(a:&App)->Vec<Node>{
     if a.panel.open(){
         history_epoch(None);
         for (id,name,r,checked) in a.accessible_settings(){add(&mut out,format!("setting:{id}"),name,r,BUTTON,checked);}
-        if a.call_control_visible(){add(&mut out,"call","Управление звонком",[g.w-144,9,138,HEAD-16],BUTTON,false);}
+    if a.call_control_visible(){add(&mut out,"call","Управление звонком",[g.w-144,9,138,HEAD-16],BUTTON,false);}
         return clipped(out,g)
     }
     // A contact or picker overlay is a separate interactive surface. Do
@@ -152,45 +158,48 @@ unsafe fn nodes(a:&App)->Vec<Node>{
             if c.forum.next.is_some()&&y<g.h{add(&mut out,"topics-more","Загрузить ещё темы",[8,y,g.side-16,42],BUTTON,false);}
         }
     }else if m.find.active{
-        if m.find.more{add(&mut out,"find-more","Ещё результаты",[g.side-72,99,56,38],BUTTON,false);}
+        if !m.find.pending()&&(m.find.more||m.find.failed()||m.find.tab_mode&&!m.find.tab_searched&&!m.find.tab_query.trim().is_empty()){add(&mut out,"find-more",if m.find.failed(){"Повторить поиск"}else if m.find.tab_mode&&!m.find.tab_searched&&!m.find.tab_query.trim().is_empty(){"Поиск Telegram"}else{"Ещё результаты"},[g.side-86,99,76,38],BUTTON,false);}
         for (n,r) in m.find.rows.iter().skip(m.find.first).enumerate(){
-            let y=TOP+n as i32*ROW;if y>=g.h{break}
-            let name=if m.stream{"Результат поиска".into()}else{format!("{} — {}",r.title,r.detail)};
-            add(&mut out,format!("result:{}:{}:{}",r.chat,r.id,r.contact),name,[0,y,g.side,ROW],ITEM,false);
+            let y=TOP+n as i32*crate::model::chat_row_height();if y>=g.h{break}
+            let name=if m.stream{"Результат поиска".into()}else{format!("{} — {}",r.display_title(&m),r.detail)};
+            add(&mut out,format!("result:{}:{}:{}:{}",r.chat,r.id,r.contact,r.topic),name,[0,y,g.side,crate::model::chat_row_height()],ITEM,m.find.first+n==m.find.selected);
         }
     }else{
         add(&mut out,"all","Все чаты",[12,99,47,38],ITEM,!m.only_unread);
-        add(&mut out,"unread","Непрочитанные чаты",[62,99,g.side-136,38],ITEM,m.only_unread);
+        let unread=m.order.iter().filter(|&&i|m.chats[i].unread>0||m.chats[i].marked||!m.stream&&m.chats[i].events.any()).count();add(&mut out,"unread",format!("Непрочитанные чаты · {unread}"),[62,99,g.side-136,38],ITEM,m.only_unread);
         if m.ready&&!m.bot{
             add(&mut out,"archive",if m.folders.active==-1{"Назад из архива"}else{"Архив"},[g.side-71,105,60,27],BUTTON,m.folders.active==-1);
         }
         for (n,i) in m.filtered().skip(m.first).enumerate(){
-            let y=TOP+n as i32*ROW;if y>=g.h{break}
+            let y=TOP+n as i32*crate::model::chat_row_height();if y>=g.h{break}
             let c=&m.chats[i];
             let name=if m.stream{"Чат".into()}else{format!("{} — {} непрочитанных",c.name,c.unread)};
-            add(&mut out,format!("chat:{}:{:?}:{i}",m.profile,c.real.as_ref().map(|d|d.id)),name,[0,y,g.side,ROW],ITEM,m.active==i);
+            add(&mut out,format!("chat:{}:{:?}:{i}",m.profile,c.real.as_ref().map(|d|d.id)),name,[0,y,g.side,crate::model::chat_row_height()],ITEM,m.active==i);
         }
         if m.ready&&!m.bot&&(m.only_unread||!m.query.is_empty())&&m.more_y(g.h)<g.h{
             add(&mut out,"chats-more","Загрузить ещё чаты",[0,m.more_y(g.h),g.side/2,40],BUTTON,false);
             if !m.query.is_empty(){add(&mut out,"global-search","Поиск Telegram",[g.side/2,m.more_y(g.h),g.side/2,40],BUTTON,false);}
         }
     }
+    if let Some((label,_,rect))=a.transfer_header(&m){add(&mut out,"transfer-manager",label,rect,BUTTON,false);}
     if a.call_control_visible(){add(&mut out,"call","Управление звонком",[g.w-144,9,138,HEAD-16],BUTTON,false);}
     if let Some(c)=m.selected(){
         if a.accessible_chat_profile(){add(&mut out,"profile","Профиль чата",[g.side+8,8,(g.w-g.side-184).max(20),HEAD-16],BUTTON,false);}
+        if m.ready&&!a.call_control_visible()&&!a.forum_active()&&m.selected().is_none_or(|c|c.forum.scope.is_none()){let hidden=m.current_id().is_some_and(|id|a.invisible(id));add(&mut out,"connection-mode",format!("{}Telegram: {}; {}; {}",if m.stream{String::new()}else{format!("Профиль {} · переключить профиль; ",m.profile)},a.account_ui.connection(),if m.stream{"Стрим-маска включена"}else{"Обычный режим"},if hidden{"Не помечать прочитанным"}else{"Обычное чтение"}),[g.w-118,8,108,HEAD-16],BUTTON,false);}
         if !a.call_control_visible(){
             add(&mut out,"group-menu","Действия чата",[g.w-151,16,30,40],BUTTON,false);
             if c.forum.scope.is_some(){add(&mut out,"scope-back","Назад",[g.w-115,18,96,38],BUTTON,false);}
             else if a.forum_active(){add(&mut out,"topics","Темы",[g.w-115,18,96,38],BUTTON,a.nav.open.get());}
         }
         for (key,label,rect,selected) in a.chat_tabs_accessible(&m){add(&mut out,key,label,rect,BUTTON,selected);}
-        if a.history_header_available(&m){out.push(Node::new("history-nav","Переход по истории",a.history_header_rect(),BUTTON,false,Action::HistoryNav));}
+        for (key,label,rect,selected) in a.reading_filter_accessible(&m){add(&mut out,key,label,rect,BUTTON,selected);}
+        if a.history_header_available(&m){out.push(Node::new("history-nav",if a.nav_can_back(){"Переход по истории; доступен возврат назад"}else if a.nav_can_forward(){"Переход по истории; доступен переход вперёд"}else{"Переход по истории"},a.history_header_rect(),BUTTON,false,Action::HistoryNav));}
         if let Some(rect)=a.history_jump_rect(){out.push(Node::new("history-latest","К последнему сообщению",rect,BUTTON,false,Action::HistoryNav));}
         let pin=a.pinned_height(&m);
         if pin>0{
             for (id,label,r) in [(0,"Перейти к закреплённому сообщению",[g.side+12,HEAD,g.w-g.side-123,pin]),(1,"Предыдущее закреплённое",[g.w-111,HEAD,34,pin]),(2,"Следующее закреплённое",[g.w-77,HEAD,34,pin]),(3,"Список закреплённых",[g.w-43,HEAD,36,pin])]{add(&mut out,format!("pin:{id}:{:?}",m.current_id()),label,r,BUTTON,false);}
         }
-        if c.retry.is_some()&&!c.loading{add(&mut out,"retry","Повторить загрузку",[g.side+8,HEAD+pin+6,g.w-g.side-16,38],BUTTON,false);}
+        if c.retry.is_some()&&!c.loading{add(&mut out,"retry","Повторить загрузку",crate::composer_geometry::retry_rect(g.w,g.side,HEAD+pin+a.chat_tabs_height(&m)+a.reading_filter_height(&m)),BUTTON,false);}
         if ui.zoom.is_none(){
             let epoch=observe_history(a,&m,c,&ui);
             let begin=out.len();
@@ -198,16 +207,24 @@ unsafe fn nodes(a:&App)->Vec<Node>{
             hits.sort_by_key(|h|(h.rect[1],h.rect[0]));
             for h in hits {
                 let Some(r)=m.row(h.id)else{continue};
-                let name=if m.stream{"Сообщение".into()}else{
+                let name=if !detail{String::new()}else if m.stream{"Сообщение".into()}else{
                     let text=if let Some(raw)=r.data.format["text"].as_str(){
                         let shown=crate::rich_semantics::display_with_dates(raw,&r.data.format,&Default::default(),true,|_|None);
                         String::from_utf16_lossy(&shown.words)
                     }else{crate::rich::preview_message(&r.data)};
                     let preview=crate::rich::preview_excerpt(&r.data,&text).chars().take(180).collect::<String>();
-                    format!("{}; {}. {}",m.author(&r.data),r.time,preview)
+                    let status=crate::history::delivery_status(&m,c,&r.data).map_or("",|(label,_)|label);
+                    format!("{}; {}; {}. {}. Ответить: {}",m.author(&r.data),r.time,status,preview,a.shortcut_label(crate::hotkey_data::Action::ReplyFocused))
                 };
                 out.push(Node::new(format!("msg:{:?}:{}:{}",m.current_id(),c.forum.active,h.id),name,h.rect,ITEM,ui.selected.contains(&h.id),Action::Message(h.id)));
-                if let Some(rect)=h.media{add(&mut out,format!("media:{:?}:{}",m.current_id(),h.id),"Открыть вложение",rect,BUTTON,false);}
+                if let Some(rect)=h.media{
+                    let label=if detail&&!m.stream&&!r.data.restricted&&!r.data.protected&&!r.data.local_deleted{
+                        if let Some(doc)=r.data.attachment.as_ref().filter(|a|a.kind=="document"&&!a.spoiler){
+                            let (meta,action,_)=a.document_status(&r.data,doc);let name=doc.name.chars().filter(|c|!c.is_control()).take(4096).collect::<String>();format!("{action}; {name}; {meta}")
+                        }else{"Открыть вложение".into()}
+                    }else{"Открыть вложение".into()};
+                    add(&mut out,format!("media:{:?}:{}",m.current_id(),h.id),&label,rect,BUTTON,false);
+                }
             }
             for (n,(r,id)) in ui.archive_hits.iter().enumerate(){
                 out.push(Node::new(format!("archive-message:{id}:{n}:{:?}",m.current_id()),"Локальная копия удалённого сообщения",*r,ITEM,false,Action::Message(*id)));
@@ -239,27 +256,28 @@ unsafe fn nodes(a:&App)->Vec<Node>{
             for n in &mut out[begin..]{n.key.push_str(&format!(":history:{epoch}"));}
         }else{history_epoch(None);}
         let y=g.h-BOTTOM-g.extra;let(left,right)=g.axis();
-        if ui.bar(){add(&mut out,"bar-close","Закрыть панель ответа или вложений",[right-58,y-48,58,48],BUTTON,false);
+        if ui.reply.is_some()&&!ui.uploads.is_empty()&&ui.edit.is_none()&&ui.forward.is_empty(){let [r,cr,f,cf]=crate::composer_geometry::combined_bar(left,right,y-48);add(&mut out,"reply-jump","Перейти к цели ответа",r,BUTTON,false);add(&mut out,"reply-close","Отменить ответ, оставить вложения",cr,BUTTON,false);add(&mut out,"files","Настройки вложений",f,BUTTON,false);add(&mut out,"bar-close","Убрать последнее вложение",cf,BUTTON,false);}
+        else if ui.bar(){add(&mut out,"bar-close","Закрыть панель ответа или вложений",[right-58,y-48,58,48],BUTTON,false);
             if !ui.uploads.is_empty()&&ui.edit.is_none(){add(&mut out,"files","Настройки вложений",[left+10,y-48,right-left-70,48],BUTTON,false);}
         }
         if a.sender_label(&m).is_some(){add(&mut out,"sender","Выбрать отправителя",[left+8,y-if ui.bar(){48}else{0}-26,right-left-16,26],BUTTON,false);}
         if !ui.selected.is_empty(){
             for (i,label) in ["Копировать выбранные","Переслать выбранные","Удалить выбранные","Отменить выделение"].iter().enumerate(){
-                add(&mut out,format!("selection:{i}"),*label,[right-16-192+i as i32*48,y,48,BOTTOM],BUTTON,false);
+                add(&mut out,format!("selection:{i}"),*label,crate::composer_geometry::selection_cells(right,y)[i],BUTTON,false);
             }
         }else if a.show_editor(){
             let controls=g.composer();
-            add(&mut out,"attach","Прикрепить файл",controls.attach,BUTTON,false);
+            add(&mut out,"attach",format!("Прикрепить файл; {}",a.shortcut_label(crate::hotkey_data::Action::Attach)),controls.attach,BUTTON,false);
             push_native(&mut out,a,a.editor,"editor");
             if crate::compose_view::link_control_visible(a,&ui){add(&mut out,"preview","Переключить предпросмотр ссылки",controls.preview,BUTTON,false);}
             else if a.inline_input_ready(){add(&mut out,"inline","Поиск inline-бота",controls.preview,BUTTON,false);}
             else if a.reply_keyboard_available(){add(&mut out,"reply-keyboard","Клавиатура бота",controls.preview,BUTTON,false);}
             add(&mut out,"emoji","Эмодзи и стикеры",controls.emoji,BUTTON,false);
-            add(&mut out,"send",if ui.edit.is_some(){"Сохранить изменения"}else{"Отправить сообщение"},controls.send,BUTTON,false);
+            let send_label=if a.attachment_pending()||a.resume.borrow().restoring_files(){"Подготовка вложения, отправка недоступна"}else if a.resume.borrow().missing_count()>0||ui.uploads.iter().any(|u|u.recent_lock.as_ref().is_none_or(|g|g.failed())){"Ошибка вложения, проверь или восстанови"}else if ui.uploads.iter().any(|u|u.temp.is_none()&&u.recent_lock.as_ref().is_some_and(|g|g.digest().is_none())){"Проверка вложения"}else if ui.edit.is_some(){"Сохранить изменения"}else if !m.connected&&!m.demo{"Отправить; ожидается сеть"}else{"Отправить сообщение"};add(&mut out,"send",send_label,controls.send,BUTTON,false);
         }
     }else{
         history_epoch(None);
-        for (id,name,r) in welcome::accessible_items(g,!m.profile.is_empty(),m.ready,a.account_ui.qr_active()){
+        for (id,name,r) in welcome::accessible_items(g,!m.profile.is_empty(),m.ready,a.account_ui.qr_active(),!m.bot&&!m.stream){
             add(&mut out,format!("welcome:{id}"),name,r,BUTTON,false);
         }
     }
@@ -272,7 +290,7 @@ fn clipped(mut list:Vec<Node>,g:Geo)->Vec<Node>{
     }
     list.retain(|n|n.rect[2]>0&&n.rect[3]>0);list
 }
-unsafe fn focus_node(a:&App,n:&Node){
+unsafe fn focus_node(a:&App,n:&Node){if let Some(id)=n.key.strip_prefix("setting:").and_then(|v|v.parse().ok()){a.settings_focus_detail(id);}else{a.settings_tip_hide();}
     match n.action{
         Action::Native(hwnd)=>{set_focus_key(None);SetFocus(hwnd);}
         _=>{set_focus_key(Some(n.key.clone()));SetFocus(a.hwnd);
@@ -324,7 +342,7 @@ pub unsafe fn key(a:&App,key:u16,focus:HWND)->bool{
                 let neighbor=if back{i.checked_sub(1)}else{Some(i+1)};
                 if page||!neighbor.and_then(|j|list.get(j)).is_some_and(|x|x.key.starts_with(group)){
                     let step=if back{120}else{-120};
-                    for _ in 0..if page{((g.h-TOP)/ROW).max(1)}else{1}{a.wheel(g.side/2,step);}
+                    for _ in 0..if page{((g.h-TOP)/crate::model::chat_row_height()).max(1)}else{1}{a.wheel(g.side/2,step);}
                     let new=nodes(a);let candidates=new.iter().filter(|n|n.key.starts_with(group)).collect::<Vec<_>>();
                     let target=if back{candidates.first()}else{candidates.last()}.copied();
                     if let Some(target)=target{if target.key!=n.key{focus_node(a,target);return true}}
@@ -356,22 +374,21 @@ pub unsafe fn key(a:&App,key:u16,focus:HWND)->bool{
     }
     false
 }
-pub unsafe fn paint(a:&App,dc:HDC){
-    let list=nodes(a);
-    let changed=ORDER.with(|order|{
-        let mut order=order.borrow_mut();let keys=list.iter().map(|n|n.key.clone()).collect::<Vec<_>>();
-        if *order==keys{false}else{*order=keys;true}
-    });
-    if changed{NotifyWinEvent(0x8004,a.hwnd,-4,0);}
-    if GetFocus()!=a.hwnd{return}
-    let Some(key)=focused()else{return};
-    let Some(n)=list.into_iter().find(|n|n.key==key&&!matches!(n.action,Action::Native(_)))else{return};
-    let [x,y,w,h]=n.rect;let g=a.geo.get();let r=g.rect(x+1,y+1,(w-2).max(1),(h-2).max(1));
-    // A double contrasting outline stays visible on dark/light wallpapers.
-    let b=GetStockObject(DC_BRUSH)as HBRUSH;
-    SetDCBrushColor(dc,rgb(0x000000));FrameRect(dc,&r,b);
-    let inner=RECT{left:r.left+1,top:r.top+1,right:r.right-1,bottom:r.bottom-1};
-    SetDCBrushColor(dc,rgb(0xffffff));FrameRect(dc,&inner,b);
+#[derive(PartialEq,Eq)]struct PaintStamp{hwnd:usize,version:u64,active:usize,stream:bool,epoch:u64,jump:Option<[i32;4]>,retry:Option<[i32;4]>,header:bool,call:bool}
+#[derive(Default)]struct PaintCache{stamp:Option<PaintStamp>,focus:Option<String>,rect:Option<[i32;4]>}
+thread_local!{static PAINT_CACHE:RefCell<PaintCache>=RefCell::new(PaintCache::default());}
+unsafe fn paint_stamp(a:&App,observe:bool)->Option<PaintStamp>{
+ if a.locked.get()||a.panel.open()||a.contact_is_open()||a.picker_open(){return None}let m=a.model.try_borrow().ok()?;let c=m.selected()?;let ui=a.ui.try_borrow().ok()?;if ui.zoom.is_some()||!ui.forward.is_empty(){return None}
+ let epoch=if observe{observe_history(a,&m,c,&ui)}else{HISTORY_OBSERVATION.with(|slot|slot.borrow().0)};
+ Some(PaintStamp{hwnd:a.hwnd as usize,version:m.history_version,active:m.active,stream:m.stream,epoch,jump:a.history_jump_rect(),retry:a.history_retry_rect(&m),header:a.history_header_available(&m),call:a.call_control_visible()})
+}
+unsafe fn outline(a:&App,dc:HDC,rect:[i32;4]){let [x,y,w,h]=rect;let g=a.geo.get();let r=g.rect(x+1,y+1,(w-2).max(1),(h-2).max(1));let b=GetStockObject(DC_BRUSH)as HBRUSH;SetDCBrushColor(dc,rgb(0));FrameRect(dc,&r,b);let inner=RECT{left:r.left+1,top:r.top+1,right:r.right-1,bottom:r.bottom-1};SetDCBrushColor(dc,rgb(0xffffff));FrameRect(dc,&inner,b);}
+pub unsafe fn paint(a:&App,dc:HDC,area:RECT){
+ let _measure=crate::ui_bench::measure(crate::ui_bench::Phase::Accessibility);let focus=if GetFocus()==a.hwnd{focused()}else{None};
+ let history_only=a.model.try_borrow().ok().is_some_and(|m|{let r=a.history_region(&m);area.left>=r.left&&area.top>=r.top&&area.right<=r.right&&area.bottom<=r.bottom});
+ if history_only{let stamp=paint_stamp(a,true);if let Some(rect)=PAINT_CACHE.with(|c|{let c=c.borrow();if stamp.is_some()&&c.stamp==stamp&&c.focus==focus{Some(c.rect)}else{None}}){crate::ui_bench::accessible_skip();if let Some(rect)=rect{outline(a,dc,rect)}return}}
+ crate::ui_bench::accessible_build();let list=nodes_with_detail(a,false);let changed=ORDER.with(|order|{let mut order=order.borrow_mut();let keys=list.iter().map(|n|n.key.clone()).collect::<Vec<_>>();if *order==keys{false}else{*order=keys;true}});if changed{NotifyWinEvent(0x8004,a.hwnd,-4,0);}
+ let rect=focus.as_ref().and_then(|key|list.iter().find(|n|&n.key==key&&!matches!(n.action,Action::Native(_)))).map(|n|n.rect);let stamp=paint_stamp(a,false);PAINT_CACHE.with(|c|*c.borrow_mut()=PaintCache{stamp,focus,rect});if let Some(rect)=rect{outline(a,dc,rect)}
 }
 
 // Win32 COM ABI for the client-area IAccessible object, avoiding a second

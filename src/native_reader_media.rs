@@ -21,6 +21,14 @@ impl App{
         let old=self.reader_media_state.borrow_mut().active.take();
         if let Some(t)=old{if !t.window.is_null(){unsafe{SendMessageW(t.window,WM_CLOSE,0,0);}}self.reader_media_cleanup(&t);}
     }
+    /// WM_ENDSESSION is not a normal window close: avoid synchronous MF/GDI
+    /// teardown but register the owned protected transfer before retiring TDLib.
+    pub fn reader_media_session_end(&self){
+        let Some(state)=self.reader_media_state.try_borrow().ok()else{return};
+        if let Some(t)=state.active.as_ref().filter(|t|t.protected&&t.own_download){
+            if let Ok(slot)=self.session.try_borrow(){if let Some(session)=slot.as_ref().filter(|s|s.profile.id==t.profile){session.keep_reader_cleanup(t.token,t.item.file.id);}}
+        }
+    }
     pub fn reader_media_disconnect(&self){
         self.reader_media_reset();
         // A previous TDLib session cannot own future file IDs.
@@ -33,6 +41,7 @@ impl App{
             // This is only a viewer-owned story transfer, never a pre-existing
             // file. TDLib makes the final decision whether its own cached file
             // can be deleted, and no private cache is written by Hadal.
+            if let Some(session)=self.session.borrow().as_ref(){session.keep_reader_cleanup(t.token,t.item.file.id);}
             self.reader_media_state.borrow_mut().cleaning.insert(t.token,Cleanup{profile:t.profile.clone(),id:t.item.file.id,attempts:1});
             if !self.send(json!({"@type":"deleteFile","file_id":t.item.file.id,"@extra":{"op":"reader_media_delete","token":t.token}})){
                 let mut s=self.reader_media_state.borrow_mut();s.cleaning.remove(&t.token);s.cleanup_notice=true;
@@ -43,6 +52,9 @@ impl App{
         if !valid()||self.locked.get(){return ResultAction::Close}
         if protected{
             let warn={let mut s=self.reader_media_state.borrow_mut();std::mem::take(&mut s.cleanup_notice)};
+            let retired=self.profile().is_some_and(|p|profiles::reader_cleanup_notice(&p,None).unwrap_or(true));
+            if retired{if let Some(p)=self.profile(){let _=profiles::reader_cleanup_notice(&p,Some(false));}}
+            let warn=warn||retired;
             if warn{MessageBoxW(owner,w!("Telegram ранее не подтвердил удаление временного файла истории из своего кэша. Hadal не сохранял отдельную копию."),w!("Hadal · История"),MB_OK|MB_ICONWARNING);}
         }
         let Some(profile)=self.profile().map(|p|p.id)else{return ResultAction::Close};
@@ -245,7 +257,7 @@ impl<'a> Viewer<'a>{
         let Some(path)=pictures::local_name(&f.path)else{self.error.replace("Некорректный локальный путь к медиафайлу.".into());return};
         self.started_path.replace(path.clone());self.error.borrow_mut().clear();
         if let ViewerSource::Local{webp:Some(clip),..}=&self.source{
-            match crate::articles::webp_anim::Player::new(clip.clone(),crate::visual_system::motion_enabled(self.app.preferences.get().motion)){
+            match crate::articles::webp_anim::Player::new(clip.clone(),crate::visual_system::motion_enabled(self.app.preferences.get().effective_motion())){
                 Ok(player)=>{self.gif.replace(Some(NativeAnimation::Webp(player)));self.ready.set(true);},Err(e)=>{self.error.replace(e);}
             }
             InvalidateRect(h,null(),0);return;
@@ -253,24 +265,17 @@ impl<'a> Viewer<'a>{
         match self.item.kind{
             Kind::Photo|Kind::Map=>{self.ready.set(true);}
             Kind::Document=>{
-                // Document execution is never implicit. Render known text in
-                // the native reader; other containers remain typed files.
                 let ext=std::path::Path::new(&self.item.name).extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase();
                 if matches!(ext.as_str(),"txt"|"md"|"json"|"xml"|"csv"|"log"|"yaml"|"yml"){
-                    if let Some(bytes)=pictures::local_bytes_bounded(&path,1024*1024){
-                        if let Ok(s)=String::from_utf8(bytes){
-                            let s=s.chars().take(262144).collect::<String>().replace("\r\n","\n").replace('\n',"\r\n");
-                            let g=Self::geo(h);let[x,y,w,hg]=self.body(g);
-                            let child=CreateWindowExW(0,w!("EDIT"),accounts::wide(&s).as_ptr(),WS_CHILD|WS_VISIBLE|WS_VSCROLL|WS_BORDER|(ES_MULTILINE|ES_READONLY|ES_AUTOVSCROLL)as u32,g.s(x),g.s(y),g.s(w),g.s(hg),h,null_mut(),GetModuleHandleW(null()),null());
-                            if !child.is_null(){self.child.set(child);if let Some(fonts)=self.font.borrow().as_ref(){SendMessageW(child,WM_SETFONT,fonts.0[BODY]as usize,1);}
-                                self.text.replace(Some(String::new()));self.ready.set(true);}
-                        }
+                    let guard=||self.scope()&&!self.cancelled()&&self.progress().is_some_and(|f|pictures::local_name(&f.path).as_deref()==Some(path.as_str()));
+                    match document_preview::show_reader_document(h,&self.item.name,&path,&guard,!self.protected){
+                        Ok(())=>{if self.scope(){self.mark_visible();}EndDialog(h,0);return},
+                        Err(e)=>{self.error.replace(e);}
                     }
-                }
-                if !self.ready.get(){self.error.replace("Для этого документа нет безопасного текстового просмотра. Сохранение или выполнение файла не выполняется автоматически.".into());}
+                }else{self.error.replace("Для этого документа нет безопасного текстового просмотра. Сохранение или выполнение файла не выполняется автоматически.".into());}
             }
             Kind::Animation if gif_player::is_gif(&path)=>{
-                match gif_player::GifPlayer::open(&path,crate::visual_system::motion_enabled(self.app.preferences.get().motion)){Ok(g)=>{self.gif.replace(Some(NativeAnimation::Gif(g)));self.ready.set(true);},Err(e)=>{self.error.replace(e);}}
+                match gif_player::GifPlayer::open(&path,crate::visual_system::motion_enabled(self.app.preferences.get().effective_motion())){Ok(g)=>{self.gif.replace(Some(NativeAnimation::Gif(g)));self.ready.set(true);},Err(e)=>{self.error.replace(e);}}
             }
             _=>{
                 let g=Self::geo(h);let [x,y,w,hg]=self.picture(g);

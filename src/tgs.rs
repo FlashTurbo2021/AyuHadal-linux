@@ -180,7 +180,7 @@ impl Bitmap{
         let w=rect.right-rect.left;let h=rect.bottom-rect.top;let side=w.min(h);
         if side<=0{return false}
         let mem=CreateCompatibleDC(dc);if mem.is_null(){return false}
-        let old=SelectObject(mem,self.0);
+        let Some(tinted)=crate::emoji_tint::bitmap(self.0,u32::from(self.1),u32::from(self.1))else{DeleteDC(mem);return false};let old=SelectObject(mem,tinted.0);
         if old.is_null(){DeleteDC(mem);return false}
         if let Some(color)=bg{SetDCBrushColor(dc,rgb(color));FillRect(dc,&rect,GetStockObject(DC_BRUSH));}
         let blend=BLENDFUNCTION{BlendOp:AC_SRC_OVER as u8,BlendFlags:0,SourceConstantAlpha:255,AlphaFormat:AC_SRC_ALPHA as u8};
@@ -190,9 +190,9 @@ impl Bitmap{
     }
 }
 struct Row{
-    path:String,size:u16,mode:Mode,webm:bool,bitmap:Option<Bitmap>,pending:Option<u64>,
+    path:String,size:u16,mode:Mode,instance:u64,webm:bool,bitmap:Option<Bitmap>,pending:Option<u64>,
     last_frame:Option<u32>,bad:Option<Instant>,seen:Instant,elapsed:u32,
-    last_external:Option<u32>,animated:bool,targets:Vec<(RECT,Instant)>,
+    animated:bool,targets:Vec<RECT>,
 }
 impl Row{
     fn bytes(&self)->usize{self.bitmap.as_ref().map_or(0,|b|usize::from(b.1).pow(2)*4)}
@@ -206,43 +206,28 @@ impl Cache{
         self.motion.store(active,Ordering::Release);
         if !active && self.timer{KillTimer(hwnd,TIMER);self.timer=false;}
     }
+    pub fn begin_paint(&mut self,area:RECT){for row in &mut self.rows{row.targets.retain(|r|!tgs_data::intersects([r.left,r.top,r.right,r.bottom],[area.left,area.top,area.right,area.bottom]));}}
+    pub unsafe fn hide(&mut self,hwnd:HWND){self.worker.take();for row in &mut self.rows{row.targets.clear();row.pending=None;}self.set_motion(hwnd,false);}
     pub unsafe fn tick(&mut self,hwnd:HWND,active:bool){
-        self.set_motion(hwnd,active);
-        if !active{return}
-        let mut visible=false;
-        for row in &mut self.rows{
-            row.targets.retain(|(_,t)|t.elapsed()<Duration::from_millis(250));
-            if row.animated && row.bad.is_none() && row.seen.elapsed()<Duration::from_millis(250){
-                for (rect,_) in &row.targets{InvalidateRect(hwnd,rect,0);visible=true;}
-            }
-        }
+        self.set_motion(hwnd,active);if !active{return}let mut visible=false;
+        for row in &mut self.rows{if row.animated&&row.bad.is_none(){for rect in &row.targets{InvalidateRect(hwnd,rect,0);visible=true;}}}
         if !visible&&self.timer{KillTimer(hwnd,TIMER);self.timer=false;}
     }
-    pub unsafe fn paint(&mut self,hwnd:HWND,dc:HDC,path:&str,rect:RECT,bg:Option<u32>,mode:Mode,external:u32,motion:bool,webm:bool)->bool{
+    pub unsafe fn paint(&mut self,hwnd:HWND,dc:HDC,path:&str,rect:RECT,bg:Option<u32>,mode:Mode,instance:u64,external:u32,motion:bool,webm:bool,register:bool)->bool{
         let w=rect.right-rect.left;let h=rect.bottom-rect.top;
         if w<=0||h<=0||RectVisible(dc,&rect)==0||path.is_empty(){return false}
         let size=w.min(h).clamp(1,tgs_data::MAX_SIDE as i32)as u16;
         // The same square decode can be reused by cells with equal physical size.
         let now=Instant::now();
-        let existing=self.rows.iter().position(|r|r.path==path&&r.size==size&&r.mode==mode&&r.webm==webm);
-        let mut row=existing.and_then(|i|self.rows.remove(i)).unwrap_or_else(||Row{path:path.into(),size,mode,webm,bitmap:None,
-            pending:None,last_frame:None,bad:None,seen:now,elapsed:0,last_external:None,animated:false,targets:Vec::new()});
+        let existing=self.rows.iter().position(|r|r.path==path&&r.size==size&&r.mode==mode&&r.instance==instance&&r.webm==webm);
+        let mut row=existing.and_then(|i|self.rows.remove(i)).unwrap_or_else(||Row{path:path.into(),size,mode,instance,webm,bitmap:None,
+            pending:None,last_frame:None,bad:None,seen:now,elapsed:0,animated:false,targets:Vec::new()});
         let since=now.duration_since(row.seen);
         let animate=motion&&matches!(mode,Mode::Loop|Mode::Once);
-        if animate && since<Duration::from_millis(250){
-            if mode==Mode::Once{
-                let prior=row.last_external.unwrap_or(external);
-                if external<prior{row.elapsed=0;row.last_frame=None;}
-                else{row.elapsed=row.elapsed.saturating_add((since.as_millis()as u32).min(external.saturating_sub(prior)));}
-            }else{row.elapsed=row.elapsed.wrapping_add(since.as_millis()as u32);}
-        }
-        if mode==Mode::Once{row.last_external=Some(external);}
-        row.seen=now;row.animated=animate;
-        if row.bad.is_some_and(|t|t.elapsed()>Duration::from_secs(30)){row.bad=None;}
-        row.targets.retain(|(_,t)|now.duration_since(*t)<Duration::from_millis(250));
+        if mode==Mode::Once{row.elapsed=external;}else if animate{row.elapsed=row.elapsed.wrapping_add(since.as_millis().min(250)as u32);}
+        row.seen=now;row.animated=animate;if row.bad.is_some_and(|t|t.elapsed()>Duration::from_secs(30)){row.bad=None;}
         let same=|r:&RECT|r.left==rect.left&&r.top==rect.top&&r.right==rect.right&&r.bottom==rect.bottom;
-        if let Some((_,time))=row.targets.iter_mut().find(|(r,_)|same(r)){*time=now;}
-        else if row.targets.len()<8{row.targets.push((rect,now));}
+        if register&&!row.targets.iter().any(same)&&row.targets.len()<32{row.targets.push(rect);}
         let effective=if !motion&&mode==Mode::Loop{Mode::First}
             else if !motion&&mode==Mode::Once{Mode::Result}else{mode};
         let step=if webm{WEBM_FRAME_MS}else{FRAME_MS};
@@ -288,17 +273,18 @@ impl Cache{
                 ResultFrame::Failed=>row.bad=Some(Instant::now()),
                 ResultFrame::Skipped=>{}
             }
-            for (r,t) in &row.targets{if t.elapsed()<Duration::from_millis(250){InvalidateRect(hwnd,r,0);}}
+            for r in &row.targets{InvalidateRect(hwnd,r,0);}
         }
+        for row in self.rows.iter().filter(|r|r.bitmap.is_none()&&r.pending.is_none()&&r.bad.is_none()){for r in &row.targets{InvalidateRect(hwnd,r,0);}}
         self.trim();
     }
 }
 
 impl App{
-    fn tgs_motion(&self)->bool{unsafe{!self.locked.get()&&!self.contact_is_open()&&self.preferences.get().thumbnails&&crate::visual_system::motion_enabled(self.preferences.get().motion)&&self.active.get()&&IsWindowVisible(self.hwnd)!=0&&IsIconic(self.hwnd)==0&&!self.panel.open()}}
+    fn tgs_motion(&self)->bool{unsafe{!self.locked.get()&&!self.contact_is_open()&&self.preferences.get().effective_thumbnails()&&crate::visual_system::motion_enabled(self.preferences.get().effective_motion())&&self.active.get()&&IsWindowVisible(self.hwnd)!=0&&IsIconic(self.hwnd)==0&&!self.panel.open()}}
     pub unsafe fn sync_tgs(&self){
         let active=self.tgs_motion();
-        if let Ok(mut files)=self.files.try_borrow_mut(){files.tgs.set_motion(self.hwnd,active);}
+        if let Ok(mut files)=self.files.try_borrow_mut(){if self.locked.get()||IsWindowVisible(self.hwnd)==0||IsIconic(self.hwnd)!=0{files.tgs.hide(self.hwnd)}else{files.tgs.set_motion(self.hwnd,active);}}
     }
     pub unsafe fn tgs_tick(&self){
         let active=self.tgs_motion();
@@ -309,41 +295,45 @@ impl App{
         if self.files.borrow().tgs.retry_pending(){SetTimer(self.hwnd,transfers::RETRY_TIMER,2000,None);}
     }
     pub unsafe fn tgs_preview(&self,p:&Pen,file:&File,rect:[i32;4],background:Option<u32>,play:bool)->bool{
-        self.render_tgs(p,file,rect,background,if play{Mode::Loop}else{Mode::First},0,false)
+        self.render_tgs(p,file,rect,background,if play{Mode::Loop}else{Mode::First},0,0,false)
     }
     pub unsafe fn tgs_result(&self,p:&Pen,file:&File,rect:[i32;4],background:Option<u32>)->bool{
-        self.render_tgs(p,file,rect,background,Mode::Result,0,false)
+        self.render_tgs(p,file,rect,background,Mode::Result,0,0,false)
     }
-    pub unsafe fn tgs_once(&self,p:&Pen,file:&File,rect:[i32;4],background:Option<u32>,elapsed_ms:u32)->bool{
-        self.render_tgs(p,file,rect,background,Mode::Once,elapsed_ms.min(tgs_data::MAX_TIME_MS),false)
+    pub unsafe fn tgs_once(&self,p:&Pen,file:&File,rect:[i32;4],background:Option<u32>,elapsed_ms:u32,instance:u64)->bool{
+        self.render_tgs(p,file,rect,background,Mode::Once,instance,elapsed_ms.min(tgs_data::MAX_TIME_MS),false)
     }
     pub unsafe fn webm_preview(&self,p:&Pen,file:&File,rect:[i32;4],background:Option<u32>,play:bool)->bool{
-        self.render_tgs(p,file,rect,background,if play{Mode::Loop}else{Mode::First},0,true)
+        self.render_tgs(p,file,rect,background,if play{Mode::Loop}else{Mode::First},0,0,true)
     }
     pub unsafe fn webm_result(&self,p:&Pen,file:&File,rect:[i32;4],background:Option<u32>)->bool{
-        self.render_tgs(p,file,rect,background,Mode::Result,0,true)
+        self.render_tgs(p,file,rect,background,Mode::Result,0,0,true)
     }
-    pub unsafe fn webm_once(&self,p:&Pen,file:&File,rect:[i32;4],background:Option<u32>,elapsed_ms:u32)->bool{
-        self.render_tgs(p,file,rect,background,Mode::Once,elapsed_ms.min(tgs_data::MAX_TIME_MS),true)
+    pub unsafe fn webm_once(&self,p:&Pen,file:&File,rect:[i32;4],background:Option<u32>,elapsed_ms:u32,instance:u64)->bool{
+        self.render_tgs(p,file,rect,background,Mode::Once,instance,elapsed_ms.min(tgs_data::MAX_TIME_MS),true)
     }
-    unsafe fn render_tgs(&self,p:&Pen,file:&File,[x,y,w,h]:[i32;4],background:Option<u32>,mode:Mode,time:u32,webm:bool)->bool{
-        if self.locked.get()||!self.preferences.get().thumbnails||w<1||h<1{return false}
+    pub unsafe fn popup_tgs(&self,p:&Pen,file:&File,rect:[i32;4],background:Option<u32>,webm:bool)->bool{
+        self.render_tgs_impl(p,file,rect,background,Mode::First,0,0,webm,true)
+    }
+    unsafe fn render_tgs(&self,p:&Pen,file:&File,rect:[i32;4],background:Option<u32>,mode:Mode,instance:u64,time:u32,webm:bool)->bool{self.render_tgs_impl(p,file,rect,background,mode,instance,time,webm,false)}
+    unsafe fn render_tgs_impl(&self,p:&Pen,file:&File,[x,y,w,h]:[i32;4],background:Option<u32>,mode:Mode,instance:u64,time:u32,webm:bool,explicit:bool)->bool{
+        if self.locked.get()||!explicit&&!self.preferences.get().effective_thumbnails()||w<1||h<1{return false}
         let r=p.g.rect(x,y,w,h);if RectVisible(p.dc,&r)==0{return false}
         let active=self.tgs_motion();
         let mut files=self.files.borrow_mut();
-        let f=files.latest(file);
-        if files.secret_excluded(f.id){return false}
+        let f=files.latest(file).clone();
+        if files.secret_excluded(f.id){return false}files.track_file(f.id,r);
         if f.path.is_empty(){
             // Never queue a heavy or unknown size animated download from paint.
             // TDLib metadata is bounded again on the worker after completion.
             let limit=if webm{codec::WEBM_LIMIT}else{tgs_data::MAX_COMPRESSED};
             let (id,small)= (f.id, f.size>=0&&f.size<=limit as i64);
-            if small&&id>0{drop(files);self.animated_download(file,limit);}
+            if small&&id>0{drop(files);if explicit{self.popup_animated_download(file,limit);}else{self.animated_download(file,limit);}}
             return false;
         }
         let path=f.path.clone();
         files.tgs.set_motion(self.hwnd,active);
-        files.tgs.paint(self.hwnd,p.dc,&path,r,background,mode,time,active,webm)
+        let register=files.pictures.tracking();files.tgs.paint(self.hwnd,p.dc,&path,r,background,mode,instance,time,active,webm,register)
     }
 }
 

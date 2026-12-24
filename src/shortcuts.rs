@@ -85,7 +85,8 @@ impl LinkInfo{
 fn retire(path:&Path,expected:[u8;32],destination:&Path)->Result<()> {
     let mut file=read_file(path,true)?;
     if crate::update_winfile::sha256(&mut file)?!=expected{return Err("Ярлык изменился после проверки; он не был заменён.".into())}
-    let filename:Vec<u16>=destination.as_os_str().encode_wide().collect();let byte_len=filename.len().checked_mul(2).ok_or("Слишком длинный путь")?;
+    if !destination.is_absolute(){return Err("Путь ярлыка не абсолютный.".into())}
+    let filename:Vec<u16>=destination.as_os_str().encode_wide().chain([0]).collect();let byte_len=(filename.len()-1).checked_mul(2).ok_or("Слишком длинный путь")?;
     let offset=std::mem::offset_of!(FILE_RENAME_INFO,FileName);let used=offset+byte_len+2;let mut buf=vec![0usize;used.max(std::mem::size_of::<FILE_RENAME_INFO>()).div_ceil(std::mem::size_of::<usize>())];
     unsafe{let header=buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();(*header).Anonymous.ReplaceIfExists=0;(*header).RootDirectory=null_mut();(*header).FileNameLength=byte_len as u32;
         std::ptr::copy_nonoverlapping(filename.as_ptr(),buf.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),filename.len());
@@ -120,16 +121,17 @@ fn notify(path:&Path,folder:&Path,created:bool){unsafe{
     SHChangeNotify(if created{SHCNE_CREATE}else{SHCNE_UPDATEITEM},flags,Some(p.as_ptr().cast()),None);
     SHChangeNotify(SHCNE_UPDATEDIR,flags,Some(d.as_ptr().cast()),None);
 }}
-fn ensure_in(folder:&Path,root:&Path)->Result<PathBuf>{
+fn ensure_in_mode(folder:&Path,root:&Path,create:bool)->Result<Option<PathBuf>>{
     let _folder=lock_known(folder)?;let(exe,_root,_exe)=checked_exe(root)?;
     let mut free=None;let mut repair=None;
     // Scan all installer-owned candidate names before creating anything. A
     // previous alternate link (primary name used by somebody else) is reused.
     for i in 1..=99{let path=folder.join(if i==1{"Hadal.lnk".into()}else{format!("Hadal ({i}).lnk")});
         match metadata(&path)?{None=>{if free.is_none(){free=Some(path)}},Some(m)if ordinary_file(&m)=>{
-            if let Ok((info,hash))=inspect(&path){match info.decide(&exe,root){Decision::Keep=>{notify(&path,folder,false);return Ok(path)},Decision::Repair=>{if repair.is_none(){repair=Some((path,hash));}},Decision::Preserve=>{}}}
+            if let Ok((info,hash))=inspect(&path){if !create&&!policy::can_repair_silently(info.description==MARKER,same_path(&info.target,&exe)){continue}match info.decide(&exe,root){Decision::Keep=>{notify(&path,folder,false);return Ok(Some(path))},Decision::Repair=>{if repair.is_none(){repair=Some((path,hash));}},Decision::Preserve=>{}}}
         },_=>{}}
     }
+    if !create&&repair.is_none(){return Ok(None)}
     let(destination,previous)=if let Some((path,hash))=repair{(path,Some(hash))}else{(free.ok_or("Все доступные имена ярлыков Hadal заняты; чужие ярлыки оставлены без изменений.")?,None)};
     let mut stage=stage(folder)?;let lock=crate::update_winfile::lock_dirs(&stage.dir)?;
     let next=stage.dir.join("new.lnk");let old=stage.dir.join("old.lnk");write_link(&next,&exe,root)?;
@@ -147,8 +149,14 @@ fn ensure_in(folder:&Path,root:&Path)->Result<PathBuf>{
         if previous.is_some(){if let Err(e)=publish(&old,&destination){return Err(format!("Ярлык не прошёл проверку, прежний сохранён в {}. {e}",old.display()))}}
         stage.keep=false;return Err("Ярлык не прошёл проверку после записи.".into())
     }
-    stage.keep=false;drop(lock);drop(stage);notify(&destination,folder,previous.is_none());Ok(destination)
+    stage.keep=false;drop(lock);drop(stage);notify(&destination,folder,previous.is_none());Ok(Some(destination))
 }
+fn ensure_in(folder:&Path,root:&Path)->Result<PathBuf>{ensure_in_mode(folder,root,true)?.ok_or("Не удалось создать ярлык.".into())}
+/// Update only an existing managed link for this exact installation, never
+/// create one for portable users/opt-outs or transfer another target.
+pub fn repair_start_menu(root:&Path)->Result<()>{let _com=Com::init()?;let folder=known(&FOLDERID_Programs)?;ensure_in_mode(&folder,root,false).map(|_|())}
+pub fn remove_start_menu(root:&Path)->Result<usize>{let _com=Com::init()?;remove_in(&known(&FOLDERID_Programs)?,root)}
+pub fn remove_desktop(root:&Path)->Result<usize>{let _com=Com::init()?;remove_in(&known(&FOLDERID_Desktop)?,root)}
 /// Default current-user Start Menu Programs shortcut, idempotent and safe on
 /// client auto-update; never clobber another installation or custom shortcut.
 pub fn ensure_start_menu(root:&Path)->Result<PathBuf>{let _com=Com::init()?;let folder=known(&FOLDERID_Programs)?;ensure_in(&folder,root)}
@@ -192,8 +200,8 @@ pub fn remove_managed(root:&Path)->Result<usize>{let _com=Com::init()?;let mut n
         for p in [&root,&folder,&other_folder,&old_root]{fs::create_dir(p).unwrap();}
         let source=std::env::var_os("HADAL_SHORTCUT_TEST_EXE").map(PathBuf::from).unwrap_or_else(||std::env::current_exe().unwrap());
         let target=root.join("Hadal.exe");fs::copy(&source,&target).unwrap();assert_eq!(crate::update_winfile::file_product(&target).unwrap(),"Hadal");
-        let p=ensure_in(&folder,&root).unwrap();assert_eq!(p,folder.join("Hadal.lnk"));let(info,digest)=inspect(&p).unwrap();assert!(info.healthy(&target,&root));assert_eq!(info.description,MARKER);
-        assert_eq!(ensure_in(&folder,&root).unwrap(),p);assert_eq!(inspect(&p).unwrap().1,digest,"reinstall must not duplicate/rewrite correctly configured link");
+        assert_eq!(ensure_in_mode(&folder,&root,false).unwrap(),None);assert_eq!(fs::read_dir(&folder).unwrap().count(),0);let p=ensure_in(&folder,&root).unwrap();assert_eq!(p,folder.join("Hadal.lnk"));let(info,digest)=inspect(&p).unwrap();assert!(info.healthy(&target,&root));assert_eq!(info.description,MARKER);
+        assert_eq!(ensure_in_mode(&folder,&root,false).unwrap(),Some(p.clone()));assert_eq!(ensure_in(&folder,&root).unwrap(),p);assert_eq!(inspect(&p).unwrap().1,digest,"reinstall must not duplicate/rewrite correctly configured link");
         // Managed link to a removed old installation must be repaired in place.
         let stale=old_root.join("Hadal.exe");fs::copy(&source,&stale).unwrap();fs::remove_file(&p).unwrap();write_link(&p,&stale,&old_root).unwrap();fs::remove_file(&stale).unwrap();
         let p2=ensure_in(&folder,&root).unwrap();assert_eq!(p2,p);assert!(inspect(&p2).unwrap().0.healthy(&target,&root));assert_eq!(fs::read_dir(&folder).unwrap().count(),1);

@@ -9,7 +9,9 @@ pub fn number(v: &Value) -> i64 {
 pub struct Sticker {
     pub set: i64,
     pub custom: i64,
+    pub needs_repainting:bool,
     pub file: File,
+    pub remote:String,
     pub thumb: Option<File>,
     pub emoji: String,
     pub webp: bool,
@@ -27,7 +29,9 @@ impl Sticker {
         Some(Self {
             set: number(&v["set_id"]),
             custom,
+            needs_repainting:custom!=0&&v["full_type"]["needs_repainting"]==true,
             file,
+            remote:v["sticker"]["remote"]["id"].as_str().filter(|s|s.len()<=4096).unwrap_or_default().into(),
             thumb: File::parse(&v["thumbnail"]["file"]),
             emoji: v["emoji"].as_str().unwrap_or("").chars().take(64).collect(),
             webp: v["format"]["@type"] == "stickerFormatWebp",
@@ -93,3 +97,4 @@ pub fn catalog_next(trending:bool,old:i64,last:i64,raw:usize,added:usize,loaded:
         assert_eq!(catalog_next(true,30,999,4,4,34,34),(34,false));
     }
 }
+#[cfg(test)]mod tint_tests{use super::*;#[test]fn repainting_from_custom_full_type_only(){let mut v=json!({"sticker":{"id":42},"full_type":{"@type":"stickerFullTypeCustomEmoji","custom_emoji_id":"7","needs_repainting":true}});assert!(Sticker::parse(&v).unwrap().needs_repainting);v["full_type"]["@type"]=json!("stickerFullTypeRegular");assert!(!Sticker::parse(&v).unwrap().needs_repainting);}}

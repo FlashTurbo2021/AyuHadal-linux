@@ -17,11 +17,11 @@ impl App{
     pub unsafe fn input_counter(&self,caption:bool)->Option<(String,bool)>{
         let lim=if caption{self.text_limits().caption}else{self.text_limits().text};
         if GetWindowTextLengthW(self.editor).max(0)as usize+128<lim{return None}
-        let used=get_text(self.editor).encode_utf16().count();
+        let used=crate::editor_snapshot::read(self.editor).units;
         let delta=lim as i64-used as i64;
         (delta<=128).then(||(delta.to_string(),delta<0))
     }
-    fn queue_part(&self,chat:i64,format:&Value,reply:Option<i64>)->Result<(),String>{
+    fn queue_part(&self,chat:i64,format:&Value,reply:Option<i64>,target:&Value)->Result<(),String>{
         let body=text_data::source_text(format);
         if !self.send_mode_valid(){return Err("Время запланированной отправки уже прошло.".into())}
         if self.model.borrow().current_id()!=Some(chat)||!self.model.borrow().can_write(){
@@ -38,6 +38,7 @@ impl App{
         if let Some(id)=reply{
             self.book.borrow_mut().reply(seq,id);self.bind_reply(&mut req,id);
         }
+        req["topic_id"]=target.clone();self.book.borrow_mut().destination(seq,chat,self.current_topic(),target);
         self.apply_send_mode(&mut req);
         if !self.send(req){self.book.borrow_mut().cancel(seq);return Err("Очередь Telegram недоступна.".into())}
         Ok(())
@@ -62,7 +63,9 @@ impl App{
         if m.demo{drop(m);self.alert("Длинные сообщения можно отправить после входа в Telegram.");return true}
         let text_allowed=m.may_send(m.active);let file_allowed=m.can_attach(false);
         drop(m);
-        let original=crate::rich::adjust(&self.ui.borrow().format,body);
+        let target=match self.composition_target(chat,reply){Ok(t)=>t,Err(e)=>{self.alert(&e);return true}};
+        let mut original=crate::rich::adjust(&self.ui.borrow().format,body);
+        original["_hadal_send_route"]=json!({"chat":chat,"display":self.current_topic(),"target":target});
         let split=if text_allowed{text_data::split(&original,first,limits.text).ok()}else{None};
         let mut items=Vec::new();
         if let Some(parts)=&split{items.push((1,format!("Разбить на {} частей",parts.len())));}
@@ -71,12 +74,12 @@ impl App{
             items.push((2,if formatted{"Отправить файлом (.json с форматированием)".into()}else{"Отправить текст файлом (.txt)".into()}));
         }
         if items.is_empty(){self.alert("Текст превышает лимит Telegram. Разбиение или файл недоступны в этом чате.");return true}
-        let topic=self.current_topic();
+        let topic=self.current_topic();let profile=self.profile();
         let g=self.geo.get();let r=g.composer().send;
         self.busy.set(true);
         let choice=popup::show(self.hwnd,&items,g.s(r[0]),g.s(r[1]));
         self.busy.set(self.locked.get());
-        if self.locked.get()||choice==0||self.model.borrow().current_id()!=Some(chat)||self.current_topic()!=topic||get_text(self.editor)!=body{return true}
+        if self.locked.get()||choice==0||self.profile()!=profile||self.model.borrow().current_id()!=Some(chat)||self.current_topic()!=topic||get_text(self.editor)!=body||self.composition_target(chat,reply).as_ref()!=Ok(&target){return true}
         if !self.send_mode_valid(){self.alert("Время запланированной отправки уже прошло.");return true}
         if !self.validate_reply_quote(){return true}
         if choice==1{
@@ -85,7 +88,7 @@ impl App{
             if !uploads.is_empty(){
                 self.ui.borrow_mut().format=chunks[0].format.clone();
                 let count=uploads.len();
-                if let Err(e)=self.send_files(chat,uploads,text_data::source_text(&chunks[0].format),reply){
+                if let Err(e)=self.send_files_to(chat,uploads,text_data::source_text(&chunks[0].format),reply,&target){
                     let consumed=if self.ui.borrow().uploads.len()<count{chunks[0].end}else{0};
                     self.long_error(&original,consumed,reply,&e);return true
                 }
@@ -95,7 +98,7 @@ impl App{
             for (i,c) in chunks.iter().enumerate().skip(first_index){
                 self.ui.borrow_mut().format=c.format.clone();
                 let part_reply=if i==0{reply}else{None};
-                if let Err(e)=self.queue_part(chat,&c.format,part_reply){
+                if let Err(e)=self.queue_part(chat,&c.format,part_reply,&target){
                     self.long_error(&original,c.start,reply,&e);return true
                 }
                 if i==0{self.ui.borrow_mut().reply=None;}
@@ -185,7 +188,12 @@ impl App{
             }
             if op=="text_limit"{return true}
         }
-        if !op.starts_with("scheduled_"){return false}
+        if !op.starts_with("scheduled_"){
+            if self.model.borrow().current_id().is_some_and(|chat|text_data::schedule_invalidated(v,chat)){
+                self.ui.borrow_mut().scheduled_token=0;
+            }
+            return false
+        }
         if !self.valid_schedule_event(ex){return true}
         let chat=text_data::num(&ex["chat"]).unwrap_or(0);
         let token=ex["token"].clone();
@@ -211,7 +219,7 @@ impl App{
             },
             "scheduled_item"=>{
                 let id=text_data::num(&ex["id"]).unwrap_or(0);
-                if v["@type"]=="message"&&text_data::num(&v["id"])==Some(id)&&text_data::num(&v["chat_id"])==Some(chat)&&v["scheduling_state"].is_object()&&text_data::in_topic(&ex["target"],v){
+                if text_data::scheduled_server_id(id)&&v["@type"]=="message"&&text_data::num(&v["id"])==Some(id)&&text_data::num(&v["chat_id"])==Some(chat)&&v["scheduling_state"].is_object()&&text_data::in_topic(&ex["target"],v){
                     let preview=crate::rich::preview_content_for(chat,crate::live::number(&v["sender_id"]["user_id"]),&v["content"]);
                     let mut e=ex.clone();e["op"]=json!("scheduled_properties");e["preview"]=json!(preview.chars().take(240).collect::<String>());e["state"]=v["scheduling_state"].clone();e["album"]=v["media_album_id"].clone();
                     self.send(json!({"@type":"getMessageProperties","chat_id":chat,"message_id":id,"@extra":e}));
@@ -223,13 +231,13 @@ impl App{
                 let state=&ex["state"];let mut items=Vec::new();
                 if edit&&state["@type"]!="messageSchedulingStateSendWhenVideoProcessed"{items.push((1,"Перенести время…".into()));}
                 if edit{items.push((2,"Отправить сейчас".into()));}
-                if (all||own)&&state["@type"]=="messageSchedulingStateSendAtDate"{items.push((3,"Отменить отправку".into()));}
+                if (all||own)&&text_data::cancellable_scheduled(text_data::num(&ex["id"]).unwrap_or(0),state,crate::date_ui::now()){items.push((3,"Отменить отправку".into()));}
                 if items.is_empty(){self.alert("Telegram не разрешает изменить время этого сообщения.");return true}
                 let g=self.geo.get();self.busy.set(true);let n=popup::show(self.hwnd,&items,g.s(g.side+40),g.s(g.h-240));self.busy.set(self.locked.get());
                 if n==0||!self.valid_schedule_event(ex){return true}
                 let new_state=if n==1{self.busy.set(true);let when=crate::date_ui::choose_schedule(self.hwnd);self.busy.set(self.locked.get());let Some(when)=when else{return true};let Some(state)=text_data::reschedule_state(state,Some(when),crate::date_ui::now())else{self.alert("Недопустимое новое время.");return true};state}else if n==2{Value::Null}else if n==3{Value::Null}else{return true};
                 let label=match n{1=>"Перенести отправку",2=>"Отправить сейчас",_=>"Отменить отправку"};
-                let detail=if n==3{"Сообщение будет удалено из очереди, если оно всё ещё ожидает отправки."}else{"Telegram изменит срок также для сообщений одного альбома или пересланных вместе с выбранным сообщением."};
+                let detail=if n==3{"Сообщение будет удалено из очереди, если оно всё ещё ожидает отправки. Оно может успеть отправиться до отмены; уже доставленное сообщение не удаляется."}else{"Telegram изменит срок также для сообщений одного альбома или пересланных вместе с выбранным сообщением."};
                 let repeat=text_data::num(&state["repeat_period"]).unwrap_or(0);let repeat_note=if repeat>0&&n==1{"\nПериод повторения сохраняется."}else if repeat>0&&n==2{"\nНемедленная отправка отменяет прежнее расписание."}else{""};
                 if !self.valid_schedule_event(ex)||!self.approve(label,&format!("{}?\n{}\n{detail}{repeat_note}",label,ex["preview"].as_str().unwrap_or("")),label)||!self.valid_schedule_event(ex){return true}
                 let mut e=ex.clone();e["op"]=json!("scheduled_verify");e["choice"]=json!(n);e["new_state"]=new_state;
@@ -237,14 +245,14 @@ impl App{
             },
             "scheduled_verify"=>{
                 let id=text_data::num(&ex["id"]).unwrap_or(0);let n=ex["choice"].as_u64().unwrap_or(0);
-                if v["@type"]!="message"||text_data::num(&v["id"])!=Some(id)||text_data::num(&v["chat_id"])!=Some(chat)||v["scheduling_state"]!=ex["state"]||v["media_album_id"]!=ex["album"]||!text_data::in_topic(&ex["target"],v){self.alert("Сообщение или его расписание изменилось. Ничего не отправлено и не удалено.");return true}
-                if n==3&&!(v["scheduling_state"]["@type"]=="messageSchedulingStateSendAtDate"&&text_data::num(&v["scheduling_state"]["send_date"]).is_some_and(|ts|ts>crate::date_ui::now()+5)){self.alert("Невозможно безопасно отменить отправку: срок уже близок.");return true}
+                if !text_data::scheduled_server_id(id)||v["@type"]!="message"||text_data::num(&v["id"])!=Some(id)||text_data::num(&v["chat_id"])!=Some(chat)||v["scheduling_state"]!=ex["state"]||v["media_album_id"]!=ex["album"]||!text_data::in_topic(&ex["target"],v){self.alert("Сообщение или его расписание изменилось. Ничего не отправлено и не удалено.");return true}
+                if n==3&&!text_data::cancellable_scheduled(id,&v["scheduling_state"],crate::date_ui::now()){self.alert("Невозможно безопасно отменить отправку: срок уже близок.");return true}
                 let mut e=ex.clone();e["op"]=json!("scheduled_recheck");self.send(json!({"@type":"getMessageProperties","chat_id":chat,"message_id":id,"@extra":e}));
             },
             "scheduled_recheck"=>{
-                if v["@type"]!="messageProperties"{return true}let id=text_data::num(&ex["id"]).unwrap_or(0);let n=ex["choice"].as_u64().unwrap_or(0);
+                if v["@type"]!="messageProperties"{return true}let id=text_data::num(&ex["id"]).unwrap_or(0);if !text_data::scheduled_server_id(id){return true}let n=ex["choice"].as_u64().unwrap_or(0);
                 let mut e=ex.clone();e["op"]=json!("scheduled_done");
-                if n==3{let all=v["can_be_deleted_for_all_users"]==true;let own=v["can_be_deleted_only_for_self"]==true;if !all&&!own||text_data::num(&ex["state"]["send_date"]).is_none_or(|ts|ts<=crate::date_ui::now()+5){self.alert("Право или срок отмены изменились.");return true}self.send(json!({"@type":"deleteMessages","chat_id":chat,"message_ids":[id],"revoke":all,"@extra":e}));}
+                if n==3{let all=v["can_be_deleted_for_all_users"]==true;let own=v["can_be_deleted_only_for_self"]==true;if !all&&!own||!text_data::cancellable_scheduled(id,&ex["state"],crate::date_ui::now()){self.alert("Право или срок отмены изменились.");return true}self.send(json!({"@type":"deleteMessages","chat_id":chat,"message_ids":[id],"revoke":all,"@extra":e}));}
                 else if n==1||n==2{if v["can_edit_scheduling_state"]!=true||n==1&&text_data::num(&ex["new_state"]["send_date"]).is_none_or(|ts|ts<=crate::date_ui::now()+5){self.alert("Право или новое время изменились.");return true}self.send(json!({"@type":"editMessageSchedulingState","chat_id":chat,"message_id":id,"scheduling_state":ex["new_state"],"@extra":e}));}
             },
             "scheduled_done"=>if v["@type"]=="ok"{self.alert(match ex["choice"].as_u64(){Some(1)=>"Время отправки изменено.",Some(2)=>"Telegram принял команду немедленной отправки.",_=>"Отложенное сообщение отменено."});if self.valid_schedule_event(ex){let mut e=ex.clone();e["op"]=json!("scheduled_list");self.send(json!({"@type":"getChatScheduledMessages","chat_id":chat,"@extra":e}));}},

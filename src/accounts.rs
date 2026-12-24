@@ -46,7 +46,7 @@ impl App {
                 !matches!(ty,"getCallbackQueryAnswer"|"getInlineQueryResults"|"getWebPageInstantView"|"getLoginUrl"|"getWebAppLinkUrl"|"getWebAppUrl"|"getMainWebApp");
             let quiet_option=ty=="setOption"&&v["name"]=="notification_group_count_max"&&v["value"]["value"]==0;
             let cancel_typing=ty=="sendChatAction"&&v["action"]["@type"]=="chatActionCancel";
-            let cancel_preview=ty=="cancelDownloadFile"&&v["@extra"]["op"]=="autoload_cancel";
+            let cancel_preview=ty=="cancelDownloadFile"&&matches!(v["@extra"]["op"].as_str(),Some("autoload_cancel"|"emoji_sound_cancel"));
             let clean_secret=matches!(ty,"cancelDownloadFile"|"getFile"|"deleteFile")&&v["@extra"]["op"]=="secret_chat"&&matches!(v["@extra"]["action"].as_str(),Some("media_cancel"|"media_cleanup_get"|"media_delete"));
             let close_secret=ty=="closeChat"&&v["@extra"]["op"]=="secret_chat"&&crate::secret_data::is_secret(crate::live::number(&v["chat_id"]));
             let close_miniapp=ty=="closeWebApp"&&crate::live::number(&v["web_app_launch_id"])!=0;
@@ -68,6 +68,8 @@ impl App {
     }
 
     pub fn disconnect(&self) {
+        crate::startup_timing::clear();
+        crate::ui_bench::live_clear();
         unsafe{self.reading_reset();}
         self.local_extras.borrow_mut().clear();
         self.story_reset();self.reader_media_disconnect();self.poll_voters_reset();self.checklist_reset();self.article_map_reset();
@@ -101,7 +103,7 @@ impl App {
     }
     pub fn show_editor(&self) -> bool {
         let ui = self.ui.borrow();
-        !self.locked.get() && !self.panel.open() && !self.contact_is_open()
+        !self.resume.borrow().load_failed && !self.locked.get() && !self.panel.open() && !self.contact_is_open()
             && self.model.borrow().can_write()
             && ui.zoom.is_none()
             && ui.selected.is_empty()
@@ -121,6 +123,7 @@ impl App {
         if (IsWindowVisible(self.editor) != 0) != show || IsWindowVisible(self.hwnd) == 0 {
             ShowWindow(self.editor, if show { SW_SHOWNA } else { SW_HIDE });
         }
+        crate::startup_timing::editor_ready(self);
     }
     pub unsafe fn update_input(&self, text: &[u16]) {
         self.updating.set(true);
@@ -132,12 +135,13 @@ impl App {
             let req=SETTEXTEX{flags:ST_DEFAULT,codepage:1200};
             SendMessageW(self.editor,EM_SETTEXTEX,(&req as *const SETTEXTEX)as usize,wide(&s).as_ptr()as isize);
         }else{SetWindowTextW(self.editor, wide(&s).as_ptr());}
-        PostMessageW(self.hwnd, RESIZE_INPUT, 0, 0);
+        crate::editor_snapshot::invalidate(self.editor);self.schedule_resize();
         self.updating.set(false);
         self.apply_editor_format();
         self.input_visible();
     }
     pub unsafe fn reset_model(&self, label: &str, bot: bool, demo: bool) {
+        self.backing.borrow_mut().release();crate::rich_layout::release_text_rasters();
         self.local_extras.borrow_mut().clear();
         self.nav_reset();self.show_topics(false);
         self.loading.set(false);
@@ -194,8 +198,9 @@ impl App {
         }
         self.disconnect();
         self.reset_model(&p.name, p.bot, false);
+        crate::startup_timing::connect();
         if !p.bot{match profiles::qr_proxy_backup(&p,None){Ok(mut backup)=>{if let Some(rows)=backup.as_array_mut(){self.account_ui.qr_restore.replace(std::mem::take(rows));self.account_ui.qr_restore_boot.set(!self.account_ui.qr_restore.borrow().is_empty());}config::clear_value(&mut backup);},Err(e)=>self.alert(&format!("Не удалось прочитать защищённую резервную копию прокси. {e}"))}}
-        match Session::spawn(self.hwnd as isize, p, self.retiring.take()) {
+        match Session::spawn(self.hwnd as isize, p, &self.retiring) {
             Ok(session) => {
                 self.session.replace(Some(session));
             }
@@ -724,7 +729,7 @@ impl App {
         let Some(p)=self.profile()else{return};let rows=self.account_ui.qr_restore.take();
         self.disconnect();self.reset_model(&p.name,p.bot,false);
         self.account_ui.qr_restore.replace(rows);self.account_ui.qr_restoring.set(true);self.account_ui.qr_restore_login.set(true);self.account_ui.force_phone.set(true);
-        match Session::spawn(self.hwnd as isize,p,self.retiring.take()){
+        match Session::spawn(self.hwnd as isize,p,&self.retiring){
             Ok(s)=>{self.session.replace(Some(s));},Err(e)=>{self.account_ui.clear();self.alert(&e);}
         }
     }

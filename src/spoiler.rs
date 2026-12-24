@@ -53,7 +53,7 @@ impl App{
     pub unsafe fn sync_text_effects(&self){
         let enabled=self.text_effects_visible();
         let mut ui=self.ui.borrow_mut();
-        let particles=enabled&&crate::visual_system::motion_enabled(self.preferences.get().motion)&&!ui.spoiler_covers.is_empty();
+        let particles=enabled&&crate::visual_system::motion_enabled(self.preferences.get().effective_motion())&&!ui.spoiler_covers.is_empty();
         let dates=enabled&&ui.date_hits.iter().any(|h|h.date.style==crate::date_data::Style::Relative);
         let interval=if particles{INTERVAL}else if dates{1000}else{0};
         if ui.text_effects_interval!=interval{
@@ -77,7 +77,7 @@ impl App{
             InvalidateRect(self.hwnd,&crate::motion::area(self.geo.get()),0);
             return
         }
-        if !crate::visual_system::motion_enabled(self.preferences.get().motion)||ui.spoiler_covers.is_empty(){return}
+        if !crate::visual_system::motion_enabled(self.preferences.get().effective_motion())||ui.spoiler_covers.is_empty(){return}
         let dc=GetDC(self.hwnd);
         if dc.is_null(){return}
         let t=phase(true);

@@ -19,18 +19,15 @@ pub struct Frame {
     dh: i32,
     stamp: Option<(u8, u32)>,
     shapes: RefCell<Vec<(RECT, i32, u32)>>,
+    mask_valid:std::cell::Cell<bool>,
 }
 impl Frame {
     pub fn release(&mut self) {
         *self = Self::default();
     }
-    pub fn update(&mut self, g: Geo, kind: u8, t: f32) {
-        let area = g.rect(
-            g.side,
-            HEAD,
-            g.w - g.side + 1,
-            g.h - HEAD - BOTTOM - g.extra,
-        );
+    #[cfg(test)]pub fn update(&mut self,g:Geo,kind:u8,t:f32){self.update_area(area(g),kind,t)}
+    pub fn update_area(&mut self,area:RECT,kind:u8,t:f32){
+        if self.x!=area.left||self.y!=area.top||self.dw!=area.right-area.left||self.dh!=area.bottom-area.top{self.mask_valid.set(false);self.shapes.get_mut().clear();}
         let dw = (area.right - area.left).max(1);
         let dh = (area.bottom - area.top).max(1);
         self.x = area.left;
@@ -55,7 +52,7 @@ impl Frame {
         wall::render(&mut self.pixels, w as usize, h as usize, t, kind);
     }
     pub unsafe fn paint(&self, dc: HDC) {
-        self.shapes.borrow_mut().clear();
+        self.shapes.borrow_mut().clear();self.mask_valid.set(true);
         self.blit(dc);
     }
     pub fn remember(&self, b: RECT, r: i32, c: u32) {
@@ -64,61 +61,24 @@ impl Frame {
     // Keep existing message pixels and glyphs on screen between WM_PAINT events.
     // Only the background and corners need new samples. For scaled surfaces,
     // fall back to the full renderer so that text always stays at native DPI.
-    pub unsafe fn animate(&mut self, dc: HDC, g: Geo, kind: u8, t: f32) -> bool {
-        let a = area(g);
-        if self.w != self.dw
-            || self.h != self.dh
-            || self.x != a.left
-            || self.y != a.top
-            || self.w != a.right - a.left
-            || self.h != a.bottom - a.top
-            || self.shapes.get_mut().is_empty()
-        {
-            return false;
-        }
-        let saved = SaveDC(dc);
-        if saved == 0 {
-            return false;
-        }
-        self.update(g, kind, t);
-        for &(b, r, c) in self.shapes.get_mut().iter() {
-            ExcludeClipRect(dc, b.left + r, b.top, b.right - r, b.bottom);
-            ExcludeClipRect(dc, b.left, b.top + r, b.right, b.bottom - r);
-            for j in 0..r {
-                for i in 0..r {
-                    let dx = 2 * (r - i) - 1;
-                    let dy = 2 * (r - j) - 1;
-                    let dd = dx * dx + dy * dy;
-                    if dd > (2 * r + 1).pow(2) {
-                        continue;
-                    }
-                    let coverage = if dd < (2 * r - 1).pow(2) {
-                        1.0
-                    } else {
-                        ((2 * r + 1) as f32 - (dd as f32).sqrt()) * 0.5
-                    };
-                    for y in [b.top + j - self.y, b.bottom - 1 - j - self.y] {
-                        if !(0..self.h).contains(&y) {
-                            continue;
-                        }
-                        for x in [b.left + i - self.x, b.right - 1 - i - self.x] {
-                            if !(0..self.w).contains(&x) {
-                                continue;
-                            }
-                            let pixel = &mut self.pixels[(y * self.w + x) as usize];
-                            // Foreground and wallpaper share the same neutral palette.
-                            let lo = (*pixel & 255) as f32;
-                            *pixel =
-                                ((lo + ((c & 255) as f32 - lo) * coverage + 0.5) as u32) * 0x10101;
-                        }
-                    }
-                }
-            }
-        }
-        self.blit(dc);
-        self.stamp = None;
-        RestoreDC(dc, saved);
-        true
+    #[cfg(test)]pub unsafe fn animate(&mut self,dc:HDC,g:Geo,kind:u8,t:f32)->bool{self.animate_area(dc,area(g),kind,t)}
+    pub unsafe fn animate_area(&mut self,dc:HDC,a:RECT,kind:u8,t:f32)->bool{
+        if !self.mask_valid.get()||self.x!=a.left||self.y!=a.top||self.dw!=a.right-a.left||self.dh!=a.bottom-a.top{return false}
+        let saved=SaveDC(dc);if saved==0{return false}self.update_area(a,kind,t);IntersectClipRect(dc,a.left,a.top,a.right,a.bottom);
+        for &(b,_,_) in self.shapes.get_mut().iter(){ExcludeClipRect(dc,b.left,b.top,b.right,b.bottom);}self.blit(dc);RestoreDC(dc,saved);
+        let saved=SaveDC(dc);if saved==0{return true}IntersectClipRect(dc,a.left,a.top,a.right,a.bottom);
+        let shapes=self.shapes.borrow();
+        for &(b,r,c) in shapes.iter(){if r==0{continue}for j in 0..r{for i in 0..r{
+            let dx=2*(r-i)-1;let dy=2*(r-j)-1;let dd=dx*dx+dy*dy;if dd<(2*r-1).pow(2){continue}
+            let coverage=if dd>(2*r+1).pow(2){0.0}else{((2*r+1)as f32-(dd as f32).sqrt())*0.5};
+            for y in [b.top+j,b.bottom-1-j]{for x in [b.left+i,b.right-1-i]{
+                if x<a.left||x>=a.right||y<a.top||y>=a.bottom{continue}
+                if shapes.iter().any(|(other,_,_)|(other.left!=b.left||other.top!=b.top||other.right!=b.right||other.bottom!=b.bottom)&&x>=other.left&&x<other.right&&y>=other.top&&y<other.bottom){continue}
+                let bg=self.color(x,y);let mix=|shift:u32|{let lo=((bg>>shift)&255)as f32;let hi=((c>>shift)&255)as f32;((lo+(hi-lo)*coverage+0.5)as u32)<<shift};
+                SetPixelV(dc,x,y,crate::gdi::rgb(mix(16)|mix(8)|mix(0)));
+            }}
+        }}}
+        RestoreDC(dc,saved);true
     }
     unsafe fn blit(&self, dc: HDC) {
         let mut info: BITMAPINFO = std::mem::zeroed();
@@ -176,4 +136,25 @@ pub fn area(g: Geo) -> RECT {
         g.w - g.side + 1,
         g.h - HEAD - BOTTOM - g.extra,
     )
+}
+
+#[cfg(test)]
+mod tests{
+ use super::*;use crate::gdi::{Fonts,Pen};
+ struct Canvas{dc:HDC,bmp:HBITMAP,old:HGDIOBJ,bits:*mut u32,w:i32,h:i32}
+ impl Canvas{unsafe fn new(screen:HDC,w:i32,h:i32)->Self{let dc=CreateCompatibleDC(screen);let mut bi:BITMAPINFO=std::mem::zeroed();bi.bmiHeader.biSize=size_of::<BITMAPINFOHEADER>()as u32;bi.bmiHeader.biWidth=w;bi.bmiHeader.biHeight=-h;bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;let mut bits=std::ptr::null_mut();let bmp=CreateDIBSection(screen,&bi,DIB_RGB_COLORS,&mut bits,std::ptr::null_mut(),0);assert!(!dc.is_null()&&!bmp.is_null()&&!bits.is_null());let old=SelectObject(dc,bmp);Self{dc,bmp,old,bits:bits.cast(),w,h}}
+ unsafe fn pixels(&self)->Vec<u32>{GdiFlush();std::slice::from_raw_parts(self.bits,(self.w*self.h)as usize).iter().map(|p|p&0x00ff_ffff).collect()}}
+ impl Drop for Canvas{fn drop(&mut self){unsafe{SelectObject(self.dc,self.old);DeleteObject(self.bmp);DeleteDC(self.dc);}}}
+ #[test]fn scaled_wallpaper_direct_frame_matches_forced_full_reference(){unsafe{
+  let screen=GetDC(std::ptr::null_mut());assert!(!screen.is_null());
+  for (w,h,dpi) in [(900,580,96),(1800,1050,144),(2300,1300,192)]{
+   let a=Canvas::new(screen,w,h);let b=Canvas::new(screen,w,h);let geo=Geo::from_pixels(w,h,dpi);let region=RECT{left:0,top:0,right:w,bottom:h};let fonts=Fonts::new(dpi);let mut first=Frame::default();let mut reference=Frame::default();
+   let draw=|dc:HDC,frame:&Frame|{frame.paint(dc);let p=Pen{dc,g:geo,fonts:&fonts,underlay:Some(frame)};p.pill(30,40,220,95,14,0x363636,0x141414);p.pill(290,180,260,95,14,0x505050,0x141414);};
+   first.update_area(region,1,0.);draw(a.dc,&first);let old=a.pixels();
+   assert!(first.animate_area(a.dc,region,1,1.2));reference.update_area(region,1,1.2);draw(b.dc,&reference);
+   let direct=a.pixels();let full=b.pixels();let changed=old.iter().zip(&direct).filter(|(a,b)|a!=b).count();assert!(changed>100);
+   let differences=direct.iter().zip(&full).filter(|(a,b)|a!=b).count();assert_eq!(differences,0,"scaled direct vs forced-full at {w}x{h}, DPI {dpi}; first difference {:?}",direct.iter().zip(&full).position(|(a,b)|a!=b));
+  }
+  ReleaseDC(std::ptr::null_mut(),screen);
+ }}
 }

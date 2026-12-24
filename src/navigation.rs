@@ -62,24 +62,24 @@ impl App {
     pub fn nav_leave_current(&self,remember:bool){
         if !self.nav.replay.get(){self.nav.restore_pending.replace(None);}
         let profile=self.nav_ensure_profile();let Some(view)=self.nav_current_view()else{return};let mut trail=self.nav.trail.borrow_mut();if remember&&!self.nav.replay.get(){trail.remember(view);}else{trail.visit(view);}drop(trail);
-        let m=self.model.borrow();let Some(c)=m.selected()else{return};if profile.is_empty()||c.loading||c.retry.is_some()||c.private||m.stream||c.recent.is_empty()||c.recent.len()>180||c.recent.iter().any(|l|{let d=&l.data;d.protected||d.restricted||!d.archive_safe||d.local_deleted||d.pending||d.failed}){return}
+        let m=self.model.borrow();let Some(c)=m.selected()else{return};if !self.resume.borrow().dev_archive.policy.allowed(view.key.chat)||profile.is_empty()||c.loading||c.retry.is_some()||c.private||m.stream||c.recent.is_empty()||c.recent.len()>180||c.recent.iter().any(|l|{let d=&l.data;d.protected||d.restricted||!d.archive_safe||d.local_deleted||d.pending||d.failed}){return}
         // At most six bounded, unchanged page slices; invalidated by server
         // message/privacy updates, account changes, and local PIN lock.
         let bytes=c.recent.iter().map(|l|l.body.len()+l.data.text.len()+l.data.format.to_string().len()).sum::<usize>();if bytes>2*1024*1024{return}
         let mut cache=self.nav.cache.borrow_mut();cache.retain(|x|x.profile==profile&&x.view.key!=view.key&&x.stored.elapsed()<Duration::from_secs(600));cache.push_front(CachedView{profile,view,rows:c.recent.clone(),older:c.has_more,newer:c.newer,stored:Instant::now()});cache.truncate(6);
     }
     pub fn nav_apply_cached(&self,c:&mut Chat,requested:View)->bool{
-        let profile=self.nav_profile();if profile.is_empty()||c.private{return false}let mut cache=self.nav.cache.borrow_mut();let Some(i)=cache.iter().position(|v|v.profile==profile&&v.view.key==requested.key&&v.stored.elapsed()<Duration::from_secs(600)&&(!requested.latest||!v.newer)&&requested.anchor().is_none_or(|(id,_)|v.rows.iter().any(|l|l.data.id==id)))else{return false};let Some(v)=cache.remove(i)else{return false};c.recent=v.rows;c.has_more=v.older;c.newer=v.newer;c.loading=false;c.retry=None;c.page_token=c.page_token.wrapping_add(1);c.position=None;c.visible.set(None);c.anchor.set(requested.anchor());self.scroll.set(if requested.latest{0}else{requested.offset.max(0)});self.nav.suppress_read.set(!requested.latest);true
+        let profile=self.nav_profile();if profile.is_empty()||c.private||!self.resume.borrow().dev_archive.policy.allowed(requested.key.chat){return false}let mut cache=self.nav.cache.borrow_mut();let Some(i)=cache.iter().position(|v|v.profile==profile&&v.view.key==requested.key&&v.stored.elapsed()<Duration::from_secs(600)&&(!requested.latest||!v.newer)&&requested.anchor().is_none_or(|(id,_)|v.rows.iter().any(|l|l.data.id==id)))else{return false};let Some(v)=cache.remove(i)else{return false};c.recent=v.rows;c.has_more=v.older;c.newer=v.newer;c.loading=false;c.retry=None;c.page_token=c.page_token.wrapping_add(1);c.position=None;c.visible.set(None);c.anchor.set(requested.anchor());self.scroll.set(if requested.latest{0}else{requested.offset.max(0)});self.nav.suppress_read.set(!requested.latest);true
     }
     pub fn nav_invalidate_event(&self,v:&Value){
         let ty=v["@type"].as_str().unwrap_or_default();let chat=match ty{"updateNewMessage"|"updateMessageSendSucceeded"|"updateMessageSendFailed"=>crate::live::number(&v["message"]["chat_id"]),"updateMessageContent"|"updateMessageEdited"|"updateDeleteMessages"|"updateMessageInteractionInfo"|"updateMessageIsPinned"|"updateMessageUnreadReactions"|"updateChatLastMessage"|"updateChatHasProtectedContent"|"updateChatMessageAutoDeleteTime"|"updateChatReadInbox"=>crate::live::number(&v["chat_id"]),_=>0};
         if chat!=0{self.nav.cache.borrow_mut().retain(|x|x.view.key.chat!=chat);if ty=="updateChatHasProtectedContent"&&v["has_protected_content"]==true||ty=="updateChatMessageAutoDeleteTime"&&crate::live::number(&v["message_auto_delete_time"])>0{self.nav.trail.borrow_mut().remove_chat(chat);}}
-        if matches!(ty,"updateSupergroup"|"updateBasicGroup"){let group=&v[if ty=="updateSupergroup"{"supergroup"}else{"basic_group"}];let status=&group["status"];let revoked=matches!(status["@type"].as_str().unwrap_or_default(),"chatMemberStatusLeft"|"chatMemberStatusBanned")||matches!(status["@type"].as_str().unwrap_or_default(),"chatMemberStatusCreator"|"chatMemberStatusRestricted")&&status["is_member"]!=true;if revoked{let id=crate::live::number(&group["id"]);if let Ok(m)=self.model.try_borrow(){let chats=m.chats.iter().filter(|c|if ty=="updateSupergroup"{c.supergroup==id}else{c.basic_group==id}).filter_map(|c|c.real.as_ref().map(|d|d.id)).collect::<Vec<_>>();for chat in chats{self.nav.cache.borrow_mut().retain(|v|v.view.key.chat!=chat);self.nav.trail.borrow_mut().remove_chat(chat);}}}}
+        if matches!(ty,"updateSupergroup"|"updateBasicGroup"){let group=&v[if ty=="updateSupergroup"{"supergroup"}else{"basic_group"}];let status=&group["status"];let revoked=matches!(status["@type"].as_str().unwrap_or_default(),"chatMemberStatusLeft"|"chatMemberStatusBanned")||matches!(status["@type"].as_str().unwrap_or_default(),"chatMemberStatusCreator"|"chatMemberStatusRestricted")&&status["is_member"]!=true;if revoked{let id=crate::live::number(&group["id"]);if let Ok(m)=self.model.try_borrow(){let chats=m.chats.iter().filter(|c|if ty=="updateSupergroup"{c.supergroup==id}else{c.basic_group==id}).filter_map(|c|c.real.as_ref().map(|d|d.id)).collect::<Vec<_>>();drop(m);for chat in chats{self.nav.cache.borrow_mut().retain(|v|v.view.key.chat!=chat);self.nav.trail.borrow_mut().remove_chat(chat);let mut m=self.model.borrow_mut();if let Some(&i)=m.ids.get(&chat){let c=&mut m.chats[i];c.recent.clear();c.anchor.set(None);c.visible.set(None);c.position=None;c.loading=false;c.retry=None;c.page_token=c.page_token.wrapping_add(1);c.has_more=false;c.newer=false;}}self.nav_cancel_seek();}}}
     }
     /// A position requested by a user action or history replay. If the
     /// message is already in the loaded slice, only the layout anchor changes.
-    pub unsafe fn nav_apply_view(&self,v:View)->bool{
-        let m=self.model.borrow();if m.current_id()!=Some(v.key.chat)||m.selected().is_none_or(|c|c.forum.active!=v.key.topic){return false}let idx=m.active;drop(m);
+    pub unsafe fn nav_apply_view(&self,v:View)->bool{self.nav.scroll.borrow_mut().cancel_deferred();
+        let m=self.model.borrow();if self.resume.borrow().dev_archive.policy.access_revoked(v.key.chat)||m.current_id()!=Some(v.key.chat)||m.selected().is_none_or(|c|c.forum.active!=v.key.topic){return false}let idx=m.active;drop(m);
         let mut m=self.model.borrow_mut();let bot=m.bot;let c=&mut m.chats[idx];c.highlight=if v.latest{0}else{v.row};c.position=None;
         if v.latest&&!c.newer&&!c.loading&&c.retry.is_none()&&!c.recent.is_empty(){c.anchor.set(None);self.scroll.set(0);self.nav.suppress_read.set(false);drop(m);self.redraw();self.viewed();return true}
         if !v.latest&&v.anchor().is_some_and(|(id,_)|c.recent.iter().any(|r|r.data.id==id))&&!c.loading&&c.retry.is_none(){c.anchor.set(v.anchor());self.scroll.set(v.offset.max(0));self.nav.suppress_read.set(true);drop(m);self.redraw();return true}
@@ -90,13 +90,13 @@ impl App {
         let from=v.anchor().map_or(0,|a|a.0);let mut req=c.forum.history(v.key.chat,from);req["@extra"]["reset"]=json!(true);req["@extra"]["target"]=json!(from);req["@extra"]["nav_exact"]=json!(true);if v.latest{req["@extra"]["latest"]=json!(true);}if from>0{req["offset"]=json!(-20);}self.request_page(c,req);drop(m);self.redraw();true
     }
     pub unsafe fn nav_restore_view(&self,v:View)->bool{
-        let m=self.model.borrow();let Some(&idx)=m.ids.get(&v.key.chat)else{return false};let c=&m.chats[idx];if c.private||m.stream{return false}if v.key.topic>0&&!c.forum.topics.iter().any(|t|t.id==v.key.topic){if !m.is_forum(idx){return false}drop(m);let token=self.nav.seek_token.get().wrapping_add(1).max(1);self.nav.seek_token.set(token);self.nav.restore_pending.replace(Some((token,self.nav_profile(),v)));if !self.send(json!({"@type":"getForumTopic","chat_id":v.key.chat,"forum_topic_id":v.key.topic,"@extra":{"op":"nav_restore_topic","token":token}})){self.nav.restore_pending.replace(None);return false}return true}if v.key.topic<0&&!m.group_state.scopes.get(&v.key.topic).is_some_and(|s|s.chat==v.key.chat){return false}drop(m);
+        let m=self.model.borrow();let Some(&idx)=m.ids.get(&v.key.chat)else{return false};let c=&m.chats[idx];if c.private||m.stream||self.resume.borrow().dev_archive.policy.access_revoked(v.key.chat){return false}if v.key.topic>0&&!c.forum.topics.iter().any(|t|t.id==v.key.topic){if !m.is_forum(idx){return false}drop(m);let token=self.nav.seek_token.get().wrapping_add(1).max(1);self.nav.seek_token.set(token);self.nav.restore_pending.replace(Some((token,self.nav_profile(),v)));if !self.send(json!({"@type":"getForumTopic","chat_id":v.key.chat,"forum_topic_id":v.key.topic,"@extra":{"op":"nav_restore_topic","token":token}})){self.nav.restore_pending.replace(None);return false}return true}if v.key.topic<0&&!m.group_state.scopes.get(&v.key.topic).is_some_and(|s|s.chat==v.key.chat){return false}drop(m);
         let _guard=self.nav_replay();self.nav.unread_seek.replace(None);self.show_topics(false);if self.model.borrow().current_id()!=Some(v.key.chat){self.select(idx);}if self.model.borrow().current_id()!=Some(v.key.chat){return false}self.show_topics(false);if self.current_topic()!=v.key.topic{self.switch_topic(v.key.topic);}if self.current_topic()!=v.key.topic{return false}self.nav_apply_view(v)
     }
     pub unsafe fn nav_restore_event(&self,v:&Value)->bool{if v["@extra"]["op"]!="nav_restore_topic"{return false}let Some((token,profile,view))=self.nav.restore_pending.borrow().clone()else{return true};if v["@extra"]["token"].as_u64()!=Some(token){return true}self.nav.restore_pending.replace(None);if self.locked.get()||self.nav_profile()!=profile{return true}if v["@type"]=="forumTopic"&&crate::live::number(&v["info"]["chat_id"])==view.key.chat&&crate::live::number(&v["info"]["forum_topic_id"])==i64::from(view.key.topic)&&v["info"]["is_hidden"]!=true{self.model.borrow_mut().topic_update(v);if !self.nav_restore_view(view){self.alert("Не удалось восстановить тему.");}}else{self.alert("Тема недоступна.");}true}
     pub unsafe fn nav_step(&self,forward:bool){let Some(current)=self.nav_current_view()else{return};for _ in 0..64{let target=self.nav.trail.borrow_mut().step(current,forward);let Some(v)=target else{return};if self.nav_restore_view(v){return}self.nav.trail.borrow_mut().failed_step(current,forward);}}
     pub fn history_leave_position(&self,m:&Model)->Option<View>{let c=m.selected()?;let d=c.real.as_ref()?;if c.private||m.stream{return None}let v=self.nav.trail.borrow().saved(Key{chat:d.id,topic:c.forum.active})?;let current=if self.scroll.get()==0&&!c.newer{View::latest(v.key)}else{let(row,y)=c.visible.get().or(c.anchor.get()).unwrap_or((0,0));View{key:v.key,row,y,offset:self.scroll.get(),latest:false}};(!v.equivalent(current)).then_some(v)}
-    pub unsafe fn history_latest(&self,remember:bool){let m=self.model.borrow();let Some(c)=m.selected()else{return};if m.demo{drop(m);self.scroll.set(0);self.redraw();return}let Some(chat)=m.current_id()else{return};let key=Key{chat,topic:c.forum.active};drop(m);self.nav.unread_seek.replace(None);if remember{self.nav_leave_current(true);}self.nav_apply_view(View::latest(key));}
+    pub unsafe fn history_latest(&self,remember:bool){self.nav.scroll.borrow_mut().cancel_deferred();let m=self.model.borrow();let Some(c)=m.selected()else{return};if m.demo{drop(m);self.scroll.set(0);self.redraw();return}let Some(chat)=m.current_id()else{return};let key=Key{chat,topic:c.forum.active};drop(m);self.nav.unread_seek.replace(None);if remember{self.nav_leave_current(true);}self.resume.borrow().dev_archive.reset_ghost_cursor(key.chat,key.topic);self.ui.borrow_mut().history.invalidate();self.nav_apply_view(View::latest(key));}
     pub unsafe fn history_leave(&self){let v={let m=self.model.borrow();self.history_leave_position(&m)};if let Some(v)=v{self.nav_leave_current(true);self.nav_restore_view(v);}}
     pub unsafe fn history_jump_menu(&self){let (first,leave,latest)={let m=self.model.borrow();let Some(c)=m.selected()else{return};(unread_boundary(c).is_some_and(|(_,n)|n>0),self.history_leave_position(&m).is_some(),self.scroll.get()>0||c.newer)};let mut items=vec![];if self.nav_seek_active(){items.push((6,"Отменить поиск…".into()));}if first{items.push((1,"К первому непрочитанному".into()));}if latest||!first{items.push((2,"К последнему сообщению".into()));}if leave{items.push((3,"К месту ухода".into()));}if self.nav_can_back(){items.push((4,"← Назад по переходам".into()));}if self.nav_can_forward(){items.push((5,"Вперёд по переходам →".into()));}let g=self.geo.get();self.busy.set(true);let pick=popup::show(self.hwnd,&items,g.s(g.w-193),g.s(54));self.busy.set(false);if self.locked.get(){return}match pick{1=>self.history_first_unread(),2=>self.history_latest(true),3=>self.history_leave(),4=>self.nav_step(false),5=>self.nav_step(true),6=>{self.nav_cancel_seek();self.redraw();},_=>{}}}
     pub unsafe fn history_first_unread(&self){
@@ -132,6 +132,17 @@ impl App {
             request["@extra"]["topic"] = json!(topic);
         }
     }
+    pub(crate) fn refresh_topic_order(&self){
+        if !self.nav.open.get()||!self.forum_active()||self.locked.get()||self.busy.get(){return}
+        let mut m=self.model.borrow_mut();let Some(chat)=m.current_id()else{return};let idx=m.active;let f=&mut m.chats[idx].forum;if f.loading{return}
+        let continuation=(f.refresh_remaining>0).then_some(f.next).flatten();
+        let due=f.refresh_due||f.refresh_last.is_none_or(|t|t.elapsed()>=Duration::from_secs(15));
+        if continuation.is_none()&&(!due||f.refresh_last.is_some_and(|t|t.elapsed()<Duration::from_secs(2))){return}
+        let mut q=topics::list(chat,continuation);q["@extra"]["refresh"]=json!(true);
+        if self.send(q){f.loading=true;f.refresh_last=Some(Instant::now());if continuation.is_none(){f.refresh_due=false;}}
+    }
+    pub(crate) fn topic_anchor(&self)->Option<i32>{if !self.nav.open.get()||self.nav.first.get()==0{return None}let m=self.model.borrow();rows(m.selected()?,&self.nav.query.borrow()).get(self.nav.first.get()).map(|t|t.id)}
+    pub(crate) fn restore_topic_anchor(&self,anchor:Option<i32>){let Some(id)=anchor else{return};let m=self.model.borrow();let Some(c)=m.selected()else{return};let list=rows(c,&self.nav.query.borrow());self.nav.first.set(list.iter().position(|t|t.id==id).unwrap_or_else(||self.nav.first.get().min(list.len().saturating_sub(1))));}
     pub fn load_topics(&self, more: bool) {
         if !self.forum_active() {
             return;
@@ -143,7 +154,7 @@ impl App {
         if f.loading || (more && f.next.is_none()) {
             return;
         }
-        f.loading = self.send(topics::list(id, if more { f.next } else { None }));
+        f.loading = self.send(topics::list(id, if more { f.next } else { None }));if f.loading&&!more{f.refresh_last=Some(Instant::now());f.refresh_due=false;}
     }
     pub unsafe fn show_topics(&self, show: bool) {
         if show && !self.forum_active() {
@@ -209,6 +220,7 @@ impl App {
         }
     }
     pub unsafe fn switch_topic(&self, id: i32) {
+        if !self.attachment_wait(){return}
         self.resume.borrow_mut().tab_pending=None;
         if self.busy.get(){return}
         let (chat,scope) = {
@@ -220,6 +232,7 @@ impl App {
             if id==0 && !m.is_forum(m.active) && c.forum.scope.is_none(){return}
             (chat,scope)
         };
+        if self.current_topic()!=id&&!self.record_confirm_leave(){return;}
         if self.current_topic() == id {
             SetFocus(self.editor);
             return;
@@ -351,7 +364,7 @@ impl App {
         }
         let g = self.geo.get();
         self.busy.set(true);
-        let choice = popup::show(self.hwnd, &items, g.s(14), g.s(49));
+        let choice = popup::show_danger(self.hwnd, &items, &[312],g.s(14), g.s(49));
         self.busy.set(false);
         match choice {
             8000 => self.new_folder(),
@@ -377,7 +390,7 @@ impl App {
             if !m.ready || m.bot {
                 return;
             }
-            let Some(i) = m.filtered().nth(m.first + ((y - TOP) / ROW) as usize) else {
+            let Some(i) = m.filtered().nth(m.first + ((y - TOP) / crate::model::chat_row_height()) as usize) else {
                 return;
             };
             let c = &m.chats[i];

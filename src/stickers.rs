@@ -40,10 +40,10 @@ impl Source{fn catalog(self)->bool{matches!(self,Self::Trending|Self::Archived)}
 #[derive(Clone)]
 enum CellItem { Emoji(String), Sticker(Sticker), Pack(Pack), Gif(Gif),More }
 #[derive(Clone,Debug)]
-struct Gif {file:File, thumb:Option<File>, width:i32, height:i32, duration:i32, inline:Option<(i64,String)>}
+struct Gif {file:File, remote:String, thumb:Option<File>, width:i32, height:i32, duration:i32, inline:Option<(i64,String)>}
 impl Gif {
     fn parse(value:&Value, inline:Option<(i64,String)>)->Option<Self>{
-        Some(Self {file:File::parse(&value["animation"])?,
+        Some(Self {file:File::parse(&value["animation"])?,remote:value["animation"]["remote"]["id"].as_str().filter(|s|s.len()<=4096).unwrap_or_default().into(),
             thumb:File::parse(&value["thumbnail"]["file"]),
             width:number(&value["width"]).clamp(0,4096) as i32,
             height:number(&value["height"]).clamp(0,4096) as i32,
@@ -56,6 +56,32 @@ enum Section {Recent, Category(usize), UnicodeSearch, Items, Packs, PackPreview(
 struct SectionInfo {kind:Section, title:String, band:Band}
 fn has_tone(emoji:&str)->bool {emoji.chars().any(|c|('\u{1f3fb}'..='\u{1f3ff}').contains(&c))}
 fn base_tone(emoji:&str)->String{emoji.chars().filter(|c|!('\u{1f3fb}'..='\u{1f3ff}').contains(c)&&*c!='\u{fe0f}').collect()}
+
+// The asset is immutable for the life of this binary. Keep strings borrowed
+// from it, and normalize only entries that actually contain uppercase chars.
+struct CatalogEntry { emoji: &'static str, tags: std::borrow::Cow<'static, str> }
+struct CatalogIndex {
+    entries: Vec<CatalogEntry>,
+    groups: Vec<Vec<String>>,
+    exact: std::collections::HashSet<&'static str>,
+}
+fn catalog_index() -> &'static CatalogIndex {
+    static INDEX: std::sync::OnceLock<CatalogIndex> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut data = CatalogIndex { entries:Vec::new(),groups:(0..9).map(|_|Vec::new()).collect(),exact:Default::default() };
+        for (i,line) in CATALOG.lines().enumerate() {
+            let Some((emoji,tags))=line.split_once('\t') else{continue};
+            let normalized=tags.to_lowercase();
+            let lower=if normalized==tags {std::borrow::Cow::Borrowed(tags)} else {std::borrow::Cow::Owned(normalized)};
+            data.entries.push(CatalogEntry{emoji,tags:lower});
+            data.exact.insert(emoji);
+            if !has_tone(emoji) {
+                if let Some(group)=CATEGORIES.get(i).and_then(|&n|data.groups.get_mut(n as usize)){group.push(emoji.into());}
+            }
+        }
+        data
+    })
+}
 
 #[derive(Default)]
 pub struct State {
@@ -82,10 +108,13 @@ pub struct State {
     archived:bool,
     catalog_cursor:i64,
     catalog_more:bool,
+    search_offset:usize,gif_offset:String,gif_seen:std::collections::BTreeSet<String>,search_more:bool,search_chat:Option<i64>,
     catalog_return:Option<Source>,
     packs: Vec<Pack>,
     items: Vec<Sticker>,
     filtered: Vec<String>,
+    unicode_words:Vec<String>,
+    unicode_matches:Vec<usize>,
     // Ordinary Unicode recents persist per profile; file IDs and custom emoji
     // metadata belong to the active TDLib session.
     recents: HashMap<String, VecDeque<String>>,
@@ -125,21 +154,29 @@ impl State {
         let words: Vec<_> = query.split_whitespace().collect();
         let mut out = Vec::new();
         self.recent_list=self.recents.get(recent).map(|r|r.iter().cloned().collect()).unwrap_or_default();
-        self.groups=(0..9).map(|_|Vec::new()).collect();
-        if words.is_empty() {out.extend(self.recent_list.iter().cloned());}
-        for (i,line) in CATALOG.lines().enumerate() {
-            let Some((emoji, tags)) = line.split_once('\t') else { continue };
-            if !words.is_empty() {
-                let tags = tags.to_lowercase();
-                if !words.iter().all(|word| tags.contains(word) || emoji.contains(word)) { continue }
-            } else {
-                if let Some(group)=CATEGORIES.get(i).and_then(|&n|self.groups.get_mut(n as usize)) {
-                    // Show base emoji once. All variants remain searchable and in the right-click tone menu.
-                    if !has_tone(emoji) {group.push(emoji.into());}
-                }
-                if self.recent_list.iter().any(|e|e==emoji){continue}
-            }
-            out.push(emoji.into());
+        let catalog=catalog_index();
+        if words.is_empty() {
+            self.unicode_words.clear();
+            self.unicode_matches.clear();
+            self.groups.clone_from(&catalog.groups);
+            out.extend(self.recent_list.iter().cloned());
+            out.extend(catalog.entries.iter().filter(|entry|!self.recent_list.iter().any(|e|e==entry.emoji)).map(|entry|entry.emoji.to_owned()));
+        } else {
+            // Search the compact catalog; the current input is synchronous,
+            // while remote responses still use the existing generation guard.
+            self.groups.clear();
+            self.groups.resize_with(9,Vec::new);
+            let matches=|i:usize|{
+                let e=&catalog.entries[i];
+                words.iter().all(|word|e.tags.contains(word)||e.emoji.contains(word))
+            };
+            // A new query can reuse the previous candidates only if it
+            // logically implies every previous substring predicate.
+            let narrowed=!self.unicode_words.is_empty()&&self.unicode_words.iter().all(|old|words.iter().any(|new|new.contains(old.as_str())));
+            if narrowed{self.unicode_matches.retain(|&i|matches(i));}
+            else{self.unicode_matches=(0..catalog.entries.len()).filter(|&i|matches(i)).collect();}
+            self.unicode_words=words.iter().map(|w|(*w).to_owned()).collect();
+            out.extend(self.unicode_matches.iter().map(|&i|catalog.entries[i].emoji.to_owned()));
         }
         self.filtered = out;
         self.scroll = 0;
@@ -157,7 +194,7 @@ impl State {
             }
             Tab::Emoji if self.source==Source::Pack(0) => {}, // invalid set never displayed
             Tab::Emoji if matches!(self.source,Source::Pack(_))=>{
-                add(Section::Items,self.pack_title.clone(),self.items.len(),emoji);
+                add(Section::Items,self.pack_title.clone(),self.items.len()+usize::from(self.source==Source::Search&&self.search_more),emoji);
             }
             Tab::Emoji=>{
                 if self.query.is_empty(){
@@ -168,15 +205,15 @@ impl State {
                     }
                 } else {
                     add(Section::UnicodeSearch,"Эмодзи".into(),self.filtered.len(),emoji);
-                    add(Section::Items,"Пользовательские эмодзи".into(),self.items.len(),emoji);
+                    add(Section::Items,"Пользовательские эмодзи".into(),self.items.len()+usize::from(self.source==Source::Search&&self.search_more),emoji);
                 }
             }
             Tab::Sticker=>{
                 let title=match self.source {Source::Recent=>"Недавние",Source::Favorite=>"Избранные",Source::Search=>"Результаты",Source::Pack(_)=>&self.pack_title,Source::Trending|Source::Archived=>"Наборы"};
-                add(Section::Items,title.into(),self.items.len(),sticker);
+                add(Section::Items,title.into(),self.items.len()+usize::from(self.source==Source::Search&&self.search_more),sticker);
                 if matches!(self.source,Source::Recent|Source::Favorite){add(Section::Packs,"Мои наборы стикеров".into(),self.packs.len(),sticker);}
             }
-            Tab::Gif=>add(Section::Gifs,if self.query.is_empty(){"Сохранённые GIF"}else{"Найденные GIF"}.into(),self.gifs.len(),gif),
+            Tab::Gif=>add(Section::Gifs,if self.query.is_empty(){"Сохранённые GIF"}else{"Найденные GIF"}.into(),self.gifs.len()+usize::from(self.source==Source::Search&&self.search_more),gif),
         }
         let counts:Vec<_>=data.iter().map(|(_,_,n,g)|(*n,*g)).collect();
         let (bands,total)=layout::bands(&counts);
@@ -187,7 +224,7 @@ impl State {
             Section::Recent=>self.recent_list.get(index).cloned().map(CellItem::Emoji),
             Section::Category(i)=>self.groups.get(i)?.get(index).cloned().map(CellItem::Emoji),
             Section::UnicodeSearch=>self.filtered.get(index).cloned().map(CellItem::Emoji),
-            Section::Items=>self.items.get(index).cloned().map(CellItem::Sticker),
+            Section::Items=>self.items.get(index).cloned().map(CellItem::Sticker).or_else(||(self.source==Source::Search&&self.search_more&&index==self.items.len()).then_some(CellItem::More)),
             Section::Packs=>self.packs.get(index).cloned().map(CellItem::Pack).or_else(||(self.source.catalog()&&self.catalog_more&&index==self.packs.len()).then_some(CellItem::More)),
             Section::PackPreview(i)=>{
                 let pack=self.packs.get(i)?;
@@ -195,7 +232,7 @@ impl State {
                 else if index==pack.samples.len(){let mut p=pack.clone();p.cover=None;Some(CellItem::Pack(p))}
                 else{None}
             }
-            Section::Gifs=>self.gifs.get(index).cloned().map(CellItem::Gif),
+            Section::Gifs=>self.gifs.get(index).cloned().map(CellItem::Gif).or_else(||(self.source==Source::Search&&self.search_more&&index==self.gifs.len()).then_some(CellItem::More)),
         }
     }
     fn begin(&mut self) -> u64 {
@@ -204,7 +241,7 @@ impl State {
         self.message.clear();
         self.scroll = 0;
         self.items.clear();
-        self.gifs.clear();
+        self.gifs.clear();self.search_offset=0;self.gif_offset.clear();self.gif_seen.clear();self.search_more=false;self.search_chat=None;
         self.generation
     }
     pub fn saved_recents(&self, profile:&str)->Vec<String>{
@@ -214,7 +251,7 @@ impl State {
         if let Some(items)=value.as_array(){
             for emoji in items.iter().take(36).rev().filter_map(Value::as_str){
                 if !emoji.is_empty() && emoji.encode_utf16().count()<=64 &&
-                   CATALOG.lines().any(|line|line.split_once('\t').is_some_and(|(e,_)|e==emoji)) {
+                   catalog_index().exact.contains(emoji) {
                     self.recent(profile.clone(),emoji.to_owned());
                 }
             }
@@ -371,7 +408,7 @@ impl App {
             s.pack_title.clear();
             s.installed=None;s.archived=false;
             if source.catalog(){s.packs.clear();s.catalog_cursor=0;s.catalog_more=true;}
-            let n=s.begin();
+            let n=s.begin();s.search_chat=self.model.borrow().current_id();
             (n,s.tab,s.query.clone(),s.gif_bot)
         };
         if tab==Tab::Gif{
@@ -379,7 +416,7 @@ impl App {
             if query.is_empty(){
                 self.picker_send(json!({"@type":"getSavedAnimations","@extra":{"op":"picker_gifs","generation":generation}}));
             }else if let Some(chat)=chat{
-                if gif_bot>0{self.picker_gif_query(generation,gif_bot,chat,&query);}
+                if gif_bot>0{self.picker_gif_query(generation,gif_bot,chat,&query,"");}
                 else{
                     self.picker_send(json!({"@type":"searchPublicChat","username":"gif",
                         "@extra":{"op":"picker_gif_bot","generation":generation}}));
@@ -392,7 +429,7 @@ impl App {
             self.picker_pack_list(tab,generation);
             return
         }
-        let emoji_query=CATALOG.lines().any(|l|l.split_once('\t').is_some_and(|(e,_)|e==query));
+        let emoji_query=catalog_index().exact.contains(query.as_str());
         let request=match source {
             Source::Recent=>json!({"@type":"getRecentStickers","is_attached":false}),
             Source::Favorite=>json!({"@type":"getFavoriteStickers"}),
@@ -417,15 +454,13 @@ impl App {
         self.picker_send(request);
     }
     unsafe fn picker_more(&self){
-        let (source,tab,generation,cursor)={let mut s=self.stickers.borrow_mut();
-            if !s.source.catalog()||!s.catalog_more||s.waiting{return}
-            s.waiting=true;s.message.clear();(s.source,s.tab,s.generation,s.catalog_cursor)};
-        self.picker_catalog_request(source,tab,generation,cursor);self.redraw();
+        let (source,tab,generation,cursor,query,gif_cursor,bot,chat)={let mut s=self.stickers.borrow_mut();if s.waiting||!(s.source.catalog()&&s.catalog_more||s.source==Source::Search&&s.search_more){return}if s.source==Source::Search&&s.search_chat!=self.model.borrow().current_id(){return}s.waiting=true;s.message.clear();(s.source,s.tab,s.generation,s.catalog_cursor,s.query.clone(),s.gif_offset.clone(),s.gif_bot,s.search_chat)};
+        if source.catalog(){self.picker_catalog_request(source,tab,generation,cursor);}else if tab==Tab::Gif{if let Some(chat)=chat{self.picker_gif_query(generation,bot,chat,&query,&gif_cursor);}}else{let offset=self.stickers.borrow().search_offset;let emoji_query=catalog_index().exact.contains(query.as_str());self.picker_send(json!({"@type":"searchStickers","sticker_type":{"@type":tab.sticker_type()},"emojis":if emoji_query{query.as_str()}else{""},"query":if emoji_query{""}else{query.as_str()},"input_language_codes":["ru","en"],"offset":offset,"limit":100,"@extra":{"op":"picker_items","generation":generation,"cursor":offset}}));}self.redraw()
     }
-    fn picker_gif_query(&self,generation:u64,bot:i64,chat:i64,query:&str){
+    fn picker_gif_query(&self,generation:u64,bot:i64,chat:i64,query:&str,offset:&str){
         self.picker_send(json!({"@type":"getInlineQueryResults","bot_user_id":bot,"chat_id":chat,
-            "user_location":null,"query":query,"offset":"",
-            "@extra":{"op":"picker_gifs","generation":generation}}));
+            "user_location":null,"query":query,"offset":offset,
+            "@extra":{"op":"picker_gifs","generation":generation,"cursor":offset,"chat":chat}}));
     }
     pub unsafe fn picker_event(&self, v:&Value)->bool {
         let op=v["@extra"]["op"].as_str().unwrap_or("");
@@ -489,17 +524,16 @@ impl App {
                 s.waiting=false;s.message="GIF-поиск недоступен".into();
             }else if let Some(chat)=self.model.borrow().current_id(){
                 s.gif_bot=bot;let generation=s.generation;let query=s.query.clone();
-                drop(s);self.picker_gif_query(generation,bot,chat,&query);return true
+                drop(s);self.picker_gif_query(generation,bot,chat,&query,"");return true
             }
         } else if op=="picker_gifs"{
             s.waiting=false;
             let id=number(&v["inline_query_id"]);
-            s.gifs=if v["@type"]=="inlineQueryResults" {
-                v["results"].as_array().into_iter().flatten().filter(|x|x["@type"]=="inlineQueryResultAnimation")
-                    .filter_map(|x|Gif::parse(&x["animation"],Some((id,x["id"].as_str()?.to_owned())))).take(256).collect()
-            } else {
-                v["animations"].as_array().into_iter().flatten().filter_map(|x|Gif::parse(x,None)).take(512).collect()
-            };
+            if v["@type"]=="inlineQueryResults"{
+                if s.search_chat!=self.model.borrow().current_id()||v["@extra"]["cursor"].as_str()!=Some(&s.gif_offset){return true}
+                for item in v["results"].as_array().into_iter().flatten().filter(|x|x["@type"]=="inlineQueryResultAnimation").filter_map(|x|Gif::parse(&x["animation"],Some((id,x["id"].as_str()?.to_owned())))){if s.gifs.len()>=1024{break}if !s.gifs.iter().any(|g|g.file.id==item.file.id){s.gifs.push(item);}}
+                let next=v["next_offset"].as_str().filter(|n|!n.is_empty()&&n.len()<=4096&&*n!=s.gif_offset).map(str::to_owned);s.search_more=next.as_ref().is_some_and(|n|!s.gif_seen.contains(n))&&s.gifs.len()<1024;if s.gifs.len()>=1024{s.message="Предел локальной выдачи: уточни запрос".into();}if let Some(next)=next{s.gif_seen.insert(next.clone());s.gif_offset=next;}
+            }else{s.gifs=v["animations"].as_array().into_iter().flatten().filter_map(|x|Gif::parse(x,None)).take(512).collect();s.search_more=false;}
             if s.gifs.is_empty(){s.message="GIF не найдены".into();}
         } else if op=="picker_packs" {
             s.packs=v["sets"].as_array().into_iter().flatten().take(256).filter_map(|x| {
@@ -524,7 +558,7 @@ impl App {
                 .filter(|item| (item.custom!=0)==(s.tab==Tab::Emoji))
                 .take(MAX_STICKERS).collect();
             for st in &items { if st.custom!=0 {s.cache(st.clone())} }
-            s.items=items;
+            if s.source==Source::Search{let expected=v["@extra"]["cursor"].as_u64().unwrap_or(0)as usize;if expected!=s.search_offset||s.search_chat!=self.model.borrow().current_id(){return true}let raw=v["stickers"].as_array().map_or(0,Vec::len);let old=s.items.len();for item in items{if s.items.len()>=MAX_STICKERS{break}if !s.items.iter().any(|i|i.file.id==item.file.id){s.items.push(item);}}s.search_offset=s.search_offset.saturating_add(raw);s.search_more=raw>0&&s.items.len()>old&&s.items.len()<MAX_STICKERS;if s.items.len()>=MAX_STICKERS{s.message="Предел локальной выдачи: уточни запрос".into();}}else{s.items=items;}
             if s.items.is_empty() {s.message="Ничего не найдено".into();}
         }
         drop(s); self.redraw(); true
@@ -534,26 +568,29 @@ impl App {
         if key==crate::social::PAID_KEY{return "⭐".into();}
         let Some(id)=crate::social::custom_id(key) else{return key.into()};
         self.stickers.borrow().cache.get(&id).map(|s|s.emoji.clone())
-            .filter(|s|!s.is_empty()).unwrap_or_else(||"◈".into())
+            .filter(|s|!s.is_empty()).unwrap_or_else(||"…".into())
     }
     pub fn custom_retry_pending(&self)->bool {let s=self.stickers.borrow();!s.pending.is_empty()||!s.rejected.is_empty()}
     pub fn custom_retry_due(&self)->bool {let mut s=self.stickers.borrow_mut();let now=Instant::now();let n=s.pending.len()+s.rejected.len();s.pending.retain(|_,at|now.duration_since(*at)<Duration::from_secs(30));s.rejected.retain(|(_,at)|now.duration_since(*at)<Duration::from_secs(12));n!=s.pending.len()+s.rejected.len()}
-    pub unsafe fn custom_emoji_preview(&self,p:&Pen,id:i64,rect:[i32;4],bg:u32)->bool {
-        if id==0 || !self.preferences.get().thumbnails {return false}
+    pub unsafe fn custom_emoji_preview(&self,p:&Pen,id:i64,rect:[i32;4],bg:u32)->bool { self.custom_preview_impl(p,id,rect,bg,false) }
+    pub unsafe fn popup_reaction_preview(&self,p:&Pen,key:&str,rect:[i32;4],bg:u32)->bool{let [x,y,w,h]=rect;if let Some(id)=crate::social::custom_id(key){self.custom_preview_impl(p,id,rect,bg,true)}else{crate::emoji_art::lookup(key).is_some_and(|asset|crate::emoji_art::draw(p.dc,p.g.rect(x,y,w,h),asset,p.g.s(w.min(h)),Some(bg)))}}
+    unsafe fn custom_preview_impl(&self,p:&Pen,id:i64,rect:[i32;4],bg:u32,explicit:bool)->bool {
+        if self.locked.get()||id==0 || !explicit&&!self.preferences.get().effective_thumbnails() {return false}
         let [x,y,w,h]=rect;
         if RectVisible(p.dc,&p.g.rect(x,y,w,h))==0 {return false}
         let mut s=self.stickers.borrow_mut();
         if let Some(item)=s.cache.get(&id).cloned() {
             drop(s);
-            if item.tgs && self.tgs_preview(p,&item.file,rect,Some(bg),true){return true}
-            if item.webm && self.webm_preview(p,&item.file,rect,Some(bg),true){return true}
+            return crate::emoji_tint::scope(item.needs_repainting.then_some(view::theme().ink),||{
+            if item.tgs && (if explicit{self.popup_tgs(p,&item.file,rect,Some(bg),false)}else{self.tgs_preview(p,&item.file,rect,Some(bg),true)}){return true}
+            if item.webm && (if explicit{self.popup_tgs(p,&item.file,rect,Some(bg),true)}else{self.webm_preview(p,&item.file,rect,Some(bg),true)}){return true}
             if let Some(f)=item.preview() {
-                if self.emoji_preview(p,f,rect,bg) { return true }
+                if if explicit{self.popup_emoji_preview(p,f,rect,bg)}else{self.emoji_preview(p,f,rect,bg)} { return true }
                 if item.webp && self.decode_failed(f) {
-                    if let Some(t)=&item.thumb {return self.emoji_preview(p,t,rect,bg)}
+                    if let Some(t)=&item.thumb {return if explicit{self.popup_emoji_preview(p,t,rect,bg)}else{self.emoji_preview(p,t,rect,bg)}}
                 }
             }
-            return false
+            false});
         }
         let now=Instant::now();
         s.pending.retain(|_,t|now.duration_since(*t)<Duration::from_secs(30));
@@ -565,7 +602,8 @@ impl App {
         false
     }
     unsafe fn sticker_preview(&self,p:&Pen,st:&Sticker,rect:[i32;4])->bool {
-        if !self.preferences.get().thumbnails {return false}
+        if !self.preferences.get().effective_thumbnails() {return false}
+        crate::emoji_tint::scope(st.needs_repainting.then_some(view::theme().ink),||{
         if st.tgs && self.tgs_preview(p,&st.file,rect,None,true){return true}
         if st.webm && self.webm_preview(p,&st.file,rect,None,true){return true}
         if let Some(f)=st.preview() {
@@ -574,7 +612,7 @@ impl App {
                 if let Some(thumb)=&st.thumb {return self.sticker_image_preview(p,thumb,rect,0)}
             }
         }
-        false
+        false})
     }
     pub unsafe fn draw_sticker_fallback(&self,p:&Pen,rect:[i32;4],emoji:&str,bg:u32) {
         let [x,y,w,h]=rect;
@@ -748,7 +786,7 @@ impl App {
             let mut s=self.stickers.borrow_mut();
             if !s.open||s.query==q{return}
             s.query=q;s.catalog_return=None;s.source=if s.query.is_empty(){Source::Recent}else{Source::Search};
-            s.generation=s.generation.wrapping_add(1);s.scroll=0;s.waiting=false;s.message.clear();s.items.clear();s.gifs.clear();s.installed=None;
+            s.generation=s.generation.wrapping_add(1);s.scroll=0;s.waiting=false;s.message.clear();s.items.clear();s.gifs.clear();s.search_more=false;s.search_offset=0;s.gif_offset.clear();s.gif_seen.clear();s.installed=None;
             if s.tab==Tab::Emoji{s.search_unicode(&profile);}
         }
         SetTimer(self.hwnd,PICKER_SEARCH_TIMER,350,None);
@@ -986,7 +1024,7 @@ impl App {
         match (tab,item){
             (Tab::Emoji,Some(CellItem::Emoji(emoji)))=>{
                 let base=base_tone(&emoji);
-                let variants:Vec<_>=CATALOG.lines().filter_map(|line|line.split_once('\t').map(|(e,_)|e)).filter(|e|base_tone(e)==base).take(32).collect();
+                let variants:Vec<_>=catalog_index().entries.iter().map(|e|e.emoji).filter(|e|base_tone(e)==base).take(32).collect();
                 if variants.len()>1{
                     let ids:Vec<_>=variants.iter().enumerate().map(|(i,e)|(if variants.len()<=6{100+i}else{5000+i},(*e).to_owned())).collect();
                     self.busy.set(true);let g=self.geo.get();let choice=popup::show(self.hwnd,&ids,g.s(x),g.s(y));self.busy.set(false);
@@ -1069,11 +1107,37 @@ impl App {
         self.apply_editor_format();
         self.refresh_ui();
     }
+    pub(crate) unsafe fn restore_remote_send(&self,v:&Value)->bool{
+        let profile=self.profile();let me=self.model.borrow().me;let chat=number(&v["chat"]);let reply=crate::text_data::num(&v["reply"]);let target=&v["format"]["_hadal_send_route"]["target"];
+        if self.locked.get()||self.model.borrow().current_id()!=Some(chat)||!self.model.borrow().can_write()||self.current_topic_target()!=*target{self.alert("Открой исходную тему отправки.");return false}
+        if let Some(id)=reply{if !self.require_recovered_reply(chat,id,target,&v["format"]["reply_quote"]){return false}}
+        let payload=&v["format"]["_hadal_remote"];
+        if payload["kind"]=="inline"{
+            let bot=number(&payload["bot"]);let Some(name)=payload["name"].as_str()else{return false};let Some(query)=payload["query"].as_str()else{return false};
+            if bot<=0||name.is_empty()||!name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'){return false}
+            if !self.approve("Повторить поиск inline-бота?","Старый результат мог устареть. Будет восстановлен запрос; выбери результат вручную.","Восстановить запрос")||self.locked.get()||self.profile()!=profile||self.model.borrow().me!=me||self.model.borrow().current_id()!=Some(chat)||self.current_topic_target()!=*target{return false}
+            let mut ui=self.ui.borrow_mut();ui.format=v["format"].clone();ui.format["_hadal_remote"]=Value::Null;ui.format["_hadal_inline_expected_bot"]=json!(bot);ui.reply=reply;drop(ui);
+            self.update_input(&accounts::wide(&format!("@{name} {query}")));self.refresh_ui();return true
+        }
+        let mut content=payload["content"].clone();let field=match payload["kind"].as_str(){Some("sticker") if content["@type"]=="inputMessageSticker"=>"sticker",Some("animation") if content["@type"]=="inputMessageAnimation"=>"animation",_=>return false};
+        if !self.model.borrow().can_sticker(){self.alert("Отправка медиа теперь запрещена.");return false}
+        let id=number(&content[field][field]["id"]);if id<=0{return false}
+        if let Some(remote)=payload["remote"].as_str().filter(|x|!x.is_empty()&&x.len()<=4096){content[field][field]=json!({"@type":"inputFileRemote","id":remote});}
+        if !self.approve("Повторить отправку медиа?","Отправить именно ранее выбранное медиа в исходную тему?","Отправить"){return false}
+        if self.locked.get()||self.profile()!=profile||self.model.borrow().me!=me||self.model.borrow().current_id()!=Some(chat)||self.current_topic_target()!=*target||!self.model.borrow().can_sticker()||reply.is_some_and(|id|!self.recovered_reply_valid(chat,id,target,&v["format"]["reply_quote"])){return false}
+        let seq=match self.book.borrow_mut().allocate(chat,None,""){Ok(n)=>n,Err(_)=>return false};
+        {let mut b=self.book.borrow_mut();b.format(seq,v["format"].clone());b.destination(seq,chat,self.current_topic(),target);if let Some(id)=reply{b.reply(seq,id);}}
+        let mut req=json!({"@type":"sendMessage","chat_id":chat,"topic_id":target,"input_message_content":content,"options":{"@type":"messageSendOptions","allow_paid_broadcast":false,"paid_message_star_count":0},"@extra":{"op":"send","chat":chat,"seq":seq,"sticker":true}});
+        if let Some(id)=reply{req["reply_to"]=crate::actions::reply(id);if v["format"]["reply_quote"]["quote"].is_object(){req["reply_to"]["quote"]=v["format"]["reply_quote"]["quote"].clone();}}
+        if !self.send(req){self.book.borrow_mut().cancel(seq);self.alert("Telegram недоступен. Запись сохранена.");return false}true
+    }
     unsafe fn send_gif(&self,gif:&Gif){
         let (chat,allowed)={let m=self.model.borrow();(m.current_id(),m.can_sticker())};
         let Some(chat)=chat.filter(|_|allowed) else {self.alert("Отправка GIF в этом чате недоступна.");return};
         let (reply,blocked)={let ui=self.ui.borrow();(ui.reply,ui.edit.is_some()||!ui.uploads.is_empty()||!ui.forward.is_empty())};
         if blocked {self.alert("Заверши текущую отправку или редактирование.");return}
+        if !self.validate_reply_quote(){return}
+        let target=match self.composition_target(chat,reply){Ok(t)=>t,Err(e)=>{self.alert(&e);return}};
         let mut book=self.book.borrow_mut();
         let seq=match book.allocate(chat,None,""){Ok(n)=>n,Err(e)=>{drop(book);self.alert(&e);return}};
         book.set_topic(seq,self.current_topic());drop(book);
@@ -1090,6 +1154,9 @@ impl App {
         request["@extra"]=json!({"op":"send","seq":seq,"chat":chat,"sticker":true});
         self.bind_topic(&mut request);
         if let Some(id)=reply{self.bind_reply(&mut request,id);}
+        request["topic_id"]=target.clone();
+        let payload=if let Some((query,result))=&gif.inline{let s=self.stickers.borrow();json!({"kind":"inline","bot":s.gif_bot,"name":"gif","query":s.query,"query_id":query,"result":result})}else{json!({"kind":"animation","content":request["input_message_content"],"remote":gif.remote})};
+        {let mut book=self.book.borrow_mut();let mut fmt=self.ui.borrow().format.clone();fmt["_hadal_remote"]=payload;book.format(seq,fmt);book.destination(seq,chat,self.current_topic(),&target);if let Some(id)=reply{book.reply(seq,id);}}
         self.apply_send_mode(&mut request);
         if !self.send_mode_valid()||!self.send(request){self.book.borrow_mut().cancel(seq);self.alert("Telegram недоступен.");return}
         self.ui.borrow_mut().reply=None;
@@ -1101,12 +1168,16 @@ impl App {
         let chat=chat.unwrap();
         let (reply,blocked)={let ui=self.ui.borrow();(ui.reply,ui.edit.is_some()||!ui.uploads.is_empty()||!ui.forward.is_empty())};
         if blocked {self.alert("Заверши текущую отправку или редактирование.");return}
+        if !self.validate_reply_quote(){return}
+        let target=match self.composition_target(chat,reply){Ok(t)=>t,Err(e)=>{self.alert(&e);return}};
         let mut book=self.book.borrow_mut();
         let seq=match book.allocate(chat,None,""){Ok(n)=>n,Err(e)=>{drop(book);self.alert(&e);return}};
         book.set_topic(seq,self.current_topic());drop(book);
         let mut req=send_request(chat,st,seq);
         self.bind_topic(&mut req);
         if let Some(id)=reply{self.bind_reply(&mut req,id);}
+        req["topic_id"]=target.clone();
+        {let mut book=self.book.borrow_mut();let mut fmt=self.ui.borrow().format.clone();fmt["_hadal_remote"]=json!({"kind":"sticker","content":req["input_message_content"],"remote":st.remote});book.format(seq,fmt);book.destination(seq,chat,self.current_topic(),&target);if let Some(id)=reply{book.reply(seq,id);}}
         self.apply_send_mode(&mut req);
         if !self.send_mode_valid()||!self.send(req){self.book.borrow_mut().cancel(seq);self.alert("Telegram недоступен.");return}
         self.ui.borrow_mut().reply=None;
@@ -1193,5 +1264,21 @@ impl App{
         let g=self.geo.get();let emoji=g.composer().emoji;
         if !s.pack_view{add("close".into(),"Закрыть панель эмодзи".into(),emoji);}
         out
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_index_matches_reference_across_queries() {
+    let index=catalog_index();
+    let mut state=State::default();
+    for q in ["o","oc","octopus","OCTOPUS","thumbs up","thumb","\u{443}\u{43b}\u{44b}\u{431}\u{43a}\u{430}","\u{1f419}","\u{1f44d}\u{1f3fd}","not-found","  "] {
+        state.query=q.into();
+        state.search_unicode("no-recents");
+        let lower=q.to_lowercase();
+        let words:Vec<_>=lower.split_whitespace().collect();
+        let expected:Vec<String>=CATALOG.lines().filter_map(|l|l.split_once('\t')).filter(|(emoji,tags)|words.iter().all(|w|tags.to_lowercase().contains(w)||emoji.contains(w))).map(|(e,_)|e.into()).collect();
+        assert_eq!(state.filtered,expected);
+        assert!(std::ptr::eq(index,catalog_index()));
     }
 }

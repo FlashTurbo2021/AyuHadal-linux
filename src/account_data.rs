@@ -57,10 +57,10 @@ pub fn is_private_request(v:&Value)->bool{
 pub fn label(v:&Value,max:usize)->String{v.as_str().unwrap_or_default().chars().filter(|c|!c.is_control()).take(max).collect()}
 pub fn connection_label(name:&str)->&'static str{match name{
     "connectionStateWaitingForNetwork"=>"Нет сети",
-    "connectionStateConnectingToProxy"=>"Через прокси…",
-    "connectionStateConnecting"=>"Подключение…",
-    "connectionStateUpdating"=>"Синхронизация…",
-    "connectionStateReady"=>"Сеть подключена",
+    "connectionStateConnectingToProxy"=>"Прокси…",
+    "connectionStateConnecting"=>"Подключение",
+    "connectionStateUpdating"=>"Синхр. …",
+    "connectionStateReady"=>"В сети",
     _=>"Подключение…",
 }}
 #[cfg(test)]mod tests{

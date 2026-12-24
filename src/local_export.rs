@@ -4,7 +4,7 @@
 use super::*;
 use crate::local_extras_data::{self as data,Zip};
 use serde_json::{json,Value};
-use std::{fs,io::{Read,Write},path::Path,os::windows::{fs::{OpenOptionsExt,MetadataExt},io::AsRawHandle},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}};
+use std::{fs,io::{Read,Write},path::{Path,PathBuf},os::windows::{fs::{OpenOptionsExt,MetadataExt},io::AsRawHandle,ffi::OsStrExt},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}};
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT,FILE_ATTRIBUTE_REPARSE_POINT,SetFileInformationByHandle,FileRenameInfo,FILE_RENAME_INFO,FileDispositionInfo,FILE_DISPOSITION_INFO,DELETE};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Format{Json,Text,Zip}
 impl Format{fn suffix(self)->&'static str{match self{Self::Json=>"json",Self::Text=>"txt",Self::Zip=>"zip"}}}
@@ -46,11 +46,42 @@ fn open_attachment(a:&media::Attachment)->Result<LockedAttachment,String>{
 }
 struct CancelReader<'a>{file:&'a mut fs::File,cancel:&'a AtomicBool}
 impl Read for CancelReader<'_>{fn read(&mut self,b:&mut[u8])->std::io::Result<usize>{if self.cancel.load(Ordering::Acquire){return Err(std::io::Error::other("Экспорт отменён"))}self.file.read(b)}}
-#[derive(Debug)]struct Stage{file:fs::File,_dirs:Vec<fs::File>,published:bool}
+fn export_target(path:&str)->Result<PathBuf,String>{
+    if !crate::file_tools::local(path){return Err("Укажите обычный локальный путь к файлу.".into())}
+    let normal=pictures::local_name(path).ok_or("Недопустимый путь к файлу.")?;
+    let dest=PathBuf::from(normal);
+    use std::path::{Component,Prefix};
+    let mut parts=dest.components();
+    if !matches!(parts.next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)))
+        ||!matches!(parts.next(),Some(Component::RootDir))
+        ||!parts.all(|p|matches!(p,Component::Normal(_)))||dest.file_name().is_none(){return Err("Недопустимый путь к файлу.".into())}
+    Ok(dest)
+}
+/// FileName is a NUL-terminated wide string, FileNameLength excludes the NUL.
+fn rename_buffer(dest:&Path)->Result<(Vec<u64>,u32),String>{
+    let mut name:Vec<u16>=dest.as_os_str().encode_wide().collect();
+    if name.len()>=260{let mut extended=vec![92u16,92,63,92];extended.extend(name);name=extended;}
+    if name.contains(&0)||name.len()>32766{return Err("Недопустимая длина пути к файлу.".into())}
+    let bytes=name.len().checked_mul(2).ok_or("Слишком длинный путь.")?;
+    let base=std::mem::offset_of!(FILE_RENAME_INFO,FileName);
+    let len=base.checked_add(bytes).and_then(|n|n.checked_add(2)).ok_or("Слишком длинный путь.")?.max(std::mem::size_of::<FILE_RENAME_INFO>());
+    let mut buffer=vec![0u64;len.div_ceil(8)];let p=buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    unsafe{(*p).Anonymous.ReplaceIfExists=0;(*p).RootDirectory=null_mut();(*p).FileNameLength=bytes as u32;
+        let dst=std::ptr::addr_of_mut!((*p).FileName).cast::<u16>();std::ptr::copy_nonoverlapping(name.as_ptr(),dst,name.len());*dst.add(name.len())=0;}
+    Ok((buffer,len as u32))
+}
+#[derive(Debug)]struct Stage{file:fs::File,_dirs:Vec<fs::File>,dest:PathBuf,published:bool}
 impl Drop for Stage{fn drop(&mut self){if !self.published{let d=FILE_DISPOSITION_INFO{DeleteFile:1};unsafe{SetFileInformationByHandle(self.file.as_raw_handle().cast(),FileDispositionInfo,(&d as *const FILE_DISPOSITION_INFO).cast(),std::mem::size_of::<FILE_DISPOSITION_INFO>()as u32);}}}}
 impl Stage{
- fn mark_delete(&self,delete:bool)->Result<(),String>{let d=FILE_DISPOSITION_INFO{DeleteFile:u8::from(delete)};if unsafe{SetFileInformationByHandle(self.file.as_raw_handle().cast(),FileDispositionInfo,(&d as *const FILE_DISPOSITION_INFO).cast(),std::mem::size_of::<FILE_DISPOSITION_INFO>()as u32)}==0{return Err(format!("Не удалось установить безопасное удаление: {}",std::io::Error::last_os_error()))}Ok(())}
- fn publish(&mut self,dest:&str)->Result<(),String>{let name:Vec<u16>=dest.encode_utf16().collect();let base=std::mem::offset_of!(FILE_RENAME_INFO,FileName);let len=base+name.len()*2;let len=len.max(std::mem::size_of::<FILE_RENAME_INFO>());let mut buffer=vec![0u64;len.div_ceil(8)];let p=buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();self.mark_delete(false)?;unsafe{(*p).Anonymous.ReplaceIfExists=0;(*p).RootDirectory=null_mut();(*p).FileNameLength=(name.len()*2)as u32;std::ptr::copy_nonoverlapping(name.as_ptr(),std::ptr::addr_of_mut!((*p).FileName).cast::<u16>(),name.len());if SetFileInformationByHandle(self.file.as_raw_handle().cast(),FileRenameInfo,p.cast(),len as u32)==0{let err=std::io::Error::last_os_error();let _=self.mark_delete(true);return Err(format!("Не удалось опубликовать файл: {err}"))}}self.published=true;Ok(())}
+    fn mark_delete(&self,delete:bool)->Result<(),String>{let d=FILE_DISPOSITION_INFO{DeleteFile:u8::from(delete)};if unsafe{SetFileInformationByHandle(self.file.as_raw_handle().cast(),FileDispositionInfo,(&d as *const FILE_DISPOSITION_INFO).cast(),std::mem::size_of::<FILE_DISPOSITION_INFO>()as u32)}==0{return Err(format!("Не удалось установить безопасное удаление: {}",std::io::Error::last_os_error()))}Ok(())}
+    fn publish(&mut self,dest:&str)->Result<(),String>{
+        if export_target(dest)?!=self.dest{return Err("Путь назначения изменился; экспорт отменён.".into())}
+        let (buffer,len)=rename_buffer(&self.dest)?;self.mark_delete(false)?;
+        if unsafe{SetFileInformationByHandle(self.file.as_raw_handle().cast(),FileRenameInfo,buffer.as_ptr().cast(),len)}==0{
+            let err=std::io::Error::last_os_error();let _=self.mark_delete(true);return Err(format!("Не удалось опубликовать файл: {err}"));
+        }
+        self.published=true;Ok(())
+    }
 }
 #[derive(Debug)]pub struct Prepared{stage:Mutex<Option<Stage>>,expected:Vec<Value>,chat:i64,topic:i32,title:String,group:Option<(bool,i64)>,skipped:usize}
 impl Prepared{
@@ -62,11 +93,14 @@ fn text(v:&Value)->String{let mut s=format!("Hadal · Telegram\nИсточник
 fn prepare_export(plan:&Plan,chat:i64,topic:i32,mut rows:Vec<Row>,cancel:&AtomicBool)->Result<Prepared,String>{
  use std::io::BufWriter;
  let expected=rows.iter().map(|r|r.value.clone()).collect();
- let dest=Path::new(&plan.dest);let parent=dest.parent().ok_or("Не указан каталог")?;let dirs=crate::update_winfile::lock_dirs(parent)?;
- if dest.try_exists().map_err(|e|e.to_string())?{return Err("Файл уже существует; выберите новое имя.".into())}
+ let dest=export_target(&plan.dest)?;let parent=dest.parent().ok_or("Не указан каталог")?;let dirs=crate::update_winfile::lock_dirs(parent)?;
+ match fs::symlink_metadata(&dest){
+     Ok(_)=>return Err("Файл уже существует; выберите новое имя.".into()),
+     Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.to_string())
+ }
  let stage_path=parent.join(format!(".hadal-export-{}.partial",profiles::mcp_nonce().map_err(|e|e.to_string())?));
  let file=fs::OpenOptions::new().write(true).create_new(true).access_mode(GENERIC_READ|GENERIC_WRITE|DELETE).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&stage_path).map_err(|e|e.to_string())?;
- let mut stage=Stage{file,_dirs:dirs,published:false};stage.mark_delete(true)?;let mut skipped=0;
+ let mut stage=Stage{file,_dirs:dirs,dest,published:false};stage.mark_delete(true)?;let mut skipped=0;
  if plan.format==Format::Zip{
   let mut zip=Zip::new(BufWriter::new(&mut stage.file));for row in &mut rows{if cancel.load(Ordering::Acquire){return Err("Экспорт отменён".into())}if let Some(a)=&row.media{let status=match open_attachment(a){Ok(mut media)=>{let id=live::number(&row.value["id"]);let name=data::zip_name(id,&a.name);zip.add_reader(&name,media.len,&mut CancelReader{file:&mut media.file,cancel}).map_err(|e|e.to_string())?;row.value["attachment"]["included"]=json!(true);row.value["attachment"]["entry"]=json!(name);"included".to_owned()},Err(reason)=>{skipped+=1;reason}};row.value["attachment"]["status"]=json!(status);}}
   let manifest=packet(plan,chat,topic,&rows);let bytes=serde_json::to_vec_pretty(&manifest).map_err(|e|e.to_string())?;zip.add("messages.json",&bytes).map_err(|e|e.to_string())?;zip.add("messages.txt",text(&manifest).as_bytes()).map_err(|e|e.to_string())?;zip.finish().map_err(|e|e.to_string())?.flush().map_err(|e|e.to_string())?;
@@ -84,6 +118,27 @@ fn prepare_export(plan:&Plan,chat:i64,topic:i32,mut rows:Vec<Row>,cancel:&Atomic
   for format in [Format::Json,Format::Text,Format::Zip]{let path=dir.join(format!("saved.{}",format.suffix()));let p=plan(&path,format);let prepared=prepare_export(&p,7,0,vec![row.clone()],&cancel).unwrap();assert!(!path.exists());assert!(prepared.matches(&p,7,0,&[row.clone()]));let mut changed=row.clone();changed.value["text"]=json!("changed");assert!(!prepared.matches(&p,7,0,&[changed]));prepared.publish(&p.dest).unwrap();let bytes=fs::read(&path).unwrap();if format==Format::Zip{assert_eq!(&bytes[..4],b"PK\x03\x04")}else{assert!(String::from_utf8_lossy(&bytes).contains("synthetic sample"));}assert!(prepared.publish(&p.dest).is_err());fs::remove_file(path).unwrap();}
   let p=plan(&dir.join("cancelled.zip"),Format::Zip);let prepared=prepare_export(&p,7,0,vec![row],&cancel).unwrap();drop(prepared);assert_eq!(fs::read_dir(&dir).unwrap().count(),0);
   fs::remove_dir(dir).unwrap();
+ }
+ #[test]fn rename_buffer_aligned_path_has_explicit_nul_and_unicode(){
+  let path=PathBuf::from(format!("C:/{}", "a".repeat(135)));let expected=path.as_os_str().encode_wide().collect::<Vec<_>>();
+  assert_eq!(expected.len(),138);let (data,len)=rename_buffer(&path).unwrap();let p=data.as_ptr().cast::<FILE_RENAME_INFO>();
+  unsafe{assert_eq!((*p).FileNameLength,276);assert_eq!((*p).Anonymous.ReplaceIfExists,0);assert!((*p).RootDirectory.is_null());
+   let offset=std::mem::offset_of!(FILE_RENAME_INFO,FileName);assert!(len as usize>=offset+278);
+   let actual=std::slice::from_raw_parts(std::ptr::addr_of!((*p).FileName).cast::<u16>(),139);
+   assert_eq!(&actual[..138],expected.as_slice());assert_eq!(actual[138],0);}
+  let path=PathBuf::from(format!("C:/{}/файл-😀.zip","a".repeat(250)));let (data,len)=rename_buffer(&path).unwrap();let p=data.as_ptr().cast::<FILE_RENAME_INFO>();
+  unsafe{let n=(*p).FileNameLength as usize/2;let mut expected=vec![92u16,92,63,92];expected.extend(path.as_os_str().encode_wide());
+   assert!(len as usize>=std::mem::offset_of!(FILE_RENAME_INFO,FileName)+(n+1)*2);
+   let actual=std::slice::from_raw_parts(std::ptr::addr_of!((*p).FileName).cast::<u16>(),n+1);assert_eq!(&actual[..n],expected.as_slice());assert_eq!(actual[n],0);}
+ }
+ #[test]fn aligned_unicode_publication_no_overwrite_or_retarget_windows(){
+  let dir=std::env::temp_dir().join(format!("Hadal-rename-test-{}",profiles::mcp_nonce().unwrap()));fs::create_dir(&dir).unwrap();
+  let raw=raw(9);let row=Row::from_raw(&raw,&dialogs::message(&raw).unwrap()).unwrap();let cancel=AtomicBool::new(false);
+  let mut leaf="Файл-😀".to_owned();while (dir.join(format!("{leaf}.json")).as_os_str().encode_wide().count()*2+std::mem::offset_of!(FILE_RENAME_INFO,FileName))%8!=0{leaf.push('x');}
+  let dst=dir.join(format!("{leaf}.json"));let p=plan(&dst,Format::Json);
+  let prepared=prepare_export(&p,7,0,vec![row.clone()],&cancel).unwrap();prepared.publish(&p.dest).unwrap();assert!(fs::read_to_string(&dst).unwrap().contains("synthetic sample"));fs::remove_file(&dst).unwrap();
+  let prepared=prepare_export(&p,7,0,vec![row.clone()],&cancel).unwrap();fs::write(&dst,b"existing").unwrap();assert!(prepared.publish(&p.dest).is_err());assert_eq!(fs::read(&dst).unwrap(),b"existing");fs::remove_file(&dst).unwrap();
+  let prepared=prepare_export(&p,7,0,vec![row],&cancel).unwrap();let other=dir.join("other.json");assert!(prepared.publish(other.to_str().unwrap()).is_err());assert!(!other.exists());assert!(!dst.exists());assert_eq!(fs::read_dir(&dir).unwrap().count(),0);fs::remove_dir(dir).unwrap();
  }
  #[test]fn export_projection_does_not_copy_protected_or_spoiler(){let mut r=raw(9);r["content"]["text"]["text"]=json!("visible secret");r["content"]["text"]["entities"]=json!([{"offset":8,"length":6,"type":{"@type":"textEntityTypeSpoiler"}}]);let m=dialogs::message(&r).unwrap();let out=Row::from_raw(&r,&m).unwrap();assert!(!out.value["text"].as_str().unwrap().contains("secret"));r["can_be_saved"]=json!(false);assert!(Row::from_raw(&r,&dialogs::message(&r).unwrap()).is_none());}
 }

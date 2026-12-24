@@ -17,9 +17,43 @@ mod data;
 pub use data::{Preview, preview_options};
 use data::{Block, Kind, Page, safe_url};
 
+
+const CACHE_TTL:std::time::Duration=std::time::Duration::from_secs(30);
+const CACHE_BYTES:usize=512*1024;
+// Single-entry per-app cache, tied to the exact profile, chat, source message,
+// change revision and TDLib instant_view_version. Cache only plain native page
+// blocks; all media-bearing / complex pages use the existing fresh path.
+pub struct PageCache{
+    profile:String,chat:i64,message:i64,revision:u64,url:String,version:i64,
+    created:std::time::Instant,blocks:Vec<Block>,
+}
+impl PageCache{
+    fn new(profile:&str,chat:i64,message:i64,revision:u64,url:&str,version:i64,blocks:&[Block])->Option<Self>{
+        if version<=0||blocks.is_empty(){return None}
+        let mut bytes=blocks.len().saturating_mul(std::mem::size_of::<Block>()).saturating_add(profile.len()).saturating_add(url.len());
+        for b in blocks{bytes=bytes.saturating_add(b.cache_bytes()?);if bytes>CACHE_BYTES{return None}}
+        Some(Self{profile:profile.into(),chat,message,revision,url:url.into(),version,created:std::time::Instant::now(),blocks:blocks.to_vec()})
+    }
+    fn matches(&self,profile:&str,chat:i64,message:i64,revision:u64,url:&str,version:i64)->bool{
+        self.created.elapsed()<CACHE_TTL&&self.profile==profile&&self.chat==chat&&self.message==message&&self.revision==revision&&self.url==url&&self.version==version
+    }
+}
+impl Drop for PageCache{
+    fn drop(&mut self){for block in &mut self.blocks{block.wipe_cache_text();}config::wipe(&mut self.profile);config::wipe(&mut self.url);}
+}
 pub struct MapRequest{token:u64,owner:HWND,profile:String,point:data::MapPoint,result:Option<Result<crate::reader_media_data::Item,String>>}
 impl App{
-    pub fn article_map_reset(&self){self.article_map.replace(None);}
+    pub fn article_map_reset(&self){self.article_map.replace(None);self.article_cache.replace(None);}
+    pub(crate) fn article_cache_tick(&self){
+        let valid=self.article_cache.borrow().as_ref().is_none_or(|entry|entry.created.elapsed()<CACHE_TTL&&self.article_access(entry.chat,entry.message,entry.revision,&entry.profile)&&self.article_cache_version(entry.message,&entry.url)==Some(entry.version));
+        if !valid{self.article_cache.replace(None);}
+    }
+    fn article_cache_version(&self,id:i64,url:&str)->Option<i64>{
+        let m=self.model.borrow();
+        let row=m.row(id)?;
+        if m.selected()?.private||row.data.protected||row.data.restricted||row.data.local_deleted{return None}
+        row.data.article.as_ref().filter(|v|v.url==url&&v.instant_version>0).map(|p|p.instant_version)
+    }
 }
 impl Preview {
     pub unsafe fn paint(&self, p: &Pen, a: &App, t: &view::Theme, [x,y,w,h]: [i32;4], bg: u32, allow_photo: bool) {
@@ -38,7 +72,7 @@ impl Preview {
         if image {
             let r = [x+w-70,y+6,64,64];
             p.pill(r[0],r[1],r[2],r[3],7,t.field,bg);
-            if a.preferences.get().thumbnails {
+            if a.preferences.get().effective_thumbnails() {
                 a.preview(p, self.thumb.as_ref().unwrap(), r, 7);
             }
         }
@@ -69,24 +103,45 @@ impl App {
         let Some(id) = hit else { return false; };
         let row = self.model.borrow().row(id).map(|r| r.data.clone());
         let Some(Message { article: Some(preview), chat_id, restricted: false, .. }) = row else { return true; };
+        let revision=self.transfer_revision(chat_id,id);let profile=self.profile().map(|p|p.id).unwrap_or_default();
+        if self.resume.borrow().dev_archive.policy.denied(chat_id){return true}
         if !preview.instant {
-            self.article_external(&preview.url);
+            self.article_external(&preview.url,chat_id,id,revision,&profile);
             return true;
         }
+        self.article_cache_tick();
+        if self.article_access(chat_id,id,revision,&profile)&&!self.busy.get()&&!self.panel.open(){
+            let cached=self.article_cache_version(id,&preview.url).and_then(|version|{
+                self.article_cache.borrow().as_ref().filter(|e|e.matches(&profile,chat_id,id,revision,&preview.url,version)).map(|e|e.blocks.clone())
+            });
+            if let Some(blocks)=cached{
+                self.ui.borrow_mut().article_pending=None;
+                self.busy.set(true);
+                let action=Reader::run(self,blocks,&preview.url,false,chat_id,id);
+                self.busy.set(self.locked.get());
+                if let Some(link)=action{self.article_external(&link,chat_id,id,revision,&profile);}
+                return true
+            }
+        }
+        self.article_cache.replace(None);
         let token = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         if self.send(json!({"@type":"getWebPageInstantView","url":preview.url,
             "only_local":false,"@extra":{"op":"article","chat":chat_id,"id":id,"token":token}})) {
-            self.ui.borrow_mut().article_pending = Some((token,chat_id,id,preview.url));
+            self.ui.borrow_mut().article_pending = Some((token,chat_id,id,preview.url,revision,profile));
         } else {
             self.alert("Не удалось запросить статью у Telegram.");
         }
         true
     }
 
-    unsafe fn article_external(&self, url: &str) {
-        if self.locked.get(){return}
+    fn article_access(&self,chat:i64,id:i64,revision:u64,profile:&str)->bool{
+        if self.locked.get()||self.profile().map(|p|p.id).unwrap_or_default()!=profile||self.transfer_revision(chat,id)!=revision||self.resume.borrow().dev_archive.policy.denied(chat){return false}
+        let m=self.model.borrow();!m.stream&&m.current_id()==Some(chat)&&m.row(id).is_some_and(|r|r.data.chat_id==chat&&!r.data.restricted&&!r.data.local_deleted&&r.data.article.is_some())
+    }
+    unsafe fn article_external(&self, url: &str,chat:i64,id:i64,revision:u64,profile:&str) {
+        if !self.article_access(chat,id,revision,profile){return}
         if self.telegram_deep_link(url){return}
-        if safe_url(url) && self.approve("Открыть ссылку в браузере?",url,"Открыть") {
+        if safe_url(url) && self.approve("Открыть ссылку в браузере?",url,"Открыть") && self.article_access(chat,id,revision,profile) {
             self.article_launch(url);
         }
     }
@@ -100,6 +155,11 @@ impl App {
     }
 
     pub unsafe fn article_event(&self, v: &Value) -> bool {
+        // Privacy-sensitive updates remove the optional page immediately;
+        // the cached reader is never a source of authorization after a change.
+        if matches!(v["@type"].as_str(),Some("updateDeleteMessages"|"updateMessageContent"|"updateMessageEdited"|"updateMessageEphemeralContent"|"updateChatHasProtectedContent"|"updateChatMessageAutoDeleteTime"|"updateSupergroup"|"updateBasicGroup"|"updateAuthorizationState"|"updateNewChat")){
+            self.article_cache.replace(None);
+        }
         let ex = &v["@extra"];
         if ex["op"]=="article_map"{
             let token=ex["token"].as_u64().unwrap_or_default();
@@ -119,7 +179,8 @@ impl App {
             if ui.article_pending.as_ref().is_none_or(|p| p.0 != token) { return true; }
             ui.article_pending.take()
         };
-        let Some((_,chat,id,url)) = pending else { return true; };
+        let Some((_,chat,id,url,revision,profile)) = pending else { return true; };
+        if !self.article_access(chat,id,revision,&profile){return true}
         let (valid, protected) = {
             let m = self.model.borrow();
             let row = m.row(id);
@@ -127,19 +188,24 @@ impl App {
                 !r.data.restricted && r.data.article.as_ref().is_some_and(|p|p.url == url));
             (valid,m.selected().is_some_and(|c|c.private) || row.is_some_and(|r|r.data.protected))
         };
-        if !valid || self.busy.get() || self.panel.open() { return true; }
+        if !valid || self.resume.borrow().dev_archive.policy.denied(chat) || self.busy.get() || self.panel.open() { return true; }
         let blocks = Page::parse(v);
         if blocks.is_empty() {
             if self.telegram_deep_link(&url){return true}
             let text = format!("Telegram не вернул Instant View.\nОткрыть исходную ссылку?\n{url}");
-            if self.approve("Статья недоступна",&text,"Открыть") {
+            if self.approve("Статья недоступна",&text,"Открыть") && self.article_access(chat,id,revision,&profile) {
                 self.article_launch(&url);
             }
         } else {
+            if !protected {
+                if let Some(version)=self.article_cache_version(id,&url){
+                    self.article_cache.replace(PageCache::new(&profile,chat,id,revision,&url,version,&blocks));
+                }
+            }
             self.busy.set(true);
             let action = Reader::run(self, blocks, &url, protected,chat,id);
             self.busy.set(self.locked.get());
-            if let Some(link) = action { self.article_external(&link); }
+            if let Some(link) = action { self.article_external(&link,chat,id,revision,&profile); }
         }
         true
     }
@@ -150,7 +216,7 @@ type Disclosure=crate::rich_semantics::Disclosure;
 use std::collections::{BTreeMap,BTreeSet};
 use crate::rich_layout::Layout;
 
-enum Measured { Empty, Text(Layout), Table(Grid) }
+enum Measured { Empty, Text(Layout), Table(Grid), AlbumCaption(Layout) }
 struct Row{top:i32,h:i32,measure:Measured}
 struct GridCell{layout:Layout,rect:[i32;4],text_x:i32,text_y:i32}
 struct Grid{cells:Vec<GridCell>,width:i32,height:i32}
@@ -167,6 +233,8 @@ struct Reader<'a> {
     profile: String,
     chat:i64,
     message:i64,
+    revision:u64,
+    returns:RefCell<Vec<i32>>,
     rows: RefCell<Vec<Row>>,
     offset: Cell<i32>,
     total: Cell<i32>,
@@ -191,7 +259,7 @@ const READER_TIMER: usize = crate::timer_ids::ARTICLE;
 impl<'a> Reader<'a> {
     unsafe fn run(app: &'a App, blocks: Vec<Block>, url: &'a str, protected: bool,chat:i64,message:i64) -> Option<String> {
         let open=blocks.iter().enumerate().filter_map(|(i,b)|matches!(b,Block::Details{open:true,..}).then_some(i)).collect();
-        let reader = Self {app,blocks,url,protected,profile:app.profile().map(|p|p.id).unwrap_or_default(),chat,message,rows:RefCell::new(Vec::new()),offset:Cell::new(0),
+        let reader = Self {app,blocks,url,protected,profile:app.profile().map(|p|p.id).unwrap_or_default(),chat,message,revision:app.transfer_revision(chat,message),returns:Default::default(),rows:RefCell::new(Vec::new()),offset:Cell::new(0),
             total:Cell::new(0),size:Cell::new((0,0)),fonts:RefCell::new(None),result:RefCell::new(None),waiting:Cell::new(false),
             open:RefCell::new(open),disclosed:Default::default(),photos:Default::default(),slides:Default::default(),pending_map:Cell::new(None),direct_job:Default::default(),pans:Default::default(),targets:Default::default(),jump:Cell::new(None)};
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_VSCROLL;
@@ -213,7 +281,7 @@ impl<'a> Reader<'a> {
         let disclosed=self.disclosed.borrow();let empty=BTreeSet::new();
         let size=match kind{Kind::Title=>23.,Kind::Heading=>18.,Kind::Detail=>14.,_=>16.};
         if let Some(f)=self.fonts.borrow().as_ref(){SelectObject(dc,f.0[match kind{Kind::Title=>TITLE,Kind::Heading=>NAME,Kind::Detail=>SUB,_=>BODY}]);}
-        Layout::new_sized(dc,&rich.text,&rich.format(kind),g.s(width.max(12)),g.dpi,disclosed.get(&key).unwrap_or(&empty),self.protected,self.protected,size,false)
+        Layout::new_article(dc,&rich.text,&rich.format(kind),g.s(width.max(12)),g.dpi,disclosed.get(&key).unwrap_or(&empty),self.protected,size)
     }
     unsafe fn grid(&self,dc:HDC,g:Geo,table:&data::Table,width:i32,index:usize)->Grid{
         // Fixed minimum column width keeps captions readable. A wide grid
@@ -271,7 +339,8 @@ impl<'a> Reader<'a> {
                 }
                 Block::Album{slideshow,items,..}=>{
                     let h=if *slideshow{(width*2/3).clamp(140,330)}else{let tile=(width/3).clamp(90,180);tile*(if items.len()>2{2}else{1})+8};
-                    (h+48,Measured::Empty)
+                    let caption=if *slideshow{let start=self.slides.borrow().get(&i).copied().unwrap_or(0).min(items.len().saturating_sub(1));items.get(start).filter(|v|!v.caption.text.trim().is_empty()).map(|v|self.rich(dc,g,&v.caption,Kind::Body,width-16,(i,start)))}else{None};
+                    if let Some(c)=caption{(h+48+Self::logical_height(g,&c)+12,Measured::AlbumCaption(c))}else{(h+48,Measured::Empty)}
                 }
                 Block::Map{point,..}=>(((width as i64*point.height as i64/point.width.max(1)as i64)as i32).clamp(116,280),Measured::Empty),
                 Block::Date{..}=>(22,Measured::Empty),
@@ -329,8 +398,24 @@ impl<'a> Reader<'a> {
         for link in links{if !link.url.is_empty(){Self::add_hit(hits,link.rect,viewport,Click::Link(link.url));}}
         if !self.protected{for (r,key_disclosure) in spoilers{Self::add_hit(hits,r,viewport,Click::Reveal(key,key_disclosure));}}
         let mut waiting=false;
-        if !self.protected&&self.app.preferences.get().thumbnails{
+        if !self.protected&&self.app.preferences.get().effective_thumbnails(){
             for (id,rect) in customs{if !self.app.custom_emoji_preview(p,id,rect,bg){waiting=true;}}
+            let rich=match self.blocks.get(key.0){
+                Some(Block::Text{content,..}|Block::Details{content,..})=>Some(content),
+                Some(Block::Table{table,..})=>table.cells.get(key.1).map(|c|&c.rich),
+                Some(Block::Album{items,..})=>items.get(key.1).map(|v|&v.caption),
+                _=>None,
+            };
+            if let Some(rich)=rich{
+                for (id,slot,rect) in layout.article_icons(p,r,viewport){
+                    if let Some((_,file))=rich.icons.iter().find(|(n,_)|*n==id){
+                        let [x,y,w,h]=rect;p.fill(slot[0],slot[1],slot[2],slot[3],bg);
+                        if !self.app.popup_emoji_preview(p,file,rect,bg){
+                            let failed=self.app.decode_failed(file);p.text(x,y,w,h,if failed{"×"}else{"…"},SMALL,ink,DT_CENTER);waiting|=!failed;
+                        }
+                    }
+                }
+            }
         }
         waiting
     }
@@ -375,7 +460,7 @@ impl<'a> Reader<'a> {
             p.text(x+6,y+5,w-12,h-10,if self.protected{"Скрытое медиа"}else{"Показать скрытое вложение"},BOLD,t.accent,DT_CENTER);
         }else{
             let mut painted=false;
-            if !self.protected&&!heavy&&self.app.preferences.get().thumbnails{
+            if !self.protected&&!heavy&&self.app.preferences.get().effective_thumbnails(){
                 if let Some(thumb)=v.thumb.as_ref(){painted=self.app.preview(p,thumb,[x,y,w,h-32],6);waiting=!painted;}
             }
             let label=match v.item.kind{crate::reader_media_data::Kind::Photo=>"Фото",crate::reader_media_data::Kind::Video=>"▶ Видео",crate::reader_media_data::Kind::Animation=>"▶ Анимация",crate::reader_media_data::Kind::Audio=>"♫ Аудиозапись",crate::reader_media_data::Kind::Voice=>"▶ Голосовое",crate::reader_media_data::Kind::Document=>"Документ",_=>"Медиа"};
@@ -406,7 +491,7 @@ impl<'a> Reader<'a> {
             p.text(x+8,y+29,w-16,16,&embed.source.host,SMALL,t.secondary,DT_LEFT);
         }else{
             let mut painted=false;
-            if !self.protected&&self.app.preferences.get().thumbnails{
+            if !self.protected&&self.app.preferences.get().effective_thumbnails(){
                 if let Some(thumb)=embed.poster.as_ref(){painted=self.app.preview(p,thumb,[x,y,w,h-footer],6);waiting=!painted;}
             }
             if !painted{p.text(x+8,y+8,w-16,h-footer-38,dest.map(|f|f.name()).unwrap_or("Внешний объект"),BOLD,t.secondary,DT_CENTER);
@@ -516,7 +601,7 @@ impl<'a> Reader<'a> {
         InvalidateRect(hwnd,null(),0);
     }
     fn valid(&self)->bool {
-        if self.app.locked.get(){return false}
+        if self.app.locked.get()||self.app.resume.borrow().dev_archive.policy.denied(self.chat)||self.app.transfer_revision(self.chat,self.message)!=self.revision{return false}
         let m=self.app.model.borrow();
         self.app.profile().as_ref().map(|p|&p.id)==Some(&self.profile)&&!m.stream&&m.current_id()==Some(self.chat)
             &&m.row(self.message).is_some_and(|r|!r.data.restricted&&r.data.article.as_ref().is_some_and(|p|p.url==self.url)
@@ -553,7 +638,7 @@ impl<'a> Reader<'a> {
                     if items.is_empty(){continue}
                     let step=if *slideshow{1}else{4};
                     let start=self.slides.borrow().get(&i).copied().unwrap_or(0).min(items.len().saturating_sub(1));
-                    let area=h-48;
+                    let caption_h=if let Measured::AlbumCaption(c)=&row.measure{Self::logical_height(g,c)+12}else{0};let area=h-48-caption_h;
                     if *slideshow{
                         waiting|=self.paint_visual(&p,&t,&items[start],(i,start),[x,y,w,area],viewport,&mut hits);
                     }else{
@@ -567,11 +652,11 @@ impl<'a> Reader<'a> {
                     p.pill(x,footer,w,36,6,t.field,t.base);
                     p.text(x+4,footer,38,36,"‹",BOLD,if start>0{t.accent}else{t.secondary},DT_CENTER);
                     p.text(x+w-42,footer,38,36,"›",BOLD,if start+step<items.len(){t.accent}else{t.secondary},DT_CENTER);
-                    let caption=if *slideshow{items[start].masked_caption()}else{String::new()};
-                    let label=if *slideshow{format!("{} / {} · {caption}",start+1,items.len())}else{format!("{}–{} из {} вложений",start+1,(start+step).min(items.len()),items.len())};
+                    let label=if *slideshow{format!("{} / {}",start+1,items.len())}else{format!("{}–{} из {} вложений",start+1,(start+step).min(items.len()),items.len())};
                     p.text(x+44,footer,w-88,36,&label,SUB,t.ink,DT_CENTER);
                     if start>0{Self::add_hit(&mut hits,g.rect(x,footer,44,36),viewport,Click::AlbumPage(i,-(step as i32)));}
                     if start+step<items.len(){Self::add_hit(&mut hits,g.rect(x+w-44,footer,44,36),viewport,Click::AlbumPage(i,step as i32));}
+                    if let Measured::AlbumCaption(c)=&row.measure{waiting|=self.paint_rich(&p,c,g.rect(x+8,y+area+50,w-16,(caption_h-4).max(1)),viewport,t.ink,t.base,(i,start),&mut hits);}
                 }
                 (Block::Map{point,..},_)=>{
                     p.pill(x,y,w,h,8,t.field,t.base);
@@ -619,7 +704,7 @@ impl<'a> Reader<'a> {
         p.fill(0,g.h-FOOT,g.w,FOOT,t.base);
         p.fill(0,g.h-FOOT,g.w,1,t.line);
         p.pill(18,g.h-42,114,32,8,t.field,t.base);
-        p.text(18,g.h-42,114,32,"‹ Назад",BOLD,t.ink,DT_CENTER);
+        p.text(18,g.h-42,114,32,if self.returns.borrow().is_empty(){"‹ Назад"}else{"‹ К ссылке"},BOLD,t.ink,DT_CENTER);
         p.pill(g.w-176,g.h-42,158,32,8,t.field,t.base);
         p.text(g.w-176,g.h-42,158,32,"Оригинал ↗",BOLD,t.ink,DT_CENTER);
         self.waiting.set(waiting);
@@ -637,8 +722,10 @@ impl<'a> Reader<'a> {
         if let Some(i)=index{self.pan(hwnd,i,delta);true}else{false}
     }
     unsafe fn anchor(&self,hwnd:HWND,key:&str){
-        if key==data::ANCHOR_PREFIX{self.scroll_to(hwnd,0);return}
+        if key==data::ANCHOR_PREFIX{if self.returns.borrow().len()>=64{self.returns.borrow_mut().remove(0);}self.returns.borrow_mut().push(self.offset.get());self.scroll_to(hwnd,0);return}
         let Some(index)=self.blocks.iter().position(|b|b.matches_anchor(key))else{return};
+        if let Block::Album{items,slideshow:true,..}=&self.blocks[index]{if let Some(at)=items.iter().position(|v|v.caption.anchors.iter().any(|s|s==key)){self.slides.borrow_mut().insert(index,at);}}
+        if self.returns.borrow().len()>=64{self.returns.borrow_mut().remove(0);}self.returns.borrow_mut().push(self.offset.get());
         let mut open=self.open.borrow_mut();
         for (i,b) in self.blocks.iter().enumerate().take(index){if matches!(b,Block::Details{end,..} if *end>index){open.insert(i);}}
         drop(open);self.jump.set(Some(index));self.invalidate_layout(hwnd);
@@ -647,7 +734,7 @@ impl<'a> Reader<'a> {
         if !self.valid(){EndDialog(hwnd,0);return}
         let g=Self::geo(hwnd);let (x,y)=(g.hit_unit(px),g.hit_unit(py));
         if y>=g.h-FOOT {
-            if x<140 {EndDialog(hwnd,0);}
+            if x<140 {let previous=self.returns.borrow_mut().pop();if let Some(previous)=previous{self.scroll_to(hwnd,previous);}else{EndDialog(hwnd,0);}}
             else if x>=g.w-180 {self.result.replace(Some(self.url.into()));EndDialog(hwnd,0);}
             return;
         }
@@ -664,7 +751,7 @@ impl<'a> Reader<'a> {
             Some(Click::Visual(i,j))=>self.show_visual(hwnd,i,j),
             Some(Click::Direct(i))=>self.request_direct(hwnd,i),
             Some(Click::AlbumPage(i,delta))=>{
-                if let Some(Block::Album{items,..})=self.blocks.get(i){let mut slides=self.slides.borrow_mut();let current=slides.entry(i).or_default();*current=(*current as i32+delta).clamp(0,items.len().saturating_sub(1)as i32)as usize;drop(slides);self.targets.borrow_mut().clear();InvalidateRect(hwnd,null(),0);}
+                if let Some(Block::Album{items,..})=self.blocks.get(i){let mut slides=self.slides.borrow_mut();let current=slides.entry(i).or_default();*current=(*current as i32+delta).clamp(0,items.len().saturating_sub(1)as i32)as usize;drop(slides);self.invalidate_layout(hwnd);}
             }
             Some(Click::Map(i))=>self.request_map(hwnd,i),
             Some(Click::Pan(i,delta))=>self.pan(hwnd,i,delta),
@@ -729,7 +816,8 @@ unsafe extern "system" fn reader_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize)->isiz
         }
         WM_KEYDOWN=>{
             let delta=match wp as u16 {
-                VK_ESCAPE=>{EndDialog(hwnd,0);return 1;},
+                VK_ESCAPE=>{EndDialog(hwnd,0);return 1;}
+                VK_BACK=>{let offset=r.returns.borrow_mut().pop();if let Some(offset)=offset{r.scroll_to(hwnd,offset);}return 1;},
                 VK_UP=>-36,VK_DOWN=>36,VK_PRIOR=>-Reader::visible_height(Reader::geo(hwnd)),
                 VK_NEXT=>Reader::visible_height(Reader::geo(hwnd)),VK_HOME=>-r.total.get(),VK_END=>r.total.get(),_=>0
             };
@@ -750,3 +838,16 @@ unsafe extern "system" fn reader_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize)->isiz
     1
 }
 
+
+#[cfg(test)]
+#[test]
+fn plain_page_cache_version_scope_and_ttl(){
+    let blocks=Page::parse(&json!({"@type":"webPageInstantView","blocks":[{"@type":"pageBlockParagraph","text":{"@type":"richTextPlain","text":"Synthetic public text"}}]}));
+    let mut entry=PageCache::new("p",1,2,3,"https://example.test/a",4,&blocks).expect("plain paragraph cache");
+    assert!(entry.matches("p",1,2,3,"https://example.test/a",4));
+    assert!(!entry.matches("p",1,2,3,"https://example.test/a",5));
+    assert!(!entry.matches("other",1,2,3,"https://example.test/a",4));
+    assert!(!entry.matches("p",1,2,99,"https://example.test/a",4));
+    entry.created=std::time::Instant::now()-CACHE_TTL;
+    assert!(!entry.matches("p",1,2,3,"https://example.test/a",4));
+}

@@ -23,6 +23,7 @@ fn local_time(ts:i32,local:bool)->Option<SYSTEMTIME>{
         (SystemTimeToTzSpecificLocalTimeEx(null(),&utc,&mut wall)!=0).then_some(wall)
     }
 }
+pub fn local_date_time(ts:i64)->String{let Some(st)=i32::try_from(ts).ok().and_then(|ts|local_time(ts,true))else{return format!("Unix {ts}")};format!("{:02}.{:02}.{:04} {:02}:{:02}:{:02}",st.wDay,st.wMonth,st.wYear,st.wHour,st.wMinute,st.wSecond)}
 fn parts(st:SYSTEMTIME)->Parts{
     Parts{year:st.wYear,month:st.wMonth,day:st.wDay,weekday:st.wDayOfWeek,hour:st.wHour,minute:st.wMinute,second:st.wSecond}
 }

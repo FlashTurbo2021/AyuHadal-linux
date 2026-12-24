@@ -56,6 +56,14 @@ pub fn order(poll:&Value)->Vec<usize>{
     ids
 }
 pub fn chosen(poll:&Value)->Vec<i32>{options(poll).iter().enumerate().filter_map(|(i,o)|(o["is_chosen"]==true).then_some(i as i32)).collect()}
+pub fn stable_choices(poll:&Value,indices:&[i32])->std::collections::BTreeSet<String>{
+    indices.iter().filter_map(|i|usize::try_from(*i).ok().and_then(|i|options(poll).get(i).map(|v|text(&v["id"]).to_owned()))).filter(|id|!id.is_empty()).collect()
+}
+pub fn stable_indices(poll:&Value,ids:&std::collections::BTreeSet<String>)->Option<Vec<i32>>{
+    let mut seen=std::collections::BTreeSet::new();let mut out=vec![];
+    for (i,o) in options(poll).iter().enumerate(){let id=text(&o["id"]);if id.is_empty()||!seen.insert(id){return None}if ids.contains(id){out.push(i as i32);}}
+    (out.len()==ids.len()).then_some(out)
+}
 pub fn can_vote(poll:&Value)->bool{
     !poll["is_closed"].as_bool().unwrap_or(true)&&poll["vote_restriction_reason"].is_null()
     &&!options(poll).iter().any(|o|o["is_being_chosen"]==true)
@@ -367,4 +375,11 @@ mod tests{
         assert!(dice_components(&Value::Null).is_empty());
     }
 
+}
+#[test]fn stable_poll_choices_follow_ids_not_previous_indices(){
+    let old=json!({"options":[{"id":"a"},{"id":"b"},{"id":"c"}]});
+    let draft=stable_choices(&old,&[1]);
+    assert_eq!(stable_indices(&json!({"options":[{"id":"b"},{"id":"c"},{"id":"a"}]}),&draft),Some(vec![0]));
+    assert_eq!(stable_indices(&json!({"options":[{"id":"c"},{"id":"a"}]}),&draft),None);
+    assert_eq!(stable_indices(&json!({"options":[{"id":"b"},{"id":"b"}]}),&draft),None);
 }

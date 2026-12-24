@@ -6,15 +6,15 @@ use std::{fs::{self,OpenOptions},io::{Read,Write},os::windows::{ffi::OsStrExt,fs
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT,FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,MoveFileExW,MOVEFILE_WRITE_THROUGH};
 
 fn packet(s:profiles::Settings)->Bundle{
-    Bundle{view:View{wallpaper:s.wallpaper,theme:s.theme,wide_channel:s.wide_channel,minimize_to_tray:s.minimize_to_tray,close_to_tray:s.close_to_tray},
-        resource:Resource{avatars:s.avatars,thumbnails:s.thumbnails,motion:s.motion},
+    Bundle{view:View{wallpaper:s.wallpaper,theme:s.theme,wide_channel:s.wide_channel,minimize_to_tray:s.minimize_to_tray,close_to_tray:s.close_to_tray,text_scale:Some(s.text_scale),sidebar_width:Some(s.sidebar_width),compact_density:Some(s.compact_density),center_chats:Some(s.center_chats)},
+        resource:Resource{avatars:s.avatars,thumbnails:s.thumbnails,motion:s.motion,profile:Some(s.resource_profile)},
         keyboard:Keyboard{ctrl_enter:s.ctrl_enter,hotkeys:s.hotkeys}}
 }
 fn merge(mut s:profiles::Settings,b:Bundle,selection:Selection)->profiles::Settings{
     let merged=packet(s).select(b,selection);
     s.wallpaper=merged.view.wallpaper;s.theme=merged.view.theme;s.wide_channel=merged.view.wide_channel;
-    s.minimize_to_tray=merged.view.minimize_to_tray;s.close_to_tray=merged.view.close_to_tray;
-    s.avatars=merged.resource.avatars;s.thumbnails=merged.resource.thumbnails;s.motion=merged.resource.motion;
+    s.minimize_to_tray=merged.view.minimize_to_tray;s.close_to_tray=merged.view.close_to_tray;if let Some(v)=merged.view.text_scale{s.text_scale=v}if let Some(v)=merged.view.sidebar_width{s.sidebar_width=v}if let Some(v)=merged.view.compact_density{s.compact_density=v}if let Some(v)=merged.view.center_chats{s.center_chats=v}
+    s.avatars=merged.resource.avatars;s.thumbnails=merged.resource.thumbnails;s.motion=merged.resource.motion;if let Some(v)=merged.resource.profile{s.resource_profile=v}
     s.ctrl_enter=merged.keyboard.ctrl_enter;s.hotkeys=merged.keyboard.hotkeys;s
 }
 fn local_json(path:&Path)->Result<&Path,String>{
@@ -57,12 +57,17 @@ fn changes(current:Bundle,next:Bundle)->[Vec<(usize,String)>;3]{
     let wallpaper=["Без обоев","Волны","Звёзды"];let theme=["По Windows","Тёмная монохромная","Светлая монохромная"];
     diff!(view,0,"Обои",wallpaper[current.view.wallpaper as usize],wallpaper[next.view.wallpaper as usize]);
     diff!(view,1,"Тема",theme[current.view.theme as usize],theme[next.view.theme as usize]);
-    diff!(view,2,"Широкие каналы",bool_label(current.view.wide_channel),bool_label(next.view.wide_channel));
+    diff!(view,2,"Ширина канала 850",bool_label(current.view.wide_channel),bool_label(next.view.wide_channel));
     diff!(view,3,"Сворачивать в трей",bool_label(current.view.minimize_to_tray),bool_label(next.view.minimize_to_tray));
     diff!(view,4,"Закрывать в трей",bool_label(current.view.close_to_tray),bool_label(next.view.close_to_tray));
+    if let Some(n)=next.view.text_scale{diff!(view,5,"Масштаб текста",current.view.text_scale.unwrap_or(100),n);}
+    if let Some(n)=next.view.sidebar_width{diff!(view,6,"Ширина списка (0=авто)",current.view.sidebar_width.unwrap_or(0),n);}
+    if let Some(n)=next.view.compact_density{diff!(view,7,"Компактная плотность",bool_label(current.view.compact_density.unwrap_or(false)),bool_label(n));}
+    if let Some(n)=next.view.center_chats{diff!(view,8,"Ось обычных чатов",bool_label(current.view.center_chats.unwrap_or(false)),bool_label(n));}
     diff!(resource,0,"Аватарки",bool_label(current.resource.avatars),bool_label(next.resource.avatars));
     diff!(resource,1,"Миниатюры",bool_label(current.resource.thumbnails),bool_label(next.resource.thumbnails));
     diff!(resource,2,"Анимация",bool_label(current.resource.motion),bool_label(next.resource.motion));
+    if let Some(n)=next.resource.profile{diff!(resource,3,"Ресурсный профиль",crate::visual_data::profile_label(current.resource.profile.unwrap_or(0)),crate::visual_data::profile_label(n));}
     diff!(keyboard,0,"Режим Ctrl+Enter",bool_label(current.keyboard.ctrl_enter),bool_label(next.keyboard.ctrl_enter));
     for s in hotkey_data::SPECS{
         let a=current.keyboard.hotkeys.chord(s.action,current.keyboard.ctrl_enter);
@@ -153,8 +158,8 @@ impl App{
         assert!(read_packet(&private).is_err());
     }
     #[test]fn groups_apply_independently(){let a=profiles::Settings::default();let mut b=packet(a);b.view.wallpaper=2;b.resource.motion=false;b.keyboard.ctrl_enter=true;
-        assert_eq!(merge(a,b,Selection{view:[false;5],resource:[false;3],keyboard:false}),a);
-        let x=merge(a,b,Selection{view:[false;5],resource:[false,false,true],keyboard:false});assert!(!x.motion);assert_eq!(x.wallpaper,a.wallpaper);assert_eq!(x.ctrl_enter,a.ctrl_enter);assert_eq!(x.hotkeys,a.hotkeys);
-        let x=merge(a,b,Selection{view:[true;5],resource:[false;3],keyboard:true});assert_eq!(x.wallpaper,2);assert!(x.ctrl_enter&&x.motion);
+        assert_eq!(merge(a,b,Selection{view:[false;9],resource:[false;4],keyboard:false}),a);
+        let x=merge(a,b,Selection{view:[false;9],resource:[false,false,true,false],keyboard:false});assert!(!x.motion);assert_eq!(x.wallpaper,a.wallpaper);assert_eq!(x.ctrl_enter,a.ctrl_enter);assert_eq!(x.hotkeys,a.hotkeys);
+        let x=merge(a,b,Selection{view:[true;9],resource:[false;4],keyboard:true});assert_eq!(x.wallpaper,2);assert!(x.ctrl_enter&&x.motion);
     }
 }

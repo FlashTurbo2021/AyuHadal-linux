@@ -177,3 +177,6 @@ mod tests{
         let n=b.len();b[n-4..].copy_from_slice(&((MAX_JSON+1)as u32).to_le_bytes());assert!(gzip(&b).is_none());
     }
 }
+
+pub fn intersects(a:[i32;4],b:[i32;4])->bool{a[0]<b[2]&&b[0]<a[2]&&a[1]<b[3]&&b[1]<a[3]}
+#[test]fn visibility_regions_touch_without_intersection(){assert!(intersects([0,0,10,10],[9,9,11,11]));assert!(!intersects([0,0,10,10],[10,0,20,10]));}

@@ -2,7 +2,6 @@
 //! RichEdit owns the actual Unicode, selection, caret, IME and clipboard;
 //! no object substitutions or change to the text/TDLib UTF-16 offsets.
 use super::*;
-use unicode_segmentation::UnicodeSegmentation;
 thread_local!{static COMPOSING:Cell<bool>=const{Cell::new(false)};}
 pub fn composing(on:bool){COMPOSING.with(|v|v.set(on));}
 pub fn is_composing()->bool{COMPOSING.with(|v|v.get())}
@@ -13,7 +12,7 @@ unsafe fn position(hwnd:HWND,index:usize)->Option<POINT>{
 }
 pub unsafe fn draw(hwnd:HWND,dc:HDC,a:&App){
     if crate::visual_system::high_contrast()||dc.is_null()||!rich::is_rich_editor(hwnd)||a.locked.get()||COMPOSING.with(Cell::get){return}
-    let text=get_text(hwnd);if text.is_empty()||text.chars().any(|c|matches!(c as u32,0x0590..=0x08ff|0x200e..=0x200f|0x202a..=0x202e|0x2066..=0x2069|0xfb1d..=0xfdff|0xfe70..=0xfeff)){return}
+    let snapshot=crate::editor_snapshot::read(hwnd);if snapshot.text.is_empty()||snapshot.bidi{return}
     let mut selected=(0u32,0u32);SendMessageW(hwnd,windows_sys::Win32::UI::Controls::EM_GETSEL,(&mut selected.0 as *mut u32)as usize,(&mut selected.1 as *mut u32)as isize);
     let selection=(selected.0.min(selected.1)as usize,selected.0.max(selected.1)as usize);
     let mut clip:RECT=zeroed();SendMessageW(hwnd,windows_sys::Win32::UI::Controls::EM_GETRECT,0,(&mut clip as *mut RECT)as isize);
@@ -23,9 +22,12 @@ pub unsafe fn draw(hwnd:HWND,dc:HDC,a:&App){
     let mut metrics:TEXTMETRICW=zeroed();GetTextMetricsW(dc,&mut metrics);
     let normal=metrics.tmHeight.max(a.geo.get().s(20)).max(12);let theme=view::theme();
     let spoiler=if let Ok(ui)=a.ui.try_borrow(){let f=if ui.edit.is_some(){&ui.editing}else{&ui.format};f["entities"].as_array().into_iter().flatten().filter(|v|v["type"]["@type"]=="textEntityTypeSpoiler").map(|v|{let s=live::number(&v["offset"]).max(0)as usize;(s,s.saturating_add(live::number(&v["length"]).max(0)as usize))}).collect::<Vec<_>>()}else{vec![]};
-    let mut index=0;
-    for grapheme in text.graphemes(true){let end=index+grapheme.encode_utf16().count();let start=index;index=end;
-        let Some(asset)=emoji_art::lookup(grapheme)else{continue};
+    let first=SendMessageW(hwnd,windows_sys::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE,0,0).max(0) as usize;
+    let line_start=SendMessageW(hwnd,windows_sys::Win32::UI::Controls::EM_LINEINDEX,first.saturating_sub(1),0).max(0)as usize;
+    let end_line=first.saturating_add(((clip.bottom-clip.top)/normal.max(1)).max(1)as usize+4);
+    let line_end=SendMessageW(hwnd,windows_sys::Win32::UI::Controls::EM_LINEINDEX,end_line,0);let line_end=if line_end<0{snapshot.units}else{line_end as usize};
+    let sprites=snapshot.sprites();let lo=sprites.partition_point(|(_,end,_)|*end<=line_start);let hi=sprites.partition_point(|(start,_,_)|*start<=line_end);
+    for &(start,end,asset) in &sprites[lo..hi.max(lo)]{
         // Leave native highlighting and IME feedback intact. On the next
         // ordinary paint the sprite returns; clipboard always retains Unicode.
         if selection.0!=selection.1&&start<selection.1&&end>selection.0{continue}

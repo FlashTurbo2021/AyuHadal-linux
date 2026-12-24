@@ -61,6 +61,7 @@ impl App{
             Action::Appearance=>self.show_settings(settings::LOOK),
             Action::Astra=>self.show_settings(settings::ASTRA),
             Action::Palette=>self.command_palette(""),
+            Action::WorkPoints=>self.command_palette("Точки работы"),
             Action::SearchChats=>{SetFocus(self.search);SendMessageW(self.search,EM_SETSEL,0,-1);},
             Action::SearchMessages=>self.search_messages(false),
             Action::SearchGlobal=>self.search_messages(true),
@@ -106,6 +107,8 @@ impl App{
             Action::ClearStyle=>self.format_choice(12),
             Action::PasteCode=>self.paste_as_code(),
             Action::Snippets=>self.snippet_menu(false),
+            Action::ReplyFocused=>{if let Some(id)=crate::accessibility::focused_message(self){self.quick_reply_begin(id);}},
+            Action::ShortcutHelp=>self.shortcut_settings(),
             Action::Send=>self.local_send(),
             Action::Newline=>{
                 // Native multiline control handles its conventional Enter

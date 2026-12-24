@@ -148,10 +148,7 @@ fn load(path: &Path) -> Result<Api, String> {
         }
         let module = LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
         if module.is_null() {
-            return Err(format!(
-                "Ошибка загрузки tdjson.dll ({})",
-                std::io::Error::last_os_error()
-            ));
+            let e=std::io::Error::last_os_error();if e.raw_os_error()==Some(126){return Err(format!("Не найдена зависимость TDLib ({e}). Запусти HadalInstaller для проверки и установки Microsoft VC++ x64."))}return Err(format!("Ошибка загрузки tdjson.dll ({e})"));
         }
         drop(file);
         drop(dirs);
@@ -193,6 +190,7 @@ pub struct Client {
     api: &'static Api,
 }
 
+pub fn probe(path:&Path)->Result<(),String>{let _guard=LOAD.lock().map_err(|_| INVALID)?;if API.get().is_none(){API.set(load(path)?).map_err(|_| INVALID)?;}Ok(())}
 pub fn open(path: &Path) -> Result<Client, String> {
     let expected = std::env::current_exe()
         .map_err(|_| INVALID)?

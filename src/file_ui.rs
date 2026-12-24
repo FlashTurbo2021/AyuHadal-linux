@@ -167,6 +167,20 @@ pub unsafe fn pick(hwnd: HWND) -> Result<Option<Vec<String>>, String> {
     dialog(hwnd, None,None,false)
 }
 
+
+struct ProgramGuard<'a>{valid:&'a dyn Fn()->bool}
+unsafe extern "system" fn program_hook(hwnd:HWND,msg:u32,_wp:usize,lp:isize)->usize{
+ use windows_sys::Win32::UI::WindowsAndMessaging::*;
+ if msg==WM_INITDIALOG{let params=&*(lp as *const OPENFILENAMEW);SetWindowLongPtrW(hwnd,GWLP_USERDATA,params.lCustData);if SetTimer(hwnd,1,100,None)==0{PostMessageW(GetParent(hwnd),WM_COMMAND,IDCANCEL as usize,0);}return 0}
+ if msg==WM_TIMER{let ptr=GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const ProgramGuard;if let Some(g)=ptr.as_ref(){if !(g.valid)(){PostMessageW(GetParent(hwnd),WM_COMMAND,IDCANCEL as usize,0);}}}
+ if msg==WM_DESTROY{KillTimer(hwnd,1);}0
+}
+pub unsafe fn pick_program(hwnd:HWND,valid:&dyn Fn()->bool)->Result<Option<String>,String>{
+ if !valid(){return Ok(None)}let guard=ProgramGuard{valid};
+ let mut file=vec![0u16;32768];let mut params=OPENFILENAMEW{lStructSize:std::mem::size_of::<OPENFILENAMEW>()as u32,hwndOwner:hwnd,lpstrTitle:w!("Выбрать программу (.exe)"),lpstrFilter:w!("Программы (*.exe)\0*.exe\0"),nFilterIndex:1,lpstrFile:file.as_mut_ptr(),nMaxFile:file.len()as u32,Flags:OFN_EXPLORER|OFN_ENABLEHOOK|OFN_NOCHANGEDIR|OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NODEREFERENCELINKS|OFN_DONTADDTORECENT,lCustData:&guard as *const ProgramGuard as isize,lpfnHook:Some(program_hook),..std::mem::zeroed()};
+ if GetOpenFileNameW(&mut params)==0{let e=CommDlgExtendedError();return if e==0{Ok(None)}else{Err(format!("Не удалось выбрать программу: {e}"))}}
+ if !valid(){return Ok(None)}let len=file.iter().position(|u|*u==0).ok_or("Недопустимый путь")?;Ok(Some(String::from_utf16(&file[..len]).map_err(|_|"Недопустимый путь")?))
+}
 /// # Safety
 /// Pass the live owning window on its GUI thread. The dialog runs a modal loop.
 pub unsafe fn destination(hwnd: HWND, name: &str) -> Result<Option<String>, String> {

@@ -55,7 +55,7 @@ fn line(msg: Message) -> Line {
     let time = if msg.failed {
         "Ошибка".into()
     } else if msg.pending {
-        "…".into()
+        "Ожидание".into()
     } else {
         time(msg.date)
     };
@@ -72,10 +72,10 @@ impl Model {
             return;
         }
         if !self.ready {
-            self.order.clear();
+            if !self.order.is_empty(){self.order.clear();self.invalidate_chat_filter();}
             return;
         }
-        self.order = (0..self.chats.len())
+        let mut next_order:Vec<usize> = (0..self.chats.len())
             .filter(|&i| {
                 self.chats[i].real.as_ref().is_some_and(|d| {
                     d.kind != "secret"
@@ -90,7 +90,7 @@ impl Model {
                 })
             })
             .collect();
-        self.order.sort_by_key(|&i| {
+        next_order.sort_by_key(|&i| {
             let d = self.chats[i].real.as_ref().unwrap();
             let key = if self.bot {
                 (d.order, d.date)
@@ -99,6 +99,7 @@ impl Model {
             };
             std::cmp::Reverse(key)
         });
+        if self.order!=next_order{self.order=next_order;self.invalidate_chat_filter();}
     }
     pub fn chat_update(&mut self, v: &Value) {
         let Some(mut d) = dialogs::dialog(v, self.me) else {
@@ -115,6 +116,11 @@ impl Model {
             self.chats.push(Chat::default());
             i
         };
+        let incoming_events=crate::unread::Counts::from(v);
+        if self.chats[idx].name!=d.title||self.chats[idx].unread!=d.unread||
+            self.chats[idx].events.any()!=incoming_events.any()||self.chats[idx].marked!=(v["is_marked_as_unread"]==true){
+            self.invalidate_chat_filter();
+        }
         let c = &mut self.chats[idx];
         c.send_as=v["message_sender_id"].clone();
         c.can_delete_self=v["can_be_deleted_only_for_self"]==true;
@@ -143,7 +149,7 @@ impl Model {
             self.bot && v["@extra"]["op"] == "bot_lookup" && number(&v["@extra"]["chat"]) == d.id;
         c.outbox = c.outbox.max(number(&v["last_read_outbox_message_id"]));
         c.unread = d.unread;
-        c.events=crate::unread::Counts::from(v);
+        c.events=incoming_events;
         c.marked = v["is_marked_as_unread"] == true;
         c.boundary = number(&v["last_read_inbox_message_id"]);
         c.tag = time(d.date);
@@ -154,9 +160,11 @@ impl Model {
         }
     }
     pub fn ingest(&mut self, msg: Message, bump: bool) {
+        self.history_version=self.history_version.wrapping_add(1);
         let Some(&i) = self.ids.get(&msg.chat_id) else {
             return;
         };
+        if bump&&self.bot&&!msg.out&&i!=self.active{self.invalidate_chat_filter();}
         let chat = &mut self.chats[i];
         let d = chat.real.as_mut().unwrap();
         let item = line(msg);
@@ -202,6 +210,7 @@ impl Model {
         }
     }
     pub fn forget_message(&mut self, chat: i64, id: i64) {
+        self.history_version=self.history_version.wrapping_add(1);
         if let Some(i) = self.ids.get(&chat) {
             let c=&mut self.chats[*i];
             c.recent.retain(|l| l.data.id != id);
@@ -209,6 +218,11 @@ impl Model {
         }
     }
     pub fn handle(&mut self, v: &Value) {
+        if matches!(v["@type"].as_str(),Some("updateChatTitle"|"updateChatReadInbox"|"updateChatIsMarkedAsUnread"|"updateMessageMentionRead"|"updateMessageUnreadReactions"|"updateChatUnreadMentionCount"|"updateChatUnreadReactionCount")){
+            self.invalidate_chat_filter();
+        }
+
+        if !matches!(v["@type"].as_str(),Some("updateFile"|"updateUserStatus"|"updateChatAction")){self.history_version=self.history_version.wrapping_add(1);}
         if self.topic_update(v) {
             return;
         }

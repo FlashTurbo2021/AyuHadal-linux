@@ -520,6 +520,7 @@ mod tests {
                 failed: false,
                 protected: false,
                 archive_safe: true,
+                format: json!({"text":"Первая\nВторая 🦀","markup":null,"preview":null,"above":null,"reactors":null}),
                 plain: true,
                 ..Default::default()
             }

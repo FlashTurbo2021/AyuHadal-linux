@@ -3,6 +3,10 @@
 mod accounts;
 mod update_data;
 mod update_http;
+mod release_signature;
+mod prerequisites;
+mod installer_data;
+mod install_integration;
 mod update_install;
 mod runtime_ownership;
 mod update_winfile;
@@ -20,6 +24,7 @@ mod contacts;
 mod actions;
 mod appearance;
 mod visual_system;
+mod visual_data;
 mod articles;
 mod checklist;
 mod checklist_data;
@@ -32,6 +37,7 @@ mod reader_media_data;
 mod astra;
 mod bridge;
 mod bot_social;
+mod bot_fixture;
 mod bot_social_data;
 mod clip_png;
 mod compose_view;
@@ -47,6 +53,7 @@ mod draft_sync;
 mod timer_ids;
 mod dev_archive;
 mod editor_art;
+mod editor_snapshot;
 mod archive_data;
 mod miniapp;
 mod fix_data;
@@ -54,6 +61,7 @@ mod spoiler;
 mod spoiler_data;
 mod dialogs;
 mod emoji_art;
+mod emoji_tint;
 mod emoji_art_data;
 mod file_ui;
 mod file_tools;
@@ -77,6 +85,10 @@ mod live;
 mod mcp;
 mod mcp_scope;
 mod mcp_state;
+mod work_events;
+mod work_ui;
+mod ui_bench;
+mod startup_timing;
 mod media;
 mod autoload;
 mod autoload_data;
@@ -94,6 +106,7 @@ mod model;
 mod motion;
 mod navigation;
 mod nav_data;
+mod wake_data;
 mod local_extras_data;
 mod local_extras;
 mod local_export;
@@ -125,6 +138,8 @@ mod reading_extras;
 mod reading_extras_data;
 mod receipts;
 mod resume;
+mod resume_writer;
+mod resume_data;
 mod rich;
 mod accessibility;
 mod rich_layout;
@@ -144,6 +159,7 @@ mod message_viewers;
 mod pinned_ui;
 mod saved_tags;
 mod quote_ui;
+mod recovery_reply;
 mod history_dates;
 mod tgs;
 mod tgs_data;
@@ -198,6 +214,7 @@ struct App {
     story_state:RefCell<story::State>,
     reader_media_state:RefCell<native_reader_media::State>,
     article_map:RefCell<Option<articles::MapRequest>>,
+    article_cache:RefCell<Option<articles::PageCache>>,
     miniapp: RefCell<miniapp::State>,
     banner: notice::Banner,
     nav: navigation::Nav,
@@ -210,6 +227,7 @@ struct App {
     stickers: RefCell<stickers::State>,
     session: RefCell<Option<network::Session>>,
     retiring: RefCell<Option<std::thread::JoinHandle<()>>>,
+    session_ending: Cell<bool>,
     endpoint: RefCell<Option<std::sync::mpsc::Receiver<bridge::Pending>>>,
     login: Cell<&'static str>,
     busy: Cell<bool>,
@@ -222,6 +240,8 @@ struct App {
     mcp_scope:RefCell<mcp_state::Session>,
     local_extras:RefCell<local_extras::State>,
     updating: Cell<bool>,
+    resize_pending:Cell<bool>,
+    sidebar_drag:Cell<Option<u16>>,
     loading: Cell<bool>,
     done: Cell<bool>,
     hwnd: HWND,
@@ -235,9 +255,11 @@ struct App {
     bench_motion: Cell<bool>,
     clock: RefCell<motion::Clock>,
     frame: RefCell<motion::Frame>,
+    backing:RefCell<gdi::BackBuffer>,
 }
 
-unsafe fn get_text(hwnd: HWND) -> String {
+unsafe fn get_text(hwnd:HWND)->String{if editor_snapshot::registered(hwnd){editor_snapshot::read(hwnd).text.clone()}else{get_text_native(hwnd)}}
+unsafe fn get_text_native(hwnd: HWND) -> String {
     if rich::is_rich_editor(hwnd){
         use windows::Win32::UI::Controls::RichEdit::*;
         let req=GETTEXTLENGTHEX{flags:GTL_PRECISE|GTL_NUMCHARS|GTL_USECRLF,codepage:1200};
@@ -258,6 +280,7 @@ unsafe fn editor_end(hwnd:HWND){let n=if rich::is_rich_editor(hwnd){get_text(hwn
 
 // Native EDIT draws its cue in the system gray. Restore readable contrast
 // on the dark surface. Input, text selection and IME remain native.
+unsafe fn field_visual_position(hwnd:HWND)->(u32,u32,isize){let(mut a,mut b)=(0u32,0u32);SendMessageW(hwnd,windows_sys::Win32::UI::Controls::EM_GETSEL,(&mut a as *mut u32)as usize,(&mut b as *mut u32)as isize);(a,b,SendMessageW(hwnd,windows_sys::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE,0,0))}
 unsafe extern "system" fn field_proc(
     hwnd: HWND,
     msg: u32,
@@ -266,7 +289,8 @@ unsafe extern "system" fn field_proc(
     id: usize,
     hint: usize,
 ) -> isize {
-    if msg==WM_NCDESTROY{accessibility::clear_native(hwnd);}
+    if msg==WM_NCDESTROY{accessibility::clear_native(hwnd);editor_snapshot::unregister(hwnd);}
+    if id==TYPE&&matches!(msg,WM_SETTEXT|WM_CHAR|WM_PASTE|WM_CUT|WM_CLEAR|WM_UNDO|windows_sys::Win32::UI::Controls::EM_REPLACESEL|windows::Win32::UI::Controls::RichEdit::EM_SETTEXTEX|windows::Win32::UI::Controls::RichEdit::EM_REDO){editor_snapshot::invalidate(hwnd);}
     if msg == WM_PASTE && id == TYPE && GetFocus() == hwnd {
         let ptr = GetWindowLongPtrW(GetParent(hwnd), GWLP_USERDATA) as *const App;
         if !ptr.is_null() && (*ptr).paste_attachment() {
@@ -279,12 +303,14 @@ unsafe extern "system" fn field_proc(
     }
     if msg==WM_IME_STARTCOMPOSITION{hotkey_ui::composition(hwnd,true);}
     if matches!(msg,WM_IME_ENDCOMPOSITION|WM_KILLFOCUS|WM_NCDESTROY){hotkey_ui::composition(hwnd,false);}
+    let before=if id==TYPE&&matches!(msg,WM_KEYUP|WM_CHAR|WM_LBUTTONUP|WM_MOUSEWHEEL){Some(field_visual_position(hwnd))}else{None};
     let result = DefSubclassProc(hwnd, msg, wp, lp);
     if id==TYPE&&matches!(msg,WM_PAINT|WM_PRINTCLIENT)&&GetWindowTextLengthW(hwnd)>0{
         let ptr=GetWindowLongPtrW(GetParent(hwnd),GWLP_USERDATA)as *const App;
         if !ptr.is_null(){let own=msg==WM_PAINT;let dc=if own{GetDC(hwnd)}else{wp as HDC};if !dc.is_null(){if own{HideCaret(hwnd);}editor_art::draw(hwnd,dc,&*ptr);if own{ShowCaret(hwnd);ReleaseDC(hwnd,dc);}}}
     }
-    if id==TYPE&&matches!(msg,WM_CHAR|WM_KEYUP|WM_LBUTTONUP|WM_MOUSEWHEEL|WM_IME_ENDCOMPOSITION|WM_SETFOCUS|WM_KILLFOCUS){InvalidateRect(hwnd,null(),0);}
+    if id==TYPE&&msg==WM_PAINT{ui_bench::editor_painted();}
+    if id==TYPE&&(matches!(msg,WM_IME_ENDCOMPOSITION|WM_SETFOCUS|WM_KILLFOCUS)||before.is_some_and(|v|v!=field_visual_position(hwnd))){InvalidateRect(hwnd,null(),0);}
     if matches!(msg, WM_PRINTCLIENT | WM_PAINT) && GetWindowTextLengthW(hwnd) == 0 {
         let ptr = GetWindowLongPtrW(GetParent(hwnd), GWLP_USERDATA) as *const App;
         if !ptr.is_null() {
@@ -370,7 +396,7 @@ unsafe fn edit(parent: HWND, id: usize, label: *const u16, max: usize) -> HWND {
             0,
         );
         SendMessageW(field, EM_SETCUEBANNER, 1, label as isize);
-        SetWindowSubclass(field, Some(field_proc), id, label as usize);
+        SetWindowSubclass(field, Some(field_proc), id, label as usize);if id==TYPE{editor_snapshot::register(field);}
         accessibility::name_native(field,label);
     }
     field
@@ -383,11 +409,11 @@ unsafe fn client(hwnd: HWND) -> RECT {
 }
 
 impl App {
+    pub(crate) unsafe fn schedule_resize(&self){if !self.resize_pending.replace(true){if PostMessageW(self.hwnd,RESIZE_INPUT,0,0)==0{self.resize_pending.set(false);}else{ui_bench::resize_post();}}}
     fn visual_channel_width(&self)->i32{
         let Ok(model)=self.model.try_borrow()else{return self.geo.get().channel_width};
-        if model.selected().and_then(|c|c.real.as_ref()).is_some_and(|d|d.kind=="channel"){
-            if self.preferences.get().wide_channel{850}else{590}
-        }else{0}
+        let p=self.preferences.get();let selected=model.selected();
+        crate::composer_geometry::reading_width(selected.is_some(),selected.and_then(|c|c.real.as_ref()).is_some_and(|d|d.kind=="channel"),p.wide_channel,p.center_chats)
     }
     unsafe fn visual_sync_axis(&self){
         if self.geo.get().channel_width!=self.visual_channel_width(){self.relayout();}
@@ -400,9 +426,9 @@ impl App {
         self.nav_preserve_anchor();
         let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
         let mut g = Geo::from_pixels(r.right, r.bottom, dpi);
-        g.extra = self.geo.get().extra;
+        g.extra = self.geo.get().extra;g.side=crate::visual_data::sidebar(g.w,self.preferences.get().sidebar_width);
         g.channel_width=self.visual_channel_width();
-        PostMessageW(self.hwnd, RESIZE_INPUT, 0, 0);
+        self.schedule_resize();
         self.geo.set(g);
         if let Ok(mut ui)=self.ui.try_borrow_mut(){ui.clear_hits();}
         self.model.borrow_mut().clamp_scroll(g.h);
@@ -420,6 +446,8 @@ impl App {
         InvalidateRect(self.hwnd, null(), 0);
     }
     unsafe fn update_fonts(&self) {
+        crate::visual_system::set_text_scale(self.preferences.get().text_scale);
+        crate::visual_system::set_compact_density(self.preferences.get().compact_density);
         let new = Fonts::new(GetDpiForWindow(self.hwnd).max(96) as i32);
         SendMessageW(self.editor, WM_SETFONT, new.0[BODY] as usize, 1);
         SendMessageW(self.search, WM_SETFONT, new.0[BODY] as usize, 1);
@@ -427,7 +455,13 @@ impl App {
         self.picker_update_font();
         self.apply_editor_format();
     }
+    fn sidebar_split_hit(&self,x:i32,y:i32)->bool{let g=self.geo.get();!self.panel.open()&&!self.locked.get()&&!self.contact_is_open()&&!self.picker_open()&&y>=100&&y<g.h&&(g.side-4..=g.side+4).contains(&x)}
+    unsafe fn sidebar_press(&self,x:i32,y:i32)->bool{if !self.sidebar_split_hit(x,y){return false}self.sidebar_drag.set(Some(self.preferences.get().sidebar_width));SetCapture(self.hwnd);true}
+    unsafe fn sidebar_move(&self,x:i32)->bool{if self.sidebar_drag.get().is_none(){return false}let g=self.geo.get();let width=crate::visual_data::sidebar(g.w,x.clamp(180,600)as u16)as u16;if width!=g.side as u16{let mut p=self.preferences.get();p.sidebar_width=width;self.preferences.set(p);self.relayout();}true}
+    unsafe fn sidebar_release(&self)->bool{let Some(old)=self.sidebar_drag.replace(None)else{return false};if GetCapture()==self.hwnd{ReleaseCapture();}let mut p=self.preferences.get();if let Err(e)=profiles::save_settings(p){p.sidebar_width=old;self.preferences.set(p);self.relayout();self.alert(&e);}true}
+    unsafe fn sidebar_reset(&self,x:i32,y:i32)->bool{if !self.sidebar_split_hit(x,y){return false}let mut p=self.preferences.get();p.sidebar_width=0;if let Err(e)=profiles::save_settings(p){self.alert(&e)}else{self.preferences.set(p);self.relayout();}true}
     unsafe fn select(&self, idx: usize) {
+        self.settings_tip_hide();let switching=self.model.borrow().active!=idx;if switching&&!self.attachment_wait(){return}if !switching&&self.ui.borrow().recording.is_some(){return}if switching&&!self.record_confirm_leave(){return}
         self.resume.borrow_mut().tab_pending=None;
         if !self.ui.borrow().forward.is_empty() {
             self.forward_to(idx);
@@ -450,7 +484,7 @@ impl App {
             .unwrap_or_else(|| get_text(self.editor));
         // Local draft is authoritative during navigation; the remote timer
         // never applies a different chat draft while switching.
-        if self.model.borrow().active!=idx{self.history_scroll_release();self.nav_leave_current(true);self.nav_cancel_seek();}
+        if self.model.borrow().active!=idx{crate::rich_layout::release_text_rasters();self.history_scroll_release();self.nav_leave_current(true);self.nav_cancel_seek();}
         self.reset_interaction();
         let mut m = self.model.borrow_mut();
         let old = m.current_id();
@@ -479,7 +513,7 @@ impl App {
         self.scroll.set(0);
         self.update_input(&text);
         self.recall();
-        let _ = self.checkpoint();
+        let _ = self.checkpoint_later();
         self.sync_draft_later();
         if !self.model.borrow().demo {
             self.open_chat_cached(old,new);
@@ -509,6 +543,7 @@ impl App {
             self.left_redraw();
             return;
         }
+        if self.model.borrow().find.tab_mode{self.tab_search_changed(&query);self.left_redraw();return}
         let mut m = self.model.borrow_mut();
         m.find.reset();
         m.query = query;
@@ -526,6 +561,7 @@ impl App {
             return;
         }
         if self.call_control_hit(x,y){self.call_menu();return;}
+        if self.transfer_header_click(x,y){return;}
         if self.update_button_hit(x,y){self.update_action();return;}
         if self.panel.open() {
             self.settings_click(self.settings_hit(x, y));
@@ -539,15 +575,14 @@ impl App {
         self.discard_context();
         if x < g.side && self.model.borrow().find.active && !self.nav.open.get() && y >= 99 {
             if y >= TOP {
-                self.result_click(((y - TOP) / ROW) as usize);
+                self.result_click(((y - TOP) / crate::model::chat_row_height()) as usize);
             } else {
                 self.find_more();
             }
             return;
         }
-        let pin_h=self.pinned_height(&self.model.borrow());
-        if x >= g.side
-            && (HEAD + pin_h + 6..HEAD + pin_h + 44).contains(&y)
+        let retry_top={let m=self.model.borrow();HEAD+self.pinned_height(&m)+self.chat_tabs_height(&m)+self.reading_filter_height(&m)};
+        if crate::composer_geometry::contains(crate::composer_geometry::retry_rect(g.w,g.side,retry_top),x,y)
             && self
                 .model
                 .borrow()
@@ -576,6 +611,9 @@ impl App {
                 return;
             }
         }
+        if x>=g.w-118&&x<g.w&&y<HEAD&&!self.call_control_visible()&&self.model.borrow().ready&&!self.forum_active()&&self.model.borrow().selected().is_none_or(|c|c.forum.scope.is_none()){
+            self.connection_mode_menu();return;
+        }
         if x>=g.w-115 && y<HEAD && self.model.borrow().selected().is_some_and(|c|c.forum.scope.is_some()){
             self.scope_back();return;
         }
@@ -583,8 +621,8 @@ impl App {
             self.group_menu();return;
         }
         if (g.axis().0..g.axis().1).contains(&x) && self.sender_strip()>0 {
-            let bottom=g.h-BOTTOM-g.extra-if self.ui.borrow().bar(){48}else{0};
-            if (bottom-26..bottom).contains(&y){self.sender_menu();return;}
+            let bands=self.composer_bands(&self.model.borrow());
+            if (bands.sender_top..bands.context_top).contains(&y){self.sender_menu();return;}
         }
         if self.nav_click(x, y) {
             return;
@@ -592,7 +630,7 @@ impl App {
         if x < g.side {
             if y >= TOP {
                 let m = self.model.borrow();
-                let idx = m.filtered().nth(m.first + ((y - TOP) / ROW) as usize);
+                let idx = m.filtered().nth(m.first + ((y - TOP) / crate::model::chat_row_height()) as usize);
                 drop(m);
                 if let Some(i) = idx {
                     let forwarding=!self.ui.borrow().forward.is_empty();
@@ -648,8 +686,8 @@ impl App {
                 let limit = f
                     .rows
                     .len()
-                    .saturating_sub(((g.h - TOP) / ROW).max(1) as usize);
-                f.first = ((f.first as i32 - delta.signum()).max(0) as usize).min(limit);
+                    .saturating_sub(((g.h - TOP) / crate::model::chat_row_height()).max(1) as usize);
+                f.first = ((f.first as i32 - delta.signum()).max(0) as usize).min(limit);let cap=((g.h-TOP)/crate::model::chat_row_height()).max(1)as usize;f.selected=f.selected.max(f.first).min(f.first+cap-1).min(f.rows.len().saturating_sub(1));
                 let more = delta < 0 && f.first == limit;
                 drop(m);
                 if more {
@@ -666,7 +704,7 @@ impl App {
                 && m.ready
                 && !m.bot
                 && delta < 0
-                && m.first + ((g.h - TOP) / ROW).max(1) as usize >= m.filtered().count();
+                && m.first + ((g.h - TOP) / crate::model::chat_row_height()).max(1) as usize >= m.filtered().count();
             if old != m.first {
                 self.left_redraw();
             }
@@ -721,8 +759,9 @@ impl App {
             VK_ESCAPE if self.nav.open.get() => self.show_topics(false),
             VK_RETURN if !ctrl&&!shift&&!alt&&focus==self.search&&self.nav.open.get()=>self.choose_topic_row(0),
             VK_RETURN if !ctrl&&!shift&&!alt&&focus==self.search=>{
-                if self.model.borrow().find.active{self.result_click(0)}else{self.search_chats()}
+                if self.model.borrow().find.active{self.find_enter()}else{self.search_chats()}
             }
+            VK_UP|VK_DOWN if !ctrl&&!shift&&!alt&&focus==self.search&&self.model.borrow().find.active=>self.find_move(if key==VK_UP{-1}else{1}),
             VK_ESCAPE if self.model.borrow().find.active=>{
                 self.model.borrow_mut().find.reset();SetWindowTextW(self.search,w!(""));self.left_redraw();
             }
@@ -737,7 +776,8 @@ impl App {
     }
     unsafe fn render(&self, dc: HDC, area: RECT) {
         let geo = self.geo.get();
-        paint_buffered(dc, area, |dc| {
+        let _measure=ui_bench::measure(ui_bench::Phase::Render);self.files.borrow_mut().begin_paint(area);
+        let draw=|dc| {
             let p = Pen {
                 dc,
                 g: geo,
@@ -760,12 +800,12 @@ impl App {
             let mut frame = self.frame.borrow_mut();
             let swatch = if model.selected().is_some()
                 && model.wallpaper != 0 && visual_system::wallpaper_allowed()
-                && RectVisible(dc, &motion::area(geo)) != 0
+                && RectVisible(dc, &self.history_region(&model)) != 0
             {
-                frame.update(
-                    geo,
+                frame.update_area(
+                    self.history_region(&model),
                     model.wallpaper,
-                    if visual_system::motion_enabled(self.preferences.get().motion) {
+                    if visual_system::motion_enabled(self.preferences.get().effective_motion()) {
                         self.clock.borrow().time
                     } else {
                         0.0
@@ -779,11 +819,9 @@ impl App {
                 .set(view::draw(&p, &model, self.scroll.get(), swatch, self));
             if self.contact_overlay(){self.draw_contacts(&p,&model);}else{self.draw_picker(&p);}
             self.draw_call_control(&p);
-            if self.clock.borrow().last.is_none() {
-                frame.release();
-            }
-        });
-        self.sync_text_effects();
+        };
+        if self.locked.get(){self.backing.borrow_mut().release();paint_buffered(dc,area,draw);}else{self.backing.borrow_mut().paint(dc,area,draw);}
+        self.files.borrow_mut().end_paint();self.sync_text_effects();
     }
 }
 
@@ -804,12 +842,23 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     let a = &*raw;
+    // Handle OS session end before tray/locked routing. Query is reversible
+    // and only accepts after the local snapshot has been acknowledged.
+    if msg==WM_QUERYENDSESSION{return a.checkpoint_session_end().is_ok() as LRESULT}
+    if msg==WM_ENDSESSION{
+        if wp!=0&&!a.session_ending.replace(true){
+            let _=a.checkpoint_session_end();
+            a.finish_session_end();
+        }
+        return 0
+    }
+    if a.session_ending.get(){return DefWindowProcW(hwnd,msg,wp,lp)}
     if msg==WM_GETOBJECT{if let Some(result)=accessibility::object(a,wp,lp){return result}}
     let g = a.geo.get();
     if a.tray_taskbar_message(msg){return 0}
     if msg==tray::CALLBACK{a.tray_callback(wp,lp);return 0}
     if msg==WM_CLOSE&&a.tray_close(){return 0}
-    if msg==privacy::SESSION_CHANGE&&wp==privacy::SESSION_LOCK{a.notice_session_lock(true);a.live_location_stop();a.lock_app();return 0}
+    if msg==privacy::SESSION_CHANGE&&wp==privacy::SESSION_LOCK{startup_timing::lock();a.notice_session_lock(true);a.live_location_stop();a.lock_app();return 0}
     if msg==privacy::SESSION_CHANGE&&wp==8{a.notice_session_lock(false);return 0}
     if a.locked.get() {
         match msg {
@@ -832,21 +881,22 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER if wp == timer_ids::UPDATE => a.update_tick(),
         WM_TIMER if wp == timer_ids::LOCAL_STATS => a.local_stats_tick(),
         WM_TIMER if wp == timer_ids::LOCAL_RECENT => a.local_recent_tick(),
+        WM_TIMER if wp == timer_ids::ATTACH_PREP => a.attachment_tick(),
         WM_TIMER if wp == timer_ids::CHECKPOINT => {
             a.dev_archive_verify();
             if a.resume.borrow().loaded {
-                let _ = a.checkpoint();
+                let _ = a.checkpoint_later();
             }
         }
         RESIZE_INPUT => {
-            let lines = SendMessageW(
+            a.resize_pending.set(false);            let lines = SendMessageW(
                 a.editor,
                 windows_sys::Win32::UI::Controls::EM_GETLINECOUNT,
                 0,
                 0,
             ) as i32;
             let extra = if a.show_editor() {
-                (lines.clamp(1, 5) - 1) * 22
+                (lines.clamp(1,5)-1)*((22*a.preferences.get().text_scale as i32+50)/100)
             } else {
                 0
             };
@@ -880,10 +930,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER if wp == tray::TIMER => a.tray_tick(),
         network::NEW => a.drain(),
         pictures::READY => {
-            a.files.borrow_mut().pictures.drain();
+            let dirty=a.files.borrow_mut().pictures.drain();for r in dirty{InvalidateRect(hwnd,&r,0);}
             if a.files.borrow().pictures.retry_pending(){SetTimer(hwnd,transfers::RETRY_TIMER,2000,None);}
             a.gallery.repaint();
-            a.redraw();
         }
         transfers::SAVED => a.saved(),
         interaction::MENU_READY => a.open_menu(),
@@ -908,12 +957,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let mut ps: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(hwnd, &mut ps);
             a.render(dc, ps.rcPaint);
-            accessibility::paint(a,dc);
-            EndPaint(hwnd, &ps);
+            accessibility::paint(a,dc,ps.rcPaint);
+            EndPaint(hwnd, &ps);ui_bench::history_painted(a,ps.rcPaint);startup_timing::painted(a,ps.rcPaint);
         }
         WM_PRINTCLIENT => {
             a.render(wp as HDC, client(hwnd));
-            accessibility::paint(a,wp as HDC);
+            accessibility::paint(a,wp as HDC,client(hwnd));
         }
         WM_ERASEBKGND => return 1,
         WM_ACTIVATE => {
@@ -929,7 +978,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_SHOWWINDOW => {
             if wp == 0 {
-                a.hide_gallery();
+                a.settings_tip_hide();a.backing.borrow_mut().release();crate::rich_layout::release_text_rasters();a.files.borrow_mut().hide_targets();a.hide_gallery();
                 a.active.set(false);
                 if let Ok(mut ui)=a.ui.try_borrow_mut(){ui.revealed.clear();ui.media_revealed.clear();}
                 a.redraw();
@@ -939,7 +988,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_SIZE => {
             if wp == SIZE_MINIMIZED as usize {
-                if a.tray_minimize(){return 0}
+                a.settings_tip_hide();a.backing.borrow_mut().release();crate::rich_layout::release_text_rasters();a.files.borrow_mut().hide_targets();if a.tray_minimize(){return 0}
                 a.hide_gallery();a.notice_hide_quiet();
                 if let Ok(mut ui)=a.ui.try_borrow_mut(){ui.revealed.clear();ui.media_revealed.clear();}
             }
@@ -983,7 +1032,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             a.search_changed()
         }
         WM_COMMAND if (wp & 0xffff) == TYPE && (wp >> 16) == EN_CHANGE as usize => {
-            PostMessageW(hwnd, RESIZE_INPUT, 0, 0);
+            if !a.locked.get(){ui_bench::live_change();}
+            editor_snapshot::invalidate(a.editor);a.schedule_resize();
             a.track_text();
             a.bot_text_changed();
             a.typing_event();
@@ -1007,14 +1057,17 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 SetFocus(a.editor);
             }
         }
-        WM_LBUTTONDOWN=>{accessibility::mouse(a);let(x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));if !a.history_scroll_press(x,y){a.quick_reaction_press(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);a.click_pixel(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);}},
-        WM_LBUTTONDBLCLK=>{let(x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));if !a.chat_tabs_hit(x,y)&&!a.history_nav_hit(x,y){a.quick_reaction_double(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);}},
-        WM_LBUTTONUP|WM_CAPTURECHANGED=>{if !a.history_scroll_release(){a.picker_end_drag();}},
+        WM_LBUTTONDOWN=>{a.file_tip_hide();accessibility::mouse(a);let(x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));if !a.sidebar_press(x,y)&&!a.history_scroll_press(x,y){a.quick_reaction_press(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);a.click_pixel(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);}},
+        WM_LBUTTONDBLCLK=>{let(x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));if !a.sidebar_reset(x,y)&&!a.chat_tabs_hit(x,y)&&!a.history_nav_hit(x,y){a.quick_reaction_double(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);}},
+        WM_LBUTTONUP|WM_CAPTURECHANGED=>{if !a.sidebar_release()&&!a.history_scroll_release(){a.picker_end_drag();}},
+        windows_sys::Win32::UI::Controls::WM_MOUSELEAVE=>{a.settings_tip_hide();a.file_tip_hide();}
         WM_MOUSEMOVE => {
             let (x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16) as i16 as i32));
-            if a.history_scroll_move(x,y){return 0}if !(a.contact_is_open()&&(a.contact_overlay()||x>=g.side))&&!a.picker_pointer(x,y){a.pointer(x,y);}
+            let mut track=windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT{cbSize:std::mem::size_of::<windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>()as u32,dwFlags:windows_sys::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,hwndTrack:hwnd,dwHoverTime:0};windows_sys::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut track);
+            if a.sidebar_move(x)||a.history_scroll_move(x,y){a.file_tip_hide();a.settings_tip_hide();return 0}a.file_tip_pointer(x,y);if !(a.contact_is_open()&&(a.contact_overlay()||x>=g.side))&&!a.picker_pointer(x,y){a.pointer(x,y);}
         },
         WM_MOUSEWHEEL => {
+            a.file_tip_hide();
             let mut pt = POINT {
                 x: lp as i16 as i32,
                 y: (lp >> 16) as i16 as i32,
@@ -1028,6 +1081,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             GetCursorPos(&mut pt);
             ScreenToClient(hwnd, &mut pt);
             let (x, y) = (g.hit_unit(pt.x), g.hit_unit(pt.y));
+            if a.sidebar_drag.get().is_some()||a.sidebar_split_hit(x,y){SetCursor(LoadCursorW(null_mut(),IDC_SIZEWE));return 1}
             let hit = if a.chat_tabs_hit(x,y)||a.reading_filter_hit(x,y)||a.history_nav_hit(x,y)||a.call_control_hit(x,y)||a.update_button_hit(x,y)||a.pinned_hit(x,y){true}else if a.contact_is_open()&&(a.contact_overlay()||x>=g.side) {true} else if a.picker_contains(x,y) {true} else if a.panel.open() {
                 a.settings_hit(x, y) != 0
             } else if a.nav_hit(x, y) {
@@ -1043,7 +1097,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             !a.model.borrow().query.is_empty()
                         }))
                     || (y >= TOP
-                        && ((y - TOP) / ROW)
+                        && ((y - TOP) / crate::model::chat_row_height())
                             < a.model
                                 .borrow()
                                 .filtered()
@@ -1079,9 +1133,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_TIMER if wp==audio_ui::AUDIO_TIMER=>a.audio_tick(),
         WM_TIMER if wp==speech_ui::TIMER=>a.speech_tick(),
-        WM_TIMER if wp==autoload::TIMER=>{a.autoload_tick();a.reaction_refresh_tick();a.expire_export_batch();},
+        WM_TIMER if wp==autoload::TIMER=>{a.autoload_tick();a.reaction_refresh_tick();a.expire_export_batch();a.refresh_topic_order();a.find_tick();a.article_cache_tick();},
         WM_TIMER if wp==live_location::TIMER=>a.live_location_tick(),
         WM_TIMER if wp==record_ui::RECORD_TIMER=>a.record_tick(),
+        history_scroll::LAYOUT_READY=>a.history_scroll_finish_pending(),
+        WM_TIMER if wp==timer_ids::HISTORY_LAYOUT=>{KillTimer(hwnd,timer_ids::HISTORY_LAYOUT);if !a.locked.get()&&!a.panel.open()&&!a.contact_is_open()&&IsWindowVisible(hwnd)!=0&&IsIconic(hwnd)==0&&a.ui.borrow().history.pending(){let r=a.history_region(&a.model.borrow());InvalidateRect(hwnd,&r,0);}else{a.history_scroll_finish_pending();}}
         WM_TIMER if wp == options::WALL_CLOCK => a.step(),
         WM_TIMER if wp == spoiler::TIMER => a.text_effects_tick(),
         WM_TIMER if wp == tgs::TIMER => a.tgs_tick(),
@@ -1091,7 +1147,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             DestroyWindow(hwnd);
         }
         WM_DESTROY => {
-            a.hide_notice();a.tray_stop();
+            a.backing.borrow_mut().release();crate::rich_layout::release_text_rasters();a.hide_notice();a.tray_stop();
             KillTimer(hwnd, timer_ids::UPDATE);
             a.update_stop();
             a.privacy_stop();
@@ -1177,6 +1233,7 @@ unsafe fn create() -> Result<Box<App>, u32> {
         story_state:RefCell::default(),
         reader_media_state:RefCell::default(),
         article_map:RefCell::default(),
+        article_cache:RefCell::default(),
         miniapp: RefCell::default(),
         banner: Default::default(),
         nav: Default::default(),
@@ -1189,6 +1246,7 @@ unsafe fn create() -> Result<Box<App>, u32> {
         stickers: RefCell::default(),
         session: RefCell::default(),
         retiring: RefCell::default(),
+        session_ending: Cell::new(false),
         endpoint: RefCell::default(),
         login: Cell::new(""),
         account_ui: Default::default(),
@@ -1204,6 +1262,8 @@ unsafe fn create() -> Result<Box<App>, u32> {
         mcp_scope:RefCell::default(),
         local_extras:RefCell::default(),
         updating: Cell::new(false),
+        resize_pending:Cell::new(false),
+        sidebar_drag:Cell::new(None),
         loading: Cell::new(false),
         done: Cell::new(false),
         hwnd,
@@ -1216,6 +1276,7 @@ unsafe fn create() -> Result<Box<App>, u32> {
         active: Cell::new(false),
         clock: RefCell::default(),
         frame: RefCell::default(),
+        backing:RefCell::default(),
         bench_motion: Cell::new(false),
     });
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*app as *const App) as isize);
@@ -1261,13 +1322,19 @@ unsafe fn offscreen(a: &App, inspect: impl FnOnce(HDC, i32, i32)) {
 /// checks logon SID, terminal session and canonical executable path both ways.
 fn activate_existing_window()->bool{bridge::request(&serde_json::json!({"op":"activate_existing_window","version":1})).is_ok_and(|v|v["activated"]==true)}
 fn main() {
+    let process_started=std::time::Instant::now();
     unsafe {
         let arg = std::env::args_os().nth(1).unwrap_or_default();
+        if arg=="--startup-timing"{startup_timing::begin(process_started);}
         if arg == "--tgs-worker" {
             std::process::exit(if tgs_worker::run().is_ok(){0}else{2});
         }
         if arg == "--article-webp-worker" {
             std::process::exit(if articles::webp_anim::worker().is_ok(){0}else{2});
+        }
+        if arg == "--runtime-probe" {
+            let healthy=prerequisites::vc_ready()&&prerequisites::media_ready()&&std::env::current_exe().ok().and_then(|p|td::probe(&p.with_file_name("tdjson.dll")).ok()).is_some();
+            std::process::exit(if healthy{0}else{2});
         }
         if arg == "--update-worker" { std::process::exit(update_install::worker()); }
         if arg == "--update-recover" { std::process::exit(update_install::recovery()); }
@@ -1282,7 +1349,8 @@ fn main() {
             let valid = credentials::read().is_ok_and(|c| c.api_id > 0 && c.api_hash().len() == 32);
             std::process::exit(if valid { 0 } else { 1 });
         }
-        let _accessibility_apartment=accessibility::Apartment::new();
+        let _accessibility_apartment=accessibility::Apartment::new();let _thread_graphics=rich_layout::ThreadGraphics;
+        if arg=="--ui-bench"{let args=std::env::args_os().skip(2).collect::<Vec<_>>();if args.len()<3||args.len()>5{std::process::exit(2)}let path=std::path::PathBuf::from(&args[0]);let scenario=args[1].to_string_lossy();let mode=args[2].to_string_lossy();let width=args.get(3).and_then(|x|x.to_string_lossy().parse::<i32>().ok()).unwrap_or(1100);let height=args.get(4).and_then(|x|x.to_string_lossy().parse::<i32>().ok()).unwrap_or(725);let result=ui_bench::run(&path,&scenario,&mode,width,height);rich_layout::release_thread_graphics();std::process::exit(if result.is_ok(){0}else{2});}
         let hidden = arg == "--bench" || arg == "--motion-bench" || arg == "--ipc-check";
         let updating_from = if arg == "--update-post" {std::env::args_os().nth(2)} else {None};
         if arg == "--update-post" && updating_from.is_none() {std::process::exit(2);}
@@ -1315,6 +1383,7 @@ fn main() {
             }
             std::process::exit(1)
         });
+        startup_timing::created();
         if hidden {
             if arg == "--ipc-check" {
                 *a.endpoint.borrow_mut() = bridge::listen(a.hwnd as isize, IPC_MESSAGE).ok();
@@ -1326,6 +1395,7 @@ fn main() {
             SetPropW(a.hwnd, w!("HadalFrameCount"), 1usize as HANDLE);
             SetTimer(a.hwnd, timer_ids::HEARTBEAT, 90_000, None);
         } else {
+            if let Some(stage)=updating_from.as_deref(){let health=std::env::current_exe().map_err(|e|e.to_string()).and_then(|p|td::probe(&p.with_file_name("tdjson.dll"))).and_then(|_|update_install::post_start(stage));if health.is_err(){DestroyWindow(a.hwnd);return;}}
             if let Err(e) = a.startup() {
                 // Cover a simultaneous first launch: its listener may have
                 // appeared between the preflight activation and create().
@@ -1341,7 +1411,8 @@ fn main() {
             ShowWindow(a.hwnd, SW_SHOWNORMAL);
             a.sync_motion();
             UpdateWindow(a.hwnd);
-            if let Some(stage)=updating_from.as_deref(){if update_install::post_start(stage).is_err(){DestroyWindow(a.hwnd);return;}if let Err(e)=update_install::repair_start_menu(){a.alert(&format!("Hadal обновлён, но ярлык в меню «Пуск» не создан: {e}"));}}
+            startup_timing::shown();
+            if updating_from.is_some(){if let Err(e)=update_install::repair_start_menu(){a.alert(&format!("Hadal обновлён, но ярлык в меню «Пуск» не создан: {e}"));}}
             a.update_start();
         }
         drop(startup_operation);

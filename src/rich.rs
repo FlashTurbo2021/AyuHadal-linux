@@ -97,13 +97,11 @@ impl App {
         let Ok(mut ui) = self.ui.try_borrow_mut() else {
             return;
         };
-        let fmt = if ui.edit.is_some() {
-            &mut ui.editing
-        } else {
-            &mut ui.format
-        };
+        let no_context=ui.edit.is_none()&&ui.reply.is_none()&&ui.uploads.is_empty();
+        let fmt = if ui.edit.is_some() {&mut ui.editing} else {&mut ui.format};
         if fmt.is_object() {
-            *fmt = adjust(fmt, &get_text(self.editor));
+            let snapshot=crate::editor_snapshot::read(self.editor);if fmt["text"].as_str()!=Some(snapshot.text.as_str()){*fmt=adjust(fmt,&snapshot.text);}
+            if no_context&&snapshot.text.is_empty(){if let Some(o)=fmt.as_object_mut(){o.remove("_hadal_send_route");o.remove("_hadal_inline_expected_bot");o.remove("reply_quote");}}
         }
     }
     pub unsafe fn format_selection(&self,key:u16) {
@@ -120,14 +118,14 @@ impl App {
         let sel=if a!=b{MF_ENABLED}else{MF_GRAYED};
         append(menu,if SendMessageW(self.editor,windows_sys::Win32::UI::Controls::EM_CANUNDO,0,0)!=0{MF_ENABLED}else{MF_GRAYED},20,"Отменить");
         append(menu,MF_SEPARATOR,0,"");append(menu,sel,21,"Вырезать");append(menu,sel,22,"Копировать");append(menu,MF_ENABLED,24,"Вставить");append(menu,sel,23,"Удалить");append(menu,MF_ENABLED,26,"Выделить всё");
-        append(menu,MF_ENABLED,27,"Вставить как код…");append(menu,MF_ENABLED,28,"Сниппеты…");
+        append(menu,MF_ENABLED,27,"Вставить как код…");append(menu,MF_ENABLED,28,"Сниппеты…");append(menu,sel,29,"Помощь с выделенным текстом…");
         self.append_style_menu(formats,100);
         append(menu,MF_SEPARATOR,0,"");append(menu,MF_POPUP|sel,formats as usize,"Форматирование");
         let mut point=POINT{x:lp as i16 as i32,y:(lp>>16)as i16 as i32};if lp == -1 {let r=self.geo.get().editor();point=POINT{x:r.left,y:r.top};ClientToScreen(self.hwnd,&mut point);}
         let was_busy=self.busy.replace(true);let n=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,point.x,point.y,self.hwnd,null())as usize;DestroyMenu(menu);self.busy.set(was_busy||self.locked.get());
         if n==0||self.locked.get()||self.profile()!=profile||self.model.borrow().current_id()!=chat||self.current_topic()!=topic{return}
         SetFocus(self.editor);SendMessageW(self.editor,EM_SETSEL,a as usize,b as isize);
-        match n {20=>{SendMessageW(self.editor,WM_UNDO,0,0);},21=>{SendMessageW(self.editor,WM_CUT,0,0);},22=>{SendMessageW(self.editor,WM_COPY,0,0);},23=>{SendMessageW(self.editor,WM_CLEAR,0,0);},24=>{SendMessageW(self.editor,WM_PASTE,0,0);},26=>{SendMessageW(self.editor,EM_SETSEL,0,-1);},27=>self.paste_as_code(),28=>self.snippet_menu(false),101..=112=>self.format_choice(n-100),_=>{}}
+        match n {20=>{SendMessageW(self.editor,WM_UNDO,0,0);},21=>{SendMessageW(self.editor,WM_CUT,0,0);},22=>{SendMessageW(self.editor,WM_COPY,0,0);},23=>{SendMessageW(self.editor,WM_CLEAR,0,0);},24=>{SendMessageW(self.editor,WM_PASTE,0,0);},26=>{SendMessageW(self.editor,EM_SETSEL,0,-1);},27=>self.paste_as_code(),28=>self.snippet_menu(false),29=>self.work_help_selection(),101..=112=>self.format_choice(n-100),_=>{}}
         InvalidateRect(self.editor,null(),0);
     }
     pub(crate) unsafe fn normalized_style_selection(&self)->(String,std::ops::Range<usize>){

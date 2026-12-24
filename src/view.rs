@@ -42,7 +42,7 @@ unsafe fn avatar(p: &Pen, a: &App, m: &Model, i: usize, [x, y, d]: [i32; 3], bg:
     if let Some(photo) = m.chats[i]
         .photo
         .as_ref()
-        .filter(|_| a.preferences.get().avatars)
+        .filter(|_| a.preferences.get().effective_avatars())
     {
         if a.avatar_preview(p, photo, [x, y, d, d]) {
             return;
@@ -87,7 +87,7 @@ pub unsafe fn sidebar(p: &Pen, m: &Model, t: &Theme, app: &App) {
     } else {
         m.query.is_empty()
     };
-    let search_hint=app.shortcut_label(crate::hotkey_data::Action::SearchChats);
+    let search_hint=if app.nav.open.get(){app.shortcut_label(crate::hotkey_data::Action::SearchChats)}else{"> команды".into()};
     p.text(
         s - 76,
         57,
@@ -104,27 +104,30 @@ pub unsafe fn sidebar(p: &Pen, m: &Model, t: &Theme, app: &App) {
     }
     if m.find.active {
         let f = &m.find;
-        p.text(16, 99, s - 90, 38, &f.label, BOLD, t.ink, 0);
-        if f.more {
-            p.text(s - 72, 99, 56, 38, "Ещё", BOLD, t.accent, DT_CENTER);
-        }
+        let status=f.status();let label=if status.is_empty(){f.label.clone()}else{format!("{} · {status}",f.label)};
+        p.text(16,99,s-96,38,&label,BOLD,t.ink,0);
+        if f.failed()&&!f.pending(){p.text(s-77,99,66,38,"Повтор",BOLD,t.accent,DT_CENTER);}
+        else if f.more&&!f.pending(){p.text(s-72,99,56,38,"Ещё",BOLD,t.accent,DT_CENTER);}
+        else if f.tab_mode&&!f.tab_searched&&!f.tab_query.trim().is_empty(){p.text(s-86,99,76,38,"Telegram",BOLD,t.accent,DT_CENTER);}
         if f.rows.is_empty() {
             p.text(
                 15,
                 TOP + 12,
                 s - 30,
                 34,
-                "Нет результатов",
+                f.status(),
                 SUB,
                 t.soft,
                 DT_CENTER,
             );
         }
         for (n, r) in f.rows.iter().skip(f.first).enumerate() {
-            let y = TOP + n as i32 * ROW;
+            let y = TOP + n as i32 * crate::model::chat_row_height();
             if y >= g.h {
                 break;
             }
+            if f.first+n==f.selected {p.pill(8,y+3,s-16,crate::model::chat_row_height()-6,8,t.picked,t.base);}
+            let y=y-(70-crate::model::chat_row_height())/2;
             p.text(
                 19,
                 y + 8,
@@ -133,7 +136,7 @@ pub unsafe fn sidebar(p: &Pen, m: &Model, t: &Theme, app: &App) {
                 if m.stream {
                     "Результат"
                 } else {
-                    &r.title
+                    r.display_title(m)
                 },
                 NAME,
                 t.ink,
@@ -167,11 +170,7 @@ pub unsafe fn sidebar(p: &Pen, m: &Model, t: &Theme, app: &App) {
         (t.accent, t.secondary)
     };
     p.text(12, 99, 47, 38, "Все", BOLD, a, DT_CENTER);
-    let unread = if count > 0 {
-        format!("Новые  {count}")
-    } else {
-        "Непрочитанные".into()
-    };
+    let unread = format!("Непрочитанные · {count}");
     p.text(62, 99, s - 136, 38, &unread, BOLD, b, DT_CENTER);
     if folders {
         let archive = m.folders.active == -1;
@@ -204,19 +203,20 @@ pub unsafe fn sidebar(p: &Pen, m: &Model, t: &Theme, app: &App) {
     p.pill(x, 136, width, 3, 1, t.accent, t.base);
     let mut found = false;
     for (n, i) in m.filtered().skip(m.first).enumerate() {
-        let y = TOP + ROW * n as i32;
+        let y = TOP + crate::model::chat_row_height() * n as i32;
         if y >= g.h {
             break;
         }
         found = true;
-        let r = g.rect(0, y, s, ROW);
+        let r = g.rect(0, y, s, crate::model::chat_row_height());
         if RectVisible(p.dc, &r) == 0 {
             continue;
         }
         let active = m.active == i;
         if active {
-            p.pill(8, y + 2, s - 16, ROW - 4, 12, t.picked, t.base);
+            p.pill(8, y + 2, s - 16, crate::model::chat_row_height() - 4, 12, t.picked, t.base);
         }
+        let y=y-(70-crate::model::chat_row_height())/2;
         avatar(
             p,
             app,
@@ -286,7 +286,7 @@ pub unsafe fn sidebar(p: &Pen, m: &Model, t: &Theme, app: &App) {
         p.text(
             75 + offset,
             y + 34,
-            s - 97 - offset - event_width - if count > 0 { 30 } else { 0 },
+            s - 97 - offset - event_width - if count > 0 || chat.marked { 30 } else { 0 },
             23,
             if m.stream { "••••••" } else if conflict {"Два черновика"} else if draft {"Черновик"} else { text },
             SUB,
@@ -355,8 +355,10 @@ unsafe fn header(p: &Pen, m: &Model, t: &Theme, app: &App) {
     let s = g.side;
     p.fill(s, 0, g.w - s + 2, HEAD, t.base);
     p.fill(s, HEAD - 1, g.w - s + 2, 1, t.line);
+    let transfer=app.transfer_header(m);
+    if let Some((_,badge,[x,y,w,h]))=&transfer{p.pill(*x,*y,*w,*h,10,t.field,t.base);p.text(*x,*y,*w,*h,badge,BOLD,t.accent,DT_CENTER);}
     if let Some(chat) = m.selected() {
-        let nav_room=(if app.history_header_available(m){38}else{0})+(if app.reading_filter_button(m){38}else{0});
+        let nav_room=(if app.history_header_available(m){38}else{0})+(if app.reading_filter_button(m){38}else{0})+(if transfer.is_some(){40}else{0});
         avatar(p, app, m, m.active, [s + 21, 16, 42], t.base);
         p.text(
             s + 76,
@@ -390,7 +392,7 @@ unsafe fn header(p: &Pen, m: &Model, t: &Theme, app: &App) {
         app.history_header_draw(p,m,t);
         app.reading_filter_button_draw(p,m,t);
         if let Some(scope)=&chat.forum.scope{
-            p.text(s+76,36,(g.w-s-211-nav_room).max(20),22,&scope.title,SUB,t.secondary,0);
+            let status=format!("{} · {}{}",scope.title,app.account_ui.connection(),if m.stream{" · Стрим"}else if m.current_id().is_some_and(|id|app.invisible(id)){" · Невидимка"}else{""});p.text(s+76,36,(g.w-s-211-nav_room).max(20),22,&status,SUB,t.secondary,0);
             p.text(g.w-115,18,96,38,if scope.saved{"Источники"}else{"← Назад"},BOLD,t.ink,DT_CENTER);
             return;
         }
@@ -409,8 +411,7 @@ unsafe fn header(p: &Pen, m: &Model, t: &Theme, app: &App) {
                     let status=app.contact_status(m,chat,"");
                     let mut line=format!("#  {name}");
                     if !status.is_empty(){line.push_str(" · ");line.push_str(&status);}
-                    if let Some(label)=sender_label.as_ref(){line.push_str(" · ");line.push_str(label);}
-                    line
+                    if let Some(label)=sender_label.as_ref(){line.push_str(" · ");line.push_str(label);}line.push_str(" · ");line.push_str(app.account_ui.connection());if m.current_id().is_some_and(|id|app.invisible(id)){line.push_str(" · Невидимка");}line
                 },
                 SUB,
                 t.secondary,
@@ -440,22 +441,15 @@ unsafe fn header(p: &Pen, m: &Model, t: &Theme, app: &App) {
         p.text(s + 21, 0, g.w - s - 255, HEAD, "Hadal", NAME, t.ink, 0);
     }
     if m.demo || m.ready {
-        let status = if m.demo {
-            "Деморежим"
-        } else if m.current_id().is_some_and(|id| app.invisible(id)) {
-            "Невидимка"
-        } else if m.selected().is_some_and(|c| c.read_error) {
-            "Сбой чтения"
-        } else if app.book.borrow().pending() > 0 {
-            if m.connected {
-                "Отправляется…"
-            } else {
-                app.account_ui.connection()
-            }
-        } else {
-            app.account_ui.connection()
-        };
-        p.text(g.w - 116, 0, 90, HEAD, status, SUB, t.soft, DT_RIGHT);
+        let status=if m.demo{"Деморежим"}else{app.account_ui.connection()};
+        let hidden=m.current_id().is_some_and(|id|app.invisible(id));let detail=if m.stream&&hidden{"Стрим · тихо"}else if m.stream{"Стрим"}else if hidden{"Невидимка"}else if m.selected().is_some_and(|c|c.read_error){"Сбой чтения"}else if app.book.borrow().pending()>0{if m.connected{"Отправка"}else{"Ожидает сеть"}}else{""};
+        let left=g.w-118;let width=108;
+        if m.ready&&!m.demo&&!m.stream&&!m.profile.is_empty(){
+            p.text(left,8,width-13,25,&m.profile,SUB,t.ink,DT_RIGHT);
+            p.text(g.w-23,8,13,25,"\u{e70d}",TINY_ICON,t.soft,DT_CENTER);
+            let line=if detail.is_empty(){status.to_owned()}else{format!("{status} · {detail}")};
+            p.text(left,36,width,22,&line,SMALL,t.secondary,DT_RIGHT);
+        }else if detail.is_empty(){p.text(left,0,width,HEAD,status,SUB,t.soft,DT_RIGHT);}else{p.text(left,13,width,23,status,SUB,t.soft,DT_RIGHT);p.text(left,36,width,22,detail,SMALL,t.secondary,DT_RIGHT);}
     }
 }
 
@@ -476,7 +470,7 @@ pub unsafe fn draw(
     }
     if m.selected().is_none() {
         let qr=app.account_ui.qr.borrow();
-        crate::welcome::draw(p, &m.status, &m.profile, m.ready, m.bot, app.account_ui.qr_active(),qr.as_ref());
+        crate::welcome::draw(p, &m.status, &m.profile, m.ready, m.bot, m.stream, app.account_ui.qr_active(),qr.as_ref());
         return 0;
     }
     let mut pos = offset;
@@ -492,7 +486,7 @@ pub unsafe fn draw(
     if filter_h>0&&RectVisible(p.dc,&g.rect(g.side,filter_top,g.w-g.side,filter_h))!=0{app.reading_filter_draw(p,m,&t);}
     if RectVisible(
         p.dc,
-        &g.rect(g.side, history_top, g.w - g.side, g.h - history_top - BOTTOM),
+        &app.history_region(m),
     ) != 0
     {
         pos = crate::history::draw(
@@ -508,7 +502,7 @@ pub unsafe fn draw(
     }
     if RectVisible(
         p.dc,
-        &g.rect(g.side, g.h - BOTTOM - 48, g.w - g.side, BOTTOM + 48),
+        &g.rect(g.side, app.composer_bands(m).sender_top, g.w-g.side, g.h-app.composer_bands(m).sender_top),
     ) != 0
     {
         crate::compose_view::draw(p, m, &t, app);

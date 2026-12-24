@@ -18,6 +18,7 @@ use windows_sys::{
 const FIELD: i32 = 101;
 const LABEL: i32 = 102;
 const ARCHIVE_IMAGE:i32=103;
+const CONFIRM_BODY:i32=104;
 const BG: u32 = 0x191919;
 const SURFACE: u32 = 0x292929;
 const STYLE: u32 = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | DS_MODALFRAME as u32;
@@ -29,6 +30,13 @@ pub fn prompt(parent: HWND, title: &str, hint: &str, secret: bool, max: usize) -
 pub fn confirm(parent: HWND, title: &str, description: &str, approve: &str) -> bool {
     run(parent, title, description, approve, None).is_some()
 }
+pub fn confirm_danger(parent:HWND,title:&str,description:&str,approve:&str)->bool{
+    run_inner_options(parent,title,description,approve,None,false,None,None,Intent::Danger).is_some()
+}
+pub fn guarded_confirm_danger(parent:HWND,title:&str,text:&str,approve:&str,guard:&dyn Fn()->bool)->bool{
+    run_inner_options(parent,title,text,approve,None,false,Some((&serde_json::Value::Null,guard,None,None)),None,Intent::Danger).is_some()
+}
+
 pub fn select_text(parent:HWND,title:&str,text:&str,approve:&str)->Option<(u32,u32)>{
     run_inner(parent,title,text,approve,None,true)?.1
 }
@@ -38,12 +46,14 @@ pub fn select_text(parent:HWND,title:&str,text:&str,approve:&str)->Option<(u32,u
 pub fn rich_preview(parent:HWND,title:&str,text:&str,fmt:&serde_json::Value,preview:Option<&str>,fallback:Option<&str>,guard:&dyn Fn()->bool){let _=run_inner_opts(parent,title,text,"Закрыть",None,false,Some((fmt,guard,preview,fallback)));}
 
 pub fn guarded_multiline(parent: HWND,title:&str,hint:&str,initial:&str,max:usize,guard:&dyn Fn()->bool)->Option<String>{
-    run_inner_options(parent,title,hint,"Сохранить",Some((false,max)),false,Some((&serde_json::Value::Null,guard,None,None)),Some(initial)).map(|p|p.0)
+    run_inner_options(parent,title,hint,"Сохранить",Some((false,max)),false,Some((&serde_json::Value::Null,guard,None,None)),Some(initial),Intent::Ordinary).map(|p|p.0)
 }
 pub fn guarded_confirm(parent:HWND,title:&str,text:&str,button:&str,guard:&dyn Fn()->bool)->bool{
     run_inner_opts(parent,title,text,button,None,false,Some((&serde_json::Value::Null,guard,None,None))).is_some()
 }
+#[derive(Clone,Copy,PartialEq,Eq)]enum Intent{Ordinary,Danger}
 struct Dialog<'a> {
+    intent:Intent,
     title: &'a str,
     text: &'a str,
     approve: &'a str,
@@ -57,8 +67,8 @@ struct Dialog<'a> {
     archive_fallback:Option<std::sync::Arc<str>>,
     selection:Cell<Option<(u32,u32)>>,
     font: Cell<HFONT>,
-    bg: HBRUSH,
-    field: HBRUSH,
+    bg: Cell<HBRUSH>,
+    field: Cell<HBRUSH>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -76,12 +86,12 @@ fn run(
 }
 fn run_inner(parent:HWND,title:&str,text:&str,approve:&str,input:Option<(bool,usize)>,capture:bool)->Option<(String,Option<(u32,u32)>)>{run_inner_opts(parent,title,text,approve,input,capture,None)}
 fn run_inner_opts(parent:HWND,title:&str,text:&str,approve:&str,input:Option<(bool,usize)>,capture:bool,rich:Option<(&serde_json::Value,&dyn Fn()->bool,Option<&str>,Option<&str>)>)->Option<(String,Option<(u32,u32)>)>{
-    run_inner_options(parent,title,text,approve,input,capture,rich,None)
+    run_inner_options(parent,title,text,approve,input,capture,rich,None,Intent::Ordinary)
 }
-fn run_inner_options(parent:HWND,title:&str,text:&str,approve:&str,input:Option<(bool,usize)>,capture:bool,rich:Option<(&serde_json::Value,&dyn Fn()->bool,Option<&str>,Option<&str>)>,initial:Option<&str>)->Option<(String,Option<(u32,u32)>)>{
+fn run_inner_options(parent:HWND,title:&str,text:&str,approve:&str,input:Option<(bool,usize)>,capture:bool,rich:Option<(&serde_json::Value,&dyn Fn()->bool,Option<&str>,Option<&str>)>,initial:Option<&str>,intent:Intent)->Option<(String,Option<(u32,u32)>)>{
     unsafe {
         let dialog = Dialog {
-            title,
+            intent,title,
             text,
             approve,
             input,initial,
@@ -89,8 +99,8 @@ fn run_inner_options(parent:HWND,title:&str,text:&str,approve:&str,input:Option<
             capture,rich,archive_picture:Default::default(),archive_source:rich.and_then(|(_,_,preview,_)|preview).map(std::sync::Arc::from),archive_fallback:rich.and_then(|(_,_,_,fallback)|fallback).map(std::sync::Arc::from),
             selection:Cell::new(None),
             font: Cell::default(),
-            bg: CreateSolidBrush(BG),
-            field: CreateSolidBrush(SURFACE),
+            bg: Cell::new(CreateSolidBrush(crate::gdi::rgb(BG))),
+            field: Cell::new(CreateSolidBrush(crate::gdi::rgb(SURFACE))),
         };
         // DWORD-aligned DLGTEMPLATE with zero controls, menu, class and caption.
         // USER32 manages focus, keyboard navigation and reposts WM_QUIT.
@@ -107,8 +117,8 @@ fn run_inner_options(parent:HWND,title:&str,text:&str,approve:&str,input:Option<
         if enabled && IsWindow(parent) != 0 && IsWindowEnabled(parent) == 0 {
             EnableWindow(parent, 1);
         }
-        DeleteObject(dialog.bg);
-        DeleteObject(dialog.field);
+        DeleteObject(dialog.bg.get());
+        DeleteObject(dialog.field.get());
         DeleteObject(dialog.font.get());
         if result == IDOK as isize {
             dialog.output.take().map(|text|(text,dialog.selection.take()))
@@ -118,15 +128,23 @@ fn run_inner_options(parent:HWND,title:&str,text:&str,approve:&str,input:Option<
     }
 }
 
+fn compact_confirm_body(measured:i32,measured_width:i32,inner:i32,max_body:i32,available:i32,overhead:i32)->Option<i32>{
+    (measured<=max_body&&measured+overhead<=available&&measured_width<=inner).then_some(measured)
+}
+
 impl Dialog<'_> {
+    fn confirmation(&self)->bool{self.input.is_none()&&!self.capture&&self.approve!="Закрыть"&&self.archive_source.is_none()&&self.archive_fallback.is_none()}
+
+    unsafe fn theme(&self,hwnd:HWND,replace:bool){
+        let hc=crate::visual_system::high_contrast();let dark=crate::visual_system::wallpaper_allowed();
+        let set=|attr:i32,value:u32|{DwmSetWindowAttribute(hwnd,attr as u32,(&value as *const u32).cast(),4);};
+        set(DWMWA_USE_IMMERSIVE_DARK_MODE,dark as u32);set(DWMWA_CAPTION_COLOR,if hc{0xffffffff}else{crate::gdi::rgb(BG)});set(DWMWA_TEXT_COLOR,if hc{0xffffffff}else{crate::gdi::rgb(0xececec)});
+        if replace{let b=CreateSolidBrush(crate::gdi::rgb(BG));if !b.is_null(){DeleteObject(self.bg.replace(b));}let f=CreateSolidBrush(crate::gdi::rgb(SURFACE));if !f.is_null(){DeleteObject(self.field.replace(f));}}
+        let field=GetDlgItem(hwnd,FIELD);if !field.is_null(){crate::visual_system::native_theme(field);if crate::rich::is_rich_editor(field){use windows::Win32::UI::Controls::RichEdit::*;SendMessageW(field,EM_SETBKGNDCOLOR,0,crate::gdi::rgb(SURFACE)as isize);let mut cf=CHARFORMAT2W::default();cf.Base.cbSize=size_of::<CHARFORMAT2W>()as u32;cf.Base.dwMask=CFM_COLOR;cf.Base.crTextColor=windows::Win32::Foundation::COLORREF(crate::gdi::rgb(0xececec));SendMessageW(field,EM_SETCHARFORMAT,SCF_ALL as usize,(&cf as *const CHARFORMAT2W)as isize);}}
+    }
     unsafe fn init(&self, hwnd: HWND) -> bool {
         SetWindowTextW(hwnd, wide(self.title).as_ptr());
-        for (attr, value) in [
-            (DWMWA_USE_IMMERSIVE_DARK_MODE, 1u32),
-            (DWMWA_CAPTION_COLOR, BG),
-        ] {
-            DwmSetWindowAttribute(hwnd, attr as u32, (&value as *const u32).cast(), 4);
-        }
+        self.theme(hwnd,false);
         let child = |class, id: i32, style, text| {
             CreateWindowExW(
                 0,
@@ -148,7 +166,7 @@ impl Dialog<'_> {
             Some((secret, _)) => (ES_AUTOHSCROLL | if secret { ES_PASSWORD } else { 0 }) as u32,
             None => WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
         };
-        static RICH:std::sync::OnceLock<bool>=std::sync::OnceLock::new();let use_rich=self.rich.is_some()&&self.initial.is_none()&&*RICH.get_or_init(||!windows_sys::Win32::System::LibraryLoader::LoadLibraryExW(w!("Msftedit.dll"),std::ptr::null_mut(),windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32).is_null());
+        static RICH:std::sync::OnceLock<bool>=std::sync::OnceLock::new();let use_rich=self.rich.is_some()&&!self.confirmation()&&self.initial.is_none()&&*RICH.get_or_init(||!windows_sys::Win32::System::LibraryLoader::LoadLibraryExW(w!("Msftedit.dll"),std::ptr::null_mut(),windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32).is_null());
         let field = child(if use_rich{w!("RICHEDIT50W")}else{w!("EDIT")}, FIELD, style | WS_TABSTOP, null());
         let button = BS_OWNERDRAW as u32 | WS_TABSTOP;
         if field.is_null()
@@ -157,6 +175,8 @@ impl Dialog<'_> {
         {
             return false;
         }
+        crate::visual_system::native_theme(field);
+        if self.confirmation()&&child(w!("STATIC"),CONFIRM_BODY,0x80,wide(self.text).as_ptr()).is_null(){return false}
         if (self.archive_source.is_some()||self.archive_fallback.is_some())&&child(w!("STATIC"),ARCHIVE_IMAGE,0x0000000d,null()).is_null(){return false}
         if let Some((secret, max)) = self.input {
             const SS_NOPREFIX: u32 = 0x80;
@@ -187,7 +207,9 @@ impl Dialog<'_> {
             let len=self.text.encode_utf16().count()as i64;for e in fmt["entities"].as_array().into_iter().flatten(){let start=crate::live::number(&e["offset"]);let n=crate::live::number(&e["length"]);let end=start.saturating_add(n);if start<0||n<=0||end>len{continue}let mut cf=CHARFORMAT2W::default();cf.Base.cbSize=std::mem::size_of::<CHARFORMAT2W>()as u32;match e["type"]["@type"].as_str().unwrap_or_default(){"textEntityTypeBold"=>{cf.Base.dwMask=CFM_BOLD;cf.Base.dwEffects=CFE_BOLD},"textEntityTypeItalic"|"textEntityTypeBlockQuote"|"textEntityTypeExpandableBlockQuote"=>{cf.Base.dwMask=CFM_ITALIC;cf.Base.dwEffects=CFE_ITALIC},"textEntityTypeUnderline"=>{cf.Base.dwMask=CFM_UNDERLINE;cf.Base.dwEffects=CFE_UNDERLINE},"textEntityTypeStrikethrough"=>{cf.Base.dwMask=CFM_STRIKEOUT;cf.Base.dwEffects=CFE_STRIKEOUT},"textEntityTypeCode"|"textEntityTypePre"=>{cf.Base.dwMask=CFM_FACE;for(i,u)in "Consolas".encode_utf16().enumerate(){cf.Base.szFaceName[i]=u;}},_=>continue}SendMessageW(field,windows_sys::Win32::UI::Controls::EM_SETSEL,start as usize,end as isize);SendMessageW(field,EM_SETCHARFORMAT,SCF_SELECTION as usize,(&cf as *const CHARFORMAT2W)as isize);}
             SendMessageW(field,windows_sys::Win32::UI::Controls::EM_SETSEL,0,0);
         }}
-        SetFocus(field);
+        if self.confirmation(){
+            SetFocus(GetDlgItem(hwnd,IDCANCEL));
+        }else{SetFocus(field);}
         true
     }
 
@@ -201,7 +223,7 @@ impl Dialog<'_> {
         let dpi = GetDpiForWindow(anchor).max(96) as i32;
         let s = |n: i32| (n * dpi + 48) / 96;
         let font = CreateFontW(
-            -s(16),
+            -s((16*crate::visual_system::text_scale() as i32+50)/100),
             0,
             0,
             0,
@@ -217,7 +239,7 @@ impl Dialog<'_> {
             crate::gdi::text_face(),
         );
         let old = self.font.replace(font);
-        for id in [LABEL, FIELD, IDOK, IDCANCEL] {
+        for id in [LABEL, FIELD, IDOK, IDCANCEL, CONFIRM_BODY] {
             let control = GetDlgItem(hwnd, id);
             if !control.is_null() {
                 SendMessageW(control, WM_SETFONT, font as usize, 0);
@@ -236,7 +258,7 @@ impl Dialog<'_> {
         let dx = frame.right - frame.left;
         let dy = frame.bottom - frame.top;
         let image=self.archive_source.is_some()||self.archive_fallback.is_some();
-        let width=s(if image{980}else if self.input.is_some(){470}else{570}).min(work.right-work.left-dx);
+        let width=s(if image{980}else if self.input.is_some()||self.confirmation(){470}else{570}).min(work.right-work.left-dx);
         let pad = s(20);
         let inner = width - 2 * pad;
         let mut top = pad;
@@ -261,7 +283,17 @@ impl Dialog<'_> {
         }
         let available=work.bottom-work.top-dy;
         if image{let image_h=(available-top-s(170)).min(s(660)).max(s(90));MoveWindow(GetDlgItem(hwnd,ARCHIVE_IMAGE),pad,top,inner,image_h,0);top+=image_h+s(8);}
-        let height=(top+s(if self.initial.is_some(){390}else if self.input.is_some(){105}else if image{165}else{390})).min(available);
+        let mut short_body=None;
+        if self.confirmation(){
+            let dc=GetDC(hwnd);
+            let previous=SelectObject(dc,font);
+            let mut r=RECT{right:inner,..zeroed()};
+            DrawTextW(dc,wide(self.text).as_ptr(),-1,&mut r,DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX);
+            SelectObject(dc,previous);ReleaseDC(hwnd,dc);
+            let measured=(r.bottom+s(4)).max(s(20));
+            short_body=compact_confirm_body(measured,r.right,inner,s(180),available,top+pad+s(57));
+        }
+        let height=short_body.map_or_else(||(top+s(if self.initial.is_some(){390}else if self.input.is_some(){105}else if image{165}else{390})).min(available),|h|top+h+pad+s(57));
         let mut bounds = suggested.unwrap_or_else(|| zeroed());
         if suggested.is_none() {
             GetWindowRect(anchor, &mut bounds);
@@ -280,6 +312,16 @@ impl Dialog<'_> {
         let field = GetDlgItem(hwnd, FIELD);
         let buttons = height - pad - s(37);
         let field_h = buttons - top - s(20);
+        if self.confirmation(){
+            let body=GetDlgItem(hwnd,CONFIRM_BODY);
+            if let Some(h)=short_body{
+                if GetFocus()==field{SetFocus(GetDlgItem(hwnd,IDCANCEL));}
+                ShowWindow(field,SW_HIDE);
+                MoveWindow(body,pad,top,inner,h,0);ShowWindow(body,SW_SHOW);
+            }else{
+                ShowWindow(body,SW_HIDE);ShowWindow(field,SW_SHOW);
+            }
+        }
         MoveWindow(field, pad, top, inner, field_h, 0);
         if self.input.is_some() {
             SendMessageW(
@@ -325,22 +367,26 @@ impl Dialog<'_> {
         let saved = SaveDC(dc);
         let ok = item.CtlID == IDOK as u32;
         let mut r = item.rcItem;
-        FillRect(dc, &r, self.bg);
+        FillRect(dc, &r, self.bg.get());
         SelectObject(dc, GetStockObject(NULL_PEN));
         SelectObject(dc, GetStockObject(DC_BRUSH));
+        let danger=ok&&self.intent==Intent::Danger;
         SetDCBrushColor(
             dc,
-            match (ok, item.itemState & ODS_SELECTED != 0) {
+            if danger&&!crate::visual_system::high_contrast(){
+                if item.itemState&ODS_SELECTED!=0{0x0034349e}else{0x003f3fbd}
+            }else{crate::gdi::rgb(match (ok, item.itemState & ODS_SELECTED != 0) {
                 (true, false) => 0xf3f3f3,
                 (true, true) => 0xcccccc,
                 (false, false) => 0x363636,
                 (false, true) => 0x484848,
-            },
+            })},
         );
         let radius = r.bottom / 3;
         RoundRect(dc, 0, 0, r.right + 1, r.bottom + 1, radius, radius);
+        if crate::visual_system::high_contrast(){SetDCBrushColor(dc,GetSysColor(COLOR_WINDOWTEXT));FrameRect(dc,&r,GetStockObject(DC_BRUSH));}
         SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, if ok { BG } else { 0xffffff });
+        if item.itemState&ODS_DISABLED!=0{SetTextColor(dc,if crate::visual_system::high_contrast(){GetSysColor(COLOR_GRAYTEXT)}else{crate::gdi::rgb(0xa2a2a2)});}else if danger&&!crate::visual_system::high_contrast(){SetTextColor(dc,0xffffff);}else{SetTextColor(dc,crate::gdi::rgb(if ok{crate::visual_system::on_accent(if item.itemState&ODS_SELECTED!=0{0xcccccc}else{0xf3f3f3})}else{0xffffff}));}
         SelectObject(dc, self.font.get());
         let caption = wide(if ok { self.approve } else { "Отмена" });
         DrawTextW(
@@ -392,7 +438,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
         WM_COMMAND if (wp & 0xffff) == IDOK as usize => {
             if dialog.rich.is_some_and(|(_,guard,_,_)|!guard()){EndDialog(hwnd,IDCANCEL as isize);return 1}
             // With BS_OWNERDRAW the dialog manager sends IDOK even on Enter over Cancel.
-            if GetFocus() == GetDlgItem(hwnd, IDCANCEL) {
+            if GetFocus() == GetDlgItem(hwnd, IDCANCEL) || (dialog.confirmation() && GetFocus()!=GetDlgItem(hwnd,IDOK) && lp!=GetDlgItem(hwnd,IDOK) as isize) {
                 EndDialog(hwnd, IDCANCEL as isize);
                 return 1;
             }
@@ -418,15 +464,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
             EndDialog(hwnd, IDCANCEL as isize);
         }
         WM_TIMER if wp==crate::timer_ids::ARCHIVE_DIALOG=>{if dialog.rich.is_some_and(|(_,guard,_,_)|!guard()){EndDialog(hwnd,IDCANCEL as isize);}return 1},
-        WM_CTLCOLORDLG => return dialog.bg as isize,
+        WM_CTLCOLORDLG => return dialog.bg.get() as isize,
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let field = GetDlgCtrlID(lp as HWND) == FIELD;
-            SetTextColor(wp as HDC, if field { 0xffffff } else { 0xdcdcdc });
-            SetBkColor(wp as HDC, if field { SURFACE } else { BG });
-            return if field { dialog.field } else { dialog.bg } as isize;
+            SetTextColor(wp as HDC,crate::gdi::rgb(if field{0xffffff}else{0xdcdcdc}));
+            SetBkColor(wp as HDC,crate::gdi::rgb(if field{SURFACE}else{BG}));
+            return if field{dialog.field.get()}else{dialog.bg.get()} as isize;
         }
-        WM_DRAWITEM => {let item=&*(lp as *const DRAWITEMSTRUCT);if item.CtlID==ARCHIVE_IMAGE as u32{FillRect(item.hDC,&item.rcItem,dialog.field);if let Some((_,guard,_,_))=dialog.rich{if guard(){let mut cache=dialog.archive_picture.borrow_mut();let painted=dialog.archive_source.as_ref().is_some_and(|data|cache.paint_memory_arc(hwnd,item.hDC,"dev-archive:modal",data,item.rcItem,crate::pictures::Shape::Image(0)));if !painted{if let Some(data)=dialog.archive_fallback.as_ref(){let _=cache.paint_memory_arc(hwnd,item.hDC,"dev-archive:modal:thumb",data,item.rcItem,crate::pictures::Shape::Image(0));}}}}}else{dialog.button(item);}},
+        WM_DRAWITEM => {let item=&*(lp as *const DRAWITEMSTRUCT);if item.CtlID==ARCHIVE_IMAGE as u32{FillRect(item.hDC,&item.rcItem,dialog.field.get());if let Some((_,guard,_,_))=dialog.rich{if guard(){let mut cache=dialog.archive_picture.borrow_mut();let painted=dialog.archive_source.as_ref().is_some_and(|data|cache.paint_memory_arc(hwnd,item.hDC,"dev-archive:modal",data,item.rcItem,crate::pictures::Shape::Image(0)));if !painted{if let Some(data)=dialog.archive_fallback.as_ref(){let _=cache.paint_memory_arc(hwnd,item.hDC,"dev-archive:modal:thumb",data,item.rcItem,crate::pictures::Shape::Image(0));}}}}}else{dialog.button(item);}},
         crate::pictures::READY=>{dialog.archive_picture.borrow_mut().drain();InvalidateRect(GetDlgItem(hwnd,ARCHIVE_IMAGE),null(),0);return 1},
+        WM_THEMECHANGED|WM_SETTINGCHANGE|WM_SYSCOLORCHANGE=>{crate::visual_system::refresh_current();dialog.theme(hwnd,true);RedrawWindow(hwnd,null(),std::ptr::null_mut(),RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN);return 1},
         WM_DPICHANGED => dialog.layout(hwnd, Some(*(lp as *const RECT))),
         WM_DESTROY => {
             KillTimer(hwnd,crate::timer_ids::ARCHIVE_DIALOG);dialog.archive_picture.borrow_mut().clear();
@@ -442,4 +489,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
         _ => return 0,
     }
     1
+}
+
+
+#[test]fn short_confirmation_body_fits_without_scroll(){
+    assert_eq!(compact_confirm_body(54,300,430,180,600,97),Some(54));
+    assert_eq!(compact_confirm_body(181,300,430,180,600,97),None);
+    assert_eq!(compact_confirm_body(54,431,430,180,600,97),None);
+    assert_eq!(compact_confirm_body(54,300,430,180,150,97),None);
 }

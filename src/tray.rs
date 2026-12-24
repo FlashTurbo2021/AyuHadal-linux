@@ -24,7 +24,7 @@ unsafe fn badge_icon(style:u8)->HICON{
     let result=if drawn{for y in 0..32i32{for x in 0..32i32{let i=(y*32+x)as usize;let dot=|cx:i32|{let dx=x-cx;let dy=y-24;dx*dx+dy*dy};if style&1!=0{let d=dot(24);if d<=49{pixels[i]=0xff202020;}if d<=32{pixels[i]=0xffff4545;}}if style&2!=0{let d=dot(if style&1!=0{8}else{24});if d<=49{pixels[i]=0xff202020;}if d<=32{pixels[i]=0xff45a8f8;}}}}let mask_bits=[0u8;128];let mask=CreateBitmap(32,32,1,1,mask_bits.as_ptr().cast());if mask.is_null(){null_mut()}else{let ii=ICONINFO{fIcon:1,xHotspot:0,yHotspot:0,hbmMask:mask,hbmColor:bitmap};let h=CreateIconIndirect(&ii);DeleteObject(mask);h}}else{null_mut()};SelectObject(dc,old);DeleteDC(dc);DeleteObject(bitmap);result
 }
 impl App{
-    fn tray_enabled(&self)->bool{let p=self.preferences.get();p.minimize_to_tray||p.close_to_tray||self.banner.tray.notice_enabled.get()}
+    fn tray_enabled(&self)->bool{let p=self.preferences.get();p.build_quiet||p.minimize_to_tray||p.close_to_tray||self.banner.tray.notice_enabled.get()}
     fn tray_unread(&self)->Option<u32>{let m=self.model.try_borrow().ok()?;if self.locked.get()||self.banner.session_locked.get()||m.stream||!m.ready||m.demo||m.bot{return None}self.banner.tray.unread.get()}
     unsafe fn tray_icon_data(&self,full:bool)->NOTIFYICONDATAW{
         let mut data:NOTIFYICONDATAW=zeroed();data.cbSize=std::mem::size_of::<NOTIFYICONDATAW>()as u32;data.hWnd=self.hwnd;data.uID=ICON_ID;
@@ -72,6 +72,7 @@ impl App{
         if SetForegroundWindow(self.hwnd)==0{let flash=FLASHWINFO{cbSize:std::mem::size_of::<FLASHWINFO>()as u32,hwnd:self.hwnd,dwFlags:FLASHW_TRAY,uCount:2,dwTimeout:0};FlashWindowEx(&flash);}
         self.sync_motion();self.redraw();
     }
+    pub(crate) unsafe fn tray_build_hide(&self)->bool{self.tray_hide()}
     unsafe fn tray_hide(&self)->bool{
         if !self.tray_enabled()||!self.tray_ensure(){return false}
         if self.banner.tray.hidden.get()&&IsWindowVisible(self.hwnd)==0{return true}

@@ -98,7 +98,7 @@ mod inline_grid{
         unsafe fn paint(&self,dc:HDC,area:RECT){self.sync();let g=self.g;let t=view::theme();paint_buffered(dc,area,|dc|{
                 let p=Pen{dc,g,fonts:&self.fonts,underlay:None};p.fill(0,0,g.w,g.h,t.base);
                 let saved=SaveDC(dc);IntersectClipRect(dc,0,g.s(PAD),g.s(g.w),g.s(g.h-PAD));
-                let live=self.app.inline_current(self.session);let thumbs=live&&self.app.preferences.get().thumbnails&&self.app.model.borrow().selected().is_some_and(|c|!c.private);
+                let live=self.app.inline_current(self.session);let thumbs=live&&self.app.preferences.get().effective_thumbnails()&&self.app.model.borrow().selected().is_some_and(|c|!c.private);
                 for s in &self.layout.borrow().slots{let [x,mut y,w,h]=s.rect;y-=self.scroll.get();if y+h<=PAD||y>=g.h-PAD{continue}
                     let color=if s.choice==self.hot.get(){t.picked}else{t.field};p.pill(x,y,w,h,7,color,t.base);
                     if s.visual{
@@ -161,9 +161,9 @@ mod inline_grid{
     }
 }
 #[derive(Clone)]
-struct PlayClock{born:Instant,last:Instant,elapsed:u32,started:bool}
+struct PlayClock{token:u64,born:Instant,last:Instant,elapsed:u32,started:bool}
 impl PlayClock{
-    fn new()->Self{let now=Instant::now();Self{born:now,last:now,elapsed:0,started:false}}
+    fn new()->Self{let now=Instant::now();{static TOKEN:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);Self{token:TOKEN.fetch_add(1,std::sync::atomic::Ordering::Relaxed),born:now,last:now,elapsed:0,started:false}}}
     fn step(&mut self,active:bool)->u32{
         let now=Instant::now();
         if self.started&&active{self.elapsed=self.elapsed.saturating_add(now.saturating_duration_since(self.last).as_millis().min(100) as u32).min(6000);}
@@ -177,7 +177,7 @@ struct Effect{message:i64,file:crate::media::File,webm:bool,clock:PlayClock}
 #[derive(Default)]
 pub struct State{
     pub hits:Vec<Hit>,
-    poll_draft:HashMap<i64,(i64,BTreeSet<i32>)>,
+    poll_draft:HashMap<i64,(i64,BTreeSet<String>)>,
     pending:HashMap<i64,u64>,
     pub reaction_target:Option<(i64,i64,Vec<String>,bool)>,
     command_token:Option<u64>,
@@ -232,9 +232,9 @@ pub unsafe fn draw_large(p:&Pen,a:&App,msg:&Message,text:&str,[x,y,w,h]:Rect,bg:
     let art_h=if dice.is_object(){h-23}else{h};
     let rect=p.g.rect(x,y,w,art_h);
     let allow=!msg.protected && a.model.borrow().selected().is_some_and(|c|!c.private);
-    let motion=a.preferences.get().motion;
+    let motion=a.preferences.get().effective_motion();
     let mut drawn=false;
-    if allow && dice.is_object() && a.preferences.get().thumbnails {
+    if allow && dice.is_object() && a.preferences.get().effective_thumbnails() {
         let value=number(&dice["value"]);
         let state=if value>0{&dice["final_state"]}else{&dice["initial_state"]};
         let components=data::dice_components(state);
@@ -248,7 +248,7 @@ pub unsafe fn draw_large(p:&Pen,a:&App,msg:&Message,text:&str,[x,y,w,h]:Rect,bg:
             else if let Some((old,clock))=ui.bot_social.dice_play.get_mut(&msg.id){
                 if *old!=value{*old=value;*clock=PlayClock::new();}
                 let elapsed=clock.step(a.active.get());
-                if !clock.expired(){Some(elapsed)}else{ui.bot_social.dice_play.remove(&msg.id);None}
+                if !clock.expired(){Some((elapsed,clock.token))}else{ui.bot_social.dice_play.remove(&msg.id);None}
             }else{None}
         };
         let mut complete=!components.is_empty();
@@ -256,12 +256,12 @@ pub unsafe fn draw_large(p:&Pen,a:&App,msg:&Message,text:&str,[x,y,w,h]:Rect,bg:
             let kind=data::tag(&sticker["format"]);
             let frame=match kind{
                 "stickerFormatTgs"=>crate::media::File::parse(&sticker["sticker"]).is_some_and(|f|{
-                    if let Some(elapsed)=play{a.tgs_once(p,&f,box_,None,elapsed)}
+                    if let Some((elapsed,token))=play{a.tgs_once(p,&f,box_,None,elapsed,token)}
                     else if value>0{a.tgs_result(p,&f,box_,None)}
                     else{a.tgs_preview(p,&f,box_,None,false)}
                 }),
                 "stickerFormatWebm"=>crate::media::File::parse(&sticker["sticker"]).is_some_and(|f|{
-                    if let Some(elapsed)=play{a.webm_once(p,&f,box_,None,elapsed)}
+                    if let Some((elapsed,token))=play{a.webm_once(p,&f,box_,None,elapsed,token)}
                     else if value>0{a.webm_result(p,&f,box_,None)}
                     else{a.webm_preview(p,&f,box_,None,false)}
                 }),
@@ -299,15 +299,15 @@ pub unsafe fn draw_large(p:&Pen,a:&App,msg:&Message,text:&str,[x,y,w,h]:Rect,bg:
 /// it ephemeral (one current message), never substitute it into the saved
 /// media object or permit exporting it.
 pub unsafe fn draw_effect(p:&Pen,a:&App,msg:&Message,rect:Rect,bg:u32)->bool{
-    if msg.restricted||msg.protected||!a.preferences.get().motion||!a.model.borrow().selected().is_some_and(|c|!c.private){return false}
+    if msg.restricted||msg.protected||!a.preferences.get().effective_motion()||!a.model.borrow().selected().is_some_and(|c|!c.private){return false}
     let play={
         let mut ui=a.ui.borrow_mut();
         let Some(effect)=ui.bot_social.effect.as_mut().filter(|v|v.message==msg.id)else{return false};
         let elapsed=effect.clock.step(a.active.get());
         if effect.clock.expired(){ui.bot_social.effect=None;return false}
-        (effect.file.clone(),elapsed,effect.webm)
+        (effect.file.clone(),elapsed,effect.webm,effect.clock.token)
     };
-    let ready=if play.2{a.webm_once(p,&play.0,rect,None,play.1)}else{a.tgs_once(p,&play.0,rect,None,play.1)};
+    let ready=if play.2{a.webm_once(p,&play.0,rect,None,play.1,play.3)}else{a.tgs_once(p,&play.0,rect,None,play.1,play.3)};
     let _=bg;
     if let Some(effect)=a.ui.borrow_mut().bot_social.effect.as_mut().filter(|v|v.message==msg.id){effect.clock.drawn(ready);}
     ready
@@ -325,7 +325,7 @@ pub unsafe fn draw(p:&Pen,a:&App,t:&view::Theme,msg:&Message,[x,mut y,w,_]:Rect,
         let multi=poll["allows_multiple_answers"]==true;
         let select=a.ui.borrow().bot_social.poll_draft.get(&msg.id)
             .filter(|(id,_)|*id==number(&poll["id"])).map(|(_,set)|set.clone())
-            .unwrap_or_else(||chosen.iter().copied().collect());
+            .unwrap_or_else(||data::stable_choices(poll,&chosen));
         let visible=poll["can_see_results"]==true;
         let quiz=data::tag(&poll["type"])=="pollTypeQuiz";
         let result=if poll["is_closed"]==true{"Закрыт"}else if quiz{"Викторина"}else if poll["is_anonymous"]==true{"Анонимный опрос"}else{"Публичный опрос"};
@@ -334,7 +334,7 @@ pub unsafe fn draw(p:&Pen,a:&App,t:&view::Theme,msg:&Message,[x,mut y,w,_]:Rect,
         let options=data::options(poll);
         for at in data::order(poll){
             let opt=options[at];let i=at as i32;
-            let selected=select.contains(&i);
+            let selected=select.contains(data::text(&opt["id"]));
             let actual=chosen.contains(&i);
             let correct=visible && quiz && poll["type"]["correct_option_ids"].as_array()
                 .is_some_and(|ids|ids.iter().any(|id|number(id)==i as i64));
@@ -359,7 +359,7 @@ pub unsafe fn draw(p:&Pen,a:&App,t:&view::Theme,msg:&Message,[x,mut y,w,_]:Rect,
             y+=PY;
         }
         let status=if pending{"Отправляю голос…"}else if poll["is_closed"]==true{"Опрос завершён"}else if voting&&multi{"Подтвердить голос"}else if voting&&!chosen.is_empty()&&!quiz{"Отменить голос"}else if voting{"Нажми на ответ"}else{"Голосование недоступно"};
-        let option=if pending || !voting{None}else if multi&&select!=chosen.iter().copied().collect()&&(!select.is_empty()||!chosen.is_empty()){Some(Action::PollSubmit)}else if !chosen.is_empty()&&poll["allows_revoting"]==true&&!quiz{Some(Action::PollReset)}else{None};
+        let option=if pending || !voting{None}else if multi&&select!=data::stable_choices(poll,&chosen)&&(!select.is_empty()||!chosen.is_empty()){Some(Action::PollSubmit)}else if !chosen.is_empty()&&poll["allows_revoting"]==true&&!quiz{Some(Action::PollReset)}else{None};
         let status=if matches!(option,Some(Action::PollReset)){"Отменить голос"}else{status};
         if option.is_some(){p.pill(x,y+3,w,28,8,t.picked,bg);}
         p.text(x,y+3,w,28,status,SUB,t.ink,DT_CENTER);
@@ -677,7 +677,7 @@ impl App {
             }
             Action::ReactionsMore=>self.reaction_summary(chat,msg.id),
             Action::DicePlay=>{
-                if self.preferences.get().motion&&msg.format["dice"].is_object()&&!msg.protected
+                if self.preferences.get().effective_motion()&&msg.format["dice"].is_object()&&!msg.protected
                     &&self.model.borrow().selected().is_some_and(|c|!c.private){
                     let mut ui=self.ui.borrow_mut();
                     if ui.bot_social.dice_play.len()>=8{ui.bot_social.dice_play.clear();}
@@ -699,13 +699,13 @@ impl App {
                         Action::PollOption(i,ref oid)=>{
                             if data::options(p).get(i as usize).is_none_or(|o|data::text(&o["id"])!=oid){return true}
                             if multi{
-                                let mut ui=self.ui.borrow_mut();let entry=ui.bot_social.poll_draft.entry(msg.id).or_insert_with(||(pid,chosen.iter().copied().collect()));
-                                if entry.0!=pid{*entry=(pid,chosen.iter().copied().collect());}
-                                if !entry.1.remove(&i){entry.1.insert(i);}
+                                let mut ui=self.ui.borrow_mut();let entry=ui.bot_social.poll_draft.entry(msg.id).or_insert_with(||(pid,data::stable_choices(p,&chosen)));
+                                if entry.0!=pid{*entry=(pid,data::stable_choices(p,&chosen));}
+                                if oid.is_empty(){return true}if !entry.1.remove(oid){entry.1.insert(oid.clone());}
                                 drop(ui);self.redraw();return true
                             }else{vec![i]}
                         }
-                        Action::PollSubmit=>self.ui.borrow().bot_social.poll_draft.get(&msg.id).filter(|(id,_)|*id==pid).map(|(_,v)|v.iter().copied().collect()).unwrap_or_default(),
+                        Action::PollSubmit=>{let draft=self.ui.borrow().bot_social.poll_draft.get(&msg.id).filter(|(id,_)|*id==pid).map(|(_,v)|v.clone());let Some(ids)=draft.and_then(|v|data::stable_indices(p,&v))else{self.ui.borrow_mut().bot_social.poll_draft.remove(&msg.id);self.alert("Варианты опроса изменились. Выбери заново.");self.redraw();return true};ids},
                         Action::PollReset=>vec![],
                         _=>return true
                     };
@@ -893,12 +893,15 @@ impl App {
         if !self.social_current(chat,0)||!self.model.borrow().can_write(){return false}
         if !self.send_mode_valid(){self.alert("Время запланированной отправки прошло.");return false}
         self.apply_send_mode(&mut q);
+        if !self.validate_reply_quote(){return false}
+        let target=match self.composition_target(chat,reply){Ok(t)=>t,Err(e)=>{self.alert(&e);return false}};
         let mut book=self.book.borrow_mut();
         let recovery=q["input_message_content"]["text"]["text"].as_str().unwrap_or("");
         let seq=match book.allocate(chat,None,recovery){Ok(n)=>n,Err(e)=>{drop(book);self.alert(&e);return false}};
         book.set_topic(seq,self.current_topic());drop(book);
         q["@extra"]=json!({"op":"send","seq":seq,"chat":chat,"sticker":recovery.is_empty()});
         self.bind_topic(&mut q);if let Some(id)=reply{self.bind_reply(&mut q,id);self.book.borrow_mut().reply(seq,id);}
+        q["topic_id"]=target.clone();{let mut book=self.book.borrow_mut();if let Some(payload)=q.as_object_mut().and_then(|m|m.remove("_hadal_inline_recovery")){let mut fmt=self.ui.borrow().format.clone();fmt["_hadal_remote"]=payload;book.format(seq,fmt);}book.destination(seq,chat,self.current_topic(),&target);}
         if !self.send(q){self.book.borrow_mut().cancel(seq);self.alert("Telegram недоступен.");return false}
         if reply.is_some(){self.ui.borrow_mut().reply=None;}
         if clear {
@@ -994,11 +997,11 @@ impl App {
     }
     pub unsafe fn bot_text_changed(&self){
         if self.updating.get()||self.busy.get(){return}
-        if get_text(self.editor)=="/" && {let m=self.model.borrow();m.selected().is_some_and(|c|m.bot_users.contains(&c.peer_user))}{
+        if GetWindowTextLengthW(self.editor)==1&&{let m=self.model.borrow();m.selected().is_some_and(|c|m.bot_users.contains(&c.peer_user))}&&crate::editor_snapshot::read(self.editor).text=="/"{
             self.bot_commands(true);
         }else if self.ui.borrow().bot_social.inline.is_some(){
             let old=self.ui.borrow().bot_social.inline.as_ref().map(|v|v.draft.clone()).unwrap_or_default();
-            if get_text(self.editor)!=old{let mut ui=self.ui.borrow_mut();ui.bot_social.inline=None;ui.bot_social.inline_pages=None;}
+            if crate::editor_snapshot::read(self.editor).text!=old{let mut ui=self.ui.borrow_mut();ui.bot_social.inline=None;ui.bot_social.inline_pages=None;}
         }
     }
     pub unsafe fn bot_commands(&self,typed:bool){
@@ -1241,7 +1244,7 @@ impl App {
                         self.send(json!({"@type":"getMessage","chat_id":chat,"message_id":id,"@extra":{"op":"bot_poll_refresh","chat":chat,"id":id}}));
                     }
                     "bot_animated"=>{
-                        if self.preferences.get().motion && self.active.get() {
+                        if self.preferences.get().effective_motion() && self.active.get() {
                             if let Some(msg)=self.social_message(chat,id){
                                 if !msg.protected&&self.model.borrow().selected().is_some_and(|c|!c.private)
                                     &&matches!(v["format"]["@type"].as_str(),Some("stickerFormatTgs"|"stickerFormatWebm")){
@@ -1364,6 +1367,7 @@ impl App {
                     if data::tag(v)!="chat"||v["type"]["@type"]!="chatTypePrivate"||bot<=0{
                         self.ui.borrow_mut().bot_social.inline=None;self.alert("Этот адрес не является inline-ботом.");return true
                     }
+                    let expected={let ui=self.ui.borrow();number(&ui.format["_hadal_inline_expected_bot"])};if expected>0&&expected!=bot{self.ui.borrow_mut().bot_social.inline=None;self.alert("Адрес inline-бота теперь принадлежит другому пользователю. Запрос не отправлен.");return true}
                     state.bot=bot;state.bot_chat=number(&v["id"]);if state.bot_chat==0{return true}self.model.borrow_mut().chat_update(v);self.ui.borrow_mut().bot_social.inline=Some(state.clone());
                     if !self.send(json!({"@type":"getUser","user_id":bot,"@extra":{"op":"bot_inline_user","chat":chat,"token":t}})){
                         self.ui.borrow_mut().bot_social.inline=None;self.alert("Telegram недоступен.");
@@ -1413,7 +1417,8 @@ impl App {
                             let description=format!("@{}\n{label}{}",state.name,if url.is_empty(){String::new()}else{format!("\n{url}")});
                             if self.approve("Отправить результат?", &description,"Отправить")
                                 &&self.social_current(chat,0)&&self.current_topic()==state.topic&&get_text(self.editor)==state.draft{
-                                if let Some(req)=data::inline_send(chat,item.query,&item.id){
+                                if let Some(mut req)=data::inline_send(chat,item.query,&item.id){
+                                    req["_hadal_inline_recovery"]=json!({"kind":"inline","bot":state.bot,"name":state.name,"query":state.query,"query_id":req["query_id"],"result":req["result_id"]});
                                     let reply=self.ui.borrow().reply;let clear=data::inline_input(&state.draft).is_some();
                                     self.social_send(chat,req,reply,clear);
                                 }
@@ -1557,7 +1562,8 @@ impl App {
     }
     pub unsafe fn animated_click(&self,msg:&Message)->bool{
         if msg.format["animated_emoji_kind"].is_null()&&msg.attachment.as_ref().is_none_or(|a|a.kind!="animated_emoji"){return false}
-        if self.preferences.get().motion&&!msg.protected&&self.social_current(msg.chat_id,msg.id){
+        if crate::visual_system::motion_enabled(self.preferences.get().effective_motion())&&!msg.protected&&self.social_current(msg.chat_id,msg.id){
+            self.animated_sound(msg);
             self.social_request(msg.id,json!({"@type":"clickAnimatedEmojiMessage","chat_id":msg.chat_id,"message_id":msg.id,
                 "@extra":{"op":"bot_animated","chat":msg.chat_id,"id":msg.id}}));
         }

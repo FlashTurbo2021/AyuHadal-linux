@@ -70,6 +70,7 @@ unsafe fn frame(a: &App, name: &str) {
 #[test]
 fn win32_scenario() {
     unsafe {
+        let _apartment=accessibility::Apartment::new();let _graphics=rich_layout::ThreadGraphics;
         let a = create().unwrap();
         assert_ne!(GetClassLongPtrW(a.hwnd, GCLP_HICON), 0);
         assert!(!a.fonts.borrow().0.iter().any(|f| f.is_null()));
@@ -207,18 +208,36 @@ fn win32_scenario() {
             a.editor,
             w!("Проверяю, как переносится текст на несколько строк в узком окне. Всё хорошо?"),
         );
-        a.click(a.geo.get().w - 46, a.geo.get().h - 40);
+        let g=a.geo.get();
+        let emoji=g.composer().emoji;
+        a.click(emoji[0]+emoji[2]/2,emoji[1]+emoji[3]/2);
+        assert!(a.picker_open());
+        a.click(emoji[0]+emoji[2]/2,emoji[1]+emoji[3]/2);
+        assert!(!a.picker_open());
+        let send=g.composer().send;
+        let draft=get_text(a.editor);
+        assert!(!draft.is_empty());
+        a.click(send[0]+send[2]/2,send[1]+send[3]/2);
+        assert!(get_text(a.editor).is_empty(),"clicking native send must clear the submitted draft");
+        assert_eq!(a.model.borrow().selected().unwrap().recent.last().unwrap().data.text,draft);
         frame(&a, "small");
         for _ in 0..15 {
             SetWindowTextW(a.editor, w!("Проверка прокрутки"));
             a.local_send();
         }
-        a.wheel(a.geo.get().w, 420);
-        offscreen(&a, |_, _, _| {});
-        assert!(a.scroll.get() > 0);
-        a.wheel(a.geo.get().w, 5000);
-        offscreen(&a, |_, _, _| {});
-        assert!(a.scroll.get() < 5000);
+        // Cold loaded window: exact geometry only after bounded progressive slices.
+        let anchor_id=10060;let anchor_y=HEAD+22;
+        {let mut m=a.model.borrow_mut();let i=m.active;let c=&mut m.chats[i];c.recent=(0..135).map(|j|{
+            let id=10000+j;let text=match j%3{0=>"Длинная строка 😀 العربية: ссылка https://example.invalid ".repeat(10),1=>"Короткий текст".into(),_=>"Код и форматирование\nfn example() { }\n".repeat(6)};
+            model::Line{data:dialogs::Message{id,date:1700000000+j,out:j%2==0,plain:true,text:text.clone(),format:serde_json::json!({"text":text,"entities":[]}),..Default::default()},time:"12:00".into(),body:text}
+        }).collect();c.anchor.set(Some((anchor_id,anchor_y)));m.history_version=m.history_version.wrapping_add(1);}
+        a.redraw();offscreen(&a,|_,_,_|{});
+        let(measured,all)=a.ui.borrow().history.test_progress();assert_eq!(all,135);assert!((1..=12).contains(&measured));assert!(a.ui.borrow().history.pending());assert!(a.history_test_track().is_none());
+        for _ in 0..135{if !a.ui.borrow().history.pending(){break}let before=a.ui.borrow().history.test_progress().0;assert!(a.history_test_track().is_none());offscreen(&a,|_,_,_|{});let after=a.ui.borrow().history.test_progress().0;assert!((before+1..=before+12).contains(&after));}
+        assert!(!a.ui.borrow().history.pending());assert_eq!(a.ui.borrow().history.test_progress(),(135,135));
+        let origin=a.composer_bands(&a.model.borrow()).sender_top-21;let top=a.ui.borrow().history.test_anchor_top(anchor_id).expect("measured anchor");assert_eq!(origin+a.scroll.get()-top,anchor_y);
+        a.wheel(a.geo.get().w,420);offscreen(&a,|_,_,_|{});assert!(a.scroll.get()>0);
+        a.wheel(a.geo.get().w,2_000_000);offscreen(&a,|_,_,_|{});assert!(a.scroll.get()<2_000_000);
         // Exercise the actual pointer dispatch, not a standalone geometry helper.
         let jump=a.history_jump_rect().expect("jump-to-latest must render when scrolled");
         let g=a.geo.get();
@@ -226,8 +245,16 @@ fn win32_scenario() {
         let before_scroll=a.scroll.get();
         let (thumb_top,thumb_h)=a.history_test_thumb();
         let [tx,ty,tw,th]=a.history_test_track().expect("loaded scrollbar");
-        SendMessageW(a.hwnd,WM_LBUTTONDOWN,0,click_lp(tx+tw/2,thumb_top+thumb_h/2));
+        let (press_x,press_y)=(tx+tw/2,thumb_top+thumb_h/2);
+        let lp=click_lp(press_x,press_y);
+        assert_eq!((g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32)),(press_x,press_y));
+        eprintln!("[scroll native] ready hit={} window_visible={} capture_before={:?} track={:?} thumb={:?} point={:?} scroll={} busy={} panel={} picker={} contact={} locked={} zoom={} forward={}",
+            a.history_nav_hit(press_x,press_y),IsWindowVisible(a.hwnd),GetCapture(),[tx,ty,tw,th],(thumb_top,thumb_h),(press_x,press_y),before_scroll,a.busy.get(),a.panel.open(),a.picker_open(),a.contact_is_open(),a.locked.get(),a.ui.borrow().zoom.is_some(),!a.ui.borrow().forward.is_empty());
+        assert!(a.history_nav_hit(press_x,press_y),"thumb center must be an actual history hit");
+        SendMessageW(a.hwnd,WM_LBUTTONDOWN,0,lp);
+        eprintln!("[scroll native] dragging={} capture_after={:?}",a.history_scroll_dragging(),GetCapture());
         assert!(a.history_scroll_dragging());
+        if IsWindowVisible(a.hwnd)==0{assert_ne!(GetCapture(),a.hwnd,"hidden fixture must not capture another user's pointer");}
         SendMessageW(a.hwnd,WM_MOUSEMOVE,1,click_lp(tx+tw/2,ty+th-2));
         SendMessageW(a.hwnd,WM_LBUTTONUP,0,click_lp(tx+tw/2,ty+th-2));
         assert!(!a.history_scroll_dragging());
@@ -243,6 +270,12 @@ fn win32_scenario() {
         offscreen(&a,|_,_,_|{});
         assert!(a.history_jump_rect().is_none());
         assert!(jump[2]>0&&jump[3]>0);
+        let(session,commands,_events)=network::memory_session();assert!(a.session.replace(Some(session)).is_none());
+        let old_ready={let mut m=a.model.borrow_mut();let old=m.ready;m.ready=true;let i=m.active;let c=&mut m.chats[i];c.has_more=true;for row in &mut c.recent{row.data.chat_id=701;}m.history_version=m.history_version.wrapping_add(1);old};
+        a.redraw();offscreen(&a,|_,_,_|{});assert!(a.ui.borrow().history.pending());a.wheel(a.geo.get().w,2_000_000);assert!(a.nav.scroll.borrow().test_deferred());assert!(commands.try_recv().is_err());
+        for _ in 0..135{if !a.ui.borrow().history.pending(){break}offscreen(&a,|_,_,_|{});}
+        assert!(!a.ui.borrow().history.pending());SendMessageW(a.hwnd,history_scroll::LAYOUT_READY,0,0);let page=commands.try_recv().expect("deferred wheel without additional input");assert_eq!(page["@type"],"getChatHistory");assert_eq!(page["chat_id"],701);assert_eq!(page["from_message_id"],10000);
+        SendMessageW(a.hwnd,history_scroll::LAYOUT_READY,0,0);assert!(commands.try_recv().is_err());a.session.borrow_mut().take();{let mut m=a.model.borrow_mut();m.ready=old_ready;let i=m.active;let c=&mut m.chats[i];c.has_more=false;c.loading=false;c.retry=None;}a.history_latest(true);
 
         a.click(110, 110);
         assert!(a.model.borrow().only_unread);
@@ -250,16 +283,27 @@ fn win32_scenario() {
         assert_eq!(a.model.borrow().active, 3);
         assert_eq!(a.scroll.get(), 0);
         let before = gdi_count();
-        for i in 0..300 {
-            a.select(i % demo::CHATS.len());
-            if i % 10 == 0 {
-                a.change_wall();
+        let cache_before = rich_layout::retained_test_gdi_objects();
+        let cycle=|| {
+            for i in 0..300 {
+                a.select(i % demo::CHATS.len());
+                if i % 10 == 0 { a.change_wall(); }
+                offscreen(&a, |_, _, _| {});
             }
-            offscreen(&a, |_, _, _| {});
-        }
+        };
+        cycle();
         let after = gdi_count();
-        println!("GDI objects across 300 redraws: {before} -> {after}");
-        assert!(before > 0 && after <= before + 2);
+        let cache_after = rich_layout::retained_test_gdi_objects();
+        let sum=|(a,b,c):(u32,u32,u32)|a+b+c;
+        println!("GDI across 300 redraws: {before} -> {after}; retained raster/DC/surface {cache_before:?} -> {cache_after:?}");
+        assert!(before>0);
+        assert!(after.saturating_sub(sum(cache_after))<=before.saturating_sub(sum(cache_before))+2,"unaccounted GDI growth");
+        cycle();
+        let stable = gdi_count();
+        let cache_stable = rich_layout::retained_test_gdi_objects();
+        println!("GDI across another 300 redraws: {after} -> {stable}; retained {cache_stable:?}");
+        assert!(stable <= after + 2,"GDI must not keep growing after warming");
+        assert!(stable.saturating_sub(sum(cache_stable))<=before.saturating_sub(sum(cache_before))+2,"unaccounted GDI growth after warm cycle");
         if std::env::var_os("HADAL_TEST_TRAY").as_deref()==Some(std::ffi::OsStr::new("1")){a.test_tray_roundtrip();}else{assert_ne!(DestroyWindow(a.hwnd), 0);}
     }
 }
@@ -396,6 +440,7 @@ fn preauth_profiles() {
     unsafe {
         let a = create().unwrap();
         let personal = profiles::create("Личный", false).unwrap();
+        crate::resume_writer::test_writer_commit(&personal);
         let bot = profiles::create("Бот", true).unwrap();
         a.show_settings(settings::LOOK);
         a.settings_click(302);
@@ -410,7 +455,7 @@ fn preauth_profiles() {
                 hotkeys:Default::default(),
                 avatars: false,
                 thumbnails: false,
-                motion: false,theme:0,wide_channel:false,minimize_to_tray:false,close_to_tray:true
+                motion: false,emoji_sound:false,compact_density:false,theme:0,text_scale:100,sidebar_width:0,resource_profile:0,build_quiet:false,wide_channel:false,center_chats:false,minimize_to_tray:false,close_to_tray:true
             }
         );
         a.show_settings(settings::ACCOUNTS);
@@ -436,7 +481,7 @@ fn preauth_profiles() {
         for p in [&personal, &bot, &personal] {
             a.reset_model(&p.name, p.bot, false);
             let session =
-                network::Session::spawn(a.hwnd as isize, p.clone(), a.retiring.take()).unwrap();
+                network::Session::spawn(a.hwnd as isize, p.clone(), &a.retiring).unwrap();
             let start = Instant::now();
             let mut arrived = false;
             while start.elapsed() < Duration::from_secs(14) {
@@ -459,6 +504,8 @@ fn preauth_profiles() {
         DestroyWindow(a.hwnd);
     }
 }
+
+unsafe fn drain_fixture(a:&App){for _ in 0..16{a.drain();}}
 
 #[test]
 fn mcp_approved_second_account_confirms_and_deduplicates() {
@@ -497,6 +544,8 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
         model.sort_live();
         assert!(model.may_send(model.ids[&222]));
         let app = App {
+            resize_pending:Cell::new(false),
+            sidebar_drag:Cell::new(None),
             reading: RefCell::default(),
             updater: RefCell::default(),
             account_ui: Default::default(),
@@ -509,6 +558,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
             story_state:RefCell::default(),
             reader_media_state:RefCell::default(),
             article_map:RefCell::default(),
+            article_cache:RefCell::default(),
             banner: Default::default(),
             nav: Default::default(),
             gallery: Default::default(),
@@ -520,6 +570,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
             stickers: RefCell::default(),
             session: RefCell::new(Some(session)),
             retiring: RefCell::default(),
+            session_ending: Cell::new(false),
             endpoint: RefCell::new(Some(endpoint)),
             login: Cell::new(""),
             busy: Cell::default(),
@@ -545,7 +596,19 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
             bench_motion: Cell::default(),
             clock: RefCell::default(),
             frame: RefCell::default(),
+            backing:RefCell::default(),
         };
+        // Actual search entry point: pending is not an empty result, and
+        // retry reissues exactly the failed source rather than resetting all rows.
+        SetWindowTextW(app.search,w!("synthetic search"));app.search_chats();
+        let queries=commands.try_iter().collect::<Vec<_>>();assert_eq!(queries.len(),4);
+        {let m=app.model.borrow();assert!(m.find.pending());assert_eq!(m.find.status(),"Ищу…");}
+        for (i,q) in queries.iter().enumerate(){let v=if i==1{json!({"@type":"error","code":503,"@extra":q["@extra"]})}else{json!({"@type":"chats","chat_ids":[222],"@extra":q["@extra"]})};events.send(v).unwrap();}
+        drain_fixture(&app);{let m=app.model.borrow();assert_eq!(m.find.rows.len(),1);assert_eq!(m.find.status(),"Частичные результаты");}
+        app.find_more();let req=commands.try_recv().unwrap();assert_eq!(req["@type"],queries[1]["@type"]);assert_ne!(req["@extra"]["request"],queries[1]["@extra"]["request"]);assert_eq!(commands.try_recv(),Err(TryRecvError::Empty));
+        events.send(json!({"@type":"error","code":503,"@extra":queries[1]["@extra"]})).unwrap();events.send(json!({"@type":"chats","chat_ids":[222],"@extra":req["@extra"]})).unwrap();drain_fixture(&app);
+        {let m=app.model.borrow();assert!(!m.find.pending()&&!m.find.failed());assert_eq!(m.find.rows.len(),1);}
+        app.model.borrow_mut().find.reset();SetWindowTextW(app.search,w!(""));
         // Actual strip hit-testing and account-local pending lookup route.
         // No real Telegram account or DPAPI write is used here.
         {
@@ -602,25 +665,22 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
         assert_eq!(call(&old)["ok"],false);assert_eq!(commands.try_recv(),Err(TryRecvError::Empty));
         let cap="a".repeat(64);let handle="route_11111111111111111111111111111111";let at=crate::date_ui::now();
         let grant=crate::mcp_scope::Route{handle:handle.into(),alias:"Телефон".into(),integration:"test".into(),chat:222,kind:crate::mcp_scope::Kind::Private(222),topic:0,topic_name:String::new(),chat_name:"Другой свой аккаунт".into(),reply:true,until:at+crate::mcp_scope::SCOPE_TTL,hash:profiles::mcp_hash(&cap).unwrap()};
-        app.mcp_scope.replace(crate::mcp_state::Session{profile:"synthetic".into(),me:111,store:Some(crate::mcp_scope::Store{grants:vec![grant],rows:vec![],clock:at}),memory:true,..Default::default()});
+        app.mcp_scope.replace(crate::mcp_state::Session{profile:"synthetic".into(),me:111,store:Some(crate::mcp_scope::Store{grants:vec![grant],rows:vec![],clock:at,..Default::default()}),memory:true,..Default::default()});
         let notify=json!({"name":"hadal_notify","capability":cap,"arguments":{"route":handle,"key":"synthetic-1","text":"Сборка готова"}});
         let status=json!({"name":"hadal_notification_status","capability":cap,"arguments":{"route":handle,"key":"synthetic-1"}});
         let mut bad=notify.clone();bad["capability"]=json!("b".repeat(64));assert_eq!(call(&bad)["ok"],false);assert_eq!(commands.try_recv(),Err(TryRecvError::Empty));
         let sent=bridge::memory_call(notify.clone(),|pending|{requests.try_send(pending).ok().unwrap();app.ipc();let check=commands.try_recv().unwrap();assert_eq!(check["@type"],"getChat");assert_eq!(check["chat_id"],222);
-            events.send(json!({"@type":"chat","id":222,"type":{"@type":"chatTypePrivate","user_id":222},"has_protected_content":false,"message_auto_delete_time":0,"message_sender_id":null,"block_list":null,"@extra":check["@extra"]})).unwrap();app.drain();let check=commands.try_recv().unwrap();assert_eq!(check["@type"],"getUser");assert_eq!(check["user_id"],222);
-            events.send(json!({"@type":"user","id":222,"type":{"@type":"userTypeRegular"},"have_access":true,"@extra":check["@extra"]})).unwrap();app.drain();});assert_eq!(sent["state"],"queued");
+            events.send(json!({"@type":"chat","id":222,"type":{"@type":"chatTypePrivate","user_id":222},"has_protected_content":false,"message_auto_delete_time":0,"message_sender_id":null,"block_list":null,"@extra":check["@extra"]})).unwrap();drain_fixture(&app);let check=commands.try_recv().unwrap();assert_eq!(check["@type"],"getUser");assert_eq!(check["user_id"],222);
+            events.send(json!({"@type":"user","id":222,"type":{"@type":"userTypeRegular"},"have_access":true,"@extra":check["@extra"]})).unwrap();drain_fixture(&app);});assert_eq!(sent["state"],"queued");
         let request=commands.try_recv().unwrap();assert_eq!(request["@type"],"sendMessage");assert_eq!(request["chat_id"],222);assert_eq!(request["input_message_content"]["text"]["text"],"Астра\n\nСборка готова");assert_eq!(request["@extra"]["op"],"mcp_send");assert!(request["topic_id"].is_null());
         {let session=app.mcp_scope.borrow();let packed=session.store.as_ref().unwrap().encode("synthetic",111);let restart=crate::mcp_scope::Store::decode(&packed,"synthetic",111).unwrap();assert_eq!(restart.find(handle,"synthetic-1").unwrap().status(false,at,false)["state"],"unknown");}
-        let mut message=json!({"@type":"message","id":13,"chat_id":222,"date":1700000000,"is_outgoing":true,"content":{"@type":"messageText","text":request["input_message_content"]["text"]},"sending_state":{"@type":"messageSendingStatePending"},"@extra":request["@extra"]});events.send(message.clone()).unwrap();app.drain();assert_eq!(call(&status)["state"],"pending");assert_eq!(call(&notify)["duplicate"],true);
-        message.as_object_mut().unwrap().remove("@extra");message.as_object_mut().unwrap().remove("sending_state");message["id"]=json!(14);events.send(json!({"@type":"updateMessageSendSucceeded","old_message_id":13,"message":message})).unwrap();app.drain();assert_eq!(call(&status)["state"],"sent");assert_eq!(call(&notify)["duplicate"],true);let mut changed=notify.clone();changed["arguments"]["text"]=json!("Другой текст");assert_eq!(call(&changed)["ok"],false);changed=notify.clone();changed["name"]=json!("hadal_ask");assert_eq!(call(&changed)["ok"],false);assert_eq!(commands.try_recv(),Err(TryRecvError::Empty));
-        app.model.borrow_mut().choose(0, String::new());
-        app.model.borrow_mut().bot = true;
-        app.open_chat(Some(123), Some(222));
-        app.load_older();
-        assert_eq!(commands.try_recv(), Err(TryRecvError::Empty));
-        app.model.borrow_mut().bot = false;
-        app.model.borrow_mut().chats[0].has_more = true;
-        app.wheel(799, 120);
+        let mut message=json!({"@type":"message","id":13,"chat_id":222,"date":1700000000,"is_outgoing":true,"content":{"@type":"messageText","text":request["input_message_content"]["text"]},"sending_state":{"@type":"messageSendingStatePending"},"@extra":request["@extra"]});events.send(message.clone()).unwrap();drain_fixture(&app);assert_eq!(call(&status)["state"],"pending");assert_eq!(call(&notify)["duplicate"],true);
+        message.as_object_mut().unwrap().remove("@extra");message.as_object_mut().unwrap().remove("sending_state");message["id"]=json!(14);events.send(json!({"@type":"updateMessageSendSucceeded","old_message_id":13,"message":message})).unwrap();drain_fixture(&app);assert_eq!(call(&status)["state"],"sent");assert_eq!(call(&notify)["duplicate"],true);let mut changed=notify.clone();changed["arguments"]["text"]=json!("Другой текст");assert_eq!(call(&changed)["ok"],false);changed=notify.clone();changed["name"]=json!("hadal_ask");assert_eq!(call(&changed)["ok"],false);assert_eq!(commands.try_recv(),Err(TryRecvError::Empty));
+        let ordinary=app.model.borrow().ids[&222];app.model.borrow_mut().choose(ordinary,String::new());
+        assert!(app.model.borrow().row(14).is_some());app.model.borrow_mut().bot=true;app.open_chat(Some(123),Some(222));app.load_older();
+        assert_eq!(commands.try_recv(),Err(TryRecvError::Empty));assert!(app.model.borrow().selected().unwrap().recent.is_empty());
+        {let mut m=app.model.borrow_mut();m.bot=false;m.handle(&message);let c=&mut m.chats[ordinary];c.has_more=true;c.newer=false;c.position=None;c.anchor.set(None);c.visible.set(None);}
+        app.scroll.set(0);assert_eq!(app.model.borrow().selected().unwrap().recent.first().unwrap().data.id,14);app.load_history_edge(false);
         let next = commands.try_recv().unwrap();
         assert_eq!(next["@type"], "getChatHistory");
         assert_eq!(next["from_message_id"], 14);
@@ -628,7 +688,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
         events
             .send(json!({"@type":"error","code":503,"@extra":next["@extra"]}))
             .unwrap();
-        app.drain();
+        drain_fixture(&app);
         assert_eq!(app.model.borrow().chats[0].outbox, 14);
         assert!(app.model.borrow().chats[0].has_more);
         assert!(app.model.borrow().chats[0].retry.is_some());
@@ -636,7 +696,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
         events
             .send(json!({"@type":"updateConnectionState","state":{"@type":"connectionStateReady"}}))
             .unwrap();
-        app.drain();
+        drain_fixture(&app);
         let retry = commands.try_recv().unwrap();
         assert_eq!(retry["from_message_id"], next["from_message_id"]);
         assert_eq!(retry["chat_id"], next["chat_id"]);
@@ -645,7 +705,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
         events
             .send(json!({"@type":"messages","@extra":next["@extra"],"messages":[message]}))
             .unwrap();
-        app.drain();
+        drain_fixture(&app);
         assert!(!app.model.borrow().chats[0].has_more);
         assert!(app.model.borrow().chats[0].retry.is_none());
         app.ui.borrow_mut().edit = Some(interaction::Edit {
@@ -658,18 +718,18 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
         message["@extra"] = actions::edit(222, 14, "Новый текст", false)["@extra"].clone();
         message["content"]["text"]["text"] = json!("Новый текст");
         events.send(message).unwrap();
-        app.drain();
+        drain_fixture(&app);
         assert!(app.ui.borrow().edit.is_none());
         assert!(app.ui.borrow().selected.contains(&14));
         assert_eq!(get_text(app.editor), "Мой текст");
         assert_eq!(app.model.borrow().row(14).unwrap().data.text, "Новый текст");
         events.send(json!({"@type":"updateDeleteMessages","chat_id":222,"message_ids":[14],"from_cache":false})).unwrap();
-        app.drain();
+        drain_fixture(&app);
         assert!(app.ui.borrow().selected.is_empty());
         events.send(json!({"@type":"updateNewMessage","message":{"id":17,"chat_id":222,"can_be_saved":true,
             "content":{"@type":"messageDocument","document":{"file_name":"Планы.txt","document":{"@type":"file","id":123,"size":128}}}}})).unwrap();
         events.send(json!({"@type":"updateChatPhoto","chat_id":222,"photo":{"small":{"id":555,"size":1024}}})).unwrap();
-        app.drain();
+        drain_fixture(&app);
         assert_eq!(
             app.model
                 .borrow()
@@ -689,37 +749,42 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
         assert_eq!(request["file_id"], 123);
         assert_eq!(app.transfer_state(file), (false, true));
         events.send(json!({"@type":"updateFile","file":{"id":123,"size":128,"local":{"is_downloading_active":true,"downloaded_size":64}}})).unwrap();
-        app.drain();
+        drain_fixture(&app);
         assert!(app.file_status(file).contains("50%"));
-        events.send(json!({"@type":"updateFile","file":{"id":123,"size":128,"local":{"is_downloading_completed":true,"path":"synthetic.txt","downloaded_size":128}}})).unwrap();
-        app.drain();
+        let downloaded=crate::paste::snapshot_named(&[42u8;128],"synthetic.txt").unwrap();
+        let path=downloaded.0.to_str().unwrap();
+        let complete=json!({"@type":"file","id":123,"size":128,"local":{"is_downloading_completed":true,"path":path,"downloaded_size":128}});
+        events.send(json!({"@type":"updateFile","file":complete})).unwrap();
+        drain_fixture(&app);
         assert_eq!(app.transfer_state(file), (true, false));
+        let verify=commands.try_recv().expect("download completion must verify exact message");
+        assert_eq!(verify["@type"],"getMessage");assert_eq!(verify["chat_id"],222);assert_eq!(verify["message_id"],17);assert_eq!(verify["@extra"]["op"],"export");
+        events.send(json!({"@type":"message","chat_id":222,"id":17,"can_be_saved":true,"content":{"@type":"messageDocument","document":{"file_name":"Планы.txt","document":complete}},"@extra":verify["@extra"]})).unwrap();drain_fixture(&app);
+        assert_eq!(commands.try_recv(),Err(TryRecvError::Empty));
         app.ui.borrow_mut().reply = Some(17);
         app.test_paste();
         assert!(commands.try_recv().is_err());
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);
+        while app.ui.borrow().uploads.iter().any(|u|u.verify_bytes().is_err())&&std::time::Instant::now()<deadline{std::thread::sleep(std::time::Duration::from_millis(10));}
+        assert!(app.ui.borrow().uploads.iter().all(|u|u.verify_bytes().is_ok()));
         SetWindowTextW(app.editor, w!("Подпись"));
         app.submit();
         let request = commands.try_recv().unwrap();
-        assert_eq!(request["@type"], "sendMessage");
+        assert_eq!(request["@type"], "sendMessageAlbum");
+        assert_eq!(request["chat_id"], 222);
         assert_eq!(request["reply_to"]["message_id"], 17);
-        assert_eq!(
-            request["input_message_content"]["caption"]["text"],
-            "Подпись"
-        );
-        assert!(
-            request["input_message_content"]["document"]["document"]["path"]
-                .as_str()
-                .unwrap()
-                .ends_with("Cargo.toml")
-        );
-        let second = commands.try_recv().unwrap();
-        assert_eq!(second["input_message_content"]["caption"]["text"], "");
-        assert!(
-            second["input_message_content"]["document"]["document"]["path"]
-                .as_str()
-                .unwrap()
-                .ends_with("README.md")
-        );
+        let contents = request["input_message_contents"].as_array().expect("native album contents");
+        assert_eq!(contents.len(), 2);
+        assert_eq!(contents[0]["caption"]["text"], "Подпись");
+        assert_eq!(contents[1]["caption"]["text"], "");
+        for (part, name) in contents.iter().zip(["Cargo.toml", "README.md"]) {
+            assert_eq!(part["@type"], "inputMessageDocument");
+            assert!(part["document"]["document"]["path"].as_str().unwrap().ends_with(name));
+        }
+        let seqs = request["@extra"]["seqs"].as_array().expect("album tracks both uploads");
+        assert_eq!(seqs.len(),2);
+        assert_ne!(seqs[0],seqs[1]);
+        assert_eq!(commands.try_recv(),Err(TryRecvError::Empty));
         assert!(app.ui.borrow().uploads.is_empty());
         app.session.take().unwrap().retire().join().unwrap();
         assert_ne!(DestroyWindow(hwnd), 0);
@@ -913,11 +978,11 @@ unsafe fn navigation_scenario(a: &App) {
     a.session.replace(Some(session));
     events.send(json!({"@type":"updateChatFolders","chat_folders":[{"id":7,"name":{"text":{"text":"Работа"}}}]})).unwrap();
     events
-        .send(json!({"@type":"updateSupergroup","supergroup":{"id":21,"is_forum":true}}))
+        .send(json!({"@type":"updateSupergroup","supergroup":{"id":21,"is_forum":true,"status":{"@type":"chatMemberStatusMember"}}}))
         .unwrap();
-    events.send(json!({"@type":"updateNewChat","chat":{"id":-111,"title":"Дизайн-студия","type":{"@type":"chatTypeSupergroup","supergroup_id":21,"is_channel":false},"permissions":{"can_send_basic_messages":true,"can_send_documents":true},"positions":[{"list":folders::list(0),"order":"95"},{"list":folders::list(7),"order":"501"}]}})).unwrap();
+    events.send(json!({"@type":"updateNewChat","chat":{"id":-111,"has_protected_content":false,"title":"Дизайн-студия","type":{"@type":"chatTypeSupergroup","supergroup_id":21,"is_channel":false},"permissions":{"can_send_basic_messages":true,"can_send_documents":true},"positions":[{"list":folders::list(0),"order":"95"},{"list":folders::list(7),"order":"501"}]}})).unwrap();
     events.send(json!({"@type":"updateNewChat","chat":{"id":45,"title":"Старая переписка","type":{"@type":"chatTypePrivate","user_id":45},"positions":[{"list":folders::list(-1),"order":"4"}]}})).unwrap();
-    a.drain();
+    drain_fixture(a);
     let g = a.geo.get();
     a.click(g.side - 41, 118);
     assert_eq!(
@@ -927,7 +992,7 @@ unsafe fn navigation_scenario(a: &App) {
             .unwrap()["chat_list"],
         folders::list(-1)
     );
-    assert_eq!(a.model.borrow().order, vec![2]);
+    {let m=a.model.borrow();assert_eq!(m.order.iter().map(|&i|m.chats[i].real.as_ref().unwrap().id).collect::<Vec<_>>(),vec![45]);}
     popup::choose_for_test(301);
     a.chat_menu(40, TOP + 6);
     let restore = commands
@@ -945,7 +1010,7 @@ unsafe fn navigation_scenario(a: &App) {
             .unwrap()["chat_list"],
         folders::list(7)
     );
-    assert_eq!(a.model.borrow().order, vec![1]);
+    {let m=a.model.borrow();assert_eq!(m.order.iter().map(|&i|m.chats[i].real.as_ref().unwrap().id).collect::<Vec<_>>(),vec![-111]);}
     a.click(45, TOP + 22);
     assert!(a.nav.open.get());
     let list = commands
@@ -964,7 +1029,7 @@ unsafe fn navigation_scenario(a: &App) {
     events
         .send(json!({"@type":"forumTopics","topics":rows,"@extra":list["@extra"]}))
         .unwrap();
-    a.drain();
+    drain_fixture(a);
     a.click(32, TOP + navigation::TOPIC_ROW + 10);
     let get = commands
         .try_iter()
@@ -992,7 +1057,7 @@ unsafe fn navigation_scenario(a: &App) {
         )
         .unwrap();
     events.send(json!({"@type":"messages","messages":[msg(2,"Кто возьмёт макет для мобильной версии?")],"@extra":get["@extra"]})).unwrap();
-    a.drain();
+    drain_fixture(a);
     assert!(a.model.borrow().row(3).is_none());
     assert!(a.model.borrow().row(2).is_some());
     frame(a, "Hadal-Topics");
@@ -1016,6 +1081,12 @@ unsafe fn navigation_scenario(a: &App) {
             .unwrap()["topic_id"],
         topics::target(2)
     );
+    a.switch_topic(0);commands.try_iter().for_each(drop);
+    {let mut m=a.model.borrow_mut();m.handle(&json!({"@type":"message","id":23,"chat_id":-111,"topic_id":topics::target(2),"date":1700000000,"can_be_saved":true,"content":{"@type":"messageText","text":{"text":"Исходный ответ"}}}));m.text_limits.text=8;}
+    a.ui.borrow_mut().format=serde_json::Value::Null;a.ui.borrow_mut().reply=Some(23);a.update_input(&accounts::wide("abcdefgh ijklmnop qrst"));
+    popup::choose_for_test(1);a.submit();let chunks=commands.try_iter().filter(|q|q["@type"]=="sendMessage").collect::<Vec<_>>();
+    assert!(chunks.len()>=3);for q in &chunks{assert_eq!(q["topic_id"],topics::target(2));}assert_eq!(chunks[0]["reply_to"]["message_id"],23);assert!(chunks[1]["reply_to"].is_null());
+    let seq=chunks[1]["@extra"]["seq"].clone();let mut book=a.book.borrow_mut();book.update(&json!({"@type":"error","@extra":{"op":"send","chat":-111,"seq":seq}}));let failure=book.take_failures();assert_eq!(failure[0].topic,2);assert_eq!(failure[0].format["_hadal_send_route"]["target"],topics::target(2));drop(book);
     a.click(23, 23);
     assert!(!a.nav.open.get());
     frame(a, "Hadal-Folders");

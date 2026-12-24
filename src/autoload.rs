@@ -33,7 +33,7 @@ fn bytes(v:u64)->String{if v==0{"Выключено".into()}else if v<1048576{fo
 impl App{
     pub fn autoload_context(&self,kind:Kind)->Option<(String,i64)>{
         let profile=self.profile()?;let model=self.model.try_borrow().ok()?;
-        if self.locked.get()||model.stream||model.demo||!model.ready{return None}
+        if self.locked.get()||model.stream||model.demo||!model.ready||self.preferences.get().build_quiet||kind==Kind::Avatar&&!self.preferences.get().effective_avatars()||kind!=Kind::Avatar&&!self.preferences.get().effective_thumbnails(){return None}
         if kind==Kind::Avatar{return Some((profile.id,0))}
         let chat=model.current_id().unwrap_or(0);
         if chat!=0&&model.selected().is_some_and(|c|c.private||c.real.as_ref().is_some_and(|d|d.kind=="secret")){return None}

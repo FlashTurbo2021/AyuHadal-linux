@@ -17,52 +17,93 @@ use crate::conference_crypto::CryptoWorker;
 
 pub const NEW: u32 = 0x8000 + 124;
 pub const PROMPT: u32 = NEW + 1;
+type ReaderCleanup=std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<u64,i64>>>;
+fn reader_confirm(cleanup:&ReaderCleanup,v:&Value){
+    if v["@extra"]["op"]=="reader_media_delete"&&v["@type"]=="ok"{
+        if let Some(token)=v["@extra"]["token"].as_u64(){cleanup.lock().unwrap_or_else(|e|e.into_inner()).remove(&token);}
+    }
+}
+fn reader_cleanup_close(cleanup:&ReaderCleanup,p:&Profile,client:&td::Client){
+    for _ in 0..2{
+        let pending=cleanup.lock().unwrap_or_else(|e|e.into_inner()).clone();if pending.is_empty(){return}
+        for (token,id) in pending{
+            client.send(&json!({"@type":"cancelDownloadFile","file_id":id,"only_if_pending":false,"@extra":{"op":"reader_media_cancel","token":token}}));
+            client.send(&json!({"@type":"deleteFile","file_id":id,"@extra":{"op":"reader_media_delete","token":token}}));
+        }
+        let until=Instant::now()+Duration::from_secs(2);
+        while Instant::now()<until&&!cleanup.lock().unwrap_or_else(|e|e.into_inner()).is_empty(){
+            if let Some(mut v)=client.receive(0.10){reader_confirm(cleanup,&v);config::clear_value(&mut v);}
+        }
+    }
+    if !cleanup.lock().unwrap_or_else(|e|e.into_inner()).is_empty(){let _=profiles::reader_cleanup_notice(p,Some(true));}
+}
+/// Retain the predecessor even when OS thread creation fails. Moving its
+/// JoinHandle directly into a rejected spawn closure would detach it and let
+/// the next login start a second concurrent TDLib instance.
+fn spawn_serialized(
+ previous:&std::cell::RefCell<Option<JoinHandle<()>>>,
+ work:impl FnOnce()+Send+'static,
+ spawn:impl FnOnce(Box<dyn FnOnce()+Send>)->std::io::Result<JoinHandle<()>>,
+)->std::io::Result<JoinHandle<()>>{
+ let pending=std::sync::Arc::new(std::sync::Mutex::new(previous.take()));let own=pending.clone();
+ let result=spawn(Box::new(move||{
+  let old=own.lock().unwrap_or_else(|e|e.into_inner()).take();
+  if let Some(old)=old{let _=old.join();}
+  work();
+ }));
+ if result.is_err(){previous.replace(pending.lock().unwrap_or_else(|e|e.into_inner()).take());}
+ result
+}
 pub struct Session {
     pub profile: Profile,
     sender: SyncSender<Value>,
     crypto: CryptoMailbox,
     pub receiver: Receiver<Value>,
+    pub(crate) wake:std::sync::Arc<crate::wake_data::Wake>,
+    staged:std::cell::RefCell<Option<Value>>,
     thread: JoinHandle<()>,
+    reader_cleanup:ReaderCleanup,
     retirement:std::sync::Arc<std::sync::Mutex<Option<crate::receipts::Book>>>,
 }
 impl Session {
     pub fn spawn(
         hwnd: isize,
         p: Profile,
-        previous: Option<JoinHandle<()>>,
+        previous: &std::cell::RefCell<Option<JoinHandle<()>>>,
     ) -> Result<Self, String> {
         let (sender, commands) = mpsc::sync_channel::<Value>(128);
         let (events, receiver) = mpsc::sync_channel::<Value>(512);
+        let wake=std::sync::Arc::new(crate::wake_data::Wake::default());let producer_wake=wake.clone();
         let (crypto, crypto_worker) = crate::conference_crypto::channel();
         let profile = p.clone();
         let retirement=std::sync::Arc::new(std::sync::Mutex::new(None));
         let keep=retirement.clone();
-        let thread = thread::Builder::new()
-            .name("hadal-td".into())
-            .spawn(move || {
-                // Serialize TDLib shutdown and startup off the window thread.
-                if let Some(thread) = previous {
-                    let _ = thread.join();
-                }
+        let reader_cleanup=ReaderCleanup::default();let reader_worker=reader_cleanup.clone();
+        let thread = spawn_serialized(previous,move || {
                 let report = |value: Value| -> bool {
                     if let Err(e)=events.send(value){let mut unsent=e.0;config::clear_value(&mut unsent);return false;}
-                    unsafe { PostMessageW(hwnd as _, NEW, 0, 0) != 0 }
+                    if producer_wake.arm(){unsafe{if PostMessageW(hwnd as _,NEW,0,0)==0{producer_wake.disarm();return false;}}}true
                 };
-                if let Err(e) = connect(&p, commands, crypto_worker, &report) {
+                if let Err(e) = connect(&p, commands, crypto_worker, &reader_worker, &report) {
                     report(json!({"@type":"localError","text":e}));
                 }
+                if !reader_worker.lock().unwrap_or_else(|e|e.into_inner()).is_empty(){let _=profiles::reader_cleanup_notice(&p,Some(true));}
                 // Last worker-owned Arc outlives all TDLib input reads.
                 drop(keep);
-            })
+            },|work|thread::Builder::new().name("hadal-td".into()).spawn(work))
             .map_err(|_| "Не удалось запустить поток Telegram.")?;
         Ok(Self {
             profile,
             sender,
             crypto,
-            receiver,
+            receiver,wake,staged:std::cell::RefCell::new(None),
             thread,
-            retirement,
+            reader_cleanup,retirement,
         })
+    }
+    pub fn next_event(&self)->Option<Value>{self.staged.borrow_mut().take().or_else(||self.receiver.try_recv().ok())}
+    pub unsafe fn finish_drain(&self,hwnd:windows_sys::Win32::Foundation::HWND,exhausted:bool){if exhausted{if PostMessageW(hwnd,NEW,0,0)==0{self.wake.disarm();}return}
+        self.wake.disarm();if let Ok(item)=self.receiver.try_recv(){self.staged.replace(Some(item));if self.wake.arm()&&PostMessageW(hwnd,NEW,0,0)==0{self.wake.disarm();}}
     }
     pub fn send(&self, v: Value) -> bool {
         match self.sender.try_send(v){
@@ -74,6 +115,7 @@ impl Session {
             }
         }
     }
+    pub(crate) fn keep_reader_cleanup(&self,token:u64,id:i64){self.reader_cleanup.lock().unwrap_or_else(|e|e.into_inner()).insert(token,id);}
     pub fn crypto_mailbox(&self) -> CryptoMailbox { self.crypto.clone() }
     pub fn retire(self) -> JoinHandle<()> {
         self.crypto.close();
@@ -209,6 +251,7 @@ fn connect(
     p: &Profile,
     commands: Receiver<Value>,
     mut crypto: CryptoWorker,
+    reader_cleanup:&ReaderCleanup,
     report: &dyn Fn(Value) -> bool,
 ) -> Result<(), String> {
     let path = std::env::current_exe()
@@ -240,10 +283,14 @@ fn connect(
             }
             // Frame crypto is performed by TDLib and routed directly to the media callback.
             // Avoid 100 ms idle polling during an active conference.
-            let Some(mut v) = client.receive(if crypto.active(){0.002}else{0.10}) else {
-                continue;
+            let Some(mut v)=client.receive(if crypto.active(){0.002}else{0.0})else{
+                if !crypto.active(){match commands.recv_timeout(std::time::Duration::from_millis(25)){
+                    Ok(v)=>{call_cleanup.before(&v);live_cleanup.before(&v);if config::private_request(&v){config::send_private(&client,v)}else{client.send(&v)}},
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>return Ok(()),Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{}
+                }}continue
             };
             if crypto.route(&mut v){continue;}
+            reader_confirm(reader_cleanup,&v);
             call_cleanup.observed(&v);live_cleanup.observed(p,&client,&v);
             let ty = v["@type"].as_str().unwrap_or("");
             let auth = if ty == "updateAuthorizationState" {
@@ -269,7 +316,7 @@ fn connect(
                         .into(),
                 );
             }
-            let relevant = !v["@extra"].is_null()
+            let relevant = is_marked_update(ty) || crate::secret_data::content_open_update(ty) || !v["@extra"].is_null()
                 || matches!(
                     ty,
                     "updateAuthorizationState"
@@ -344,6 +391,7 @@ fn connect(
     })();
     drop(crypto);
     if !closed {
+        reader_cleanup_close(reader_cleanup,p,&client);
         live_cleanup.close(p,&client);
         call_cleanup.close(&client);
         client.send(&json!({"@type":"close"}));
@@ -403,8 +451,9 @@ pub(crate) fn memory_session() -> (Session, Receiver<Value>, SyncSender<Value>) 
         },
         sender,
         crypto,
-        receiver,
+        receiver,wake:std::sync::Arc::new(crate::wake_data::Wake::default()),staged:std::cell::RefCell::new(None),
         thread: thread::spawn(|| {}),
+        reader_cleanup:ReaderCleanup::default(),
         retirement:std::sync::Arc::new(std::sync::Mutex::new(None)),
     };
     (session, commands, events)
@@ -413,6 +462,33 @@ pub(crate) fn memory_session() -> (Session, Receiver<Value>, SyncSender<Value>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]fn failed_worker_spawn_does_not_detach_previous_session(){
+        let(release,wait)=mpsc::sync_channel::<()>(1);
+        let previous=std::cell::RefCell::new(Some(thread::spawn(move||{let _=wait.recv();})));
+        let failure=spawn_serialized(&previous,||panic!("rejected worker ran"),|_|Err(std::io::Error::other("injected spawn failure")));
+        assert!(failure.is_err());assert!(previous.borrow().is_some());
+        let(started,observed)=mpsc::sync_channel(1);
+        let next=spawn_serialized(&previous,move||{let _=started.send(());},|work|thread::Builder::new().spawn(work)).unwrap();
+        let early=observed.recv_timeout(Duration::from_millis(50));
+        release.send(()).unwrap();
+        assert!(early.is_err());observed.recv_timeout(Duration::from_secs(2)).unwrap();next.join().unwrap();
+    }
+    #[test]fn reader_cleanup_ack_is_session_local_even_when_file_ids_match(){
+        let old=ReaderCleanup::default();let new=ReaderCleanup::default();
+        old.lock().unwrap().insert(10,45);new.lock().unwrap().insert(10,45);
+        reader_confirm(&old,&json!({"@type":"ok","@extra":{"op":"reader_media_delete","token":10}}));
+        assert!(old.lock().unwrap().is_empty());assert_eq!(new.lock().unwrap().get(&10),Some(&45));
+    }
+    #[test]fn protected_reader_cleanup_survives_retirement_until_exact_ack(){
+        let pending=ReaderCleanup::default();pending.lock().unwrap().insert(10,45);pending.lock().unwrap().insert(11,46);
+        let worker=pending.clone();drop(pending);
+        reader_confirm(&worker,&json!({"@type":"error","@extra":{"op":"reader_media_delete","token":10}}));
+        reader_confirm(&worker,&json!({"@type":"ok","@extra":{"op":"reader_media_cancel","token":10}}));
+        reader_confirm(&worker,&json!({"@type":"ok","@extra":{"op":"reader_media_delete","token":999}}));
+        assert_eq!(worker.lock().unwrap().len(),2);
+        reader_confirm(&worker,&json!({"@type":"ok","@extra":{"op":"reader_media_delete","token":10}}));
+        assert_eq!(worker.lock().unwrap().get(&11),Some(&46));assert!(!worker.lock().unwrap().contains_key(&10));
+    }
     #[test]
     fn conference_retirement_tracks_only_our_join_and_actual_server_id() {
         let mut c = CallCleanup::default();
@@ -439,3 +515,6 @@ mod tests {
         assert_eq!(auth("password", " pw ".into()).unwrap()["password"], " pw ");
     }
 }
+
+fn is_marked_update(ty:&str)->bool{ty=="updateChatIsMarkedAsUnread"}
+#[test]fn server_mark_update_forwarded_without_extra(){assert!(is_marked_update("updateChatIsMarkedAsUnread"));assert!(!is_marked_update("updateChatReadInbox"));}

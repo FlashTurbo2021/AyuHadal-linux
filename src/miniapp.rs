@@ -11,10 +11,10 @@ const REQUEST_CLOSE:u32=WM_APP+16;
 const POPUP:u32=WM_APP+17;
 const TG_LINK:u32=WM_APP+18;
 enum Outcome{Data(String),Inline(crate::bot_social_data::MiniSwitch)}
-enum Event{Closed(std::result::Result<Option<Outcome>,()>),Link(String)}
+enum Event{Closed(std::result::Result<Option<Outcome>,()>),Link(String),External(String)}
 #[derive(Default)]
 pub struct State(Vec<Session>);
-struct Session{stop:Arc<AtomicBool>,events:mpsc::Receiver<Event>,profile:profiles::Profile,chat:i64,topic:i32,launch:i64,bot:i64,label:String}
+struct Session{stop:Arc<AtomicBool>,active:Arc<AtomicBool>,events:mpsc::Receiver<Event>,profile:profiles::Profile,chat:i64,topic:i32,launch:i64,bot:i64,label:String}
 impl Drop for Session{fn drop(&mut self){self.stop.store(true,Ordering::Relaxed);}}
 use crate::fix_data::mini_origin as origin;
 const BRIDGE:&str=r#"(()=>{if(window.top!==window)return;
@@ -45,7 +45,7 @@ const BRIDGE:&str=r#"(()=>{if(window.top!==window)return;
  case 'web_app_setup_secondary_button':cfg.secondary=d;mount();break;
  case 'web_app_setup_back_button':cfg.back=d;mount();break;
  case 'web_app_setup_settings_button':cfg.settings=d;mount();break;
- case 'web_app_setup_closing_behavior':case 'web_app_open_popup':case 'web_app_close':case 'web_app_data_send':case 'web_app_switch_inline_query':case 'web_app_open_tg_link':send(type,d);break;
+ case 'web_app_setup_closing_behavior':case 'web_app_open_popup':case 'web_app_close':case 'web_app_data_send':case 'web_app_switch_inline_query':case 'web_app_open_tg_link':case 'web_app_open_link':send(type,d);break;
  case 'web_app_request_fullscreen':recv('fullscreen_failed',{error:'UNSUPPORTED'});break;
  case 'web_app_exit_fullscreen':recv('fullscreen_changed',{is_fullscreen:false});break;
  case 'web_app_ready':recv('theme_changed',{theme_params:theme});mount();break;
@@ -147,6 +147,14 @@ unsafe fn run(url:String,host:String,dir:std::path::PathBuf,stop:Arc<AtomicBool>
     let settings=web.Settings().map_err(|_|())?;settings.SetAreDevToolsEnabled(false).map_err(|_|())?;settings.SetAreHostObjectsAllowed(false).map_err(|_|())?;settings.SetAreDefaultContextMenusEnabled(false).map_err(|_|())?;settings.SetIsWebMessageEnabled(true).map_err(|_|())?;
     let mut tok=EventRegistrationToken::default();let permitted=host.clone();
     web.add_NavigationStarting(&NavigationStartingEventHandler::create(Box::new(move|_,args|{if let Some(a)=args{let uri=text_param(|p|a.Uri(p));if origin(&uri).as_deref()!=Some(&permitted){a.SetCancel(true)?;}}Ok(())})),&mut tok).map_err(|_|())?;
+    // Registration is mandatory: a custom scheme must not bypass the
+    // bridge's explicit native confirmation by requesting an OS handler.
+    let w18=web.cast::<ICoreWebView2_18>().map_err(|_|())?;
+    w18.add_LaunchingExternalUriScheme(&LaunchingExternalUriSchemeEventHandler::create(Box::new(|_,args|{if let Some(a)=args{a.SetCancel(true)?;}Ok(())})),&mut tok).map_err(|_|())?;
+    let frame_origin=host.clone();
+    web.add_FrameNavigationStarting(&NavigationStartingEventHandler::create(Box::new(move|_,args|{if let Some(a)=args{
+        let uri=text_param(|p|a.Uri(p));if origin(&uri).as_deref()!=Some(&frame_origin){a.SetCancel(true)?;}
+    }Ok(())})),&mut tok).map_err(|_|())?;
     web.add_NewWindowRequested(&NewWindowRequestedEventHandler::create(Box::new(|_,args|{if let Some(a)=args{a.SetHandled(true)?;}Ok(())})),&mut tok).map_err(|_|())?;
     web.add_PermissionRequested(&PermissionRequestedEventHandler::create(Box::new(|_,args|{if let Some(a)=args{a.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;}Ok(())})),&mut tok).map_err(|_|())?;
     let w4=web.cast::<ICoreWebView2_4>().map_err(|_|())?;
@@ -165,7 +173,8 @@ unsafe fn run(url:String,host:String,dir:std::path::PathBuf,stop:Arc<AtomicBool>
                 let mut out=result.borrow_mut();if out.is_none(){*out=Some(Outcome::Data(s.to_owned()));PostMessageW(hwnd,REQUEST_CLOSE,1,0);}
             }},
             Some("web_app_switch_inline_query") if allow_inline=>{if let Some(request)=crate::bot_social_data::mini_switch(&v["data"]){let mut out=result.borrow_mut();if out.is_none(){*out=Some(Outcome::Inline(request));PostMessageW(hwnd,REQUEST_CLOSE,1,0);}}},
-            Some("web_app_open_tg_link") if !link_busy_cb.get()=>{if let Some(link)=crate::bot_social_data::mini_tg_url(&v["data"]){link_busy_cb.set(true);*link_cb.borrow_mut()=Some(link);PostMessageW(hwnd,TG_LINK,0,0);}},
+            Some("web_app_open_tg_link") if !link_busy_cb.get()=>{if let Some(link)=crate::bot_social_data::mini_tg_url(&v["data"]){link_busy_cb.set(true);*link_cb.borrow_mut()=Some((link,false));PostMessageW(hwnd,TG_LINK,0,0);}},
+            Some("web_app_open_link") if !link_busy_cb.get()=>{if let Some((link,_))=v["data"]["url"].as_str().and_then(crate::fix_data::mini_external_url){link_busy_cb.set(true);*link_cb.borrow_mut()=Some((link,true));PostMessageW(hwnd,TG_LINK,0,0);}},
             Some("web_app_setup_closing_behavior")=>closing_cb.set(v["data"]["need_confirmation"]==true),
             Some("web_app_open_popup") if !busy_cb.replace(true)=>{*popup_cb.borrow_mut()=popup_data(&v["data"]);PostMessageW(hwnd,POPUP,0,0);},
             _=>{}
@@ -188,10 +197,7 @@ unsafe fn run(url:String,host:String,dir:std::path::PathBuf,stop:Arc<AtomicBool>
                 }
                 break
             },
-            TG_LINK=>{let pending=link_pending.borrow_mut().take();if let Some(url)=pending{
-                let buttons=[("open".into(),"Открыть в Hadal".into()),("cancel".into(),"Отмена".into())];
-                if native_popup(hwnd,"Открыть ссылку Telegram?",&format!("Mini App предлагает перейти к:\n{url}"),&buttons,&stop).as_deref()==Some("open")&&!stop.load(Ordering::Relaxed){let _=events.try_send(Event::Link(url));}
-            }link_busy.set(false);continue},
+            TG_LINK=>{let pending=link_pending.borrow_mut().take();if let Some((url,external))=pending{let buttons=[("open".into(),if external{"Открыть в браузере".into()}else{"Открыть в Hadal".into()}),("cancel".into(),"Отмена".into())];if native_popup(hwnd,if external{"Открыть внешнюю ссылку?"}else{"Открыть ссылку Telegram?"},&url,&buttons,&stop).as_deref()==Some("open")&&!stop.load(Ordering::Relaxed){let _=events.try_send(if external{Event::External(url)}else{Event::Link(url)});}}link_busy.set(false);continue},
             POPUP=>{let pending=popup.borrow_mut().take();let selected=pending.and_then(|(title,body,buttons)|native_popup(hwnd,&title,&body,&buttons,&stop));
                 if !stop.load(Ordering::Relaxed){receive(&web,"popup_closed",&selected.map(|id|json!({"button_id":id})).unwrap_or_else(||json!({})));}popup_busy.set(false);continue},
             _=>{}
@@ -212,11 +218,11 @@ impl App{
     pub unsafe fn miniapp_open(&self,url:&str,chat:i64,launch:i64,bot:i64,label:&str,allow_inline:bool)->bool{
         let Some(host)=origin(url)else{return false};let Some(profile)=self.profile()else{return false};
         if self.miniapp.borrow().0.len()>=8{self.alert("Открыто восемь Mini Apps. Закрой одно приложение перед запуском следующего.");return false}
-        let stop=Arc::new(AtomicBool::new(false));let thread_stop=stop.clone();let (tx,rx)=mpsc::sync_channel(8);let url=url.to_owned();let allow_data=launch==0&&bot>0&&!label.is_empty();
+        let stop=Arc::new(AtomicBool::new(false));let thread_stop=stop.clone();let active=Arc::new(AtomicBool::new(true));let thread_active=active.clone();let (tx,rx)=mpsc::sync_channel(8);let url=url.to_owned();let allow_data=launch==0&&bot>0&&!label.is_empty();
         let dir=std::env::temp_dir().join(format!("Hadal-WebView-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
-        if std::thread::Builder::new().name("hadal-miniapp".into()).spawn(move||{let result=unsafe{run(url,host,dir.clone(),thread_stop,allow_data,allow_inline,tx.clone())};let _=tx.send(Event::Closed(result));for _ in 0..8{if std::fs::remove_dir_all(&dir).is_ok()||!dir.exists(){break}std::thread::sleep(Duration::from_millis(250));}}).is_err(){return false}
+        if std::thread::Builder::new().name("hadal-miniapp".into()).spawn(move||{let result=unsafe{run(url,host,dir.clone(),thread_stop,allow_data,allow_inline,tx.clone())};thread_active.store(false,Ordering::Release);let _=tx.send(Event::Closed(result));for _ in 0..8{if std::fs::remove_dir_all(&dir).is_ok()||!dir.exists(){break}std::thread::sleep(Duration::from_millis(250));}}).is_err(){return false}
         if SetTimer(self.hwnd,TIMER,500,None)==0{stop.store(true,Ordering::Relaxed);return false}
-        self.miniapp.borrow_mut().0.push(Session{stop,events:rx,profile,chat,topic:self.current_topic(),launch,bot,label:label.to_owned()});true
+        self.miniapp.borrow_mut().0.push(Session{stop,active,events:rx,profile,chat,topic:self.current_topic(),launch,bot,label:label.to_owned()});true
     }
     pub unsafe fn miniapp_tick(&self){
         let mut state=self.miniapp.borrow_mut();if state.0.is_empty(){KillTimer(self.hwnd,TIMER);return}
@@ -224,9 +230,11 @@ impl App{
         if self.busy.get()&&!self.locked.get(){return}
         let Some((i,event))=state.0.iter().enumerate().find_map(|(i,s)|match s.events.try_recv(){Ok(v)=>Some((i,v)),Err(mpsc::TryRecvError::Disconnected)=>Some((i,Event::Closed(Err(())))),Err(mpsc::TryRecvError::Empty)=>None})else{return};
         let s=&state.0[i];let valid=self.profile().as_ref()==Some(&s.profile)&&!self.locked.get()&&!s.stop.load(Ordering::Relaxed);
+        let link_valid=valid&&s.active.load(Ordering::Acquire);
         let original=valid&&self.model.borrow().current_id().unwrap_or_default()==s.chat&&self.current_topic()==s.topic;
         let result=match event{
-            Event::Link(url)=>{drop(state);if valid{ShowWindow(self.hwnd,SW_RESTORE);SetForegroundWindow(self.hwnd);self.telegram_deep_link(&url);}return},
+            Event::Link(url)=>{drop(state);if link_valid{ShowWindow(self.hwnd,SW_RESTORE);SetForegroundWindow(self.hwnd);self.telegram_deep_link(&url);}return},
+            Event::External(url)=>{drop(state);if link_valid{if let Some((url,_))=crate::fix_data::mini_external_url(&url){let result=windows_sys::Win32::UI::Shell::ShellExecuteW(self.hwnd,w!("open"),accounts::wide(&url).as_ptr(),null(),null(),SW_SHOWNORMAL);if result as isize<=32{self.alert("Не удалось открыть браузер.");}}}return},
             Event::Closed(result)=>result,
         };
         let s=state.0.remove(i);let empty=state.0.is_empty();drop(state);if empty{KillTimer(self.hwnd,TIMER);}

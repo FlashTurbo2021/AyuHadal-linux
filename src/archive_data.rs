@@ -127,13 +127,17 @@ impl EditTracker{
         self.notices.push_back((k,now,date));while self.notices.len()>128{self.notices.pop_front();}None
     }
 }
-#[derive(Clone,Copy,Debug)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct ChatPolicy{ordinary:bool,protected:bool,ttl:bool,group:Option<(bool,i64)>}
 #[derive(Default)]
-pub struct Policy{chats:BTreeMap<i64,ChatPolicy>,groups:BTreeMap<(bool,i64),bool>}
+pub struct Policy{chats:BTreeMap<i64,ChatPolicy>,groups:BTreeMap<(bool,i64),bool>,revision:u64}
 impl Policy{
+    pub fn revision(&self)->u64{self.revision}
+    pub fn access_revoked(&self,id:i64)->bool{self.chats.get(&id).is_some_and(|c|c.group.is_some_and(|g|self.groups.get(&g)==Some(&false)))}
     pub fn allowed(&self,id:i64)->bool{!crate::secret_data::is_secret(id)&&self.chats.get(&id).is_some_and(|c|c.ordinary&&!c.protected&&!c.ttl&&c.group.is_none_or(|g|self.groups.get(&g)==Some(&true)))}
     pub fn denied(&self,id:i64)->bool{crate::secret_data::is_secret(id)||self.chats.get(&id).is_some_and(|c|!c.ordinary||c.protected||c.ttl||c.group.is_some_and(|g|self.groups.get(&g)==Some(&false)))}
+    /// View-only protected content is not exportable; expiration/membership loss still revoke.
+    pub fn view_denied(&self,id:i64)->bool{crate::secret_data::is_secret(id)||self.chats.get(&id).is_some_and(|c|!c.ordinary||c.ttl||c.group.is_some_and(|g|self.groups.get(&g)==Some(&false)))}
     pub fn verification_request(&self,id:i64)->Option<Value>{
         if id==0||self.denied(id)||self.allowed(id){return None}
         match self.chats.get(&id).and_then(|c|c.group){
@@ -148,10 +152,10 @@ impl Policy{
         match ty{
             "chat"|"updateNewChat"=>{let c=if ty=="chat"{v}else{&v["chat"]};let id=num(&c["id"]);if id==0{return}let t=&c["type"];let kind=t["@type"].as_str().unwrap_or_default();
                 let group=match kind{"chatTypeBasicGroup"=>Some((false,num(&t["basic_group_id"]))),"chatTypeSupergroup"=>Some((true,num(&t["supergroup_id"]))),_=>None};
-                self.chats.insert(id,ChatPolicy{ordinary:matches!(kind,"chatTypePrivate"|"chatTypeBasicGroup"|"chatTypeSupergroup"),protected:c["has_protected_content"]!=false,ttl:num(&c["message_auto_delete_time"])>0,group});}
-            "updateChatHasProtectedContent"=>{let blocked=v["has_protected_content"]!=false;if let Some(c)=self.chats.get_mut(&chat){c.protected=blocked;}else if blocked&&chat!=0{self.chats.insert(chat,ChatPolicy{ordinary:false,protected:true,ttl:false,group:None});}},
-            "updateChatMessageAutoDeleteTime"=>{let ttl=num(&v["message_auto_delete_time"])>0;if let Some(c)=self.chats.get_mut(&chat){c.ttl=ttl;}else if ttl&&chat!=0{self.chats.insert(chat,ChatPolicy{ordinary:false,protected:false,ttl:true,group:None});}},
-            "updateBasicGroup"|"updateSupergroup"|"basicGroup"|"supergroup"=>{let supergroup=matches!(ty,"supergroup"|"updateSupergroup");let g=if ty.starts_with("update"){&v[if supergroup{"supergroup"}else{"basic_group"}]}else{v};let id=num(&g["id"]);if id==0{return}let s=&g["status"];let member=match s["@type"].as_str().unwrap_or_default(){"chatMemberStatusMember"|"chatMemberStatusAdministrator"=>true,"chatMemberStatusCreator"|"chatMemberStatusRestricted"=>s["is_member"]==true,_=>false};self.groups.insert((supergroup,id),member&&(supergroup||g["is_active"]!=false));}
+                let value=ChatPolicy{ordinary:matches!(kind,"chatTypePrivate"|"chatTypeBasicGroup"|"chatTypeSupergroup"),protected:c["has_protected_content"]!=false,ttl:num(&c["message_auto_delete_time"])>0,group};if self.chats.insert(id,value)!=Some(value){self.revision=self.revision.wrapping_add(1);}}
+            "updateChatHasProtectedContent"=>{let blocked=v["has_protected_content"]!=false;if let Some(c)=self.chats.get_mut(&chat){if c.protected!=blocked{c.protected=blocked;self.revision=self.revision.wrapping_add(1);}}else if blocked&&chat!=0{self.chats.insert(chat,ChatPolicy{ordinary:false,protected:true,ttl:false,group:None});self.revision=self.revision.wrapping_add(1);}},
+            "updateChatMessageAutoDeleteTime"=>{let ttl=num(&v["message_auto_delete_time"])>0;if let Some(c)=self.chats.get_mut(&chat){if c.ttl!=ttl{c.ttl=ttl;self.revision=self.revision.wrapping_add(1);}}else if ttl&&chat!=0{self.chats.insert(chat,ChatPolicy{ordinary:false,protected:false,ttl:true,group:None});self.revision=self.revision.wrapping_add(1);}},
+            "updateBasicGroup"|"updateSupergroup"|"basicGroup"|"supergroup"=>{let supergroup=matches!(ty,"supergroup"|"updateSupergroup");let g=if ty.starts_with("update"){&v[if supergroup{"supergroup"}else{"basic_group"}]}else{v};let id=num(&g["id"]);if id==0{return}let s=&g["status"];let member=match s["@type"].as_str().unwrap_or_default(){"chatMemberStatusMember"|"chatMemberStatusAdministrator"=>true,"chatMemberStatusCreator"|"chatMemberStatusRestricted"=>s["is_member"]==true,_=>false};let value=member&&(supergroup||g["is_active"]!=false);if self.groups.insert((supergroup,id),value)!=Some(value){self.revision=self.revision.wrapping_add(1);}}
             _=>{}
         }
     }
@@ -159,6 +163,7 @@ impl Policy{
 #[cfg(test)]mod tests{use super::*;use serde_json::json;
     fn chat(id:i64)->Value{json!({"@type":"chat","id":id,"type":{"@type":"chatTypePrivate"},"has_protected_content":false,"message_auto_delete_time":0})}
     #[test]fn cross_chat_and_revocation(){let mut p=Policy::default();p.event(&chat(1));p.event(&chat(2));assert!(p.allowed(1)&&p.allowed(2));p.event(&json!({"@type":"updateChatMessageAutoDeleteTime","chat_id":1,"message_auto_delete_time":30}));assert!(p.denied(1)&&!p.allowed(1)&&p.allowed(2));p.event(&json!({"@type":"updateChatHasProtectedContent","chat_id":2,"has_protected_content":true}));assert!(p.denied(2));}
+    #[test]fn protected_chat_view_is_not_an_export_and_ttl_revokes_view(){let mut p=Policy::default();p.event(&chat(1));p.event(&json!({"@type":"updateChatHasProtectedContent","chat_id":1,"has_protected_content":true}));assert!(p.denied(1));assert!(!p.view_denied(1));p.event(&json!({"@type":"updateChatMessageAutoDeleteTime","chat_id":1,"message_auto_delete_time":30}));assert!(p.view_denied(1));}
     #[test]fn requires_group_access(){let mut p=Policy::default();let mut c=chat(-1);c["type"]=json!({"@type":"chatTypeSupergroup","supergroup_id":42});p.event(&c);assert!(!p.allowed(-1));p.event(&json!({"@type":"updateSupergroup","supergroup":{"id":42,"status":{"@type":"chatMemberStatusMember"}}}));assert!(p.allowed(-1));p.event(&json!({"@type":"updateSupergroup","supergroup":{"id":42,"status":{"@type":"chatMemberStatusLeft"}}}));assert!(p.denied(-1));}
     #[test]fn style_shape_has_no_hidden_url(){let f=json!({"entities":[{"offset":2,"length":4,"type":{"@type":"textEntityTypeTextUrl","url":"https://private.example/token"}}]});let shape=style_shape(&f);assert_eq!(shape,json!([[2,4,"textEntityTypeTextUrl"]]));assert!(!shape.to_string().contains("private"));}
     #[test]fn pair_edit_in_both_orders_without_false_dynamic_changes(){let mut t=EditTracker::default();let now=std::time::Instant::now();let a=json!({"previous":"A"});let b=json!({"previous":"B"});let k=(100,42);assert!(t.content(k,a.clone(),b.clone(),now).is_none());assert!(t.metadata((200,42),100,now).is_none());assert_eq!(t.metadata(k,100,now).unwrap().0,a);assert!(t.metadata(k,101,now).is_none());let c=json!({"previous":"B","styles":[[0,1,"textEntityTypeBold"]]});assert_eq!(t.content(k,b.clone(),c.clone(),now).unwrap().1,c);assert!(t.content(k,c.clone(),json!({"previous":"C"}),now).is_none());assert!(t.metadata(k,102,now+std::time::Duration::from_secs(16)).is_none());}

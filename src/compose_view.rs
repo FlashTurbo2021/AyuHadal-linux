@@ -20,6 +20,15 @@ unsafe fn bar(p: &Pen, m: &Model, t: &Theme, ui: &crate::interaction::State, a: 
     let g = p.g;
     let y = g.h - BOTTOM - g.extra - 48;
     if let Some(r)=&ui.recording{r.paint(p,t,y);return;}
+    if let Some(id)=ui.reply.filter(|_|!ui.uploads.is_empty()&&ui.edit.is_none()&&ui.forward.is_empty()){
+        let (left,right)=g.axis();let [reply,close_reply,files,close_files]=crate::composer_geometry::combined_bar(left,right,y);
+        p.fill(g.side,y,g.w-g.side+2,48,t.base);p.fill(g.side,y,g.w-g.side+2,1,t.line);p.fill(close_reply[0]+32,y+8,1,32,t.line);
+        let row=m.row(id);let by=if m.stream{"Сообщение".into()}else{row.map(|r|m.author(&r.data)).unwrap_or_else(||"Источник не загружен".into())};p.text(reply[0],y+3,reply[2],21,&format!("Ответ · {by}"),BOLD,t.ink,DT_LEFT);p.text(reply[0],y+24,reply[2],20,&if m.stream{"••••••".into()}else{excerpt(row)},SUB,t.secondary,DT_LEFT);
+        p.text(close_reply[0],y,close_reply[2],48,CLOSE,TINY_ICON,t.ink,DT_CENTER);
+        p.text(files[0],y+3,files[2],21,&format!("Вложения · {} ▾",ui.uploads.len()),BOLD,t.ink,DT_LEFT);
+        p.text(files[0],y+24,files[2],20,if m.stream{"••••••"}else{&ui.uploads.last().unwrap().name},SUB,t.secondary,DT_LEFT);p.text(close_files[0],y,close_files[2],48,CLOSE,TINY_ICON,t.ink,DT_CENTER);return
+    }
+
     let mut toggle = None;
     let title;
     let names;
@@ -69,10 +78,10 @@ unsafe fn bar(p: &Pen, m: &Model, t: &Theme, ui: &crate::interaction::State, a: 
         let row = m.row(id);
         let by = row.map(|r| m.author(&r.data));
         let heading = if let Some(name) = by {
-            title = format!("Ответ · {name}");
+            title = if ui.format["reply_quote"].is_object(){format!("Цитата · локально · {name}")}else{format!("Ответ · {name}")};
             &title
         } else {
-            "Ответ"
+            if ui.format["reply_quote"].is_object(){"Цитата · локально"}else{"Ответ"}
         };
         excerpt_text=if crate::quote_ui::valid_draft_quote(m,ui,id){
             ui.format["reply_quote"]["quote"]["text"]["text"].as_str().map(|quote|row.map_or_else(||crate::preview_privacy::redact(0,0,quote,quote),|r|crate::rich::preview_excerpt(&r.data,quote))).unwrap_or_else(||excerpt(row))
@@ -124,8 +133,7 @@ pub unsafe fn link_control_visible(a:&App,ui:&crate::interaction::State)->bool {
     if crate::articles::preview_options(fmt,false)["is_disabled"]==true {return true}
     if fmt["entities"].as_array().is_some_and(|entities|entities.iter().any(|e| e["type"]["@type"]=="textEntityTypeTextUrl" || e["type"]["@type"]=="textEntityTypeUrl")){return true}
     if windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(a.editor)==0{return false}
-    let text=crate::get_text(a.editor);
-    text.contains("://")||text.contains("www.")||text.contains("t.me/")
+    crate::editor_snapshot::read(a.editor).link
 }
 
 pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, a: &App) {
@@ -134,7 +142,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, a: &App) {
         ..*p
     };
     let g = p.g;
-    let y = g.h - BOTTOM - g.extra;
+    let bands=a.composer_bands(m);let y=bands.body_top;
     let s = g.side;
     let ui = a.ui.borrow();
     p.fill(s, y, g.w - s + 2, BOTTOM + g.extra + 2, t.base);
@@ -143,18 +151,18 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, a: &App) {
         bar(p, m, t, &ui, a);
     }
     if let Some(label)=a.sender_label(m) {
-        let sy=y-if ui.bar(){48}else{0}-26;
+        let sy=bands.sender_top;
         p.fill(s,sy,g.w-s+2,26,t.base);
         p.fill(s,sy,g.w-s+2,1,t.line);
         p.text(g.axis().0+16,sy,g.axis().1-g.axis().0-32,26,&label,SUB,t.ink,DT_LEFT);
     }
     if !ui.selected.is_empty() {
         let label = format!("Выбрано {}", ui.selected.len());
-        let start = g.w - 16 - 4 * 48;
+        let (left,right)=g.axis();let cells=crate::composer_geometry::selection_cells(right,y);let start=cells[0][0];
         p.text(
-            s + 24,
+            left + 24,
             y,
-            start - s - 32,
+            (start - left - 32).max(1),
             BOTTOM,
             &label,
             NAME,
@@ -162,7 +170,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, a: &App) {
             DT_LEFT,
         );
         for (i, glyph) in ["\u{e8c8}", FORWARD, "\u{e74d}", CLOSE].iter().enumerate() {
-            let x = start + 48 * i as i32;
+            let x = cells[i][0];
             let color = if i == 2 { 0xff9292 } else { t.ink };
             p.pill(x + 4, y + 6, 40, 40, 10, t.field, t.base);
             p.text(x, y, 48, BOTTOM, glyph, ICON, color, DT_CENTER);
@@ -212,7 +220,10 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, a: &App) {
     if let Some((count,over))=a.input_counter(!ui.uploads.is_empty()||ui.edit.as_ref().is_some_and(|e|e.caption)){
         p.text(g.axis().1-111,g.h-51,72,16,&count,SMALL,if over{0xff9292}else{t.secondary},DT_CENTER);
     }
-    let glyph = if ui.edit.is_some() { "\u{e73e}" } else { "\u{e724}" };
+    let preparing=a.attachment_pending()||a.resume.borrow().restoring_files()||ui.uploads.iter().any(|u|u.recent_lock.as_ref().is_some_and(|guard|u.temp.is_none()&&!guard.failed()&&guard.digest().is_none()));
+    let invalid=a.resume.borrow().missing_count()>0||ui.uploads.iter().any(|u|u.recent_lock.as_ref().is_none_or(|guard|guard.failed()));
+    let editing=ui.edit.as_ref().is_some_and(|e|e.sending);
+    let glyph=if preparing||editing{"\u{e823}"}else if invalid{"\u{e783}"}else if ui.edit.is_some(){"\u{e73e}"}else{"\u{e724}"};
     let [x,y,w,h]=controls.send;
-    p.text(x,y,w,h,glyph,ICON,if active {t.accent} else {0x686868},DT_CENTER);
+    p.text(x,y,w,h,glyph,ICON,if invalid{0xff9292}else if active&&!preparing&&!editing{t.accent}else{t.secondary},DT_CENTER);
 }

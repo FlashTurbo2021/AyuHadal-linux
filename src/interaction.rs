@@ -99,9 +99,10 @@ pub struct State {
     pub unread_hits:Vec<([i32;4],crate::unread::Kind)>,
     pub article_hits: Vec<([i32; 4], i64)>,
     pub speech_hits:Vec<([i32;4],i64)>,
-    pub article_pending: Option<(u64, i64, i64, String)>,
+    pub article_pending: Option<(u64, i64, i64, String, u64, String)>,
     pub expanded_code:HashMap<i64,u64>,
     pub format: Value,
+    pub recovery_reply:Option<crate::recovery_reply::Check>,
     pub editing: Value,
     pub split_files: bool,
     pub quote_hits: Vec<([i32; 4], i64, i64)>,
@@ -109,6 +110,7 @@ pub struct State {
     pub quick_text_hits:Vec<([i32;4],i64)>,
     quick_press:Option<QuickPress>,
     quick_reaction:Option<QuickReaction>,
+    quick_reply:Option<(u64,i64,Value,i64,std::time::Instant)>,
     pub links: Vec<crate::links::Link>,
     pub revealed: HashMap<i64,(u64,BTreeSet<crate::rich_semantics::Disclosure>)>,
     pub media_revealed:HashMap<i64,(i64,i64)>,
@@ -253,6 +255,8 @@ pub(crate) fn copy_text(msg: &Message) -> Option<String> {
 }
 impl App {
     pub unsafe fn redraw(&self) {
+        if self.locked.get(){crate::rich_layout::release_text_rasters();if let Ok(mut b)=self.backing.try_borrow_mut(){b.release();}}
+        if let Ok(mut ui)=self.ui.try_borrow_mut(){ui.history.invalidate();}
         InvalidateRect(self.hwnd, null(), 0);
     }
     pub unsafe fn refresh_ui(&self) {
@@ -261,6 +265,7 @@ impl App {
         self.redraw();
     }
     pub unsafe fn discard_context(&self) {
+        self.file_tip_hide();
         KillTimer(self.hwnd, MENU_TIMER);
         self.ui.borrow_mut().menu = None;
         self.ui.borrow_mut().quick = None;
@@ -299,7 +304,7 @@ impl App {
             restore = Some(edit.draft);
         } else if ui.reply.take().is_none() {
             return false;
-        }
+        }else if let Some(o)=ui.format.as_object_mut(){o.remove("reply_quote");o.remove("_hadal_send_route");}
         drop(ui);
         if self.ui.borrow().zoom.is_none() {
             self.hide_gallery();
@@ -450,9 +455,6 @@ impl App {
                     }
                 }
                 if !demo {if let Some(preferred)=self.preferred_reaction(){if let Some(i)=emoji.iter().position(|r|*r==preferred){let value=emoji.remove(i);emoji.insert(0,value);}}}
-                for (i, s) in emoji.iter().take(6).enumerate() {
-                    items.push((100 + i, self.reaction_label(s)));
-                }
                 if !demo && !msg.pending && !msg.failed && !msg.restricted {
                     items.push((4380,if chat==self.model.borrow().me{"Метки…".into()}else{"Ещё реакции…".into()}));
                     if paid_reactions{items.push((4383,"Платная реакция · Stars…".into()));}
@@ -472,7 +474,7 @@ impl App {
             if perm.viewers && msg.out && !self.model.borrow().stream && !msg.restricted {items.push((4405,"Кто прочитал".into()));}
             if perm.report&&!demo&&!bot&&!self.model.borrow().stream&&!msg.pending&&!msg.failed{items.push((4413,"Пожаловаться на сообщение…".into()));}
             if write && perm.basic.reply {
-                items.push((1, "Ответить".into()));
+                items.push((1, format!("Ответить · {}",self.shortcut_label(crate::hotkey_data::Action::ReplyFocused))));
             }
             if write
                 && perm.basic.edit
@@ -559,6 +561,7 @@ impl App {
         if !private&&ids.iter().all(|i|self.model.borrow().row(*i).is_none_or(|r|!r.data.protected&&!r.data.restricted&&!r.data.local_deleted)){items.push((1610,"Копировать безопасное превью".into()));}
         if ids.len() == 1 && perm.basic.link {
             items.push((4, "Копировать ссылку на сообщение".into()));
+            if !private&&!demo&&!msg.protected&&!msg.restricted&&!msg.local_deleted&&!self.model.borrow().stream&&self.mcp_scope.borrow().store.as_ref().is_some_and(|s|s.work.prefs.values().any(|p|!p.tasks.is_empty())){items.push((4491,"Связать с локальной задачей…".into()));}
         }
         if can_forward {
             items.push((13, "Переслать".into()));
@@ -591,9 +594,11 @@ impl App {
         }
         let g = self.geo.get();
         self.busy.set(true);
-        let action = popup::show(self.hwnd, &items, g.s(x), g.s(y));
+        let scope=(self.profile(),self.current_topic_target());
+        let reaction_keys=if ids.len()==1&&!bot {&emoji[..emoji.len().min(6)]}else{&[]};
+        let action = popup::message(self, &items, reaction_keys, g.s(x), g.s(y));
         self.busy.set(false);
-        if action == 0 || IsWindow(self.hwnd) == 0 {
+        if action == 0 || IsWindow(self.hwnd) == 0 || self.locked.get() || (self.profile(),self.current_topic_target())!=scope || self.model.borrow().current_id()!=Some(chat) {
             return;
         }
         let current = self
@@ -689,6 +694,7 @@ impl App {
                     self.send(social::pin(chat, id, msg.pinned));
                 }
             }
+            4491=>self.work_link_selected(id),
             13 => self.prepare_forward(ids),
             14 => {
                 {let mut ui=self.ui.borrow_mut();ui.selected.clear();ui.batch=None;}
@@ -720,6 +726,12 @@ impl App {
     pub(crate) unsafe fn approve(&self, title: &str, text: &str, button: &str) -> bool {
         self.busy.set(true);
         let approved = modal::confirm(self.hwnd, title, text, button);
+        self.busy.set(self.locked.get());
+        approved&&!self.locked.get()
+    }
+    pub(crate) unsafe fn approve_danger(&self,title:&str,text:&str,button:&str)->bool{
+        self.busy.set(true);
+        let approved=modal::confirm_danger(self.hwnd,title,text,button);
         self.busy.set(self.locked.get());
         approved&&!self.locked.get()
     }
@@ -784,7 +796,7 @@ impl App {
         } else {
             "только у меня"
         };
-        if !self.approve(
+        if !self.approve_danger(
             "Удалить сообщения",
             &format!(
                 "Удалить {scope} выбранные сообщения ({})?\n\nОтменить удаление будет нельзя.",
@@ -852,7 +864,30 @@ impl App {
             self.sync_motion();
         }
     }
+    fn quick_reply_message(&self,id:i64)->Option<Message>{
+        let m=self.model.borrow();let ui=self.ui.borrow();
+        if self.locked.get()||self.busy.get()||m.stream||!m.can_write()||ui.recording.is_some()||ui.edit.is_some()||!ui.forward.is_empty()||!ui.selected.is_empty()||ui.zoom.is_some(){return None}
+        m.row(id).filter(|r|!r.data.pending&&!r.data.failed&&!r.data.local_deleted&&!r.data.restricted&&r.data.id>0).map(|r|r.data.clone())
+    }
+    pub(crate) unsafe fn quick_reply_begin(&self,id:i64){
+        let Some(msg)=self.quick_reply_message(id)else{return};
+        if self.model.borrow().demo{self.compose_on(&msg,false);return}
+        let topic=self.current_topic_target();let token=QUICK_SERIAL.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        self.ui.borrow_mut().quick_reply=Some((token,msg.chat_id,topic.clone(),id,std::time::Instant::now()));
+        let mut req=actions::properties(msg.chat_id,id);req["@extra"]=serde_json::json!({"op":"quick_reply","token":token});
+        if !self.send(req){self.ui.borrow_mut().quick_reply=None;self.alert("Не удалось проверить разрешение ответа.");}
+    }
+    unsafe fn quick_reply_event(&self,v:&Value)->bool{
+        if v["@extra"]["op"]!="quick_reply"{return false}
+        let pending=self.ui.borrow().quick_reply.clone();let Some((token,chat,topic,id,at))=pending else{return true};
+        if v["@extra"]["token"].as_u64()!=Some(token){return true}
+        self.ui.borrow_mut().quick_reply=None;
+        if at.elapsed().as_secs()>15||self.model.borrow().current_id()!=Some(chat)||self.current_topic_target()!=topic||crate::accessibility::focused_message(self)!=Some(id){return true}
+        if v["@type"]!="messageProperties"||!actions::Rights::parse(v).reply{self.alert("Ответ на это сообщение недоступен.");return true}
+        if let Some(msg)=self.quick_reply_message(id){if msg.chat_id==chat{self.compose_on(&msg,false);}}true
+    }
     pub unsafe fn action_event(&self, v: &Value) -> bool {
+        if self.quick_reply_event(v){return true;}
         if self.quick_reaction_event(v)||self.unread_event(v) || self.batch_event(v) || self.article_event(v) { return true; }
         let ex = &v["@extra"];
         let op = ex["op"].as_str().unwrap_or("");
@@ -967,7 +1002,7 @@ impl App {
                 if err {
                     self.alert("Telegram не разрешил удалить выбранные сообщения.");
                 } else if let Some(ids) = ex["ids"].as_array() {
-                    self.quote_source_event(&serde_json::json!({"@type":"updateDeleteMessages","chat_id":chat,"message_ids":ids}));
+                    self.quote_source_event(&serde_json::json!({"@type":"updateDeleteMessages","chat_id":chat,"message_ids":ids,"from_cache":v["from_cache"],"is_permanent":v["is_permanent"]}));
                     let mut m = self.model.borrow_mut();
                     for i in ids {
                         m.forget_message(chat, number(i));
@@ -1064,9 +1099,9 @@ impl App {
         }
         if y >= g.h - BOTTOM - g.extra && !self.ui.borrow().selected.is_empty() {
             let ids: Vec<_> = self.ui.borrow().selected.iter().copied().collect();
-            let dist = g.w - 16 - x;
-            if (0..192).contains(&dist) {
-                match dist / 48 {
+            let cells=crate::composer_geometry::selection_cells(g.axis().1,g.h-BOTTOM-g.extra);
+            if let Some(i)=cells.iter().position(|r|crate::composer_geometry::contains(*r,x,y)) {
+                match 3-i {
                     0 => {
                         {let mut ui=self.ui.borrow_mut();ui.selected.clear();ui.batch=None;}
                         self.refresh_ui();
@@ -1083,6 +1118,16 @@ impl App {
         {
             if self.ui.borrow().recording.is_some(){self.record_click(x);return true;}
             if !(g.axis().0..g.axis().1).contains(&x){return true}
+            let combined={let ui=self.ui.borrow();ui.reply.is_some()&&!ui.uploads.is_empty()&&ui.edit.is_none()&&ui.forward.is_empty()};
+            if combined{
+                let [reply,close_reply,files,close_files]=crate::composer_geometry::combined_bar(g.axis().0,g.axis().1,g.h-BOTTOM-g.extra-48);
+                if contains(close_reply,x,y){let mut ui=self.ui.borrow_mut();ui.reply=None;ui.format["reply_quote"]=serde_json::Value::Null;ui.format["_hadal_send_route"]=serde_json::Value::Null;drop(ui);self.refresh_ui();}
+                else if contains(files,x,y){self.files_menu(x,y);}
+                else if contains(close_files,x,y){self.ui.borrow_mut().uploads.pop();self.refresh_ui();}
+                else if contains(reply,x,y){let id=self.ui.borrow().reply;let chat=self.model.borrow().current_id();if let (Some(chat),Some(id))=(chat,id){self.jump_same_topic(chat,id,self.current_topic());}}
+                return true
+            }
+
             if x >= g.axis().1 - 58 {
                 self.dismiss();
             } else if !self.ui.borrow().uploads.is_empty()

@@ -7,6 +7,8 @@ use windows_sys::Win32::{Foundation::*,Graphics::Gdi::*,UI::WindowsAndMessaging:
 thread_local!{
     static PALETTE:Cell<Palette>=const{Cell::new(Palette::Dark)};
     static SYSTEM_MOTION:Cell<bool>=const{Cell::new(true)};
+    static COMPACT_DENSITY:Cell<bool>=const{Cell::new(false)};
+    static TEXT_SCALE:Cell<u16>=const{Cell::new(100)};static CHOICE:Cell<u8>=const{Cell::new(0)};
 }
 #[repr(C)] struct Contrast{size:u32,flags:u32,scheme:*mut u16}
 #[repr(C)] struct Power{ac:u8,battery:u8,percent:u8,saver:u8,life:u32,full:u32}
@@ -18,6 +20,7 @@ unsafe fn system_light()->bool{
     RegGetValueW(0x80000001u32 as i32 as isize,windows_sys::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),windows_sys::core::w!("AppsUseLightTheme"),16,std::ptr::null_mut(),(&mut value as *mut u32).cast(),&mut size)==0&&size==4&&value!=0
 }
 pub unsafe fn refresh(choice:u8){
+    CHOICE.with(|c|c.set(choice));
     let mut hc=Contrast{size:std::mem::size_of::<Contrast>()as u32,flags:0,scheme:std::ptr::null_mut()};
     let contrast=SystemParametersInfoW(0x0042,hc.size,(&mut hc as *mut Contrast).cast(),0)!=0&&hc.flags&1!=0;
     let palette=if contrast {Palette::Contrast(from_colorref(GetSysColor(COLOR_WINDOW)),from_colorref(GetSysColor(COLOR_WINDOWTEXT)))}
@@ -44,4 +47,21 @@ pub fn resolve(c:u32)->u32{
             if l>=96{ink}else{bg}
         }
     })
+}
+
+pub fn text_scale()->u16{TEXT_SCALE.with(Cell::get)}
+pub fn set_text_scale(scale:u16){TEXT_SCALE.with(|s|s.set(if crate::visual_data::TEXT_SCALES.contains(&scale){scale}else{100}));}
+pub fn on_accent(accent:u32)->u32{if crate::visual_data::contrast_candidate(resolve(accent),resolve(0x101010),resolve(0xffffff)){0x101010}else{0xffffff}}
+pub unsafe fn refresh_current(){refresh(CHOICE.with(Cell::get));}
+#[link(name="uxtheme")]extern "system"{fn SetWindowTheme(hwnd:HWND,sub:*const u16,ids:*const u16)->i32;}
+pub unsafe fn native_theme(hwnd:HWND){if hwnd.is_null(){return}let class=if high_contrast(){std::ptr::null()}else if wallpaper_allowed(){windows_sys::core::w!("DarkMode_Explorer")}else{windows_sys::core::w!("Explorer")};let _=SetWindowTheme(hwnd,class,std::ptr::null());}
+
+pub fn set_compact_density(compact:bool){COMPACT_DENSITY.with(|v|v.set(compact));}
+pub fn compact_density()->bool{COMPACT_DENSITY.with(Cell::get)}
+pub fn chat_row_height()->i32{if compact_density(){62}else{70}}
+pub fn history_gap(same_sender:bool)->i32{match (compact_density(),same_sender){(true,true)=>3,(true,false)=>7,(false,true)=>6,(false,false)=>13}}
+#[test]fn compact_density_geometry_preserves_readable_rows(){
+    set_compact_density(false);assert_eq!(chat_row_height(),70);assert_eq!(history_gap(false),13);
+    set_compact_density(true);assert_eq!(chat_row_height(),62);assert_eq!(history_gap(true),3);assert_eq!(history_gap(false),7);
+    set_compact_density(false);
 }

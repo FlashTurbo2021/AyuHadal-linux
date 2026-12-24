@@ -22,6 +22,35 @@ pub fn sender(v:&Value)->Option<(bool,i64)>{
     };
     (id!=0).then_some((channel,id))
 }
+
+/// Keep the server's raw offset independent of visible row count. The recent
+/// members list can move between requests, so overlapping server rows must not
+/// appear twice on forward navigation. History contains typed identities only.
+pub fn member_page_rows(rows:&[Value],history:&Value)->Vec<Value>{
+    use std::collections::BTreeSet;
+    let mut seen=BTreeSet::new();
+    for page in history.as_array().into_iter().flatten(){
+        for value in page["seen"].as_array().into_iter().flatten(){
+            if let Some(key)=sender(value){seen.insert(key);}
+        }
+    }
+    rows.iter().filter(|m|m["@type"]=="chatMember"&&sender(&m["member_id"]).is_some_and(|key|seen.insert(key))).cloned().collect()
+}
+#[cfg(test)]
+mod member_page_tests{
+    use super::*;
+    fn member(id:i64,chat:bool)->Value{json!({"@type":"chatMember","member_id":if chat{json!({"@type":"messageSenderChat","chat_id":id})}else{json!({"@type":"messageSenderUser","user_id":id})}})}
+    #[test]fn moving_pages_deduplicate_by_typed_identity(){
+        let first=(1..=100).map(|id|member(id,false)).collect::<Vec<_>>();
+        let shown=member_page_rows(&first,&json!([]));assert_eq!(shown.len(),100);
+        let history=json!([{"offset":0,"seen":shown.iter().map(|m|m["member_id"].clone()).collect::<Vec<_>>()}]);
+        let second=vec![member(100,false),member(101,false),member(101,false),member(100,true),json!({"@type":"chatMember"})];
+        assert_eq!(member_page_rows(&second,&history),vec![member(101,false),member(100,true)]);
+        // Going back or changing filter truncates history; a fresh query
+        // does not inherit earlier identities.
+        assert_eq!(member_page_rows(&first,&json!([])),first);
+    }
+}
 /// Chat/user namespaces are distinct even when cached IDs collide. TDLib alone
 /// determines whether the member/identity is visible; never infer a person.
 pub fn member_role(status:&Value)->&'static str {

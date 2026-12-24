@@ -563,7 +563,7 @@ impl App {
                 let initials=title.split_whitespace().filter_map(|s|s.chars().next()).take(2).collect::<String>().to_uppercase();
                 let pic=[x+(w-76)/2,y+47,76,76];
                 p.pill(pic[0],pic[1],76,76,38,0x426e89,t.base);
-                if !self.preferences.get().avatars||!photo.is_some_and(|f|self.avatar_preview(p,&f,pic)){p.text(pic[0],pic[1],76,76,&initials,TITLE,0xffffff,DT_CENTER);}
+                if !self.preferences.get().effective_avatars()||!photo.is_some_and(|f|self.avatar_preview(p,&f,pic)){p.text(pic[0],pic[1],76,76,&initials,TITLE,0xffffff,DT_CENTER);}
                 let status=if s.user.is_object(){&s.user["emoji_status"]}else{&s.chat["emoji_status"]};let emoji=status_custom(status);if emoji!=0&&(number(&status["expiration_date"])==0||number(&status["expiration_date"])>now()){let badge=[pic[0]+54,pic[1]+54,26,26];p.pill(badge[0],badge[1],26,26,13,t.base,t.base);self.custom_emoji_preview(p,emoji,badge,t.base);}
                 p.text(x+20,y+128,w-40,29,if title.is_empty(){"Загрузка…"}else{&title},TITLE,t.ink,DT_CENTER);
                 let tag=if s.note.is_empty(){let username=if s.user.is_null(){username(&s.group_meta)}else{username(&s.user)};let uid=number(&s.user["id"]);let presence=if uid!=m.me&&m.connected{s.status.get(&uid).and_then(|v|status_label(v,now()))}else{None};let count=number(&s.group["member_count"]).max(number(&s.group_meta["member_count"]));if let Some(presence)=presence{if username.is_empty(){presence}else{format!("{username} · {presence}")}}else if count>0{format!("{count} участников{}",if username.is_empty(){String::new()}else{format!(" · {username}")})}else{username}}else{s.note.clone()};
@@ -590,7 +590,7 @@ impl App {
         p.text(x,10,40,44,if s.back.is_empty(){"×"}else{"‹"},TITLE,t.ink,DT_CENTER);
         p.text(x+45,10,width-52,44,if let Page::Messages(_,f)=page{filter_name(f)}else{panel_title(page)},TITLE,t.ink,0);
         let photo=if matches!(page,Page::Chat(_)){media::avatar(&s.chat["photo"])}else{media::avatar(&s.user["profile_photo"])};
-        if self.preferences.get().avatars{if let Some(photo)=photo{self.avatar_preview(p,&photo,[x+width-45,10,40,40]);}}
+        if self.preferences.get().effective_avatars(){if let Some(photo)=photo{self.avatar_preview(p,&photo,[x+width-45,10,40,40]);}}
         p.text(x+4,56,width-8,28,&s.note,SUB,t.secondary,0);
         if let Page::Messages(_,filter)=page{self.draw_shared(p,m,&s,filter);return;}
         let rows=self.contact_rows(m,&s);let count=((g.h-90)/54).max(1) as usize;
@@ -618,7 +618,7 @@ impl App {
             if grid {
                 let w=a.cell_w-6;let h=a.cell_h-31;
                 p.pill(x+3,y,w,h,7,t.field,t.base);
-                let visible=!m.stream&&!protected_chat&&self.preferences.get().thumbnails&&r.thumb.as_ref().is_some_and(|f|self.preview(p,f,[x+3,y,w,h],7));
+                let visible=!m.stream&&!protected_chat&&self.preferences.get().effective_thumbnails()&&r.thumb.as_ref().is_some_and(|f|self.preview(p,f,[x+3,y,w,h],7));
                 if !visible{p.text(x+6,y,w-6,h,if protected_chat{"Защищённое сообщение"}else{&r.name},SUB,t.secondary,DT_CENTER);}
                 if r.video{p.pill(x+7,y+6,25,22,6,t.base,t.field);p.text(x+7,y+6,25,22,"▶",SUB,t.ink,DT_CENTER);}
                 p.text(x+5,y+h,a.cell_w-10,23,&r.detail,SMALL,t.secondary,DT_CENTER);
