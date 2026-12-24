@@ -57,6 +57,32 @@ struct SectionInfo {kind:Section, title:String, band:Band}
 fn has_tone(emoji:&str)->bool {emoji.chars().any(|c|('\u{1f3fb}'..='\u{1f3ff}').contains(&c))}
 fn base_tone(emoji:&str)->String{emoji.chars().filter(|c|!('\u{1f3fb}'..='\u{1f3ff}').contains(c)&&*c!='\u{fe0f}').collect()}
 
+// The asset is immutable for the life of this binary. Keep strings borrowed
+// from it, and normalize only entries that actually contain uppercase chars.
+struct CatalogEntry { emoji: &'static str, tags: std::borrow::Cow<'static, str> }
+struct CatalogIndex {
+    entries: Vec<CatalogEntry>,
+    groups: Vec<Vec<String>>,
+    exact: std::collections::HashSet<&'static str>,
+}
+fn catalog_index() -> &'static CatalogIndex {
+    static INDEX: std::sync::OnceLock<CatalogIndex> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut data = CatalogIndex { entries:Vec::new(),groups:(0..9).map(|_|Vec::new()).collect(),exact:Default::default() };
+        for (i,line) in CATALOG.lines().enumerate() {
+            let Some((emoji,tags))=line.split_once('\t') else{continue};
+            let normalized=tags.to_lowercase();
+            let lower=if normalized==tags {std::borrow::Cow::Borrowed(tags)} else {std::borrow::Cow::Owned(normalized)};
+            data.entries.push(CatalogEntry{emoji,tags:lower});
+            data.exact.insert(emoji);
+            if !has_tone(emoji) {
+                if let Some(group)=CATEGORIES.get(i).and_then(|&n|data.groups.get_mut(n as usize)){group.push(emoji.into());}
+            }
+        }
+        data
+    })
+}
+
 #[derive(Default)]
 pub struct State {
     open: bool,
@@ -87,6 +113,8 @@ pub struct State {
     packs: Vec<Pack>,
     items: Vec<Sticker>,
     filtered: Vec<String>,
+    unicode_words:Vec<String>,
+    unicode_matches:Vec<usize>,
     // Ordinary Unicode recents persist per profile; file IDs and custom emoji
     // metadata belong to the active TDLib session.
     recents: HashMap<String, VecDeque<String>>,
@@ -126,21 +154,29 @@ impl State {
         let words: Vec<_> = query.split_whitespace().collect();
         let mut out = Vec::new();
         self.recent_list=self.recents.get(recent).map(|r|r.iter().cloned().collect()).unwrap_or_default();
-        self.groups=(0..9).map(|_|Vec::new()).collect();
-        if words.is_empty() {out.extend(self.recent_list.iter().cloned());}
-        for (i,line) in CATALOG.lines().enumerate() {
-            let Some((emoji, tags)) = line.split_once('\t') else { continue };
-            if !words.is_empty() {
-                let tags = tags.to_lowercase();
-                if !words.iter().all(|word| tags.contains(word) || emoji.contains(word)) { continue }
-            } else {
-                if let Some(group)=CATEGORIES.get(i).and_then(|&n|self.groups.get_mut(n as usize)) {
-                    // Show base emoji once. All variants remain searchable and in the right-click tone menu.
-                    if !has_tone(emoji) {group.push(emoji.into());}
-                }
-                if self.recent_list.iter().any(|e|e==emoji){continue}
-            }
-            out.push(emoji.into());
+        let catalog=catalog_index();
+        if words.is_empty() {
+            self.unicode_words.clear();
+            self.unicode_matches.clear();
+            self.groups.clone_from(&catalog.groups);
+            out.extend(self.recent_list.iter().cloned());
+            out.extend(catalog.entries.iter().filter(|entry|!self.recent_list.iter().any(|e|e==entry.emoji)).map(|entry|entry.emoji.to_owned()));
+        } else {
+            // Search the compact catalog; the current input is synchronous,
+            // while remote responses still use the existing generation guard.
+            self.groups.clear();
+            self.groups.resize_with(9,Vec::new);
+            let matches=|i:usize|{
+                let e=&catalog.entries[i];
+                words.iter().all(|word|e.tags.contains(word)||e.emoji.contains(word))
+            };
+            // A new query can reuse the previous candidates only if it
+            // logically implies every previous substring predicate.
+            let narrowed=!self.unicode_words.is_empty()&&self.unicode_words.iter().all(|old|words.iter().any(|new|new.contains(old.as_str())));
+            if narrowed{self.unicode_matches.retain(|&i|matches(i));}
+            else{self.unicode_matches=(0..catalog.entries.len()).filter(|&i|matches(i)).collect();}
+            self.unicode_words=words.iter().map(|w|(*w).to_owned()).collect();
+            out.extend(self.unicode_matches.iter().map(|&i|catalog.entries[i].emoji.to_owned()));
         }
         self.filtered = out;
         self.scroll = 0;
@@ -215,7 +251,7 @@ impl State {
         if let Some(items)=value.as_array(){
             for emoji in items.iter().take(36).rev().filter_map(Value::as_str){
                 if !emoji.is_empty() && emoji.encode_utf16().count()<=64 &&
-                   CATALOG.lines().any(|line|line.split_once('\t').is_some_and(|(e,_)|e==emoji)) {
+                   catalog_index().exact.contains(emoji) {
                     self.recent(profile.clone(),emoji.to_owned());
                 }
             }
@@ -393,7 +429,7 @@ impl App {
             self.picker_pack_list(tab,generation);
             return
         }
-        let emoji_query=CATALOG.lines().any(|l|l.split_once('\t').is_some_and(|(e,_)|e==query));
+        let emoji_query=catalog_index().exact.contains(query.as_str());
         let request=match source {
             Source::Recent=>json!({"@type":"getRecentStickers","is_attached":false}),
             Source::Favorite=>json!({"@type":"getFavoriteStickers"}),
@@ -419,7 +455,7 @@ impl App {
     }
     unsafe fn picker_more(&self){
         let (source,tab,generation,cursor,query,gif_cursor,bot,chat)={let mut s=self.stickers.borrow_mut();if s.waiting||!(s.source.catalog()&&s.catalog_more||s.source==Source::Search&&s.search_more){return}if s.source==Source::Search&&s.search_chat!=self.model.borrow().current_id(){return}s.waiting=true;s.message.clear();(s.source,s.tab,s.generation,s.catalog_cursor,s.query.clone(),s.gif_offset.clone(),s.gif_bot,s.search_chat)};
-        if source.catalog(){self.picker_catalog_request(source,tab,generation,cursor);}else if tab==Tab::Gif{if let Some(chat)=chat{self.picker_gif_query(generation,bot,chat,&query,&gif_cursor);}}else{let offset=self.stickers.borrow().search_offset;let emoji_query=CATALOG.lines().any(|l|l.split_once('\t').is_some_and(|(e,_)|e==query));self.picker_send(json!({"@type":"searchStickers","sticker_type":{"@type":tab.sticker_type()},"emojis":if emoji_query{query.as_str()}else{""},"query":if emoji_query{""}else{query.as_str()},"input_language_codes":["ru","en"],"offset":offset,"limit":100,"@extra":{"op":"picker_items","generation":generation,"cursor":offset}}));}self.redraw()
+        if source.catalog(){self.picker_catalog_request(source,tab,generation,cursor);}else if tab==Tab::Gif{if let Some(chat)=chat{self.picker_gif_query(generation,bot,chat,&query,&gif_cursor);}}else{let offset=self.stickers.borrow().search_offset;let emoji_query=catalog_index().exact.contains(query.as_str());self.picker_send(json!({"@type":"searchStickers","sticker_type":{"@type":tab.sticker_type()},"emojis":if emoji_query{query.as_str()}else{""},"query":if emoji_query{""}else{query.as_str()},"input_language_codes":["ru","en"],"offset":offset,"limit":100,"@extra":{"op":"picker_items","generation":generation,"cursor":offset}}));}self.redraw()
     }
     fn picker_gif_query(&self,generation:u64,bot:i64,chat:i64,query:&str,offset:&str){
         self.picker_send(json!({"@type":"getInlineQueryResults","bot_user_id":bot,"chat_id":chat,
@@ -988,7 +1024,7 @@ impl App {
         match (tab,item){
             (Tab::Emoji,Some(CellItem::Emoji(emoji)))=>{
                 let base=base_tone(&emoji);
-                let variants:Vec<_>=CATALOG.lines().filter_map(|line|line.split_once('\t').map(|(e,_)|e)).filter(|e|base_tone(e)==base).take(32).collect();
+                let variants:Vec<_>=catalog_index().entries.iter().map(|e|e.emoji).filter(|e|base_tone(e)==base).take(32).collect();
                 if variants.len()>1{
                     let ids:Vec<_>=variants.iter().enumerate().map(|(i,e)|(if variants.len()<=6{100+i}else{5000+i},(*e).to_owned())).collect();
                     self.busy.set(true);let g=self.geo.get();let choice=popup::show(self.hwnd,&ids,g.s(x),g.s(y));self.busy.set(false);
@@ -1228,5 +1264,21 @@ impl App{
         let g=self.geo.get();let emoji=g.composer().emoji;
         if !s.pack_view{add("close".into(),"Закрыть панель эмодзи".into(),emoji);}
         out
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_index_matches_reference_across_queries() {
+    let index=catalog_index();
+    let mut state=State::default();
+    for q in ["o","oc","octopus","OCTOPUS","thumbs up","thumb","\u{443}\u{43b}\u{44b}\u{431}\u{43a}\u{430}","\u{1f419}","\u{1f44d}\u{1f3fd}","not-found","  "] {
+        state.query=q.into();
+        state.search_unicode("no-recents");
+        let lower=q.to_lowercase();
+        let words:Vec<_>=lower.split_whitespace().collect();
+        let expected:Vec<String>=CATALOG.lines().filter_map(|l|l.split_once('\t')).filter(|(emoji,tags)|words.iter().all(|w|tags.to_lowercase().contains(w)||emoji.contains(w))).map(|(e,_)|e.into()).collect();
+        assert_eq!(state.filtered,expected);
+        assert!(std::ptr::eq(index,catalog_index()));
     }
 }

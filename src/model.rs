@@ -64,7 +64,32 @@ pub struct Chat {
     pub events: crate::unread::Counts,
 }
 
+
+#[derive(Default)]
+struct ChatFilterCache {
+    names: HashMap<usize, (String,String)>,
+    result: Option<(String, bool, bool, std::sync::Arc<Vec<usize>>)>,
+    #[cfg(test)] builds: usize,
+    #[cfg(test)] folds: usize,
+}
+// An owned snapshot permits recursive rendering/accessibility queries without
+// a RefCell borrow. Count, nth and skip are constant-time, not full scans.
+pub struct FilteredChats { indices:std::sync::Arc<Vec<usize>>, at:usize }
+impl Iterator for FilteredChats{
+    type Item=usize;
+    fn next(&mut self)->Option<usize>{self.nth(0)}
+    fn nth(&mut self,n:usize)->Option<usize>{
+        self.at=self.at.saturating_add(n).min(self.indices.len());
+        let next=self.indices.get(self.at).copied();
+        if next.is_some(){self.at+=1}
+        next
+    }
+    fn count(self)->usize{self.indices.len()-self.at}
+    fn size_hint(&self)->(usize,Option<usize>){let n=self.indices.len()-self.at;(n,Some(n))}
+}
+impl ExactSizeIterator for FilteredChats{}
 pub struct Model {
+    filter_cache:std::cell::RefCell<ChatFilterCache>,
     pub history_version:u64,
     pub attachment_bots:Vec<serde_json::Value>,
     pub group_state: crate::group_ui::GroupState,
@@ -101,6 +126,7 @@ pub struct Model {
 impl Model {
     pub fn new() -> Self {
         Self {
+            filter_cache:Default::default(),
             history_version:0,
             attachment_bots:Vec::new(),
             group_state: Default::default(),
@@ -286,12 +312,35 @@ impl Model {
             _ => SendRights::default(),
         }
     }
-    pub fn filtered(&self) -> impl Iterator<Item = usize> + '_ {
-        self.order.iter().copied().filter(|&i| {
-            (!self.only_unread || self.chats[i].marked || self.chats[i].unread > 0 || !self.stream && self.chats[i].events.any())
-                && (self.query.is_empty()
-                    || self.chats[i].name.to_lowercase().contains(&self.query))
-        })
+    pub(crate) fn invalidate_chat_filter(&self){self.filter_cache.borrow_mut().result=None;}
+    pub fn filtered(&self) -> FilteredChats {
+        let mut cache=self.filter_cache.borrow_mut();
+        if let Some((q,unread,stream,result))=&cache.result{
+            if q==&self.query && *unread==self.only_unread && *stream==self.stream{
+                return FilteredChats{indices:result.clone(),at:0}
+            }
+        }
+        let mut indices=Vec::with_capacity(self.order.len());
+        // Keep only per-chat normalized names for this Model/profile. Check
+        // the original name on a miss, so query edits never re-fold titles.
+        cache.names.retain(|i,_|*i<self.chats.len());
+        for &i in &self.order{
+            let c=&self.chats[i];
+            if self.only_unread && !(c.marked||c.unread>0||!self.stream&&c.events.any()){continue}
+            if !self.query.is_empty(){
+                let needs_fold=cache.names.get(&i).is_none_or(|(name,_)|name!=&c.name);
+                if needs_fold{
+                    cache.names.insert(i,(c.name.clone(),c.name.to_lowercase()));
+                    #[cfg(test)]{cache.folds+=1;}
+                }
+                if !cache.names[&i].1.contains(&self.query){continue}
+            }
+            indices.push(i);
+        }
+        let result=std::sync::Arc::new(indices);
+        cache.result=Some((self.query.clone(),self.only_unread,self.stream,result.clone()));
+        #[cfg(test)]{cache.builds+=1;}
+        FilteredChats{indices:result,at:0}
     }
 
     pub fn more_y(&self, height: i32) -> i32 {
@@ -322,7 +371,7 @@ impl Model {
         }
         self.active = i;
         if self.demo || self.bot {
-            self.chats[i].unread = 0;
+            if self.chats[i].unread!=0{self.chats[i].unread=0;self.invalidate_chat_filter();}
         }
     }
 
@@ -351,6 +400,7 @@ impl Model {
         chat.draft.clear();
         self.order.retain(|i| *i != self.active);
         self.order.insert(0, self.active);
+        self.invalidate_chat_filter();
         self.first = 0;
         true
     }
@@ -395,4 +445,27 @@ mod tests {
         assert_eq!(m.chats[3].recent[0].body, "1");
         assert_eq!(m.messages(0).count(), CHATS[0].lines.len());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn filter_snapshot_reuses_names_and_indices() {
+    let mut m=Model::new();
+    m.chats=(0..10000).map(|i| Chat{name:format!("Chat {i}"),unread:(i%2) as u32,..Default::default()}).collect();
+    m.order=(0..10000).collect();
+    m.query="chat".into();
+    assert_eq!(m.filtered().count(),10000);
+    for _ in 0..100{assert_eq!(m.filtered().skip(5000).nth(11),Some(5011));}
+    assert_eq!(m.filter_cache.borrow().builds,1);
+    assert_eq!(m.filter_cache.borrow().folds,10000);
+    for i in 0..20 {m.query=format!("chat {}",i%10); assert!(m.filtered().count()>0);}
+    assert_eq!(m.filter_cache.borrow().folds,10000);
+    m.query="chat".into();
+    m.only_unread=true;
+    assert_eq!(m.filtered().count(),5000);
+    m.chats[1].marked=false;m.chats[1].unread=0;m.invalidate_chat_filter();
+    assert_eq!(m.filtered().count(),4999);
+    m.chats[3].name="Other".into();m.invalidate_chat_filter();
+    assert_eq!(m.filtered().count(),4998);
+    assert_eq!(m.filter_cache.borrow().folds,10001);
 }

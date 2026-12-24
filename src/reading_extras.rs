@@ -13,7 +13,47 @@ const CLASS:&[u16]=&[72,97,100,97,108,82,101,97,100,105,110,103,87,105,110,100,1
 #[derive(Clone,PartialEq,Eq)]struct FilterKey{session:SessionKey,chat:i64,target:Value}
 struct FilterState{key:FilterKey,token:u64,kind:Filter,offset:i32,anchor:Option<(i64,i32)>,names:Option<BTreeSet<String>>,identity_pending:bool,identity_ok:bool,owners:BTreeMap<i64,ReplyOwner>,reply_pending:Vec<i64>,requested_at:Option<Instant>}
 #[derive(Clone,Copy,PartialEq,Eq)]enum Check{Chat(i64),Basic(i64),Super(i64),Topic(i32),Page(i64)}
-struct Aux{hwnd:HWND,session:SessionKey,token:u64,chat:i64,lane:Lane,mode:Mode,title:String,policy:archive_data::Policy,verified:BTreeSet<i64>,group_keys:BTreeSet<(bool,i64)>,topic_ok:bool,pending:Option<(Check,Instant)>,ready:bool,blocked:bool,rows:BTreeMap<i64,Projected>,deleted:BTreeSet<i64>,refreshing:BTreeSet<i64>,mutated:BTreeSet<i64>,dirty:BTreeSet<i64>,cursor:i64,more:bool,offset:i32,max_offset:i32,visible:Option<(i64,i32)>,anchor:Option<(i64,i32)>,notice:&'static str}
+
+// Session-owned projection cache: no raw TDLib content and no persistent
+// cache. Cached UTF-16 copies are wiped on removal, block, refresh and drop.
+struct SceneText { body:Vec<u16>, height:i32 }
+impl Drop for SceneText {
+    fn drop(&mut self){for c in &mut self.body{unsafe{std::ptr::write_volatile(c,0)}}}
+}
+#[derive(Default)]
+struct SceneLayout{
+    key:Option<(i32,i32,u16)>,
+    rows:BTreeMap<i64,SceneText>,
+    positions:Vec<(i64,i32,i32)>,
+    total:i32,
+    dirty:bool,
+    #[cfg(test)]measures:usize,
+}
+impl SceneLayout{
+    fn remove(&mut self,id:i64){self.rows.remove(&id);self.dirty=true;}
+    fn clear(&mut self){*self=Self::default();}
+    unsafe fn ensure(&mut self,dc:HDC,rows:&BTreeMap<i64,Projected>,width:i32,dpi:i32){
+        let key=(width,dpi,crate::visual_system::text_scale());
+        if self.key!=Some(key){self.rows.clear();self.positions.clear();self.key=Some(key);self.dirty=true;}
+        if !self.dirty{return}
+        self.positions.clear();
+        let mut total=0i32;
+        for row in rows.values(){
+            #[cfg(test)] if !self.rows.contains_key(&row.id){self.measures+=1;}
+            let entry=self.rows.entry(row.id).or_insert_with(||{
+                let body=accounts::wide(&row.text);
+                let mut area=RECT{left:0,top:0,right:width-scale(24,dpi),bottom:0};
+                DrawTextW(dc,body.as_ptr(),(body.len().saturating_sub(1))as i32,&mut area,DT_WORDBREAK|DT_CALCRECT|DT_NOPREFIX|DT_EDITCONTROL);
+                SceneText{body,height:(area.bottom+scale(38,dpi)).max(scale(55,dpi))}
+            });
+            self.positions.push((row.id,total,entry.height));
+            total=total.saturating_add(entry.height+scale(8,dpi));
+        }
+        self.total=total;
+        self.dirty=false;
+    }
+}
+struct Aux{hwnd:HWND,session:SessionKey,token:u64,chat:i64,lane:Lane,mode:Mode,title:String,policy:archive_data::Policy,verified:BTreeSet<i64>,group_keys:BTreeSet<(bool,i64)>,topic_ok:bool,pending:Option<(Check,Instant)>,ready:bool,blocked:bool,rows:BTreeMap<i64,Projected>,layout:SceneLayout,fonts:Option<((i32,u16),Fonts)>,deleted:BTreeSet<i64>,refreshing:BTreeSet<i64>,mutated:BTreeSet<i64>,dirty:BTreeSet<i64>,cursor:i64,more:bool,offset:i32,max_offset:i32,visible:Option<(i64,i32)>,anchor:Option<(i64,i32)>,notice:&'static str}
 impl Drop for Aux{fn drop(&mut self){config::wipe(&mut self.title);}}
 #[derive(Default)]pub struct State{next:u64,filter:Option<FilterState>,aux:Option<Aux>,resetting:bool}
 impl State{fn token(&mut self)->u64{self.next=self.next.wrapping_add(1).max(1);self.next}}
@@ -22,12 +62,19 @@ fn belongs_to_me(m:&Message,me:i64)->bool{m.out||(m.sender_is_user&&m.sender==me
 fn contains(r:[i32;4],x:i32,y:i32)->bool{(r[0]..r[0]+r[2]).contains(&x)&&(r[1]..r[1]+r[3]).contains(&y)}
 fn valid_member(a:&Aux)->bool{a.policy.allowed(a.chat)&&a.lane.origin().is_none_or(|id|a.policy.allowed(id))&&(!matches!(a.lane,Lane::Forum(_))||a.topic_ok)}
 impl Aux{
+    fn remove_row(&mut self,id:i64){self.rows.remove(&id);self.layout.remove(id);}
+    fn insert_row(&mut self,id:i64,row:Projected){
+        if self.rows.get(&id)==Some(&row){return}
+        self.layout.remove(id);
+        self.rows.insert(id,row);
+    }
+    fn clear_rows(&mut self){self.layout.clear();self.rows.clear();}
     fn remember(&mut self){if self.offset>0&&self.anchor.is_none(){self.anchor=self.visible}}
-    fn block(&mut self,reason:&'static str){self.rows.clear();self.deleted.clear();self.refreshing.clear();self.mutated.clear();self.dirty.clear();self.pending=None;self.offset=0;self.max_offset=0;self.anchor=None;self.visible=None;self.ready=false;self.blocked=true;self.notice=reason;}
+    fn block(&mut self,reason:&'static str){self.clear_rows();self.deleted.clear();self.refreshing.clear();self.mutated.clear();self.dirty.clear();self.pending=None;self.offset=0;self.max_offset=0;self.anchor=None;self.visible=None;self.ready=false;self.blocked=true;self.notice=reason;}
     fn add(&mut self,raw:&Value){let id=live::number(&raw["id"]);if id<=0||self.deleted.contains(&id){return}
-        self.remember();if let Some(row)=data::project(raw,self.chat,&self.lane,self.mode){if self.rows.len()>=ROW_CAP&&self.offset>0&&self.rows.keys().next_back().is_some_and(|last|id>*last){self.notice="Есть новые сообщения · Обновить";return}self.rows.insert(id,row);while self.rows.len()>ROW_CAP{if let Some(id)=self.rows.keys().next().copied(){self.rows.remove(&id);self.more=true;}}}else{self.rows.remove(&id);}}
-    fn apply_page(&mut self,raw:&Value,from:i64)->bool{let Some(rows)=raw["messages"].as_array().filter(|_|raw["@type"]=="messages")else{return false};self.remember();let mut oldest=None;for row in rows.iter().take(100){let id=live::number(&row["id"]);if id<=0||!self.lane.accepts(self.chat,row)||from>0&&id>=from{continue}oldest=Some(oldest.map_or(id,|v:i64|v.min(id)));if self.deleted.contains(&id)||self.mutated.contains(&id)||self.refreshing.contains(&id){continue}if let Some(p)=data::project(row,self.chat,&self.lane,self.mode){self.rows.insert(id,p);}}
-        self.more=oldest.is_some();if let Some(o)=oldest{self.cursor=o;}while self.rows.len()>ROW_CAP{let id=if from>0{self.rows.keys().next_back().copied()}else{self.rows.keys().next().copied()};if let Some(id)=id{self.rows.remove(&id);}else{break}}true}
+        self.remember();if let Some(row)=data::project(raw,self.chat,&self.lane,self.mode){if self.rows.len()>=ROW_CAP&&self.offset>0&&self.rows.keys().next_back().is_some_and(|last|id>*last){self.notice="Есть новые сообщения · Обновить";return}self.insert_row(id,row);while self.rows.len()>ROW_CAP{if let Some(id)=self.rows.keys().next().copied(){self.remove_row(id);self.more=true;}}}else{self.remove_row(id);}}
+    fn apply_page(&mut self,raw:&Value,from:i64)->bool{let Some(rows)=raw["messages"].as_array().filter(|_|raw["@type"]=="messages")else{return false};self.remember();let mut oldest=None;for row in rows.iter().take(100){let id=live::number(&row["id"]);if id<=0||!self.lane.accepts(self.chat,row)||from>0&&id>=from{continue}oldest=Some(oldest.map_or(id,|v:i64|v.min(id)));if self.deleted.contains(&id)||self.mutated.contains(&id)||self.refreshing.contains(&id){continue}if let Some(p)=data::project(row,self.chat,&self.lane,self.mode){self.insert_row(id,p);}}
+        self.more=oldest.is_some();if let Some(o)=oldest{self.cursor=o;}while self.rows.len()>ROW_CAP{let id=if from>0{self.rows.keys().next_back().copied()}else{self.rows.keys().next().copied()};if let Some(id)=id{self.remove_row(id);}else{break}}true}
 }
 impl App{
     fn reading_session(&self)->Option<SessionKey>{if self.locked.get()||self.banner.session_locked.get(){return None}let m=self.model.try_borrow().ok()?;if !m.ready||m.demo||m.me<=0{return None}let me=m.me;drop(m);Some(SessionKey{profile:self.profile()?.id,me})}
@@ -67,7 +114,7 @@ impl App{
         let detail=format!("Разрешить показ текста чата «{name}», область: {context}?\n\nВ OBS выбери только отдельное окно «Hadal · Стрим-сцена». В нём нет имён, фотографий, исходных ссылок, историй, цитат и композера. Основное окно и другие приложения не являются безопасной сценой; захват всего рабочего стола не защищён. Защита от стороннего захвата не гарантируется.");if !self.approve("Открыть отдельную стрим-сцену?",&detail,"Разрешить этот чат"){return}if self.reading_session().as_ref()!=Some(&session)||self.model.borrow().current_id()!=Some(chat)||Self::reading_lane(&self.model.borrow()).as_ref()!=Some(&lane){return}self.reading_aux_open(session,chat,lane,Mode::Scene,String::new());
     }
     unsafe fn reading_aux_open(&self,session:SessionKey,chat:i64,lane:Lane,mode:Mode,title:String){let old=self.reading.borrow().aux.as_ref().map(|a|a.hwnd);if let Some(h)=old{DestroyWindow(h);}if lane.request(chat,0).is_none(){return}self.nav.suppress_read.set(true);let wc=WNDCLASSW{lpfnWndProc:Some(aux_proc),hInstance:GetModuleHandleW(null()),lpszClassName:CLASS.as_ptr(),hCursor:LoadCursorW(null_mut(),IDC_ARROW),..zeroed()};RegisterClassW(&wc);let hwnd=CreateWindowExW(WS_EX_APPWINDOW,CLASS.as_ptr(),w!("Hadal · Стрим-сцена"),WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,660,660,self.hwnd,null_mut(),GetModuleHandleW(null()),(self as *const App).cast());if hwnd.is_null(){self.alert("Не удалось открыть отдельное окно чтения.");return}
-        let mut s=self.reading.borrow_mut();let token=s.token();s.aux=Some(Aux{hwnd,session,token,chat,lane,mode,title,policy:Default::default(),verified:Default::default(),group_keys:Default::default(),topic_ok:false,pending:None,ready:false,blocked:false,rows:Default::default(),deleted:Default::default(),refreshing:Default::default(),mutated:Default::default(),dirty:Default::default(),cursor:0,more:true,offset:0,max_offset:0,visible:None,anchor:None,notice:"Проверяю право доступа…"});drop(s);if mode==Mode::Scene{self.sync_notices();self.redraw();}ShowWindow(hwnd,SW_SHOW);SetFocus(hwnd);SetTimer(self.hwnd,TIMER,250,None);self.reading_aux_step();}
+        let mut s=self.reading.borrow_mut();let token=s.token();s.aux=Some(Aux{hwnd,session,token,chat,lane,mode,title,policy:Default::default(),verified:Default::default(),group_keys:Default::default(),topic_ok:false,pending:None,ready:false,blocked:false,rows:Default::default(),layout:Default::default(),fonts:None,deleted:Default::default(),refreshing:Default::default(),mutated:Default::default(),dirty:Default::default(),cursor:0,more:true,offset:0,max_offset:0,visible:None,anchor:None,notice:"Проверяю право доступа…"});drop(s);if mode==Mode::Scene{self.sync_notices();self.redraw();}ShowWindow(hwnd,SW_SHOW);SetFocus(hwnd);SetTimer(self.hwnd,TIMER,250,None);self.reading_aux_step();}
     unsafe fn reading_aux_closed(&self,hwnd:HWND){let (scene,resetting)={let mut s=self.reading.borrow_mut();if s.aux.as_ref().is_none_or(|a|a.hwnd!=hwnd){return}(s.aux.take().is_some_and(|a|a.mode==Mode::Scene),s.resetting)};if scene&&!resetting{self.sync_notices();self.redraw();}}
     pub(crate) unsafe fn reading_reset(&self){let hwnd={let mut s=self.reading.borrow_mut();s.filter=None;s.resetting=true;s.aux.as_ref().map(|a|a.hwnd)};if let Some(h)=hwnd{DestroyWindow(h);}self.reading.borrow_mut().resetting=false;KillTimer(self.hwnd,TIMER);}
     unsafe fn reading_aux_step(&self){let mut s=self.reading.borrow_mut();let Some(a)=s.aux.as_mut()else{return};if a.blocked||a.pending.is_some(){return}let mut req=None;for chat in [Some(a.chat),a.lane.origin().filter(|id|*id!=a.chat)].into_iter().flatten(){if !a.verified.contains(&chat){req=Some((Check::Chat(chat),json!({"@type":"getChat","chat_id":chat})));break}if a.policy.denied(chat){a.block("Доступ закрыт или включена защита.");let hwnd=a.hwnd;drop(s);InvalidateRect(hwnd,null(),0);UpdateWindow(hwnd);return}if !a.policy.allowed(chat){if let Some(q)=a.policy.verification_request(chat){let k=match q["@type"].as_str(){Some("getBasicGroup")=>Check::Basic(live::number(&q["basic_group_id"])),Some("getSupergroup")=>Check::Super(live::number(&q["supergroup_id"])),_=>Check::Chat(chat)};req=Some((k,q));break}}}
@@ -76,7 +123,7 @@ impl App{
         let Some((kind,mut q))=req else{return};q["@extra"]=json!({"op":"reading_aux_request","token":a.token});a.pending=Some((kind,Instant::now()));a.notice=if matches!(kind,Check::Page(_)){"Загружаю сообщения…"}else{"Проверяю право доступа…"};let hwnd=a.hwnd;drop(s);if !self.send(q){let mut s=self.reading.borrow_mut();if let Some(a)=s.aux.as_mut(){a.pending=None;a.notice="Запрос не отправлен · Обновить";}}InvalidateRect(hwnd,null(),0);
     }
     unsafe fn reading_aux_page(&self){let mut s=self.reading.borrow_mut();let Some(a)=s.aux.as_mut().filter(|a|a.ready&&!a.blocked&&a.more&&a.pending.is_none()&&valid_member(a)&&a.cursor>0)else{return};let Some(mut q)=a.lane.request(a.chat,a.cursor)else{return};a.pending=Some((Check::Page(a.cursor),Instant::now()));a.notice="Загружаю более ранние…";q["@extra"]=json!({"op":"reading_aux_request","token":a.token});let hwnd=a.hwnd;drop(s);if !self.send(q){if let Some(a)=self.reading.borrow_mut().aux.as_mut(){a.pending=None;a.notice="Запрос не принят · Обновить";}}InvalidateRect(hwnd,null(),0);}
-    unsafe fn reading_aux_refresh(&self){let mut s=self.reading.borrow_mut();let token=s.token();let Some(a)=s.aux.as_mut()else{return};a.token=token;a.rows.clear();a.deleted.clear();a.refreshing.clear();a.mutated.clear();a.dirty.clear();a.policy=Default::default();a.verified.clear();a.group_keys.clear();a.topic_ok=false;a.pending=None;a.ready=false;a.blocked=false;a.cursor=0;a.more=true;a.offset=0;a.max_offset=0;a.visible=None;a.anchor=None;a.notice="Повторно проверяю доступ…";let hwnd=a.hwnd;drop(s);InvalidateRect(hwnd,null(),0);UpdateWindow(hwnd);self.reading_aux_step();}
+    unsafe fn reading_aux_refresh(&self){let mut s=self.reading.borrow_mut();let token=s.token();let Some(a)=s.aux.as_mut()else{return};a.token=token;a.clear_rows();a.deleted.clear();a.refreshing.clear();a.mutated.clear();a.dirty.clear();a.policy=Default::default();a.verified.clear();a.group_keys.clear();a.topic_ok=false;a.pending=None;a.ready=false;a.blocked=false;a.cursor=0;a.more=true;a.offset=0;a.max_offset=0;a.visible=None;a.anchor=None;a.notice="Повторно проверяю доступ…";let hwnd=a.hwnd;drop(s);InvalidateRect(hwnd,null(),0);UpdateWindow(hwnd);self.reading_aux_step();}
     unsafe fn reading_aux_scroll(&self,delta:i32){let mut s=self.reading.borrow_mut();let Some(a)=s.aux.as_mut()else{return};let next=a.offset.saturating_add(delta).clamp(0,a.max_offset);let more=delta>0&&next==a.max_offset&&a.more&&a.pending.is_none();a.offset=next;a.anchor=None;let hwnd=a.hwnd;drop(s);InvalidateRect(hwnd,null(),0);if more{self.reading_aux_page();}}
     pub(crate) unsafe fn reading_tick(&self){self.reading_filter_tick();let mut close=None;let mut repaint=None;{let mut s=self.reading.borrow_mut();if let Some(a)=s.aux.as_mut(){if self.reading_session().as_ref()!=Some(&a.session){close=Some(a.hwnd);}else if a.pending.is_some_and(|(_,at)|at.elapsed()>Duration::from_secs(18)){let page=a.pending.take().is_some_and(|(k,_)|matches!(k,Check::Page(_)));if !page{a.block("Проверка доступа не завершилась · Обновить");}else{a.notice="Telegram не ответил · Обновить";}repaint=Some(a.hwnd);}}}if let Some(h)=close{DestroyWindow(h);}if let Some(h)=repaint{InvalidateRect(h,null(),0);}let s=self.reading.borrow();if s.aux.is_none()&&s.filter.is_none(){KillTimer(self.hwnd,TIMER);}}
     pub(crate) unsafe fn reading_extras_event(&self,v:&Value)->bool{
@@ -102,8 +149,8 @@ impl App{
             if a.ready&&!a.blocked&&valid_member(a){match ty{
                 "updateNewMessage"|"updateMessageSendSucceeded"=>{let raw=&v["message"];if a.lane.accepts(a.chat,raw){a.add(raw);paint=Some((a.hwnd,false));}},
                 "updateChatLastMessage" if target_chat=>{let raw=&v["last_message"];if a.lane.accepts(a.chat,raw){a.add(raw);paint=Some((a.hwnd,false));}},
-                "updateDeleteMessages" if target_chat=>{a.remember();for id in v["message_ids"].as_array().into_iter().flatten().map(live::number){a.rows.remove(&id);if v["from_cache"]!=true{a.deleted.insert(id);}}if a.deleted.len()>2048||a.mutated.len()>2048{a.block("Много удалений · повторно проверь область кнопкой Обновить.");}paint=Some((a.hwnd,true));},
-                "updateMessageContent"|"updateMessageEdited"|"updateMessageEphemeralContent" if target_chat=>{let id=live::number(&v["message_id"]);if a.rows.contains_key(&id)||a.refreshing.contains(&id){a.mutated.insert(id);a.remember();a.rows.remove(&id);paint=Some((a.hwnd,true));if ty=="updateMessageEphemeralContent"{a.deleted.insert(id);}else if a.refreshing.contains(&id){a.dirty.insert(id);}else if a.refreshing.len()<32&&a.refreshing.insert(id){refresh=Some(json!({"@type":"getMessage","chat_id":a.chat,"message_id":id,"@extra":{"op":"reading_aux_item","token":a.token,"id":id}}));}}},_=>{}
+                "updateDeleteMessages" if target_chat=>{a.remember();for id in v["message_ids"].as_array().into_iter().flatten().map(live::number){a.remove_row(id);if v["from_cache"]!=true{a.deleted.insert(id);}}if a.deleted.len()>2048||a.mutated.len()>2048{a.block("Много удалений · повторно проверь область кнопкой Обновить.");}paint=Some((a.hwnd,true));},
+                "updateMessageContent"|"updateMessageEdited"|"updateMessageEphemeralContent" if target_chat=>{let id=live::number(&v["message_id"]);if a.rows.contains_key(&id)||a.refreshing.contains(&id){a.mutated.insert(id);a.remember();a.remove_row(id);paint=Some((a.hwnd,true));if ty=="updateMessageEphemeralContent"{a.deleted.insert(id);}else if a.refreshing.contains(&id){a.dirty.insert(id);}else if a.refreshing.len()<32&&a.refreshing.insert(id){refresh=Some(json!({"@type":"getMessage","chat_id":a.chat,"message_id":id,"@extra":{"op":"reading_aux_item","token":a.token,"id":id}}));}}},_=>{}
             }}
         }if let Some(q)=refresh{let _=self.send(q);}if let Some((h,immediate))=paint{InvalidateRect(h,null(),0);if immediate{UpdateWindow(h);}}if filter_redraw{self.redraw();}false
     }
@@ -122,12 +169,51 @@ unsafe extern "system" fn aux_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize)->isize{
     }
 }
 unsafe fn aux_paint(app:&App,hwnd:HWND,dc:HDC){
-    if dc.is_null(){return}let rect=client(hwnd);let dpi=GetDpiForWindow(hwnd).max(96)as i32;let sc=|x|scale(x,dpi);let t=view::theme();SetDCBrushColor(dc,rgb(t.wall));FillRect(dc,&rect,GetStockObject(DC_BRUSH));let fonts=Fonts::new(dpi);let g=Geo::from_pixels(rect.right,rect.bottom,dpi);let pen=Pen{dc,g,fonts:&fonts,underlay:None};let mut s=app.reading.borrow_mut();let Some(a)=s.aux.as_mut().filter(|a|a.hwnd==hwnd)else{return};let valid=app.reading_session().as_ref()==Some(&a.session)&&a.ready&&!a.blocked&&valid_member(a);
+    if dc.is_null(){return}let rect=client(hwnd);let dpi=GetDpiForWindow(hwnd).max(96)as i32;let sc=|x|scale(x,dpi);let t=view::theme();SetDCBrushColor(dc,rgb(t.wall));FillRect(dc,&rect,GetStockObject(DC_BRUSH));let mut s=app.reading.borrow_mut();let Some(a)=s.aux.as_mut().filter(|a|a.hwnd==hwnd)else{return};let valid=app.reading_session().as_ref()==Some(&a.session)&&a.ready&&!a.blocked&&valid_member(a);
+    if !valid {a.layout.clear();}
+    let font_key=(dpi,crate::visual_system::text_scale());
+    if a.fonts.as_ref().is_none_or(|(key,_)|*key!=font_key){a.fonts=Some((font_key,Fonts::new(dpi)));}
+    let fonts=&a.fonts.as_ref().unwrap().1;
+    let g=Geo::from_pixels(rect.right,rect.bottom,dpi);let pen=Pen{dc,g,fonts,underlay:None};
     pen.fill(0,0,g.w,58,t.base);let label="СТРИМ-СЦЕНА · 1 чат";pen.text(10,3,(g.w-315).max(30),24,label,BOLD,t.ink,0);pen.text(10,29,(g.w-315).max(30),23,"Только текст · окно для OBS",SMALL,t.secondary,0);for (x,w,text) in [(g.w-300,95,"Раньше"),(g.w-205,105,"Обновить"),(g.w-100,100,"Закрыть Esc")]{pen.pill(x+3,8,w-6,42,8,t.field,t.base);pen.text(x+3,8,w-6,42,text,SMALL,t.ink,DT_CENTER);}
     let top=sc(64);let bottom=(rect.bottom-sc(28)).max(top+1);let width=(rect.right-sc(44)).max(sc(90));let left=sc(16);let old=SelectObject(dc,fonts.0[BODY]);SetBkMode(dc,TRANSPARENT as i32);
-    if valid{let mut pos=vec![];let mut total=0i32;for row in a.rows.values(){let mut area=RECT{left:0,top:0,right:width-sc(24),bottom:0};let w=accounts::wide(&row.text);DrawTextW(dc,w.as_ptr(),(w.len().saturating_sub(1))as i32,&mut area,DT_WORDBREAK|DT_CALCRECT|DT_NOPREFIX|DT_EDITCONTROL);let height=(area.bottom+sc(38)).max(sc(55));pos.push((row.id,total,height));total=total.saturating_add(height+sc(8));}a.max_offset=(total-(bottom-top)).max(0);if let Some((id,y))=a.anchor.take(){if let Some((_,at,_))=pos.iter().find(|p|p.0==id){a.offset=(y-bottom+total-*at).clamp(0,a.max_offset);}}a.offset=a.offset.clamp(0,a.max_offset);let origin=if total<bottom-top{top}else{bottom-total+a.offset};let clip=SaveDC(dc);IntersectClipRect(dc,0,top,rect.right,bottom);a.visible=None;
-        for (id,at,h) in pos{let y=origin.saturating_add(at);if y+h<=top||y>=bottom{continue}if a.visible.is_none(){a.visible=Some((id,y));}let row=&a.rows[&id];let bounds=RECT{left,top:y,right:left+width,bottom:y+h};SetDCBrushColor(dc,rgb(if row.out{t.own}else{t.field}));FillRect(dc,&bounds,GetStockObject(DC_BRUSH));let who=if row.out{"Вы"}else{"Входящее"};let head=format!("{} · {}",who,live::time(row.date));SetTextColor(dc,rgb(t.secondary));let head=accounts::wide(&head);let mut hdr=RECT{left:left+sc(12),top:y+sc(4),right:left+width-sc(12),bottom:y+sc(25)};SelectObject(dc,fonts.0[SMALL]);DrawTextW(dc,head.as_ptr(),(head.len()-1)as i32,&mut hdr,DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);SelectObject(dc,fonts.0[BODY]);SetTextColor(dc,rgb(t.ink));let text=accounts::wide(&row.text);let mut body=RECT{left:left+sc(12),top:y+sc(27),right:left+width-sc(12),bottom:y+h-sc(8)};DrawTextW(dc,text.as_ptr(),(text.len()-1)as i32,&mut body,DT_WORDBREAK|DT_NOPREFIX|DT_EDITCONTROL);}
+    if valid{
+        a.layout.ensure(dc,&a.rows,width,dpi);
+        let pos=&a.layout.positions;
+        let total=a.layout.total;
+        a.max_offset=(total-(bottom-top)).max(0);if let Some((id,y))=a.anchor.take(){if let Some((_,at,_))=pos.iter().find(|p|p.0==id){a.offset=(y-bottom+total-*at).clamp(0,a.max_offset);}}a.offset=a.offset.clamp(0,a.max_offset);let origin=if total<bottom-top{top}else{bottom-total+a.offset};let clip=SaveDC(dc);IntersectClipRect(dc,0,top,rect.right,bottom);a.visible=None;
+        let first=pos.partition_point(|&(_,at,h)|origin.saturating_add(at).saturating_add(h)<=top);
+        for &(id,at,h) in &pos[first..]{let y=origin.saturating_add(at);if y>=bottom{break}if a.visible.is_none(){a.visible=Some((id,y));}let row=&a.rows[&id];let bounds=RECT{left,top:y,right:left+width,bottom:y+h};SetDCBrushColor(dc,rgb(if row.out{t.own}else{t.field}));FillRect(dc,&bounds,GetStockObject(DC_BRUSH));let who=if row.out{"Вы"}else{"Входящее"};let head=format!("{} · {}",who,live::time(row.date));SetTextColor(dc,rgb(t.secondary));let head=accounts::wide(&head);let mut hdr=RECT{left:left+sc(12),top:y+sc(4),right:left+width-sc(12),bottom:y+sc(25)};SelectObject(dc,fonts.0[SMALL]);DrawTextW(dc,head.as_ptr(),(head.len()-1)as i32,&mut hdr,DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);SelectObject(dc,fonts.0[BODY]);SetTextColor(dc,rgb(t.ink));let text=&a.layout.rows[&id].body;let mut body=RECT{left:left+sc(12),top:y+sc(27),right:left+width-sc(12),bottom:y+h-sc(8)};DrawTextW(dc,text.as_ptr(),(text.len()-1)as i32,&mut body,DT_WORDBREAK|DT_NOPREFIX|DT_EDITCONTROL);}
         RestoreDC(dc,clip);if a.rows.is_empty(){pen.text(16,82,g.w-32,80,"В этой части нет разрешённых сообщений. «Раньше» или «Обновить».",SUB,t.secondary,DT_CENTER);}
     }else{pen.text(16,84,g.w-32,90,a.notice,SUB,t.secondary,DT_CENTER);}
     SelectObject(dc,old);pen.fill(0,g.h-27,g.w,27,t.base);pen.text(10,g.h-27,g.w-20,27,a.notice,SMALL,t.secondary,0);
+}
+
+#[cfg(test)]
+#[test]
+fn scene_layout_measures_only_changed_rows_on_scroll() {
+    unsafe{
+        let dc=CreateCompatibleDC(null_mut());
+        assert!(!dc.is_null());
+        let fonts=Fonts::new(96);
+        let old=SelectObject(dc,fonts.0[BODY]);
+        let mut rows:BTreeMap<i64,Projected>=(1..=240).map(|id|(id,Projected{
+            id,date:0,out:false,sender:0,sender_chat:false,text:"Long mixed text from a synthetic message. ".repeat(120)
+        })).collect();
+        let mut layout=SceneLayout::default();
+        layout.ensure(dc,&rows,460,96);
+        assert_eq!(layout.measures,240);
+        let total=layout.total;
+        assert!(total>1000);
+        for _ in 0..100 {layout.ensure(dc,&rows,460,96);}
+        assert_eq!(layout.measures,240);
+        assert_eq!(layout.total,total);
+        rows.get_mut(&120).unwrap().text="Edited".into();layout.remove(120);
+        layout.ensure(dc,&rows,460,96);assert_eq!(layout.measures,241);
+        rows.remove(&1);layout.remove(1);
+        layout.ensure(dc,&rows,460,96);assert_eq!(layout.measures,241);
+        layout.ensure(dc,&rows,520,96);assert_eq!(layout.measures,480);
+        layout.clear();assert!(layout.rows.is_empty());assert!(layout.positions.is_empty());
+        SelectObject(dc,old);DeleteDC(dc);
+    }
 }

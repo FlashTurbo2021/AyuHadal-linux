@@ -362,6 +362,7 @@ impl App {
                 dialogs::person(v)
             );
             if let Some(&idx) = m.ids.get(&me) {
+                m.invalidate_chat_filter();
                 let c = &mut m.chats[idx];
                 if let Some(d) = c.real.as_mut() {
                     d.kind = "saved".into();
