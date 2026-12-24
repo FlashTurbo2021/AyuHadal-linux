@@ -158,6 +158,8 @@ impl App {
                 );
                 enter.checked = Some(s.ctrl_enter);
                 rows.extend([avatars, previews, enter]);
+                let mut minimize=row(416,"\u{e921}","Сворачивать в трей","Скрывать окно при нажатии «Свернуть»; Telegram остаётся подключённым");minimize.checked=Some(s.minimize_to_tray);rows.push(minimize);
+                let mut close=row(417,"\u{e8bb}","Закрывать в трей","Крестик скрывает окно; Выход из меню значка завершает приложение");close.checked=Some(s.close_to_tray);rows.push(close);
                 rows.push(row(414,"\u{e896}","Локальная автозагрузка",&self.autoload_label()));
                 if self.live_location_active(){rows.push(row(415,"\u{e707}","Остановить живую геопозицию",&self.live_location_label()));}
                 if m.ready {
@@ -175,10 +177,11 @@ impl App {
                             406,
                             "\u{ea8f}",
                             "Разрешить баннеры",
-                            "Уведомления без текста сообщений. Настройка чата по ПКМ",
+                            "Новые сообщения: несколько групп, открытие чата, отключение по ПКМ",
                         );
                         banners.checked = Some(r.notices.enabled);
                         rows.push(banners);
+                        let mut content=row(418,"\u{e8bd}","Содержание уведомлений","Имена, чаты и текст только если Telegram разрешает превью; без защищённых данных");content.checked=Some(r.notices.content);rows.push(content);
                     }
                 }
                 if m.ready && !m.bot {
@@ -265,6 +268,8 @@ impl App {
                     concat!("Hadal ", env!("CARGO_PKG_VERSION")),
                     concat!("Сборка ", env!("HADAL_BUILD"), "  ·  Windows x64"),
                 ));
+                let (label,detail)=self.update_setting();
+                rows.push(row(506,"\u{e896}",&label,&detail));
                 rows.push(row(
                     0,
                     "\u{e8f2}",
@@ -385,6 +390,7 @@ impl App {
             1..=5 => self.show_settings(id),
             9 => self.close_settings(),
             119=>{self.close_settings();self.own_bot_info();},
+            506=> self.update_action(),
             101 | 102 | 107 | 108 | 504 => {
                 self.close_settings();
                 self.account_action((id % 100) as u8);
@@ -405,11 +411,12 @@ impl App {
                     } else { self.open_own_profile(); }
                 }
             }
-            300..=303 | 401 | 402 | 405 => {
+            300..=303 | 401 | 402 | 405 | 416 | 417 => {
                 let mut s = self.preferences.get();
                 match id {
                     303 => s.motion = !s.motion,
                     405 => s.ctrl_enter = !s.ctrl_enter,
+                    416=>s.minimize_to_tray=!s.minimize_to_tray,417=>s.close_to_tray=!s.close_to_tray,
                     401 => s.avatars = !s.avatars,
                     402 => s.thumbnails = !s.thumbnails,
                     _ => s.wallpaper = (id - 300) as u8,
@@ -424,7 +431,7 @@ impl App {
                 let enabled = !self.resume.borrow().ghost;
                 self.configure_read(None, Some(enabled));
             }
-            406 | 407 => self.notice_pref(id, None),
+            406 | 407 | 418 => self.notice_pref(id, None),
             408 => self.lock_configure(),
             409 => {self.close_settings();self.lock_app();},
             410 => self.toggle_draft_sync(),
@@ -464,6 +471,7 @@ impl App {
     }
     pub unsafe fn apply_settings(&self, s: Settings) {
         self.preferences.set(s);
+        self.tray_sync();
         self.model.borrow_mut().wallpaper = s.wallpaper;
         self.frame.borrow_mut().release();
         self.sync_motion();

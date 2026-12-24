@@ -1,0 +1,173 @@
+//! Standalone portable native installer. It downloads only the latest stable
+//! package from the pinned GitHub release repository after user confirmation.
+#![windows_subsystem = "windows"]
+#![allow(dead_code)]
+#[path="../update_data.rs"] mod update_data;
+#[path="../update_http.rs"] mod update_http;
+#[path="../update_winfile.rs"] mod update_winfile;
+#[path="../installer_data.rs"] mod installer_data;
+#[path="../installer_fs.rs"] mod installer_fs;
+use installer_fs::{Installed,Plan};
+use update_data::{Release,Version};
+use std::{path::{Path,PathBuf},os::windows::ffi::OsStrExt,ptr::{null,null_mut},sync::{Arc,mpsc,atomic::{AtomicU8,AtomicU64,AtomicBool,Ordering}},time::{SystemTime,UNIX_EPOCH}};
+use windows_sys::{core::w,Win32::{Foundation::*,Graphics::Gdi::*,Storage::FileSystem::{MoveFileExW,MOVEFILE_WRITE_THROUGH},System::LibraryLoader::GetModuleHandleW,UI::{Controls::*,HiDpi::GetDpiForWindow,Input::KeyboardAndMouse::EnableWindow,WindowsAndMessaging::*}}};
+use windows::{core::{Interface,PCWSTR},Win32::{Foundation::HWND as ComHwnd,System::Com::{CoCreateInstance,CoInitializeEx,CoTaskMemFree,CoUninitialize,CLSCTX_INPROC_SERVER,COINIT_APARTMENTTHREADED,IPersistFile},UI::Shell::{IFileOpenDialog,IShellLinkW,FileOpenDialog,ShellLink,FOLDERID_LocalAppData,FOLDERID_Programs,SHGetKnownFolderPath,KNOWN_FOLDER_FLAG,FOS_PICKFOLDERS,FOS_FORCEFILESYSTEM,FOS_PATHMUSTEXIST,FOS_NOCHANGEDIR,SIGDN_FILESYSPATH}}};
+const BROWSE:usize=101;const INSTALL:usize=102;const CHECK:usize=103;const CANCEL:usize=104;const RECOVER:usize=105;const SHORTCUT:usize=106;const LAUNCH:usize=107;
+const TIMER:usize=1;
+fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain([0]).collect()}
+fn path_wide(p:&Path)->Vec<u16>{p.as_os_str().encode_wide().chain([0]).collect()}
+unsafe fn text(h:HWND,s:&str){SetWindowTextW(h,wide(s).as_ptr());}
+unsafe fn get_text(h:HWND)->String{let n=GetWindowTextLengthW(h).clamp(0,8192)as usize;let mut b=vec![0u16;n+1];let got=GetWindowTextW(h,b.as_mut_ptr(),b.len()as i32).max(0)as usize;String::from_utf16_lossy(&b[..got])}
+unsafe fn alert(h:HWND,message:&str){MessageBoxW(h,wide(message).as_ptr(),w!("Hadal · Установщик"),MB_OK|MB_ICONWARNING);}
+unsafe fn confirm(h:HWND,title:&str,message:&str)->bool{MessageBoxW(h,wide(message).as_ptr(),wide(title).as_ptr(),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)==IDYES}
+unsafe fn checked(h:HWND)->bool{SendMessageW(h,BM_GETCHECK,0,0)==BST_CHECKED as isize}
+unsafe fn known(id:&windows::core::GUID)->Result<PathBuf,String>{
+    let p=SHGetKnownFolderPath(id,KNOWN_FOLDER_FLAG(0),None).map_err(|e|format!("Не удалось найти папку пользователя Windows: {e}"))?;
+    let value=p.to_string().map(PathBuf::from).map_err(|_|"Некорректный путь папки пользователя".into());CoTaskMemFree(Some(p.0.cast()));value
+}
+unsafe fn choose(owner:HWND)->Result<Option<PathBuf>,String>{
+    let dialog:IFileOpenDialog=CoCreateInstance(&FileOpenDialog,None,CLSCTX_INPROC_SERVER).map_err(|e|format!("Не удалось открыть выбор папки: {e}"))?;
+    let options=dialog.GetOptions().map_err(|e|e.to_string())?;dialog.SetOptions(options|FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_NOCHANGEDIR).map_err(|e|e.to_string())?;
+    dialog.SetTitle(PCWSTR(wide("Выбери папку установки Hadal").as_ptr())).map_err(|e|e.to_string())?;
+    if let Err(e)=dialog.Show(ComHwnd(owner.cast())){if e.code().0 as u32==0x800704c7{return Ok(None)}return Err(e.to_string())}
+    let p=dialog.GetResult().and_then(|v|v.GetDisplayName(SIGDN_FILESYSPATH)).map_err(|e|e.to_string())?;
+    let path=p.to_string().map(PathBuf::from).map_err(|_|"Некорректный путь папки".to_owned());CoTaskMemFree(Some(p.0.cast()));path.map(Some)
+}
+/// Optional current-user Start Menu shortcut via standard Windows COM.
+/// Create under a unique temporary name and publish without overwriting any
+/// pre-existing link (even a similarly named one). No autorun registration.
+unsafe fn shortcut(root:&Path)->Result<PathBuf,String>{
+    let folder=known(&FOLDERID_Programs)?;let _dirs=update_winfile::lock_dirs(&folder)?;
+    let target=root.join("Hadal.exe");let link:IShellLinkW=CoCreateInstance(&ShellLink,None,CLSCTX_INPROC_SERVER).map_err(|e|format!("Не удалось создать ярлык: {e}"))?;
+    let target_w=path_wide(&target);let root_w=path_wide(root);
+    link.SetPath(PCWSTR(target_w.as_ptr())).map_err(|e|e.to_string())?;link.SetWorkingDirectory(PCWSTR(root_w.as_ptr())).map_err(|e|e.to_string())?;
+    let persist:IPersistFile=link.cast().map_err(|e|e.to_string())?;
+    let stamp=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"Неверное системное время")?.as_nanos();let temp_dir=folder.join(format!(".hadal-link-{}-{stamp}",std::process::id()));
+    std::fs::create_dir(&temp_dir).map_err(|e|format!("Не удалось создать временную папку ярлыка: {e}"))?;
+    let temp=temp_dir.join("Hadal.lnk");let temp_w=path_wide(&temp);let lock=update_winfile::lock_dirs(&temp_dir)?;
+    let result=(||->Result<PathBuf,String>{
+        persist.Save(PCWSTR(temp_w.as_ptr()),true).map_err(|e|format!("Не удалось сохранить ярлык: {e}"))?;
+        for i in 1..=99{let p=folder.join(if i==1{"Hadal.lnk".into()}else{format!("Hadal ({i}).lnk")});if std::fs::symlink_metadata(&p).is_ok(){continue}let dest=path_wide(&p);if MoveFileExW(temp_w.as_ptr(),dest.as_ptr(),MOVEFILE_WRITE_THROUGH)!=0{return Ok(p)}if std::fs::symlink_metadata(&p).is_err(){break}}
+        Err("Не удалось опубликовать ярлык в меню Пуск.".into())
+    })();
+    let _=std::fs::remove_file(temp);drop(lock);let _=std::fs::remove_dir(temp_dir);result
+}
+#[derive(Default)]struct Controls{title:HWND,sub:HWND,version:HWND,path_label:HWND,path:HWND,browse:HWND,shortcut:HWND,launch:HWND,progress:HWND,status:HWND,check:HWND,recover:HWND,install:HWND,cancel:HWND}
+struct Work{rx:mpsc::Receiver<Result<Installed,String>>,phase:Arc<AtomicU8>,cancel:Arc<AtomicBool>,progress:Arc<AtomicU64>,size:u64,make_shortcut:bool,launch:bool}
+struct State{controls:Controls,profile:PathBuf,default_path:PathBuf,release:Option<Release>,lookup:Option<mpsc::Receiver<Result<Option<Release>,String>>>,work:Option<Work>,recovery:Option<mpsc::Receiver<Result<(),String>>>,close_after:bool,font:HFONT,title_font:HFONT}
+impl State{
+    fn new(profile:PathBuf,default_path:PathBuf)->Self{Self{controls:Default::default(),profile,default_path,release:None,lookup:None,work:None,recovery:None,close_after:false,font:null_mut(),title_font:null_mut()}}
+    fn busy(&self)->bool{self.work.is_some()||self.recovery.is_some()}
+    unsafe fn control(h:HWND,class:*const u16,label:&str,style:u32,id:usize,ex:u32)->HWND{CreateWindowExW(ex,class,wide(label).as_ptr(),WS_CHILD|WS_VISIBLE|style,0,0,1,1,h,id as HMENU,GetModuleHandleW(null()),null())}
+    unsafe fn init(&mut self,h:HWND)->bool{
+        let c=&mut self.controls;
+        c.title=Self::control(h,w!("STATIC"),"Установка Hadal",0,0,0);
+        c.sub=Self::control(h,w!("STATIC"),"Нативный клиент Telegram · Windows x64",0,0,0);
+        c.version=Self::control(h,w!("STATIC"),"Проверяю стабильный релиз GitHub…",0,0,0);
+        c.path_label=Self::control(h,w!("STATIC"),"Папка установки:",0,0,0);
+        c.path=Self::control(h,w!("EDIT"),&self.default_path.to_string_lossy(),WS_TABSTOP|ES_AUTOHSCROLL as u32,0,WS_EX_CLIENTEDGE);
+        SendMessageW(c.path,EM_SETLIMITTEXT,4096,0);
+        c.browse=Self::control(h,w!("BUTTON"),"Обзор…",WS_TABSTOP|BS_PUSHBUTTON as u32,BROWSE,0);
+        c.shortcut=Self::control(h,w!("BUTTON"),"Создать ярлык в меню Пуск",WS_TABSTOP|BS_AUTOCHECKBOX as u32,SHORTCUT,0);
+        c.launch=Self::control(h,w!("BUTTON"),"Запустить Hadal после установки",WS_TABSTOP|BS_AUTOCHECKBOX as u32,LAUNCH,0);
+        c.progress=Self::control(h,w!("msctls_progress32"),"",PBS_SMOOTH as u32,0,0);
+        SendMessageW(c.progress,PBM_SETRANGE32,0,100);
+        c.status=Self::control(h,w!("STATIC"),"Будет установлен только официальный пакет GitHub. Данные профилей остаются на месте.",0,0,0);
+        c.check=Self::control(h,w!("BUTTON"),"Проверить",WS_TABSTOP|BS_PUSHBUTTON as u32,CHECK,0);
+        c.recover=Self::control(h,w!("BUTTON"),"Восстановить",WS_TABSTOP|BS_PUSHBUTTON as u32,RECOVER,0);
+        c.install=Self::control(h,w!("BUTTON"),"Установить",WS_TABSTOP|BS_DEFPUSHBUTTON as u32,INSTALL,0);
+        c.cancel=Self::control(h,w!("BUTTON"),"Закрыть",WS_TABSTOP|BS_PUSHBUTTON as u32,CANCEL,0);
+        if [c.title,c.sub,c.version,c.path_label,c.path,c.browse,c.shortcut,c.launch,c.progress,c.status,c.check,c.recover,c.install,c.cancel].iter().any(|v|v.is_null()){return false}
+        self.layout(h);SetTimer(h,TIMER,100,None);self.check();self.refresh();true
+    }
+    unsafe fn layout(&mut self,h:HWND){
+        let dpi=GetDpiForWindow(h).max(96)as i32;let scale=|v:i32|v*dpi/96;
+        if !self.font.is_null(){DeleteObject(self.font);}if !self.title_font.is_null(){DeleteObject(self.title_font);}
+        self.font=CreateFontW(-scale(15),0,0,0,FW_NORMAL as i32,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,DEFAULT_PITCH as u32,w!("Segoe UI"));
+        self.title_font=CreateFontW(-scale(28),0,0,0,FW_SEMIBOLD as i32,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,DEFAULT_PITCH as u32,w!("Segoe UI"));
+        let c=&self.controls;let place=|win:HWND,x:i32,y:i32,wid:i32,hei:i32|{MoveWindow(win,scale(x),scale(y),scale(wid),scale(hei),1);let font=if win==c.title{self.title_font}else{self.font};SendMessageW(win,WM_SETFONT,font as usize,1);};
+        place(c.title,22,17,580,40);place(c.sub,24,57,580,22);place(c.version,24,89,580,25);
+        place(c.path_label,24,125,580,22);place(c.path,24,151,470,30);place(c.browse,502,150,106,32);
+        place(c.shortcut,24,194,570,25);place(c.launch,24,223,570,25);
+        place(c.progress,24,265,584,19);place(c.status,24,296,584,62);
+        place(c.check,24,371,125,34);place(c.recover,156,371,134,34);place(c.install,343,371,137,34);place(c.cancel,488,371,120,34);
+        InvalidateRect(h,null(),1);
+    }
+    unsafe fn refresh(&self){let c=&self.controls;let active=self.busy();let checking=self.lookup.is_some();
+        for control in [c.path,c.browse,c.shortcut,c.launch,c.recover]{EnableWindow(control,i32::from(!active));}
+        EnableWindow(c.install,i32::from(!active&&!checking&&self.release.is_some()));EnableWindow(c.check,i32::from(!active&&!checking));
+        if let Some(w)=&self.work{let phase=w.phase.load(Ordering::Acquire);text(c.cancel,if phase==installer_fs::COMMIT{"Установка…"}else if phase==installer_fs::CANCELLED{"Отменяю…"}else{"Отмена"});EnableWindow(c.cancel,i32::from(phase<installer_fs::COMMIT));}
+        else if self.recovery.is_some(){text(c.cancel,"Восстановление…");EnableWindow(c.cancel,0);}
+        else{text(c.cancel,"Закрыть");EnableWindow(c.cancel,1);}
+    }
+    unsafe fn check(&mut self){if self.lookup.is_some()||self.busy(){return}self.release=None;text(self.controls.version,"Проверяю стабильный релиз GitHub…");text(self.controls.status,"Обращаюсь к официальному GitHub API без учётных данных.");
+        let(tx,rx)=mpsc::channel();match std::thread::Builder::new().name("Hadal installer release check".into()).spawn(move||{let _=tx.send(update_http::latest(Version([0,0,0,0])));}){Ok(_)=>self.lookup=Some(rx),Err(_)=>text(self.controls.status,"Не удалось начать проверку.")}self.refresh();}
+    unsafe fn cancel(&mut self,h:HWND,close:bool){
+        if self.recovery.is_some(){if close{alert(h,"Дождись завершения восстановления. Оно не может быть безопасно прервано.");}return}
+        if let Some(w)=&self.work{loop{let phase=w.phase.load(Ordering::Acquire);if phase==installer_fs::COMMIT{if close{alert(h,"Установка уже меняет проверенные файлы. Дождись завершения.");}return}if phase==installer_fs::CANCELLED{break}if w.phase.compare_exchange(phase,installer_fs::CANCELLED,Ordering::AcqRel,Ordering::Acquire).is_ok(){w.cancel.store(true,Ordering::Release);break}}
+            self.close_after|=close;text(self.controls.status,"Отменяю загрузку или проверку. Текущие файлы не меняются.");self.refresh();return}
+        DestroyWindow(h);
+    }
+    unsafe fn root(&self)->Result<PathBuf,String>{installer_fs::target(&get_text(self.controls.path),&self.profile)}
+    unsafe fn install(&mut self,h:HWND){if self.busy()||self.lookup.is_some(){return}let Some(release)=self.release.clone()else{return};let root=match self.root(){Ok(p)=>p,Err(e)=>{alert(h,&e);return}};
+        let plan=match installer_fs::inspect(&root){Ok(p)=>p,Err(e)=>{alert(h,&e);return}};
+        if plan.version().is_some_and(|v|v>release.version){alert(h,"Установленная версия новее стабильного релиза. Понижение не выполняется.");return}
+        let existing=match &plan{Plan::Missing=>"Будет создана новая папка.",Plan::Empty=>"Будет использована пустая папка.",Plan::Existing{version:Some(_),..}=>"Это существующая установка. Замена только файлов приложения; предыдущие файлы будут сохранены для восстановления. Полностью закрой Hadal.",Plan::Existing{version:None,..}=>"Распознана структура старой установки Hadal без номера версии. Будут заменены только файлы приложения; полностью закрой Hadal."};
+        let message=format!("Скачать стабильный релиз {} ({} МиБ) с официального GitHub и установить в:\n{}\n\n{existing}\nПрофили, сессии и настройки не удаляются. Продолжить?",release.version.tag(),release.size.div_ceil(1024*1024),root.display());
+        if !confirm(h,"Подтвердить установку Hadal",&message){return}
+        let make_shortcut=checked(self.controls.shortcut);let launch=checked(self.controls.launch);
+        let phase=Arc::new(AtomicU8::new(installer_fs::DOWNLOAD));let cancel=Arc::new(AtomicBool::new(false));let progress=Arc::new(AtomicU64::new(0));let p=phase.clone();let c=cancel.clone();let n=progress.clone();let size=release.size;let profile=self.profile.clone();let(tx,rx)=mpsc::channel();
+        match std::thread::Builder::new().name("Hadal installer transaction".into()).spawn(move||{let _=tx.send(installer_fs::install(root,profile,plan,release,&n,&c,&p));}){Ok(_)=>{self.work=Some(Work{rx,phase,cancel,progress,size,make_shortcut,launch});SendMessageW(self.controls.progress,PBM_SETPOS,0,0);text(self.controls.status,"Скачиваю официальный пакет…");},Err(_)=>alert(h,"Не удалось начать установку.")};self.refresh();
+    }
+    unsafe fn recover(&mut self,h:HWND){if self.busy(){return}let root=match self.root(){Ok(root)=>root,Err(e)=>{alert(h,&e);return}};
+        if !root.join(installer_data::JOURNAL).exists(){alert(h,"В этой папке не обнаружена незавершённая установка.");return}
+        if !confirm(h,"Восстановить прежнюю версию",&format!("Восстановить предыдущие файлы Hadal из резервной копии в {}? Полностью закрой Hadal. Профили и неизвестные файлы не меняются.",root.display())){return}
+        let profile=self.profile.clone();let(tx,rx)=mpsc::channel();match std::thread::Builder::new().name("Hadal installer recovery".into()).spawn(move||{let _=tx.send(installer_fs::recover(&root,&profile));}){Ok(_)=>{self.recovery=Some(rx);text(self.controls.status,"Восстанавливаю предыдущую версию…");},Err(_)=>alert(h,"Не удалось начать восстановление.")}self.refresh();
+    }
+    unsafe fn tick(&mut self,h:HWND){
+        if let Some(result)=self.lookup.as_ref().and_then(|rx|match rx.try_recv(){Ok(r)=>Some(r),Err(mpsc::TryRecvError::Disconnected)=>Some(Err("Проверка прервана".into())),_=>None}){
+            self.lookup.take();match result{Ok(Some(r))=>{text(self.controls.version,&format!("Стабильный релиз: {} · {} МиБ",r.version.tag(),r.size.div_ceil(1024*1024)));text(self.controls.status,"Выбери папку и нажми «Установить». Подлинность пакета проверяется по SHA-256 GitHub.");self.release=Some(r);},Ok(None)=>{text(self.controls.version,"Стабильный релиз не найден");text(self.controls.status,"В публичном репозитории kpaakeh/Hadal пока нет доступного стабильного релиза. Повтори проверку после публикации.");},Err(e)=>{text(self.controls.version,"GitHub: ошибка проверки");text(self.controls.status,&e);}}self.refresh();
+        }
+        if let Some(w)=&self.work{let phase=w.phase.load(Ordering::Acquire);let downloaded=w.progress.load(Ordering::Acquire).min(w.size);let percent=downloaded.saturating_mul(100)/w.size.max(1);SendMessageW(self.controls.progress,PBM_SETPOS,percent as usize,0);
+            let status=match phase{installer_fs::DOWNLOAD=>format!("Скачивание… {} / {} МиБ · {}%",downloaded.div_ceil(1024*1024),w.size.div_ceil(1024*1024),percent),installer_fs::VERIFY=>"Проверяю SHA-256, файлы ZIP и номера сборки…".into(),installer_fs::COMMIT=>"Устанавливаю проверенные файлы; сохраняю резервную копию. Не закрывай установщик.".into(),_=>"Отменяю…".into()};if get_text(self.controls.status)!=status{text(self.controls.status,&status)}
+        }
+        if let Some(result)=self.work.as_ref().and_then(|w|match w.rx.try_recv(){Ok(r)=>Some(r),Err(mpsc::TryRecvError::Disconnected)=>Some(Err("Установка прервана.".into())),_=>None}){
+            let w=self.work.take().unwrap();match result{Ok(done)=>{
+                SendMessageW(self.controls.progress,PBM_SETPOS,100,0);let mut message=format!("Hadal {} установлен.\n{}",done.version.tag(),done.root.display());
+                if w.make_shortcut{match shortcut(&done.root){Ok(p)=>message+=&format!("\nЯрлык: {}",p.file_name().unwrap_or_default().to_string_lossy()),Err(e)=>message+=&format!("\nНе удалось создать ярлык: {e}")}}
+                if w.launch{match installer_fs::launch_installed(&done){Ok(_)=>message+="\nЗапуск запрошен.",Err(e)=>message+=&format!("\nНе удалось запустить Hadal: {e}")}}
+                text(self.controls.status,&message);MessageBoxW(h,wide(&message).as_ptr(),w!("Hadal установлен"),MB_OK|MB_ICONINFORMATION);
+            },Err(e)=>{SendMessageW(self.controls.progress,PBM_SETPOS,0,0);text(self.controls.status,&e);if w.phase.load(Ordering::Acquire)!=installer_fs::CANCELLED{alert(h,&e);}}}
+            if self.close_after{self.close_after=false;DestroyWindow(h);return}self.refresh();
+        }else if self.work.is_some(){self.refresh();}
+        if let Some(result)=self.recovery.as_ref().and_then(|rx|match rx.try_recv(){Ok(r)=>Some(r),Err(mpsc::TryRecvError::Disconnected)=>Some(Err("Восстановление прервано.".into())),_=>None}){self.recovery.take();match result{Ok(())=>text(self.controls.status,"Прежние файлы восстановлены. Можно начать новую установку."),Err(e)=>{text(self.controls.status,&e);alert(h,&e);}}self.refresh();}
+    }
+}
+unsafe extern "system" fn wndproc(h:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
+    if msg==WM_NCCREATE{let cs=&*(lp as *const CREATESTRUCTW);SetWindowLongPtrW(h,GWLP_USERDATA,cs.lpCreateParams as isize);return DefWindowProcW(h,msg,wp,lp)}
+    let pointer=GetWindowLongPtrW(h,GWLP_USERDATA)as *mut State;if pointer.is_null(){return DefWindowProcW(h,msg,wp,lp)}let s=&mut *pointer;
+    match msg{
+        WM_CREATE=>if s.init(h){0}else{-1},
+        WM_TIMER if wp==TIMER=>{s.tick(h);0},
+        WM_DPICHANGED=>{let r=&*(lp as *const RECT);SetWindowPos(h,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);s.layout(h);0},
+        WM_COMMAND=>{match wp&0xffff{BROWSE=>if !s.busy(){match choose(h){Ok(Some(path))=>text(s.controls.path,&path.to_string_lossy()),Ok(None)=>{},Err(e)=>alert(h,&e)}},INSTALL=>s.install(h),CHECK=>s.check(),CANCEL=>s.cancel(h,false),RECOVER=>s.recover(h),_=>{}}0},
+        WM_CTLCOLORSTATIC=>{let dc=wp as HDC;SetBkMode(dc,TRANSPARENT as i32);SetTextColor(dc,GetSysColor(COLOR_WINDOWTEXT));GetSysColorBrush(COLOR_WINDOW)as isize},
+        WM_CLOSE=>{s.cancel(h,true);0},
+        WM_DESTROY=>{KillTimer(h,TIMER);if !s.font.is_null(){DeleteObject(s.font);}if !s.title_font.is_null(){DeleteObject(s.title_font);}PostQuitMessage(0);0},
+        _=>DefWindowProcW(h,msg,wp,lp),
+    }
+}
+fn main(){unsafe{
+    let co=CoInitializeEx(None,COINIT_APARTMENTTHREADED);if co.is_err(){alert(null_mut(),"Не удалось инициализировать Windows COM.");return}
+    let local=match known(&FOLDERID_LocalAppData){Ok(p)=>p,Err(e)=>{alert(null_mut(),&e);CoUninitialize();return}};
+    let mut state=Box::new(State::new(local.join("Hadal"),local.join("Programs").join("Hadal")));
+    let mut common=INITCOMMONCONTROLSEX{dwSize:std::mem::size_of::<INITCOMMONCONTROLSEX>()as u32,dwICC:ICC_PROGRESS_CLASS|ICC_STANDARD_CLASSES};InitCommonControlsEx(&mut common);
+    let inst=GetModuleHandleW(null());let class=w!("HadalInstallerNative");let icon=LoadIconW(inst,1usize as *const u16);let wc=WNDCLASSEXW{cbSize:std::mem::size_of::<WNDCLASSEXW>()as u32,style:CS_HREDRAW|CS_VREDRAW,lpfnWndProc:Some(wndproc),cbClsExtra:0,cbWndExtra:0,hInstance:inst,hIcon:icon,hCursor:LoadCursorW(null_mut(),IDC_ARROW),hbrBackground:GetSysColorBrush(COLOR_WINDOW),lpszMenuName:null(),lpszClassName:class,hIconSm:icon};
+    if RegisterClassExW(&wc)==0{alert(null_mut(),"Не удалось создать класс окна установщика.");CoUninitialize();return}
+    let style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;let mut rect=RECT{left:0,top:0,right:632,bottom:423};AdjustWindowRectEx(&mut rect,style,0,0);
+    let h=CreateWindowExW(0,class,w!("Hadal Installer"),style,CW_USEDEFAULT,CW_USEDEFAULT,rect.right-rect.left,rect.bottom-rect.top,null_mut(),null_mut(),inst,(&mut *state as *mut State).cast());
+    if h.is_null(){alert(null_mut(),"Не удалось открыть окно установщика.");CoUninitialize();return}
+    let dpi=GetDpiForWindow(h).max(96)as i32;let mut r=RECT{left:0,top:0,right:632*dpi/96,bottom:423*dpi/96};AdjustWindowRectEx(&mut r,style,0,0);SetWindowPos(h,null_mut(),0,0,r.right-r.left,r.bottom-r.top,SWP_NOMOVE|SWP_NOZORDER);ShowWindow(h,SW_SHOW);UpdateWindow(h);
+    let mut m:MSG=std::mem::zeroed();while GetMessageW(&mut m,null_mut(),0,0)>0{if IsDialogMessageW(h,&m)==0{TranslateMessage(&m);DispatchMessageW(&m);}}
+    CoUninitialize();
+}}

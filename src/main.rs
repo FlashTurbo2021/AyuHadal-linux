@@ -1,6 +1,11 @@
 #![windows_subsystem = "windows"]
 //! Hadal • native desktop client for Telegram.
 mod accounts;
+mod update_data;
+mod update_http;
+mod update_install;
+mod update_winfile;
+mod updater;
 mod account_data;
 mod calls;
 mod calls_worker;
@@ -78,6 +83,8 @@ mod motion;
 mod navigation;
 mod network;
 mod notice;
+mod notice_data;
+mod tray;
 mod options;
 mod paste;
 mod pictures;
@@ -149,6 +156,7 @@ const TYPE: usize = 102;
 const STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 
 struct App {
+    updater: RefCell<updater::State>,
     account_ui: accounts::AccountUi,
     secret: RefCell<secret_chat::State>,
     calls: RefCell<calls::State>,
@@ -465,6 +473,7 @@ impl App {
             return;
         }
         if self.call_control_hit(x,y){self.call_menu();return;}
+        if self.update_button_hit(x,y){self.update_action();return;}
         if self.panel.open() {
             self.settings_click(self.settings_hit(x, y));
             return;
@@ -838,7 +847,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
     let a = &*raw;
     let g = a.geo.get();
-    if msg==privacy::SESSION_CHANGE && wp==privacy::SESSION_LOCK {a.live_location_stop();a.lock_app();return 0}
+    if a.tray_taskbar_message(msg){return 0}
+    if msg==tray::CALLBACK{a.tray_callback(wp,lp);return 0}
+    if msg==WM_CLOSE&&a.tray_close(){return 0}
+    if msg==privacy::SESSION_CHANGE&&wp==privacy::SESSION_LOCK{a.notice_session_lock(true);a.live_location_stop();a.lock_app();return 0}
+    if msg==privacy::SESSION_CHANGE&&wp==8{a.notice_session_lock(false);return 0}
     if a.locked.get() {
         match msg {
             WM_LBUTTONDOWN=>{if a.lock_hit(g.unit(lp as i16 as i32),g.unit((lp>>16)as i16 as i32)){a.unlock_app();}return 0},
@@ -856,6 +869,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 DestroyWindow(hwnd);
             }
         }
+        WM_TIMER if wp == timer_ids::UPDATE => a.update_tick(),
         WM_TIMER if wp == timer_ids::CHECKPOINT => {
             a.dev_archive_verify();
             if a.resume.borrow().loaded {
@@ -898,8 +912,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
         }
         notice::OPEN => a.open_notice(wp),
+        notice::DISMISS=>a.dismiss_notice(wp),
         WM_TIMER if wp == contacts::TIMER => a.contact_tick(),
-        WM_TIMER if wp == notice::TIMER => a.hide_notice(),
+        WM_TIMER if wp == notice::TIMER => a.notice_tick(),
+        WM_TIMER if wp == tray::TIMER => a.tray_tick(),
         network::NEW => a.drain(),
         pictures::READY => {
             a.files.borrow_mut().pictures.drain();
@@ -942,7 +958,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 a.viewed();
             } else {
                 if let Ok(mut ui)=a.ui.try_borrow_mut(){ui.revealed.clear();}
-                a.redraw();
+                a.notice_hide_quiet();a.redraw();
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
@@ -958,7 +974,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_SIZE => {
             if wp == SIZE_MINIMIZED as usize {
-                a.hide_gallery();
+                if a.tray_minimize(){return 0}
+                a.hide_gallery();a.notice_hide_quiet();
                 if let Ok(mut ui)=a.ui.try_borrow_mut(){ui.revealed.clear();ui.media_revealed.clear();}
             }
             if wp != SIZE_MINIMIZED as usize {
@@ -1036,7 +1053,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             GetCursorPos(&mut pt);
             ScreenToClient(hwnd, &mut pt);
             let (x, y) = (g.unit(pt.x), g.unit(pt.y));
-            let hit = if a.call_control_hit(x,y)||a.pinned_hit(x,y){true}else if a.contact_is_open()&&(a.contact_overlay()||x>=g.side) {true} else if a.picker_contains(x,y) {true} else if a.panel.open() {
+            let hit = if a.call_control_hit(x,y)||a.update_button_hit(x,y)||a.pinned_hit(x,y){true}else if a.contact_is_open()&&(a.contact_overlay()||x>=g.side) {true} else if a.picker_contains(x,y) {true} else if a.panel.open() {
                 a.settings_hit(x, y) != 0
             } else if a.nav_hit(x, y) {
                 true
@@ -1098,6 +1115,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             DestroyWindow(hwnd);
         }
         WM_DESTROY => {
+            a.hide_notice();a.tray_stop();
+            KillTimer(hwnd, timer_ids::UPDATE);
+            a.update_stop();
             a.privacy_stop();
             a.hide_gallery();
             a.disconnect();
@@ -1173,6 +1193,7 @@ unsafe fn create() -> Result<Box<App>, u32> {
     }
     let geo = Geo::from_pixels(width, height, dpi);
     let app = Box::new(App {
+        updater: RefCell::default(),
         contact_ui: RefCell::default(),
         checklist_state:RefCell::default(),
         poll_voters_state:RefCell::default(),
@@ -1265,6 +1286,8 @@ fn main() {
         if arg == "--article-webp-worker" {
             std::process::exit(if articles::webp_anim::worker().is_ok(){0}else{2});
         }
+        if arg == "--update-worker" { std::process::exit(update_install::worker()); }
+        if arg == "--update-recover" { std::process::exit(update_install::recovery()); }
         if arg == "--mcp" {
             mcp::run();
             return;
@@ -1277,6 +1300,9 @@ fn main() {
             std::process::exit(if valid { 0 } else { 1 });
         }
         let hidden = arg == "--bench" || arg == "--motion-bench" || arg == "--ipc-check";
+        let updating_from = if arg == "--update-post" {std::env::args_os().nth(2)} else {None};
+        if arg == "--update-post" && updating_from.is_none() {std::process::exit(2);}
+        if !hidden && updating_from.is_none() && !update_install::preflight(){return;}
         let a = create().unwrap_or_else(|_| {
             if !hidden {
                 MessageBoxW(
@@ -1311,6 +1337,8 @@ fn main() {
             ShowWindow(a.hwnd, SW_SHOWNORMAL);
             a.sync_motion();
             UpdateWindow(a.hwnd);
+            if let Some(stage)=updating_from.as_deref(){if update_install::post_start(stage).is_err(){DestroyWindow(a.hwnd);return;}}
+            a.update_start();
         }
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

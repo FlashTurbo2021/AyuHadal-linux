@@ -1,0 +1,347 @@
+//! Release preparation and isolated post-exit updater. It never writes
+//! profile data and never executes arbitrary archive contents or scripts.
+use crate::{update_data::{self,Release,Version,FILES},update_http};
+use std::{
+    fs::{self,File,OpenOptions},
+    io::{Read,Seek,SeekFrom,Write},
+    path::{Path,PathBuf},os::windows::{ffi::OsStrExt,fs::{OpenOptionsExt,MetadataExt},process::CommandExt},
+    process::{self,Child,Command,Stdio},
+    sync::atomic::{AtomicBool,AtomicU64},thread,time::{Duration,Instant,SystemTime,UNIX_EPOCH},
+};
+use windows_sys::{core::w,Win32::{
+    Foundation::{CloseHandle,HANDLE,WAIT_OBJECT_0,WAIT_TIMEOUT},
+    Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT,FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,MOVEFILE_REPLACE_EXISTING,MOVEFILE_WRITE_THROUGH,MoveFileExW},
+    System::Threading::{OpenProcess,QueryFullProcessImageNameW,WaitForSingleObject,PROCESS_QUERY_LIMITED_INFORMATION,PROCESS_SYNCHRONIZE,CREATE_NO_WINDOW},
+    UI::WindowsAndMessaging::{MessageBoxW,MB_ICONERROR,MB_ICONWARNING},
+}};
+const STAGE:&str=".hadal-update-";
+const PACKAGE:&str="package.zip";
+const WORKER:&str="Updater.exe";
+const RECOVERY:&str="Recovery.exe";
+const MARKERS:[&str;8]=["ready","commit","backup-complete","started","done","recover-ready","operation.lock","error"];
+type Result<T>=std::result::Result<T,String>;
+pub fn current()->Version{Version::installed(env!("HADAL_BUILD")).expect("Hadal build version")}
+fn wide(p:&Path)->Vec<u16>{p.as_os_str().encode_wide().chain([0]).collect()}
+fn msg(s:&str)->Vec<u16>{s.encode_utf16().chain([0]).collect()}
+fn ioerr(s:&str,e:std::io::Error)->String{format!("{s}: {e}")}
+fn is_name(p:&Path,name:&str)->bool{p.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case(name))}
+fn no_reparse(m:&fs::Metadata)->bool{m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT==0}
+fn dir(p:&Path)->bool{fs::symlink_metadata(p).is_ok_and(|m|m.is_dir()&&no_reparse(&m))}
+fn regular(p:&Path)->bool{fs::symlink_metadata(p).is_ok_and(|m|m.is_file()&&no_reparse(&m))}
+fn stage_name(s:&str)->bool{
+    let Some(s)=s.strip_prefix(STAGE)else{return false};
+    let Some((pid,stamp))=s.split_once('-')else{return false};
+    !pid.is_empty()&&!stamp.is_empty()&&pid.len()<=10&&stamp.len()<=24&&pid.bytes().all(|b|b.is_ascii_digit())&&stamp.bytes().all(|b|b.is_ascii_digit())
+}
+fn install_root()->Result<PathBuf>{
+    let exe=std::env::current_exe().map_err(|e|ioerr("Не удалось определить путь Hadal",e))?;
+    if !is_name(&exe,"Hadal.exe")||!regular(&exe){return Err("Обновление работает только для обычного Hadal.exe".into())}
+    let root=exe.parent().ok_or("Не найдена папка Hadal")?.to_owned();
+    if crate::update_winfile::lock_dirs(&root).is_err(){return Err("Папка приложения содержит недопустимую ссылку".into())}
+    Ok(root)
+}
+fn own_stage(worker:&str)->Result<(PathBuf,PathBuf)>{
+    let exe=std::env::current_exe().map_err(|e|ioerr("Не найден обновляющий процесс",e))?;
+    if !is_name(&exe,worker)||!regular(&exe){return Err("Обновляющий процесс запущен не из своей папки".into())}
+    let stage=exe.parent().ok_or("Не найдена временная папка")?.to_owned();
+    let root=stage.parent().ok_or("Не найдена папка Hadal")?.to_owned();
+    validate_stage(&root,&stage)?;
+    Ok((root,stage))
+}
+fn validate_stage(root:&Path,stage:&Path)->Result<()>{
+    if stage.parent()!=Some(root)||!stage.file_name().and_then(|x|x.to_str()).is_some_and(stage_name)||!dir(stage)||crate::update_winfile::lock_dirs(stage).is_err(){return Err("Небезопасный путь обновления".into())}
+    Ok(())
+}
+fn open_read(p:&Path)->Result<File>{
+    let f=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p).map_err(|e|ioerr("Не удалось открыть файл обновления",e))?;
+    let m=f.metadata().map_err(|e|ioerr("Не удалось проверить файл",e))?;
+    if !m.is_file()||!no_reparse(&m){return Err("Файл обновления является ссылкой или не является обычным файлом".into())}
+    Ok(f)
+}
+fn create_file(p:&Path)->Result<File>{
+    OpenOptions::new().write(true).create_new(true).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p).map_err(|e|ioerr("Не удалось создать файл обновления",e))
+}
+fn write_new(p:&Path,b:&[u8])->Result<()>{
+    let mut f=create_file(p)?;f.write_all(b).and_then(|_|f.sync_all()).map_err(|e|ioerr("Не удалось записать файл обновления",e))
+}
+fn marker(stage:&Path,name:&str)->Result<()>{write_new(&stage.join(name),b"Hadal native updater v1\n")}
+fn has(stage:&Path,name:&str)->bool{regular(&stage.join(name))}
+fn lock(stage:&Path)->Result<File>{
+    let f=OpenOptions::new().read(true).write(true).create(true).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(stage.join("operation.lock")).map_err(|e|ioerr("Обновление уже выполняется или папка недоступна",e))?;
+    let m=f.metadata().map_err(|e|ioerr("Не удалось проверить блокировку обновления",e))?;
+    if !m.is_file()||!no_reparse(&m){return Err("Небезопасный файл блокировки".into())}
+    Ok(f)
+}
+fn safe_remove(p:&Path){if regular(p){let _=fs::remove_file(p);}}
+/// Remove only names belonging to this updater. Never recursively delete an
+/// arbitrary directory or follow links.
+pub fn clean(stage:&Path){
+    let Some(root)=stage.parent()else{return};if validate_stage(root,stage).is_err(){return}
+    if has(stage,"backup-complete")&&!has(stage,"done"){return}
+    let Ok(dirs)=crate::update_winfile::lock_dirs(stage)else{return};
+    let Ok(operation)=lock(stage)else{return};
+    for d in ["new","backup","restore"]{
+        let d=stage.join(d);if let Ok(locks)=crate::update_winfile::lock_dirs(&d){for name in FILES{safe_remove(&d.join(name));}drop(locks);let _=fs::remove_dir(&d);}
+    }
+    for n in [PACKAGE,WORKER,RECOVERY]{safe_remove(&stage.join(n));}
+    for n in MARKERS {if n!="operation.lock"{safe_remove(&stage.join(n));}}
+    drop(operation);safe_remove(&stage.join("operation.lock"));drop(dirs);
+    let _=fs::remove_dir(stage);
+}
+fn copy_locked(source:&Path,dest:&Path,max:u64)->Result<()>{
+    let mut f=open_read(source)?;
+    let len=f.metadata().map_err(|e|ioerr("Не удалось проверить размер",e))?.len();
+    if len==0||len>max{return Err("Недопустимый размер файла".into())}
+    let mut out=create_file(dest)?;
+    let n=std::io::copy(&mut f,&mut out).map_err(|e|ioerr("Не удалось скопировать файл",e))?;
+    if n!=len{return Err("Размер копии изменился".into())}
+    out.sync_all().map_err(|e|ioerr("Не удалось сохранить копию",e))
+}
+fn hash(f:&mut File)->Result<[u8;32]>{f.seek(SeekFrom::Start(0)).map_err(|e|ioerr("Не удалось перечитать файл",e))?;crate::update_winfile::sha256(f)}
+fn verify_zip(stage:&Path,rel:&Release)->Result<File>{
+    let mut f=open_read(&stage.join(PACKAGE))?;
+    if f.metadata().map_err(|e|ioerr("Не удалось проверить пакет",e))?.len()!=rel.size||hash(&mut f)?!=rel.digest{return Err("SHA-256 или размер пакета не совпадает с GitHub".into())}
+    f.seek(SeekFrom::Start(0)).map_err(|e|ioerr("Не удалось перечитать пакет",e))?;
+    Ok(f)
+}
+pub fn prepare(rel:&Release,progress:&AtomicU64,cancel:&AtomicBool)->Result<PathBuf>{
+    let root=install_root()?;
+    // Require a complete portable installation, otherwise refuse to replace
+    // anything (including a possibly unrelated file of the same name).
+    if FILES.iter().any(|name|!regular(&root.join(name))){return Err("Распакуй полный комплект Hadal в обычную папку перед обновлением".into())}
+    let stamp=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"Неверное системное время")?.as_nanos();
+    let stage=root.join(format!("{STAGE}{}-{stamp}",process::id()));
+    fs::create_dir(&stage).map_err(|e|ioerr("Папка Hadal недоступна для обновления",e))?;
+    let result=(||->Result<()>{
+        validate_stage(&root,&stage)?;
+        let _dirs=crate::update_winfile::lock_dirs(&stage)?;
+        let _operation=lock(&stage)?;
+        let mut f=create_file(&stage.join(PACKAGE))?;
+        update_http::download(rel,&mut f,progress,cancel)?;
+        f.sync_all().map_err(|e|ioerr("Не удалось завершить загрузку",e))?;drop(f);
+        verify_zip(&stage,rel)?;
+        if cancel.load(std::sync::atomic::Ordering::Acquire){return Err("Обновление отменено".into())}
+        copy_locked(&root.join("Hadal.exe"),&stage.join(WORKER),update_data::MAX_PACKAGE)?;
+        Ok(())
+    })();
+    match result {Ok(())=>Ok(stage),Err(e)=>{clean(&stage);Err(e)}}
+}
+fn hex(digest:&[u8;32])->String{digest.iter().map(|n|format!("{n:02x}")).collect()}
+pub fn launch(stage:&Path,rel:&Release)->Result<Child>{
+    let root=install_root()?;validate_stage(&root,stage)?;
+    let _dirs=crate::update_winfile::lock_dirs(stage)?;
+    if !regular(&stage.join(WORKER)) {return Err("Нет проверенного помощника обновления".into())}
+    let mut a=open_read(&root.join("Hadal.exe"))?;let mut b=open_read(&stage.join(WORKER))?;
+    if hash(&mut a)?!=hash(&mut b)?{return Err("Помощник обновления не совпал с текущим Hadal".into())}
+    // Locks remain held through CreateProcess: the verified helper cannot
+    // be replaced between verification and execution.
+    Command::new(stage.join(WORKER)).current_dir(&root)
+        .arg("--update-worker").arg(process::id().to_string()).arg(rel.version.tag()).arg(hex(&rel.digest)).arg(rel.size.to_string())
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW)
+        .spawn().map_err(|e|ioerr("Не удалось запустить помощник обновления",e))
+}
+pub fn ready(stage:&Path)->bool{has(stage,"ready")}
+pub fn commit(stage:&Path)->Result<()>{if !ready(stage){return Err("Помощник не готов".into())}marker(stage,"commit")}
+pub fn error(stage:&Path)->Option<String>{
+    let mut f=open_read(&stage.join("error")).ok()?;
+    let mut b=String::new();std::io::Read::by_ref(&mut f).take(4096).read_to_string(&mut b).ok()?;Some(b)
+}
+fn log_error(stage:&Path,e:&str){let _=write_new(&stage.join("error"),e.as_bytes());}
+fn alert(e:&str){unsafe{MessageBoxW(std::ptr::null_mut(),msg(e).as_ptr(),w!("Hadal · Обновление"),MB_ICONERROR);}}
+struct Parent(HANDLE);
+impl Drop for Parent{fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
+fn parent(pid:u32,root:&Path)->Result<Parent>{
+    if pid==0||pid==process::id(){return Err("Неверный родительский процесс".into())}
+    let handle=unsafe{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_SYNCHRONIZE,0,pid)};
+    if handle.is_null(){return Err("Родительский Hadal уже вышел".into())}
+    let p=Parent(handle);
+    let mut name=vec![0u16;32768];let mut len=name.len()as u32;
+    if unsafe{QueryFullProcessImageNameW(p.0,0,name.as_mut_ptr(),&mut len)}==0{return Err("Не удалось проверить родительский процесс".into())}
+    let name=PathBuf::from(std::ffi::OsString::from_wide(&name[..len as usize]));
+    let expected=fs::canonicalize(root.join("Hadal.exe")).map_err(|e|ioerr("Не найден Hadal",e))?;
+    let actual=fs::canonicalize(name).map_err(|e|ioerr("Не удалось проверить родительский путь",e))?;
+    if actual!=expected{return Err("Родитель процесса не совпал с Hadal".into())}
+    Ok(p)
+}
+use std::os::windows::ffi::OsStringExt;
+fn wait_exit(parent:&Parent,stage:&Path,require_commit:bool)->Result<()>{
+    let start=Instant::now();
+    loop{
+        let r=unsafe{WaitForSingleObject(parent.0,250)};
+        if r==WAIT_OBJECT_0{
+            if require_commit&&!has(stage,"commit"){return Err("Hadal закрыт без подтверждения установки".into())}
+            return Ok(())
+        }
+        if r!=WAIT_TIMEOUT||start.elapsed()>Duration::from_secs(300){return Err("Hadal не завершил работу".into())}
+    }
+}
+fn extract(stage:&Path,rel:&Release)->Result<()>{
+    let f=verify_zip(stage,rel)?;
+    let mut bytes=Vec::new();f.take(rel.size+1).read_to_end(&mut bytes).map_err(|e|ioerr("Не удалось прочитать пакет",e))?;
+    if bytes.len()as u64!=rel.size{return Err("Неполный пакет обновления".into())}
+    let entries=update_data::entries(&bytes).ok_or("Пакет обновления повреждён или содержит неподдерживаемые файлы")?;
+    let dest=stage.join("new");fs::create_dir(&dest).map_err(|e|ioerr("Не удалось создать папку извлечения",e))?;
+    let _dest=crate::update_winfile::lock_dirs(&dest)?;
+    for entry in entries{write_new(&dest.join(entry.name),entry.bytes)?;}
+    if crate::update_winfile::file_version(&dest.join("Hadal.exe"))?!=rel.version||crate::update_winfile::file_product(&dest.join("Hadal.exe"))?!="Hadal"{return Err("Версия или имя Hadal.exe не совпали с релизом GitHub".into())}
+    Ok(())
+}
+fn backup(root:&Path,stage:&Path)->Result<()>{
+    let backup=stage.join("backup");fs::create_dir(&backup).map_err(|e|ioerr("Не удалось создать резервную копию",e))?;
+    let _backup=crate::update_winfile::lock_dirs(&backup)?;
+    // Copy and flush every original BEFORE touching a single runtime file.
+    for name in FILES{copy_locked(&root.join(name),&backup.join(name),update_data::MAX_PACKAGE)?;}
+    marker(stage,"backup-complete")
+}
+fn move_replace(source:&Path,target:&Path)->Result<()>{
+    if !regular(source){return Err("Исходный файл обновления отсутствует или является ссылкой".into())}
+    match fs::symlink_metadata(target){
+        Ok(m) if m.is_file()&&no_reparse(&m)=>{},
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{}, // rollback can restore a missing member
+        _=>return Err("Целевой файл обновления не является обычным файлом".into())
+    }
+    let s=wide(source);let t=wide(target);
+    if unsafe{MoveFileExW(s.as_ptr(),t.as_ptr(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)}==0{
+        return Err(ioerr("Не удалось атомарно заменить файл",std::io::Error::last_os_error()))
+    }
+    Ok(())
+}
+fn restore_file(root:&Path,stage:&Path,name:&str)->Result<()>{
+    let backup=stage.join("backup");let restore=stage.join("restore");
+    let _backup=crate::update_winfile::lock_dirs(&backup)?;
+    if !dir(&restore){fs::create_dir(&restore).map_err(|e|ioerr("Не удалось создать папку восстановления",e))?;}
+    let _restore=crate::update_winfile::lock_dirs(&restore)?;
+    // If a member was never replaced (e.g. another instance has the DLL
+    // mapped), its intact original is already restored. Avoid attempting an
+    // unnecessary rename of that mapped file.
+    if let (Ok(mut old),Ok(mut installed))=(open_read(&backup.join(name)),open_read(&root.join(name))){
+        if let (Ok(a),Ok(b))=(hash(&mut old),hash(&mut installed)){if a==b{return Ok(())}}
+    }
+    let dest=restore.join(name);
+    if regular(&dest){safe_remove(&dest);}
+    // Keep originals in backup untouched until successful recovery, so even
+    // interrupted rollback is repeatable.
+    copy_locked(&backup.join(name),&dest,update_data::MAX_PACKAGE)?;
+    move_replace(&dest,&root.join(name))
+}
+fn restore(root:&Path,stage:&Path)->bool{update_data::restore_group(|name|restore_file(root,stage,name))}
+fn restart_old(root:&Path)->Result<()>{
+    Command::new(root.join("Hadal.exe")).current_dir(root).spawn().map(|_|()).map_err(|e|ioerr("Не удалось перезапустить Hadal",e))
+}
+fn restart_new(root:&Path,stage:&Path)->Result<()>{
+    let name=stage.file_name().ok_or("Нет имени временной папки")?;
+    let mut child=Command::new(root.join("Hadal.exe")).current_dir(root).arg("--update-post").arg(name).spawn().map_err(|e|ioerr("Не удалось запустить новую версию",e))?;
+    let start=Instant::now();
+    loop{
+        if has(stage,"started"){return Ok(())}
+        match child.try_wait(){Ok(Some(_))=>return Err("Новая версия завершилась до подтверждения запуска".into()),Err(e)=>{let _=child.kill();let _=child.wait();return Err(ioerr("Не удалось проверить запуск новой версии",e))},_=>{}}
+        if start.elapsed()>Duration::from_secs(60){
+            let _=child.kill();let _=child.wait();
+            return Err("Новая версия не подтвердила запуск".into())
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+fn install(root:&Path,stage:&Path)->Result<()>{
+    let _new=crate::update_winfile::lock_dirs(&stage.join("new"))?;
+    if let Err(e)=backup(root,stage){
+        // No original was changed if the full backup failed.
+        if marker(stage,"done").is_ok(){let _=restart_old(root);}
+        return Err(format!("Обновление не начато, предыдущие файлы не изменены. {e}"))
+    }
+    match update_data::replace_group(|name|move_replace(&stage.join("new").join(name),&root.join(name)),|name|restore_file(root,stage,name)){
+        Ok(())=>{},
+        Err((e,true))=>{marker(stage,"done")?;let _=restart_old(root);return Err(format!("Обновление отменено, восстановлена предыдущая версия. {e}"))}
+        Err((e,false))=>return Err(format!("Обновление прервано. Не все файлы восстановлены; резервная копия сохранена. Повторный запуск Hadal восстановит предыдущую версию. {e}"))
+    }
+    match restart_new(root,stage){
+        Ok(())=>{marker(stage,"done")?;Ok(())}
+        Err(e)=>{
+            if restore(root,stage){marker(stage,"done")?;let _=restart_old(root);Err(format!("Новая версия не запустилась, восстановлена предыдущая. {e}"))}
+            else{Err(format!("Новая версия не запустилась; резервная копия сохранена. Повторный запуск Hadal продолжит восстановление. {e}"))}
+        }
+    }
+}
+fn worker_inner(args:Vec<std::ffi::OsString>)->Result<()>{
+    let (root,stage)=own_stage(WORKER)?;
+    let result=(||->Result<()>{
+        if args.len()!=4{return Err("Некорректные параметры помощника".into())}
+        let pid=args[0].to_str().and_then(|v|v.parse::<u32>().ok()).ok_or("Неверный PID")?;
+        let version=args[1].to_str().and_then(Version::parse_tag).ok_or("Неверный тег обновления")?;
+        let digest=update_data::parse_digest(&format!("sha256:{}",args[2].to_str().ok_or("Нет SHA-256")?)).ok_or("Неверный SHA-256")?;
+        let size=args[3].to_str().and_then(|s|s.parse::<u64>().ok()).filter(|n|*n>0&&*n<=update_data::MAX_PACKAGE).ok_or("Неверный размер")?;
+        let rel=Release{version,digest,size};
+        let _dirs=crate::update_winfile::lock_dirs(&stage)?;
+        let _operation=lock(&stage)?;
+        let parent=parent(pid,&root)?;
+        // Resolve the release again through the pinned repository; never
+        // trust a manually supplied digest as the source of authorization.
+        if update_http::latest(current())?!=Some(rel.clone()){return Err("Релиз GitHub изменился; проверь обновления снова".into())}
+        extract(&stage,&rel)?;
+        marker(&stage,"ready")?;
+        wait_exit(&parent,&stage,true)?;
+        install(&root,&stage)
+    })();
+    if let Err(e)=&result{log_error(&stage,e);if has(&stage,"commit"){alert(e);}}
+    result
+}
+pub fn worker()->i32{if worker_inner(std::env::args_os().skip(2).collect()).is_ok(){0}else{2}}
+
+/// New process only acknowledges after real UI startup has succeeded. It
+/// accepts a basename of a stage under its own installation, never a path.
+pub fn post_start(name:&std::ffi::OsStr)->Result<()>{
+    if !name.to_str().is_some_and(stage_name){return Err("Некорректный идентификатор обновления".into())}
+    let root=install_root()?;let stage=root.join(name);validate_stage(&root,&stage)?;
+    if !has(&stage,"commit")||!has(&stage,"backup-complete")||has(&stage,"done"){return Err("Нет активной операции обновления".into())}
+    marker(&stage,"started")
+}
+fn stages(root:&Path)->Vec<PathBuf>{
+    fs::read_dir(root).into_iter().flatten().filter_map(|e|e.ok()).filter(|e|e.file_name().to_str().is_some_and(stage_name)&&e.file_type().is_ok_and(|t|t.is_dir())).take(64).map(|e|e.path()).filter(|p|validate_stage(root,p).is_ok()).collect()
+}
+pub fn cleanup_finished(){if let Ok(root)=install_root(){for p in stages(&root){
+    let abandoned=!has(&p,"commit")&&!has(&p,"backup-complete")&&fs::metadata(&p).ok().and_then(|m|m.modified().ok()).and_then(|t|t.elapsed().ok()).is_some_and(|age|age>Duration::from_secs(24*60*60));
+    if has(&p,"done")||abandoned{clean(&p);}
+}}}
+
+/// Recover on ordinary startup if an earlier installer was forcibly stopped
+/// between atomic moves. Use a copy of the currently executing EXE, never
+/// execute leftover staged content selected by a directory name.
+pub fn preflight()->bool{
+    let Ok(root)=install_root()else{return true};
+    for stage in stages(&root){
+        if has(&stage,"done"){clean(&stage);continue}
+        if !has(&stage,"commit"){continue}
+        let dirs=match crate::update_winfile::lock_dirs(&stage){Ok(v)=>v,Err(e)=>{alert(&e);return false}};
+        let operation=match lock(&stage){Ok(x)=>x,Err(_)=>{unsafe{MessageBoxW(std::ptr::null_mut(),w!("Hadal ещё обновляется. Повтори запуск после завершения."),w!("Hadal"),MB_ICONWARNING);}return false}};
+        if !has(&stage,"backup-complete"){drop(operation);drop(dirs);clean(&stage);continue}
+        let recovery=stage.join(RECOVERY);safe_remove(&recovery);
+        if let Err(e)=copy_locked(&root.join("Hadal.exe"),&recovery,update_data::MAX_PACKAGE){alert(&e);return false}
+        safe_remove(&stage.join("recover-ready"));
+        let mut child=match Command::new(&recovery).current_dir(&root).arg("--update-recover").arg(process::id().to_string()).creation_flags(CREATE_NO_WINDOW).spawn(){Ok(c)=>c,Err(e)=>{alert(&ioerr("Не удалось запустить восстановление",e));return false}};
+        drop(operation);drop(dirs);
+        let start=Instant::now();
+        while start.elapsed()<Duration::from_secs(10){
+            if has(&stage,"recover-ready"){return false}
+            if child.try_wait().ok().flatten().is_some(){break}
+            thread::sleep(Duration::from_millis(100));
+        }
+        let _=child.kill();let _=child.wait();alert("Не удалось подготовить восстановление предыдущей версии. Резервные файлы оставлены в папке обновления.");return false
+    }
+    true
+}
+fn recover_inner()->Result<()>{
+    let (root,stage)=own_stage(RECOVERY)?;
+    let pid=std::env::args_os().nth(2).and_then(|v|v.to_str().and_then(|v|v.parse::<u32>().ok())).ok_or("Нет PID восстановления")?;
+    // Parent holds the mutex briefly through launch, then releases it.
+    let _dirs=crate::update_winfile::lock_dirs(&stage)?;
+    let deadline=Instant::now()+Duration::from_secs(3);
+    let _operation=loop{match lock(&stage){Ok(v)=>break v,Err(e)=>{if Instant::now()>=deadline{return Err(e)}thread::sleep(Duration::from_millis(50));}}};
+    let p=parent(pid,&root)?;
+    if !has(&stage,"commit")||!has(&stage,"backup-complete")||has(&stage,"done"){return Err("Нет незавершённого обновления".into())}
+    marker(&stage,"recover-ready")?;
+    wait_exit(&p,&stage,false)?;
+    if !restore(&root,&stage){return Err("Не все файлы предыдущей версии восстановлены. Резервная копия сохранена.".into())}
+    marker(&stage,"done")?;
+    restart_old(&root)
+}
+pub fn recovery()->i32{match recover_inner(){Ok(())=>0,Err(e)=>{alert(&e);2}}}

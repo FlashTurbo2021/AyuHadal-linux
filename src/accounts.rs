@@ -81,7 +81,7 @@ impl App {
             let _ = unsafe { self.checkpoint() };
         }
         unsafe {
-            self.hide_notice();
+            self.notice_disconnect();
         }
         self.resume.replace(Default::default());
         let old = self.session.borrow_mut().take();

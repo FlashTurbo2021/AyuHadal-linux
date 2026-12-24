@@ -400,6 +400,7 @@ impl App {
     }
     unsafe fn event(&self, mut v: Value) {
         if self.secret_event(&mut v){return;}
+        self.notice_metadata(&v);if self.notice_route_event(&v){return;}
         if self.account_event(&v)||self.call_event(&v){config::clear_value(&mut v);return;}
         if self.checklist_event(&v)||self.poll_voters_event(&v)||self.story_event(&v)||self.reader_media_event(&v){return;}
         self.live_location_event(&v);

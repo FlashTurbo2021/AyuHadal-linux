@@ -379,7 +379,7 @@ fn preauth_profiles() {
                 ctrl_enter: false,
                 avatars: false,
                 thumbnails: false,
-                motion: false
+                motion: false,minimize_to_tray:false,close_to_tray:false
             }
         );
         a.show_settings(settings::ACCOUNTS);
@@ -466,6 +466,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
         model.sort_live();
         assert!(model.may_send(model.ids[&222]));
         let app = App {
+            updater: RefCell::default(),
             account_ui: Default::default(),
             secret: Default::default(),
             calls: RefCell::default(),

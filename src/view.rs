@@ -58,10 +58,10 @@ pub unsafe fn sidebar(p: &Pen, m: &Model, t: &Theme, app: &App) {
     let folders = m.ready && !m.bot;
     if app.nav.open.get() {
         p.text(10, 6, 40, 43, "\u{e72b}", ICON, t.ink, DT_CENTER);
-        p.text(56, 5, s - 164, 44, "Темы", TITLE, t.ink, DT_LEFT);
+        if !app.update_button_visible(){p.text(56, 5, s - 164, 44, "Темы", TITLE, t.ink, DT_LEFT);}
         p.text(s - 103, 6, 46, 43, "\u{e72c}", ICON, t.secondary, DT_CENTER);
     } else if folders {
-        p.text(18, 5, s - 106, 44, m.folders.title(), TITLE, t.ink, DT_LEFT);
+        if !app.update_button_visible(){p.text(18, 5, s - 106, 44, m.folders.title(), TITLE, t.ink, DT_LEFT);}
         p.text(
             s - 93,
             6,
@@ -73,12 +73,13 @@ pub unsafe fn sidebar(p: &Pen, m: &Model, t: &Theme, app: &App) {
             DT_CENTER,
         );
     } else {
-        p.text(19, 5, 85, 44, "Чаты", TITLE, t.ink, DT_LEFT);
+        if !app.update_button_visible(){p.text(19, 5, 85, 44, "Чаты", TITLE, t.ink, DT_LEFT);}
     }
     if app.panel.hot() == 9 {
         p.pill(s - 51, 10, 35, 35, 10, t.picked, t.base);
     }
     p.text(s - 56, 6, 44, 43, "\u{e713}", ICON, t.secondary, DT_CENTER);
+    app.draw_update_button(p,t);
     p.pill(15, 57, s - 30, 39, 11, t.field, t.base);
     p.text(19, 57, 32, 39, "\u{e721}", TINY_ICON, t.soft, DT_CENTER);
     let empty = if app.nav.open.get() {

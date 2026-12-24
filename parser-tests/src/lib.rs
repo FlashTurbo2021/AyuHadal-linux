@@ -62,6 +62,8 @@ mod account_data;
 
 #[path="../../src/archive_data.rs"]
 mod archive_data;
+#[path="../../src/notice_data.rs"]
+mod notice_data;
 
 #[path="../../src/calls_data.rs"]
 mod calls_data;
@@ -88,3 +90,5 @@ mod reader_media_data;
 
 #[path="../../src/autoload_data.rs"] mod autoload_data;
 #[path="../../src/live_location_data.rs"] mod live_location_data;
+
+#[path="../../src/update_data.rs"] mod update_data;

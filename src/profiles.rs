@@ -41,6 +41,8 @@ pub struct Settings {
     pub avatars: bool,
     pub thumbnails: bool,
     pub motion: bool,
+    pub minimize_to_tray:bool,
+    pub close_to_tray:bool,
 }
 
 impl Default for Settings {
@@ -51,6 +53,7 @@ impl Default for Settings {
             avatars: true,
             thumbnails: true,
             motion: true,
+            minimize_to_tray:false,close_to_tray:false,
         }
     }
 }
@@ -212,6 +215,7 @@ fn decode_settings(bytes: &[u8]) -> Option<Settings> {
         avatars: value["avatars"].as_bool()?,
         thumbnails: value["thumbnails"].as_bool()?,
         motion: value["motion"].as_bool()?,
+        minimize_to_tray:value["minimize_to_tray"]==true,close_to_tray:value["close_to_tray"]==true,
     })
 }
 
@@ -224,7 +228,7 @@ fn encode_settings(s: Settings) -> Result<String> {
         "wallpaper": s.wallpaper,
         "ctrl_enter":s.ctrl_enter,"avatars": s.avatars,
         "thumbnails": s.thumbnails,
-        "motion": s.motion,
+        "motion": s.motion,"minimize_to_tray":s.minimize_to_tray,"close_to_tray":s.close_to_tray,
     })
     .to_string())
 }
@@ -631,7 +635,7 @@ mod tests {
                 ctrl_enter: false,
                 avatars: false,
                 thumbnails: true,
-                motion: false,
+                motion: false,minimize_to_tray:true,close_to_tray:false,
             };
             assert_eq!(
                 decode_settings(encode_settings(s).unwrap().as_bytes()),
