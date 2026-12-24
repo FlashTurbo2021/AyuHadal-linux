@@ -68,6 +68,7 @@ impl App {
     }
 
     pub fn disconnect(&self) {
+        crate::startup_timing::clear();
         crate::ui_bench::live_clear();
         unsafe{self.reading_reset();}
         self.local_extras.borrow_mut().clear();
@@ -122,6 +123,7 @@ impl App {
         if (IsWindowVisible(self.editor) != 0) != show || IsWindowVisible(self.hwnd) == 0 {
             ShowWindow(self.editor, if show { SW_SHOWNA } else { SW_HIDE });
         }
+        crate::startup_timing::editor_ready(self);
     }
     pub unsafe fn update_input(&self, text: &[u16]) {
         self.updating.set(true);
@@ -196,6 +198,7 @@ impl App {
         }
         self.disconnect();
         self.reset_model(&p.name, p.bot, false);
+        crate::startup_timing::connect();
         if !p.bot{match profiles::qr_proxy_backup(&p,None){Ok(mut backup)=>{if let Some(rows)=backup.as_array_mut(){self.account_ui.qr_restore.replace(std::mem::take(rows));self.account_ui.qr_restore_boot.set(!self.account_ui.qr_restore.borrow().is_empty());}config::clear_value(&mut backup);},Err(e)=>self.alert(&format!("Не удалось прочитать защищённую резервную копию прокси. {e}"))}}
         match Session::spawn(self.hwnd as isize, p, &self.retiring) {
             Ok(session) => {

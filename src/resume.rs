@@ -317,11 +317,22 @@ impl App {
         if self.resume.borrow().loaded {
             return;
         }
-        let Ok(data) = profiles::resume(p, me, None) else {
+        let startup_attempt=crate::startup_timing::resume_begin();
+        let startup_read=crate::startup_timing::timer();
+        let data=profiles::resume(p,me,None);
+        crate::startup_timing::finish(startup_read,crate::startup_timing::Span::Main);
+        let Ok(data) = data else {
+            crate::startup_timing::resume_done(startup_attempt,false,None,None);
             self.resume.borrow_mut().load_failed=true;self.input_visible();self.alert("Не удалось открыть сохранённые данные; редактор отключён. F5 повторяет чтение.");
             return;
         };
-        let aux=profiles::resume_aux(p,me,None);let fence=profiles::resume_fence(p,me,None);
+        let startup_read=crate::startup_timing::timer();
+        let aux=profiles::resume_aux(p,me,None);
+        crate::startup_timing::finish(startup_read,crate::startup_timing::Span::Aux);
+        let startup_read=crate::startup_timing::timer();
+        let fence=profiles::resume_fence(p,me,None);
+        crate::startup_timing::finish(startup_read,crate::startup_timing::Span::Fence);
+        let mut startup_apply=crate::startup_timing::timer();
         let fail_closed=crate::resume_data::auxiliary_fail_closed(fence.as_ref().ok(),aux.as_ref().ok(),data["aux_separated"]==true);
         let aux=aux.ok().filter(Value::is_object).unwrap_or_else(||json!({"dev_archive":data["dev_archive"],"file_tools":data["file_tools"]}));
         let mut r = self.resume.borrow_mut();
@@ -354,7 +365,13 @@ impl App {
         let unknown = r.recover.iter().filter(|v| v["failed"] != true).count();
         let mut bot_error = false;
         if p.bot {
-            if fail_closed{r.bot.clear();r.bot_loaded=true;r.bot_revoked=true;}else{match profiles::bot_history(p,me,None){
+            if fail_closed{r.bot.clear();r.bot_loaded=true;r.bot_revoked=true;}else{
+                crate::startup_timing::finish(startup_apply.take(),crate::startup_timing::Span::Apply);
+                let startup_read=crate::startup_timing::timer();
+                let snapshot=profiles::bot_history(p,me,None);
+                crate::startup_timing::finish(startup_read,crate::startup_timing::Span::Bot);
+                startup_apply=crate::startup_timing::timer();
+                match snapshot{
                 Ok(snapshot)=>{let legacy=data["bot"].is_array();r.bot.restore(snapshot.as_ref().unwrap_or(&data["bot"]),cutoff());r.bot_loaded=true;if legacy{r.bot_legacy=Some(data["bot"].clone());r.bot.dirty=true;}}
                 Err(_)=>{r.bot_read_failed=true;bot_error=true;if data["bot"].is_array(){r.bot_legacy=Some(data["bot"].clone());}}
             }}
@@ -363,8 +380,13 @@ impl App {
 
         }
         drop(r);
+        crate::startup_timing::finish(startup_apply,crate::startup_timing::Span::Apply);
+        let startup_finalize=crate::startup_timing::timer();
         self.persist_aux_now();self.input_visible();self.sync_draft_later();
         self.pump_bot_restore();
+        crate::startup_timing::finish(startup_finalize,crate::startup_timing::Span::Finalize);
+        crate::startup_timing::resume_done(startup_attempt,true,Some(fail_closed),p.bot.then_some(bot_error));
+        crate::startup_timing::editor_ready(self);
         if bot_error {
             self.alert("Не удалось открыть или перенести историю бота. Старый файл оставлен; вход и черновики не затронуты.");
         }

@@ -266,6 +266,7 @@ impl App {
                 let profile_status=crate::ui_bench::live_status();
                 rows.push(row(508,"\u{e946}","\u{41f}\u{440}\u{43e}\u{444}\u{438}\u{43b}\u{44c} \u{43f}\u{440}\u{43e}\u{438}\u{437}\u{432}\u{43e}\u{434}\u{438}\u{442}\u{435}\u{43b}\u{44c}\u{43d}\u{43e}\u{441}\u{442}\u{438} (30 \u{441})",if profile_status==1{"\u{421}\u{431}\u{43e}\u{440} \u{430}\u{433}\u{440}\u{435}\u{433}\u{430}\u{442}\u{43e}\u{432} \u{432}\u{44b}\u{43f}\u{43e}\u{43b}\u{43d}\u{44f}\u{435}\u{442}\u{441}\u{44f}"}else{"\u{411}\u{435}\u{437} \u{442}\u{435}\u{43a}\u{441}\u{442}\u{430} \u{438} \u{438}\u{434}\u{435}\u{43d}\u{442}\u{438}\u{444}\u{438}\u{43a}\u{430}\u{442}\u{43e}\u{440}\u{43e}\u{432}; \u{44d}\u{43a}\u{441}\u{43f}\u{43e}\u{440}\u{442} \u{432}\u{440}\u{443}\u{447}\u{43d}\u{443}\u{44e}"}));
                 if profile_status==2{rows.push(row(510,"\u{e8b5}","\u{42d}\u{43a}\u{441}\u{43f}\u{43e}\u{440}\u{442} \u{43f}\u{440}\u{43e}\u{444}\u{438}\u{43b}\u{44f} JSON","\u{422}\u{43e}\u{43b}\u{44c}\u{43a}\u{43e} \u{43b}\u{43e}\u{43a}\u{430}\u{43b}\u{44c}\u{43d}\u{44b}\u{435} \u{447}\u{438}\u{441}\u{43b}\u{43e}\u{432}\u{44b}\u{435} \u{430}\u{433}\u{440}\u{435}\u{433}\u{430}\u{442}\u{44b}"));}
+                if crate::startup_timing::available(){rows.push(row(511,"\u{e946}","\u{42d}\u{43a}\u{441}\u{43f}\u{43e}\u{440}\u{442} \u{437}\u{430}\u{43c}\u{435}\u{440}\u{43e}\u{432} \u{437}\u{430}\u{43f}\u{443}\u{441}\u{43a}\u{430}","\u{422}\u{43e}\u{43b}\u{44c}\u{43a}\u{43e} \u{43b}\u{43e}\u{43a}\u{430}\u{43b}\u{44c}\u{43d}\u{44b}\u{435} \u{447}\u{438}\u{441}\u{43b}\u{43e}\u{432}\u{44b}\u{435} \u{44d}\u{442}\u{430}\u{43f}\u{44b} \u{442}\u{435}\u{43a}\u{443}\u{449}\u{435}\u{433}\u{43e} \u{437}\u{430}\u{43f}\u{443}\u{441}\u{43a}\u{430}"));}
                 let (label,detail)=self.update_setting();
                 rows.push(row(506,"\u{e896}",&label,&detail));
                 rows.push(row(
@@ -421,6 +422,7 @@ impl App {
             509=>match file_ui::clipboard(self.hwnd,include_str!(concat!(env!("OUT_DIR"),"/hadal-notices.txt"))){Ok(())=>self.alert("Уведомления и ссылки этой сборки скопированы."),Err(e)=>self.alert(&e)},
             508=>if !self.locked.get()&&crate::ui_bench::live_status()!=1{self.close_settings();crate::ui_bench::live_start();},
             510=>crate::ui_bench::live_export(self),
+            511=>crate::startup_timing::export(self),
             507=>if let Err(e)=file_ui::clipboard(self.hwnd,env!("HADAL_BUILD")){self.alert(&e);},
             455=>self.shortcut_settings(),
             456=>self.prefs_export(),

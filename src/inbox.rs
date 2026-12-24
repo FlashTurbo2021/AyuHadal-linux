@@ -372,6 +372,7 @@ impl App {
                 }
             }
         }
+        crate::startup_timing::identified();
         self.restore_session(&p, me);
         self.secret_restore_cleanup();
         self.request_text_limits();

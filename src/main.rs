@@ -88,6 +88,7 @@ mod mcp_state;
 mod work_events;
 mod work_ui;
 mod ui_bench;
+mod startup_timing;
 mod media;
 mod autoload;
 mod autoload_data;
@@ -858,7 +859,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     if a.tray_taskbar_message(msg){return 0}
     if msg==tray::CALLBACK{a.tray_callback(wp,lp);return 0}
     if msg==WM_CLOSE&&a.tray_close(){return 0}
-    if msg==privacy::SESSION_CHANGE&&wp==privacy::SESSION_LOCK{a.notice_session_lock(true);a.live_location_stop();a.lock_app();return 0}
+    if msg==privacy::SESSION_CHANGE&&wp==privacy::SESSION_LOCK{startup_timing::lock();a.notice_session_lock(true);a.live_location_stop();a.lock_app();return 0}
     if msg==privacy::SESSION_CHANGE&&wp==8{a.notice_session_lock(false);return 0}
     if a.locked.get() {
         match msg {
@@ -958,7 +959,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let dc = BeginPaint(hwnd, &mut ps);
             a.render(dc, ps.rcPaint);
             accessibility::paint(a,dc,ps.rcPaint);
-            EndPaint(hwnd, &ps);ui_bench::history_painted(a,ps.rcPaint);
+            EndPaint(hwnd, &ps);ui_bench::history_painted(a,ps.rcPaint);startup_timing::painted(a,ps.rcPaint);
         }
         WM_PRINTCLIENT => {
             a.render(wp as HDC, client(hwnd));
@@ -1322,8 +1323,10 @@ unsafe fn offscreen(a: &App, inspect: impl FnOnce(HDC, i32, i32)) {
 /// checks logon SID, terminal session and canonical executable path both ways.
 fn activate_existing_window()->bool{bridge::request(&serde_json::json!({"op":"activate_existing_window","version":1})).is_ok_and(|v|v["activated"]==true)}
 fn main() {
+    let process_started=std::time::Instant::now();
     unsafe {
         let arg = std::env::args_os().nth(1).unwrap_or_default();
+        if arg=="--startup-timing"{startup_timing::begin(process_started);}
         if arg == "--tgs-worker" {
             std::process::exit(if tgs_worker::run().is_ok(){0}else{2});
         }
@@ -1381,6 +1384,7 @@ fn main() {
             }
             std::process::exit(1)
         });
+        startup_timing::created();
         if hidden {
             if arg == "--ipc-check" {
                 *a.endpoint.borrow_mut() = bridge::listen(a.hwnd as isize, IPC_MESSAGE).ok();
@@ -1408,6 +1412,7 @@ fn main() {
             ShowWindow(a.hwnd, SW_SHOWNORMAL);
             a.sync_motion();
             UpdateWindow(a.hwnd);
+            startup_timing::shown();
             if updating_from.is_some(){if let Err(e)=update_install::repair_start_menu(){a.alert(&format!("Hadal обновлён, но ярлык в меню «Пуск» не создан: {e}"));}}
             a.update_start();
         }

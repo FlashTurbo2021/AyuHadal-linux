@@ -165,6 +165,7 @@ impl App {
     }
     pub unsafe fn lock_app(&self){
         if !self.privacy.enabled()||self.locked.replace(true){return}
+        crate::startup_timing::lock();
         crate::ui_bench::live_clear();
         self.attachment_cancel();
         self.reading_reset();
