@@ -34,7 +34,25 @@ impl Route{
     pub fn topic_value(&self)->Value{if self.topic==0{Value::Null}else{json!({"@type":"messageTopicForum","forum_topic_id":self.topic})}}
     pub fn valid_chat(&self,v:&Value,me:i64)->bool{v["@type"]=="chat"&&n(&v["id"])==self.chat&&Kind::from_chat(v)==Some(self.kind)&&v["block_list"].is_null()&&v["is_blocked"]!=true&&(!self.reply||v["has_protected_content"]==false&&v["message_auto_delete_time"].as_i64()==Some(0))&&(v["message_sender_id"].is_null()||v["message_sender_id"]["@type"]=="messageSenderUser"&&n(&v["message_sender_id"]["user_id"])==me)}
     pub fn member_allowed(&self,v:&Value,regular:bool)->bool{let ok=match self.kind{Kind::Basic(id)=>v["@type"]=="basicGroup"&&n(&v["id"])==id&&v["is_active"]==true,Kind::Super(id)=>v["@type"]=="supergroup"&&n(&v["id"])==id&&v["is_channel"]==false&&v["is_direct_messages_group"]!=true&&v["restriction_info"].is_null()&&n(&v["paid_message_star_count"])==0&&v["is_forum"].as_bool()==Some(self.topic>0),_=>false};if !ok{return false}let st=&v["status"];match st["@type"].as_str(){Some("chatMemberStatusCreator")=>st["is_member"]==true,Some("chatMemberStatusAdministrator")=>true,Some("chatMemberStatusMember")=>regular,Some("chatMemberStatusRestricted")=>st["is_member"]==true&&st["permissions"]["can_send_basic_messages"]==true,_=>false}}
-    pub fn valid_topic(&self,v:&Value)->bool{let info=&v["info"];v["@type"]=="forumTopic"&&self.topic>0&&n(&info["chat_id"])==self.chat&&n(&info["forum_topic_id"])==i64::from(self.topic)&&info["is_closed"]==false&&info["is_hidden"]==false&&{let name=info["name"].as_str().unwrap_or("");let label=if name.trim().is_empty()&&info["is_general"]==true{"Общий"}else{name};safe_label(label,150).as_deref()==Some(&self.topic_name)}}
+    fn valid_topic_info(&self,info:&Value)->bool{self.topic>0&&n(&info["chat_id"])==self.chat&&n(&info["forum_topic_id"])==i64::from(self.topic)&&info["is_closed"]==false&&info["is_hidden"]==false&&{let name=info["name"].as_str().unwrap_or("");let label=if name.trim().is_empty()&&info["is_general"]==true{"Общий"}else{name};safe_label(label,150).as_deref()==Some(&self.topic_name)}}
+    pub fn valid_topic(&self,v:&Value)->bool{v["@type"]=="forumTopic"&&self.valid_topic_info(&v["info"])}
+    fn valid_peer_snapshot(&self,u:&Value,ask:bool,me:i64)->bool{
+        let Kind::Private(peer)=self.kind else{return false};
+        n(&u["id"])==peer&&u["have_access"]==true&&u["restriction_info"].is_null()&&n(&u["paid_message_star_count"])==0&&matches!(u["type"]["@type"].as_str(),Some("userTypeRegular"|"userTypeBot"))&&(!ask||u["type"]["@type"]=="userTypeRegular"&&peer!=me)
+    }
+    pub fn valid_peer(&self,v:&Value,ask:bool,me:i64)->bool{v["@type"]=="user"&&self.valid_peer_snapshot(v,ask,me)}
+    /// Cancel only the exact pending route when a server update invalidates an
+    /// already checked property. Unrelated chat/topic/user updates are ignored.
+    pub fn pending_invalidated(&self,v:&Value,ask:bool,me:i64)->bool{
+        match v["@type"].as_str(){
+            Some("updateChatHasProtectedContent"|"updateChatMessageAutoDeleteTime"|"updateChatBlockList"|"updateChatPermissions"|"updateChatMessageSender")=>n(&v["chat_id"])==self.chat,
+            Some("updateSupergroup")=>matches!(self.kind,Kind::Super(id) if n(&v["supergroup"]["id"])==id),
+            Some("updateBasicGroup")=>matches!(self.kind,Kind::Basic(id) if n(&v["basic_group"]["id"])==id),
+            Some("updateForumTopicInfo")=>self.topic>0&&n(&v["info"]["chat_id"])==self.chat&&n(&v["info"]["forum_topic_id"])==i64::from(self.topic)&&!self.valid_topic_info(&v["info"]),
+            Some("updateUser")=>matches!(self.kind,Kind::Private(id) if n(&v["user"]["id"])==id)&&!self.valid_peer_snapshot(&v["user"],ask,me),
+            _=>false
+        }
+    }
     pub fn matches_message(&self,v:&Value)->bool{if n(&v["chat_id"])!=self.chat||v["is_outgoing"]!=true{return false}self.matches_topic(v)}
     pub fn matches_topic(&self,v:&Value)->bool{let t=&v["topic_id"];if self.topic>0{t["@type"]=="messageTopicForum"&&n(&t["forum_topic_id"])==i64::from(self.topic)}else{t.is_null()}}
 }
@@ -71,13 +89,45 @@ impl Store{
     pub fn revoke(&mut self,route:&str){self.grants.retain(|g|g.handle!=route);self.work.prefs.remove(route);for row in &mut self.rows{if row.route==route&&row.question{row.wipe_answer();row.question_closed=true;}}}
     pub fn revoke_all(&mut self){self.grants.clear();self.work.prefs.clear();for row in &mut self.rows{if row.question{row.wipe_answer();row.question_closed=true;}}}
     pub fn route_for_row(&self,row:&Receipt)->Option<&Route>{self.grants.iter().find(|r|r.handle==row.route&&r.chat==row.chat&&r.topic==row.topic)}
-    pub fn accept_reply(&mut self,v:&Value,now:i64,me:i64)->bool{
-        if now<=0||now<self.clock||v["@type"]!="updateNewMessage"{return false}let msg=&v["message"];let chat=n(&msg["chat_id"]);let sender=n(&msg["sender_id"]["user_id"]);let id=n(&msg["id"]);let date=n(&msg["date"]);
-        if id<=0||sender<=0||sender==me||msg["sender_id"]["@type"]!="messageSenderUser"||msg["is_outgoing"]!=false||!msg["topic_id"].is_null()||msg["can_be_saved"]!=true||!msg["import_info"].is_null()||msg["is_from_offline"]==true||n(&msg["via_bot_user_id"])!=0||n(&msg["sender_business_bot_user_id"])!=0||!msg["guest_bot_caller_id"].is_null()||!msg["receiver_id"].is_null()||!msg["restriction_info"].is_null()||!msg["forward_info"].is_null()||!msg["self_destruct_type"].is_null()||!msg["ephemeral_content"].is_null()||msg["self_destruct_in"].as_f64().unwrap_or(0.)>0.||msg["auto_delete_in"].as_f64().unwrap_or(0.)>0.||msg["content"]["@type"]!="messageText"{return false}
-        let reply=&msg["reply_to"];let target=n(&reply["message_id"]);if reply["@type"]!="messageReplyToMessage"||!reply["origin"].is_null()||n(&reply["chat_id"])!=chat||target<=0{return false}
-        let Some(index)=self.rows.iter().position(|r|r.question&&!r.question_closed&&r.result==Outcome::Sent&&r.final_id==target&&r.chat==chat&&r.topic==0&&r.answer.is_none()&&now>=r.created&&now<r.created.saturating_add(QUESTION_TTL)&&date>=r.created&&date<=now.saturating_add(300)&&self.route_for_row(r).is_some_and(|g|g.reply&&g.until>now&&matches!(g.kind,Kind::Private(peer) if peer==sender)))else{return false};
-        let Some(a)=visible_reply_text(&msg["content"]["text"])else{return false};self.rows[index].answer=Some(a);self.rows[index].answer_id=id;self.rows[index].question_closed=true;self.clock=now;true
+    fn reply_candidate(&self,v:&Value,now:i64,me:i64)->Option<usize>{
+        if now<=0||now<self.clock||v["@type"]!="updateNewMessage"{return None}let msg=&v["message"];let chat=n(&msg["chat_id"]);let sender=n(&msg["sender_id"]["user_id"]);let id=n(&msg["id"]);let date=n(&msg["date"]);
+        if id<=0||sender<=0||sender==me||msg["sender_id"]["@type"]!="messageSenderUser"||msg["is_outgoing"]!=false||!msg["topic_id"].is_null()||msg["can_be_saved"]!=true||!msg["import_info"].is_null()||msg["is_from_offline"]==true||n(&msg["via_bot_user_id"])!=0||n(&msg["sender_business_bot_user_id"])!=0||!msg["guest_bot_caller_id"].is_null()||!msg["receiver_id"].is_null()||!msg["restriction_info"].is_null()||!msg["forward_info"].is_null()||!msg["self_destruct_type"].is_null()||!msg["ephemeral_content"].is_null()||msg["self_destruct_in"].as_f64().unwrap_or(0.)>0.||msg["auto_delete_in"].as_f64().unwrap_or(0.)>0.||msg["content"]["@type"]!="messageText"{return None}
+        let reply=&msg["reply_to"];let target=n(&reply["message_id"]);if reply["@type"]!="messageReplyToMessage"||!reply["origin"].is_null()||n(&reply["chat_id"])!=chat||target<=0{return None}
+        self.rows.iter().position(|r|r.question&&!r.question_closed&&r.result==Outcome::Sent&&r.final_id==target&&r.chat==chat&&r.topic==0&&r.answer.is_none()&&now>=r.created&&now<r.created.saturating_add(QUESTION_TTL)&&date>=r.created&&date<=now.saturating_add(300)&&self.route_for_row(r).is_some_and(|g|g.reply&&g.until>now&&matches!(g.kind,Kind::Private(peer) if peer==sender)))
     }
+    pub fn accept_reply(&mut self,v:&Value,now:i64,me:i64)->bool{
+        let Some(index)=self.reply_candidate(v,now,me)else{return false};
+        let msg=&v["message"];
+        let Some(a)=visible_reply_text(&msg["content"]["text"])else{return false};self.rows[index].answer=Some(a);self.rows[index].answer_id=n(&msg["id"]);self.rows[index].question_closed=true;self.clock=now;true
+    }
+    /// Immutable gate before copying and encrypting a durable ledger. It
+    /// recognizes only messages that can mutate a receipt and ignores normal
+    /// chat edits, deletes, replies, and delivery updates.
+    pub fn journal_update_relevant(&self,v:&Value,now:i64,me:i64,delivery:Option<&Delivery>)->bool{
+        if v["@extra"]["op"]=="mcp_send"{
+            return v["@extra"]["txn"].as_str().is_some_and(|txn|self.rows.iter().any(|r|r.txn==txn&&r.result==Outcome::Unknown));
+        }
+        if let Some(d)=delivery{return self.rows.iter().any(|r|r.result==Outcome::Unknown&&d.matches(r))}
+        let active_question=|r:&Receipt|r.question&&(!r.question_closed||r.answer.is_some());
+        let chat=n(&v["chat_id"]);
+        match v["@type"].as_str(){
+            Some("updateDeleteMessages") if v["from_cache"]==false=>{
+                let Some(ids)=v["message_ids"].as_array()else{return false};
+                let contains=|id:i64|id!=0&&ids.iter().any(|x|n(x)==id);
+                self.rows.iter().any(|r|r.chat==chat&&((r.result==Outcome::Unknown&&contains(r.temp))||(active_question(r)&&(r.final_id>0&&contains(r.final_id)||r.answer_id>0&&contains(r.answer_id)))))
+            }
+            Some("updateMessageContent"|"updateMessageEdited")=>{
+                let id=n(&v["message_id"]);id>0&&self.rows.iter().any(|r|active_question(r)&&r.chat==chat&&(r.final_id==id||r.answer_id==id))
+            }
+            Some("updateChatHasProtectedContent") if v["has_protected_content"]==true=>self.rows.iter().any(|r|active_question(r)&&r.chat==chat),
+            Some("updateChatMessageAutoDeleteTime") if n(&v["message_auto_delete_time"])>0=>self.rows.iter().any(|r|active_question(r)&&r.chat==chat),
+            Some("updateChatBlockList") if !v["block_list"].is_null()=>self.rows.iter().any(|r|active_question(r)&&r.chat==chat),
+            Some("updateNewMessage")=>self.reply_candidate(v,now,me).is_some(),
+            _=>false
+        }
+    }
+    pub fn journal_prune_due(&self,now:i64)->bool{now>0&&now>=self.clock&&self.rows.iter().any(|r|now>=r.created.saturating_add(RETENTION)||r.answer.is_some()&&now>=r.created.saturating_add(QUESTION_TTL))}
+
 }
 #[derive(Clone,Debug)]pub struct Delivery{pub chat:i64,pub topic:Value,pub temp:i64,pub final_id:i64,pub sent:bool}
 impl Delivery{pub fn parse(v:&Value)->Option<Self>{let sent=match v["@type"].as_str()?{"updateMessageSendSucceeded"=>true,"updateMessageSendFailed"=>false,_=>return None};let m=&v["message"];let chat=n(&m["chat_id"]);let temp=n(&v["old_message_id"]);let id=n(&m["id"]);if chat==0||temp==0||sent&&id<=0||m["is_outgoing"]!=true{return None}Some(Self{chat,topic:m["topic_id"].clone(),temp,final_id:id,sent})}pub fn matches(&self,r:&Receipt)->bool{self.chat==r.chat&&self.temp==r.temp&&if r.topic>0{self.topic["@type"]=="messageTopicForum"&&n(&self.topic["forum_topic_id"])==i64::from(r.topic)}else{self.topic.is_null()}}pub fn finish(&self,r:&mut Receipt){r.result=if self.sent{Outcome::Sent}else{Outcome::Failed};r.final_id=if self.sent{self.final_id}else{0};}}
@@ -98,5 +148,31 @@ impl Early{pub fn record(&mut self,d:Delivery,txns:BTreeSet<String>){if txns.is_
     #[test]fn exact_payload_conflicts_remain_after_restart_and_rotation(){let mut s=store();let r=grant();assert_ne!(payload_material(H,"k",false,"body"),payload_material(H,"k",false,"other"));assert_ne!(payload_material(H,"k",false,"body"),payload_material(H,"k",true,"body"));s.reserve(&r,"same",TX,HASH,false,AT).unwrap();let mut restart=Store::decode(&s.encode("p",11),"p",11).unwrap();restart.grants[0].hash=HASH2.into();let row=restart.find(H,"same").unwrap();assert!(row.same_payload(false,HASH));assert!(!row.same_payload(false,HASH2));assert!(!row.same_payload(true,HASH));assert!(!restart.encode("p",11).to_string().contains("body"));}
     #[test]fn malformed_persisted_identity_is_not_treated_as_empty(){let s=store();let mut packed=s.encode("p",11);packed["version"]=json!(1);assert!(Store::decode(&packed,"p",11).is_none());let mut packed=s.encode("p",11);packed["grants"][0]["hash"]=json!("bad");assert!(Store::decode(&packed,"p",11).is_none());}
     #[test]fn expired_route_cleanup_keeps_receipt_and_event_metadata(){let mut s=store();let g=grant();let mut prefs=crate::work_events::Prefs::default();prefs.events=true;s.work.prefs.insert(g.handle.clone(),prefs);s.reserve(&g,"event",TX,HASH,false,AT).unwrap();s.work.records.push(crate::work_events::EventRecord{route:g.handle.clone(),key:"event".into(),entries:vec![crate::work_events::EventMeta{task:"build19".into(),name:"Hadal".into(),state:crate::work_events::State::Done}]});s.revoke(&g.handle);assert!(s.work.prefs.is_empty());assert!(s.find(H,"event").is_some());assert_eq!(s.work.records.len(),1);let packed=s.encode("p",11);let loaded=Store::decode(&packed,"p",11).unwrap();assert_eq!(loaded.rows[0].checked,AT);assert_eq!(loaded.work.records.len(),1);s.prune(AT+RETENTION);assert!(s.rows.is_empty()&&s.work.records.is_empty());}
+
+    #[test]fn journal_gate_rejects_unrelated_chat_mutations_and_preserves_receipts(){
+        let mut s=store();s.reserve(&grant(),"q",TX,HASH,true,AT).unwrap();
+        let r=s.by_txn_mut(TX).unwrap();r.result=Outcome::Sent;r.final_id=50;
+        assert!(!s.journal_update_relevant(&reply(22,22,51),AT+5,11,None));
+        assert!(s.journal_update_relevant(&reply(22,22,50),AT+5,11,None));
+        for id in 100..1100{
+            assert!(!s.journal_update_relevant(&json!({"@type":"updateMessageEdited","chat_id":22,"message_id":id}),AT+5,11,None));
+            assert!(!s.journal_update_relevant(&json!({"@type":"updateDeleteMessages","chat_id":22,"message_ids":[id],"from_cache":false}),AT+5,11,None));
+            assert!(!s.journal_update_relevant(&reply(22,22,id),AT+5,11,None));
+        }
+        assert!(s.journal_update_relevant(&json!({"@type":"updateMessageEdited","chat_id":22,"message_id":50}),AT+5,11,None));
+        assert!(!s.journal_update_relevant(&json!({"@type":"updateDeleteMessages","chat_id":22,"message_ids":[50],"from_cache":true}),AT+5,11,None));
+        assert!(s.journal_update_relevant(&json!({"@type":"updateDeleteMessages","chat_id":22,"message_ids":[50],"from_cache":false}),AT+5,11,None));
+        assert!(s.accept_reply(&reply(22,22,50),AT+5,11));
+        assert!(!s.journal_update_relevant(&reply(22,22,50),AT+6,11,None));
+        assert!(s.journal_update_relevant(&json!({"@type":"updateMessageContent","chat_id":22,"message_id":77}),AT+6,11,None));
+        assert!(!s.journal_prune_due(AT+QUESTION_TTL-1));assert!(s.journal_prune_due(AT+QUESTION_TTL));
+    }
+    #[test]fn pending_route_rejects_exact_topic_or_peer_revocation_only(){
+        let mut g=grant();let valid=json!({"@type":"updateUser","user":{"id":22,"have_access":true,"type":{"@type":"userTypeRegular"}}});
+        assert!(!g.pending_invalidated(&valid,true,11));let mut denied=valid.clone();denied["user"]["have_access"]=json!(false);assert!(g.pending_invalidated(&denied,true,11));denied["user"]["id"]=json!(23);assert!(!g.pending_invalidated(&denied,true,11));
+        g.chat=-42;g.kind=Kind::Super(42);g.topic=92;g.topic_name="Builds".into();g.reply=false;
+        let mut v=json!({"@type":"updateForumTopicInfo","info":{"chat_id":-42,"forum_topic_id":92,"name":"Builds","is_closed":false,"is_hidden":false}});
+        assert!(!g.pending_invalidated(&v,false,11));v["info"]["is_closed"]=json!(true);assert!(g.pending_invalidated(&v,false,11));v["info"]["forum_topic_id"]=json!(93);assert!(!g.pending_invalidated(&v,false,11));
+    }
 
 }
