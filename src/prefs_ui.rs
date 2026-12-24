@@ -57,7 +57,7 @@ fn changes(current:Bundle,next:Bundle)->[Vec<(usize,String)>;3]{
     let wallpaper=["Без обоев","Волны","Звёзды"];let theme=["По Windows","Тёмная монохромная","Светлая монохромная"];
     diff!(view,0,"Обои",wallpaper[current.view.wallpaper as usize],wallpaper[next.view.wallpaper as usize]);
     diff!(view,1,"Тема",theme[current.view.theme as usize],theme[next.view.theme as usize]);
-    diff!(view,2,"Широкие каналы",bool_label(current.view.wide_channel),bool_label(next.view.wide_channel));
+    diff!(view,2,"Ось чтения 850 во всех чатах",bool_label(current.view.wide_channel),bool_label(next.view.wide_channel));
     diff!(view,3,"Сворачивать в трей",bool_label(current.view.minimize_to_tray),bool_label(next.view.minimize_to_tray));
     diff!(view,4,"Закрывать в трей",bool_label(current.view.close_to_tray),bool_label(next.view.close_to_tray));
     if let Some(n)=next.view.text_scale{diff!(view,5,"Масштаб текста",current.view.text_scale.unwrap_or(100),n);}

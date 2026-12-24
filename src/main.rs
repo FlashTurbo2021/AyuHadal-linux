@@ -213,6 +213,7 @@ struct App {
     story_state:RefCell<story::State>,
     reader_media_state:RefCell<native_reader_media::State>,
     article_map:RefCell<Option<articles::MapRequest>>,
+    article_cache:RefCell<Option<articles::PageCache>>,
     miniapp: RefCell<miniapp::State>,
     banner: notice::Banner,
     nav: navigation::Nav,
@@ -412,7 +413,7 @@ impl App {
         let Ok(model)=self.model.try_borrow()else{return self.geo.get().channel_width};
         if model.selected().and_then(|c|c.real.as_ref()).is_some_and(|d|d.kind=="channel"){
             if self.preferences.get().wide_channel{850}else{590}
-        }else{0}
+        }else if self.preferences.get().wide_channel&&model.selected().is_some(){850}else{0}
     }
     unsafe fn visual_sync_axis(&self){
         if self.geo.get().channel_width!=self.visual_channel_width(){self.relayout();}
@@ -560,6 +561,7 @@ impl App {
             return;
         }
         if self.call_control_hit(x,y){self.call_menu();return;}
+        if self.transfer_header_click(x,y){return;}
         if self.update_button_hit(x,y){self.update_action();return;}
         if self.panel.open() {
             self.settings_click(self.settings_hit(x, y));
@@ -1130,7 +1132,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_TIMER if wp==audio_ui::AUDIO_TIMER=>a.audio_tick(),
         WM_TIMER if wp==speech_ui::TIMER=>a.speech_tick(),
-        WM_TIMER if wp==autoload::TIMER=>{a.autoload_tick();a.reaction_refresh_tick();a.expire_export_batch();a.refresh_topic_order();a.find_tick();},
+        WM_TIMER if wp==autoload::TIMER=>{a.autoload_tick();a.reaction_refresh_tick();a.expire_export_batch();a.refresh_topic_order();a.find_tick();a.article_cache_tick();},
         WM_TIMER if wp==live_location::TIMER=>a.live_location_tick(),
         WM_TIMER if wp==record_ui::RECORD_TIMER=>a.record_tick(),
         history_scroll::LAYOUT_READY=>a.history_scroll_finish_pending(),
@@ -1230,6 +1232,7 @@ unsafe fn create() -> Result<Box<App>, u32> {
         story_state:RefCell::default(),
         reader_media_state:RefCell::default(),
         article_map:RefCell::default(),
+        article_cache:RefCell::default(),
         miniapp: RefCell::default(),
         banner: Default::default(),
         nav: Default::default(),

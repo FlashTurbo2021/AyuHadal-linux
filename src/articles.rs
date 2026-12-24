@@ -17,9 +17,43 @@ mod data;
 pub use data::{Preview, preview_options};
 use data::{Block, Kind, Page, safe_url};
 
+
+const CACHE_TTL:std::time::Duration=std::time::Duration::from_secs(30);
+const CACHE_BYTES:usize=512*1024;
+// Single-entry per-app cache, tied to the exact profile, chat, source message,
+// change revision and TDLib instant_view_version. Cache only plain native page
+// blocks; all media-bearing / complex pages use the existing fresh path.
+pub struct PageCache{
+    profile:String,chat:i64,message:i64,revision:u64,url:String,version:i64,
+    created:std::time::Instant,blocks:Vec<Block>,
+}
+impl PageCache{
+    fn new(profile:&str,chat:i64,message:i64,revision:u64,url:&str,version:i64,blocks:&[Block])->Option<Self>{
+        if version<=0||blocks.is_empty(){return None}
+        let mut bytes=blocks.len().saturating_mul(std::mem::size_of::<Block>()).saturating_add(profile.len()).saturating_add(url.len());
+        for b in blocks{bytes=bytes.saturating_add(b.cache_bytes()?);if bytes>CACHE_BYTES{return None}}
+        Some(Self{profile:profile.into(),chat,message,revision,url:url.into(),version,created:std::time::Instant::now(),blocks:blocks.to_vec()})
+    }
+    fn matches(&self,profile:&str,chat:i64,message:i64,revision:u64,url:&str,version:i64)->bool{
+        self.created.elapsed()<CACHE_TTL&&self.profile==profile&&self.chat==chat&&self.message==message&&self.revision==revision&&self.url==url&&self.version==version
+    }
+}
+impl Drop for PageCache{
+    fn drop(&mut self){for block in &mut self.blocks{block.wipe_cache_text();}config::wipe(&mut self.profile);config::wipe(&mut self.url);}
+}
 pub struct MapRequest{token:u64,owner:HWND,profile:String,point:data::MapPoint,result:Option<Result<crate::reader_media_data::Item,String>>}
 impl App{
-    pub fn article_map_reset(&self){self.article_map.replace(None);}
+    pub fn article_map_reset(&self){self.article_map.replace(None);self.article_cache.replace(None);}
+    pub(crate) fn article_cache_tick(&self){
+        let valid=self.article_cache.borrow().as_ref().is_none_or(|entry|entry.created.elapsed()<CACHE_TTL&&self.article_access(entry.chat,entry.message,entry.revision,&entry.profile)&&self.article_cache_version(entry.message,&entry.url)==Some(entry.version));
+        if !valid{self.article_cache.replace(None);}
+    }
+    fn article_cache_version(&self,id:i64,url:&str)->Option<i64>{
+        let m=self.model.borrow();
+        let row=m.row(id)?;
+        if m.selected()?.private||row.data.protected||row.data.restricted||row.data.local_deleted{return None}
+        row.data.article.as_ref().filter(|v|v.url==url&&v.instant_version>0).map(|p|p.instant_version)
+    }
 }
 impl Preview {
     pub unsafe fn paint(&self, p: &Pen, a: &App, t: &view::Theme, [x,y,w,h]: [i32;4], bg: u32, allow_photo: bool) {
@@ -75,6 +109,21 @@ impl App {
             self.article_external(&preview.url,chat_id,id,revision,&profile);
             return true;
         }
+        self.article_cache_tick();
+        if self.article_access(chat_id,id,revision,&profile)&&!self.busy.get()&&!self.panel.open(){
+            let cached=self.article_cache_version(id,&preview.url).and_then(|version|{
+                self.article_cache.borrow().as_ref().filter(|e|e.matches(&profile,chat_id,id,revision,&preview.url,version)).map(|e|e.blocks.clone())
+            });
+            if let Some(blocks)=cached{
+                self.ui.borrow_mut().article_pending=None;
+                self.busy.set(true);
+                let action=Reader::run(self,blocks,&preview.url,false,chat_id,id);
+                self.busy.set(self.locked.get());
+                if let Some(link)=action{self.article_external(&link,chat_id,id,revision,&profile);}
+                return true
+            }
+        }
+        self.article_cache.replace(None);
         let token = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         if self.send(json!({"@type":"getWebPageInstantView","url":preview.url,
             "only_local":false,"@extra":{"op":"article","chat":chat_id,"id":id,"token":token}})) {
@@ -106,6 +155,11 @@ impl App {
     }
 
     pub unsafe fn article_event(&self, v: &Value) -> bool {
+        // Privacy-sensitive updates remove the optional page immediately;
+        // the cached reader is never a source of authorization after a change.
+        if matches!(v["@type"].as_str(),Some("updateDeleteMessages"|"updateMessageContent"|"updateMessageEdited"|"updateMessageEphemeralContent"|"updateChatHasProtectedContent"|"updateChatMessageAutoDeleteTime"|"updateSupergroup"|"updateBasicGroup"|"updateAuthorizationState"|"updateNewChat")){
+            self.article_cache.replace(None);
+        }
         let ex = &v["@extra"];
         if ex["op"]=="article_map"{
             let token=ex["token"].as_u64().unwrap_or_default();
@@ -143,6 +197,11 @@ impl App {
                 self.article_launch(&url);
             }
         } else {
+            if !protected {
+                if let Some(version)=self.article_cache_version(id,&url){
+                    self.article_cache.replace(PageCache::new(&profile,chat,id,revision,&url,version,&blocks));
+                }
+            }
             self.busy.set(true);
             let action = Reader::run(self, blocks, &url, protected,chat,id);
             self.busy.set(self.locked.get());
@@ -779,3 +838,16 @@ unsafe extern "system" fn reader_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize)->isiz
     1
 }
 
+
+#[cfg(test)]
+#[test]
+fn plain_page_cache_version_scope_and_ttl(){
+    let blocks=Page::parse(&json!({"@type":"webPageInstantView","blocks":[{"@type":"pageBlockParagraph","text":{"@type":"richTextPlain","text":"Synthetic public text"}}]}));
+    let mut entry=PageCache::new("p",1,2,3,"https://example.test/a",4,&blocks).expect("plain paragraph cache");
+    assert!(entry.matches("p",1,2,3,"https://example.test/a",4));
+    assert!(!entry.matches("p",1,2,3,"https://example.test/a",5));
+    assert!(!entry.matches("other",1,2,3,"https://example.test/a",4));
+    assert!(!entry.matches("p",1,2,99,"https://example.test/a",4));
+    entry.created=std::time::Instant::now()-CACHE_TTL;
+    assert!(!entry.matches("p",1,2,3,"https://example.test/a",4));
+}

@@ -107,6 +107,8 @@ impl App{
             Action::ClearStyle=>self.format_choice(12),
             Action::PasteCode=>self.paste_as_code(),
             Action::Snippets=>self.snippet_menu(false),
+            Action::ReplyFocused=>{if let Some(id)=crate::accessibility::focused_message(self){self.quick_reply_begin(id);}},
+            Action::ShortcutHelp=>self.shortcut_settings(),
             Action::Send=>self.local_send(),
             Action::Newline=>{
                 // Native multiline control handles its conventional Enter

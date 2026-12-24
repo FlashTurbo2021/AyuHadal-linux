@@ -5,7 +5,7 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidateRange(3,10)][int]$Repeats=3,
-    [ValidateSet('short','long','history')][string[]]$Scenarios=@('short','long','history'),
+    [ValidateSet('short','long','history','composer-steady','repaint','hidden-idle')][string[]]$Scenarios=@('short','long','history'),
     [ValidateSet('flat','static','motion')][string[]]$Modes=@('flat','static','motion'),
     [ValidateRange(800,1800)][int]$LogicalWidth=1100,
     [ValidateRange(600,1300)][int]$LogicalHeight=725,
@@ -35,6 +35,7 @@ $metadata | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $Out
 $results=@()
 foreach ($mode in $Modes) {
   foreach ($scenario in $Scenarios) {
+    if (($scenario -in @('composer-steady','repaint') -and $mode -eq 'motion') -or ($scenario -eq 'hidden-idle' -and $mode -ne 'motion')) { continue }
     for ($i=1;$i -le $Repeats;$i++) {
       $dest=Join-Path $OutputDir "$scenario-$mode-$i.json"
       $start=Get-Date
@@ -58,7 +59,7 @@ foreach ($mode in $Modes) {
 }
 $results | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 (Join-Path $OutputDir 'all-runs.json')
 $valid=@($results | Where-Object { $_.valid -eq $true -and $_.ExitCode -eq 0 })
-$valid | Select-Object scenario,motion,Run,dpi,loaded_rows,first_input_ms,warm_p50_ms,warm_p95_ms,warm_p99_ms,process_cpu_ms,cpu_one_core_percent,native_composer_reads,resize_posts,timeouts,backing_allocations,accessibility_builds,accessibility_unchanged_skips,rich_raster_hits,rich_raster_misses,render_ms_total,accessibility_ms_total,history_ms_total | Export-Csv -Encoding UTF8 -NoTypeInformation (Join-Path $OutputDir 'valid-trials.csv')
+$valid | Select-Object scenario,motion,Run,dpi,loaded_rows,first_input_ms,warm_p50_ms,warm_p95_ms,warm_p99_ms,process_cpu_ms,cpu_one_core_percent,native_composer_reads,resize_posts,timeouts,backing_allocations,accessibility_builds,accessibility_unchanged_skips,rich_raster_hits,rich_raster_misses,render_ms_total,accessibility_ms_total,history_ms_total,warm_history_draw_calls,warm_history_paints,warm_msaa_builds,warm_msaa_unchanged_skips,expected_events,composer_geometry_unchanged,scenario_invariant,hidden_history_paints | Export-Csv -Encoding UTF8 -NoTypeInformation (Join-Path $OutputDir 'valid-trials.csv')
 if ($valid.Count -ne $results.Count) { throw 'Some trials lack confirmed paints: inspect raw reports; do not compare invalid runs.' }
 if (($results | ForEach-Object {$_.dpi.ToString()+':'+($_.window_logical -join 'x')} | Sort-Object -Unique).Count -ne 1) { throw 'DPI/window dimensions differed. Repeat with identical layout.' }
 Write-Host "Reports: $OutputDir"

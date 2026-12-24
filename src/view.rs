@@ -136,7 +136,7 @@ pub unsafe fn sidebar(p: &Pen, m: &Model, t: &Theme, app: &App) {
                 if m.stream {
                     "Результат"
                 } else {
-                    &r.title
+                    r.display_title(m)
                 },
                 NAME,
                 t.ink,
@@ -355,8 +355,10 @@ unsafe fn header(p: &Pen, m: &Model, t: &Theme, app: &App) {
     let s = g.side;
     p.fill(s, 0, g.w - s + 2, HEAD, t.base);
     p.fill(s, HEAD - 1, g.w - s + 2, 1, t.line);
+    let transfer=app.transfer_header(m);
+    if let Some((_,badge,[x,y,w,h]))=&transfer{p.pill(*x,*y,*w,*h,10,t.field,t.base);p.text(*x,*y,*w,*h,badge,BOLD,t.accent,DT_CENTER);}
     if let Some(chat) = m.selected() {
-        let nav_room=(if app.history_header_available(m){38}else{0})+(if app.reading_filter_button(m){38}else{0});
+        let nav_room=(if app.history_header_available(m){38}else{0})+(if app.reading_filter_button(m){38}else{0})+(if transfer.is_some(){40}else{0});
         avatar(p, app, m, m.active, [s + 21, 16, 42], t.base);
         p.text(
             s + 76,
@@ -468,7 +470,7 @@ pub unsafe fn draw(
     }
     if m.selected().is_none() {
         let qr=app.account_ui.qr.borrow();
-        crate::welcome::draw(p, &m.status, &m.profile, m.ready, m.bot, app.account_ui.qr_active(),qr.as_ref());
+        crate::welcome::draw(p, &m.status, &m.profile, m.ready, m.bot, m.stream, app.account_ui.qr_active(),qr.as_ref());
         return 0;
     }
     let mut pos = offset;

@@ -71,6 +71,9 @@ impl Book {
             s.reply = Some(id)
         }
     }
+    pub(crate) fn upload_pending_count(&self)->usize{
+        self.active.iter().filter(|s|s.upload.is_some()&&!crate::secret_data::is_secret(s.chat)).count()
+    }
     pub fn pending(&self) -> usize {
         self.active.len()
     }

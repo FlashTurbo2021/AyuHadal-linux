@@ -23,10 +23,10 @@ unsafe fn bar(p: &Pen, m: &Model, t: &Theme, ui: &crate::interaction::State, a: 
     if let Some(id)=ui.reply.filter(|_|!ui.uploads.is_empty()&&ui.edit.is_none()&&ui.forward.is_empty()){
         let (left,right)=g.axis();let [reply,close_reply,files,close_files]=crate::composer_geometry::combined_bar(left,right,y);
         p.fill(g.side,y,g.w-g.side+2,48,t.base);p.fill(g.side,y,g.w-g.side+2,1,t.line);p.fill(close_reply[0]+32,y+8,1,32,t.line);
-        let row=m.row(id);let by=row.map(|r|m.author(&r.data)).unwrap_or_else(||"Источник не загружен".into());p.text(reply[0],y+3,reply[2],21,&format!("Ответ · {by}"),BOLD,t.ink,DT_LEFT);p.text(reply[0],y+24,reply[2],20,&excerpt(row),SUB,t.secondary,DT_LEFT);
+        let row=m.row(id);let by=if m.stream{"Сообщение".into()}else{row.map(|r|m.author(&r.data)).unwrap_or_else(||"Источник не загружен".into())};p.text(reply[0],y+3,reply[2],21,&format!("Ответ · {by}"),BOLD,t.ink,DT_LEFT);p.text(reply[0],y+24,reply[2],20,&if m.stream{"••••••".into()}else{excerpt(row)},SUB,t.secondary,DT_LEFT);
         p.text(close_reply[0],y,close_reply[2],48,CLOSE,TINY_ICON,t.ink,DT_CENTER);
         p.text(files[0],y+3,files[2],21,&format!("Вложения · {} ▾",ui.uploads.len()),BOLD,t.ink,DT_LEFT);
-        p.text(files[0],y+24,files[2],20,&ui.uploads.last().unwrap().name,SUB,t.secondary,DT_LEFT);p.text(close_files[0],y,close_files[2],48,CLOSE,TINY_ICON,t.ink,DT_CENTER);return
+        p.text(files[0],y+24,files[2],20,if m.stream{"••••••"}else{&ui.uploads.last().unwrap().name},SUB,t.secondary,DT_LEFT);p.text(close_files[0],y,close_files[2],48,CLOSE,TINY_ICON,t.ink,DT_CENTER);return
     }
 
     let mut toggle = None;

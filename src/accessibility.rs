@@ -94,6 +94,11 @@ fn push_native(out:&mut Vec<Node>,a:&App,hwnd:HWND,key:&str){
     }
 }
 unsafe fn nodes(a:&App)->Vec<Node>{nodes_with_detail(a,true)}
+pub(crate) unsafe fn focused_message(a:&App)->Option<i64>{
+    if GetFocus()!=a.hwnd{return None}
+    let key=focused()?;
+    nodes_with_detail(a,false).into_iter().find_map(|n|if n.key==key&&n.key.starts_with("msg:"){if let Action::Message(id)=n.action{Some(id)}else{None}}else{None})
+}
 unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
     let g=a.geo.get();let mut out=Vec::new();
     if a.locked.get(){
@@ -104,7 +109,8 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
     if a.panel.open(){
         history_epoch(None);
         for (id,name,r,checked) in a.accessible_settings(){add(&mut out,format!("setting:{id}"),name,r,BUTTON,checked);}
-        if a.call_control_visible(){add(&mut out,"call","Управление звонком",[g.w-144,9,138,HEAD-16],BUTTON,false);}
+        if let Some((label,_,rect))=a.transfer_header(&m){add(&mut out,"transfer-manager",label,rect,BUTTON,false);}
+    if a.call_control_visible(){add(&mut out,"call","Управление звонком",[g.w-144,9,138,HEAD-16],BUTTON,false);}
         return clipped(out,g)
     }
     // A contact or picker overlay is a separate interactive surface. Do
@@ -156,7 +162,7 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
         if !m.find.pending()&&(m.find.more||m.find.failed()||m.find.tab_mode&&!m.find.tab_searched&&!m.find.tab_query.trim().is_empty()){add(&mut out,"find-more",if m.find.failed(){"Повторить поиск"}else if m.find.tab_mode&&!m.find.tab_searched&&!m.find.tab_query.trim().is_empty(){"Поиск Telegram"}else{"Ещё результаты"},[g.side-86,99,76,38],BUTTON,false);}
         for (n,r) in m.find.rows.iter().skip(m.find.first).enumerate(){
             let y=TOP+n as i32*crate::model::chat_row_height();if y>=g.h{break}
-            let name=if m.stream{"Результат поиска".into()}else{format!("{} — {}",r.title,r.detail)};
+            let name=if m.stream{"Результат поиска".into()}else{format!("{} — {}",r.display_title(&m),r.detail)};
             add(&mut out,format!("result:{}:{}:{}:{}",r.chat,r.id,r.contact,r.topic),name,[0,y,g.side,crate::model::chat_row_height()],ITEM,m.find.first+n==m.find.selected);
         }
     }else{
@@ -186,6 +192,7 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
             else if a.forum_active(){add(&mut out,"topics","Темы",[g.w-115,18,96,38],BUTTON,a.nav.open.get());}
         }
         for (key,label,rect,selected) in a.chat_tabs_accessible(&m){add(&mut out,key,label,rect,BUTTON,selected);}
+        for (key,label,rect,selected) in a.reading_filter_accessible(&m){add(&mut out,key,label,rect,BUTTON,selected);}
         if a.history_header_available(&m){out.push(Node::new("history-nav",if a.nav_can_back(){"Переход по истории; доступен возврат назад"}else if a.nav_can_forward(){"Переход по истории; доступен переход вперёд"}else{"Переход по истории"},a.history_header_rect(),BUTTON,false,Action::HistoryNav));}
         if let Some(rect)=a.history_jump_rect(){out.push(Node::new("history-latest","К последнему сообщению",rect,BUTTON,false,Action::HistoryNav));}
         let pin=a.pinned_height(&m);
@@ -207,7 +214,7 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
                     }else{crate::rich::preview_message(&r.data)};
                     let preview=crate::rich::preview_excerpt(&r.data,&text).chars().take(180).collect::<String>();
                     let status=crate::history::delivery_status(&m,c,&r.data).map_or("",|(label,_)|label);
-                    format!("{}; {}; {}. {}",m.author(&r.data),r.time,status,preview)
+                    format!("{}; {}; {}. {}. Ответить: {}",m.author(&r.data),r.time,status,preview,a.shortcut_label(crate::hotkey_data::Action::ReplyFocused))
                 };
                 out.push(Node::new(format!("msg:{:?}:{}:{}",m.current_id(),c.forum.active,h.id),name,h.rect,ITEM,ui.selected.contains(&h.id),Action::Message(h.id)));
                 if let Some(rect)=h.media{
@@ -260,7 +267,7 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
             }
         }else if a.show_editor(){
             let controls=g.composer();
-            add(&mut out,"attach","Прикрепить файл",controls.attach,BUTTON,false);
+            add(&mut out,"attach",format!("Прикрепить файл; {}",a.shortcut_label(crate::hotkey_data::Action::Attach)),controls.attach,BUTTON,false);
             push_native(&mut out,a,a.editor,"editor");
             if crate::compose_view::link_control_visible(a,&ui){add(&mut out,"preview","Переключить предпросмотр ссылки",controls.preview,BUTTON,false);}
             else if a.inline_input_ready(){add(&mut out,"inline","Поиск inline-бота",controls.preview,BUTTON,false);}
@@ -270,7 +277,7 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
         }
     }else{
         history_epoch(None);
-        for (id,name,r) in welcome::accessible_items(g,!m.profile.is_empty(),m.ready,a.account_ui.qr_active()){
+        for (id,name,r) in welcome::accessible_items(g,!m.profile.is_empty(),m.ready,a.account_ui.qr_active(),!m.bot&&!m.stream){
             add(&mut out,format!("welcome:{id}"),name,r,BUTTON,false);
         }
     }

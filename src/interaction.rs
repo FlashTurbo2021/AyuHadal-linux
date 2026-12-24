@@ -110,6 +110,7 @@ pub struct State {
     pub quick_text_hits:Vec<([i32;4],i64)>,
     quick_press:Option<QuickPress>,
     quick_reaction:Option<QuickReaction>,
+    quick_reply:Option<(u64,i64,Value,i64,std::time::Instant)>,
     pub links: Vec<crate::links::Link>,
     pub revealed: HashMap<i64,(u64,BTreeSet<crate::rich_semantics::Disclosure>)>,
     pub media_revealed:HashMap<i64,(i64,i64)>,
@@ -473,7 +474,7 @@ impl App {
             if perm.viewers && msg.out && !self.model.borrow().stream && !msg.restricted {items.push((4405,"Кто прочитал".into()));}
             if perm.report&&!demo&&!bot&&!self.model.borrow().stream&&!msg.pending&&!msg.failed{items.push((4413,"Пожаловаться на сообщение…".into()));}
             if write && perm.basic.reply {
-                items.push((1, "Ответить".into()));
+                items.push((1, format!("Ответить · {}",self.shortcut_label(crate::hotkey_data::Action::ReplyFocused))));
             }
             if write
                 && perm.basic.edit
@@ -863,7 +864,30 @@ impl App {
             self.sync_motion();
         }
     }
+    fn quick_reply_message(&self,id:i64)->Option<Message>{
+        let m=self.model.borrow();let ui=self.ui.borrow();
+        if self.locked.get()||self.busy.get()||m.stream||!m.can_write()||ui.recording.is_some()||ui.edit.is_some()||!ui.forward.is_empty()||!ui.selected.is_empty()||ui.zoom.is_some(){return None}
+        m.row(id).filter(|r|!r.data.pending&&!r.data.failed&&!r.data.local_deleted&&!r.data.restricted&&r.data.id>0).map(|r|r.data.clone())
+    }
+    pub(crate) unsafe fn quick_reply_begin(&self,id:i64){
+        let Some(msg)=self.quick_reply_message(id)else{return};
+        if self.model.borrow().demo{self.compose_on(&msg,false);return}
+        let topic=self.current_topic_target();let token=QUICK_SERIAL.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        self.ui.borrow_mut().quick_reply=Some((token,msg.chat_id,topic.clone(),id,std::time::Instant::now()));
+        let mut req=actions::properties(msg.chat_id,id);req["@extra"]=serde_json::json!({"op":"quick_reply","token":token});
+        if !self.send(req){self.ui.borrow_mut().quick_reply=None;self.alert("Не удалось проверить разрешение ответа.");}
+    }
+    unsafe fn quick_reply_event(&self,v:&Value)->bool{
+        if v["@extra"]["op"]!="quick_reply"{return false}
+        let pending=self.ui.borrow().quick_reply.clone();let Some((token,chat,topic,id,at))=pending else{return true};
+        if v["@extra"]["token"].as_u64()!=Some(token){return true}
+        self.ui.borrow_mut().quick_reply=None;
+        if at.elapsed().as_secs()>15||self.model.borrow().current_id()!=Some(chat)||self.current_topic_target()!=topic||crate::accessibility::focused_message(self)!=Some(id){return true}
+        if v["@type"]!="messageProperties"||!actions::Rights::parse(v).reply{self.alert("Ответ на это сообщение недоступен.");return true}
+        if let Some(msg)=self.quick_reply_message(id){if msg.chat_id==chat{self.compose_on(&msg,false);}}true
+    }
     pub unsafe fn action_event(&self, v: &Value) -> bool {
+        if self.quick_reply_event(v){return true;}
         if self.quick_reaction_event(v)||self.unread_event(v) || self.batch_event(v) || self.article_event(v) { return true; }
         let ex = &v["@extra"];
         let op = ex["op"].as_str().unwrap_or("");
@@ -1099,7 +1123,7 @@ impl App {
                 let [reply,close_reply,files,close_files]=crate::composer_geometry::combined_bar(g.axis().0,g.axis().1,g.h-BOTTOM-g.extra-48);
                 if contains(close_reply,x,y){let mut ui=self.ui.borrow_mut();ui.reply=None;ui.format["reply_quote"]=serde_json::Value::Null;ui.format["_hadal_send_route"]=serde_json::Value::Null;drop(ui);self.refresh_ui();}
                 else if contains(files,x,y){self.files_menu(x,y);}
-                else if contains(close_files,x,y){self.dismiss();}
+                else if contains(close_files,x,y){self.ui.borrow_mut().uploads.pop();self.refresh_ui();}
                 else if contains(reply,x,y){let id=self.ui.borrow().reply;let chat=self.model.borrow().current_id();if let (Some(chat),Some(id))=(chat,id){self.jump_same_topic(chat,id,self.current_topic());}}
                 return true
             }

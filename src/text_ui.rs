@@ -188,7 +188,12 @@ impl App{
             }
             if op=="text_limit"{return true}
         }
-        if !op.starts_with("scheduled_"){return false}
+        if !op.starts_with("scheduled_"){
+            if self.model.borrow().current_id().is_some_and(|chat|text_data::schedule_invalidated(v,chat)){
+                self.ui.borrow_mut().scheduled_token=0;
+            }
+            return false
+        }
         if !self.valid_schedule_event(ex){return true}
         let chat=text_data::num(&ex["chat"]).unwrap_or(0);
         let token=ex["token"].clone();
@@ -214,7 +219,7 @@ impl App{
             },
             "scheduled_item"=>{
                 let id=text_data::num(&ex["id"]).unwrap_or(0);
-                if v["@type"]=="message"&&text_data::num(&v["id"])==Some(id)&&text_data::num(&v["chat_id"])==Some(chat)&&v["scheduling_state"].is_object()&&text_data::in_topic(&ex["target"],v){
+                if text_data::scheduled_server_id(id)&&v["@type"]=="message"&&text_data::num(&v["id"])==Some(id)&&text_data::num(&v["chat_id"])==Some(chat)&&v["scheduling_state"].is_object()&&text_data::in_topic(&ex["target"],v){
                     let preview=crate::rich::preview_content_for(chat,crate::live::number(&v["sender_id"]["user_id"]),&v["content"]);
                     let mut e=ex.clone();e["op"]=json!("scheduled_properties");e["preview"]=json!(preview.chars().take(240).collect::<String>());e["state"]=v["scheduling_state"].clone();e["album"]=v["media_album_id"].clone();
                     self.send(json!({"@type":"getMessageProperties","chat_id":chat,"message_id":id,"@extra":e}));
@@ -240,12 +245,12 @@ impl App{
             },
             "scheduled_verify"=>{
                 let id=text_data::num(&ex["id"]).unwrap_or(0);let n=ex["choice"].as_u64().unwrap_or(0);
-                if v["@type"]!="message"||text_data::num(&v["id"])!=Some(id)||text_data::num(&v["chat_id"])!=Some(chat)||v["scheduling_state"]!=ex["state"]||v["media_album_id"]!=ex["album"]||!text_data::in_topic(&ex["target"],v){self.alert("Сообщение или его расписание изменилось. Ничего не отправлено и не удалено.");return true}
+                if !text_data::scheduled_server_id(id)||v["@type"]!="message"||text_data::num(&v["id"])!=Some(id)||text_data::num(&v["chat_id"])!=Some(chat)||v["scheduling_state"]!=ex["state"]||v["media_album_id"]!=ex["album"]||!text_data::in_topic(&ex["target"],v){self.alert("Сообщение или его расписание изменилось. Ничего не отправлено и не удалено.");return true}
                 if n==3&&!text_data::cancellable_scheduled(id,&v["scheduling_state"],crate::date_ui::now()){self.alert("Невозможно безопасно отменить отправку: срок уже близок.");return true}
                 let mut e=ex.clone();e["op"]=json!("scheduled_recheck");self.send(json!({"@type":"getMessageProperties","chat_id":chat,"message_id":id,"@extra":e}));
             },
             "scheduled_recheck"=>{
-                if v["@type"]!="messageProperties"{return true}let id=text_data::num(&ex["id"]).unwrap_or(0);let n=ex["choice"].as_u64().unwrap_or(0);
+                if v["@type"]!="messageProperties"{return true}let id=text_data::num(&ex["id"]).unwrap_or(0);if !text_data::scheduled_server_id(id){return true}let n=ex["choice"].as_u64().unwrap_or(0);
                 let mut e=ex.clone();e["op"]=json!("scheduled_done");
                 if n==3{let all=v["can_be_deleted_for_all_users"]==true;let own=v["can_be_deleted_only_for_self"]==true;if !all&&!own||!text_data::cancellable_scheduled(id,&ex["state"],crate::date_ui::now()){self.alert("Право или срок отмены изменились.");return true}self.send(json!({"@type":"deleteMessages","chat_id":chat,"message_ids":[id],"revoke":all,"@extra":e}));}
                 else if n==1||n==2{if v["can_edit_scheduling_state"]!=true||n==1&&text_data::num(&ex["new_state"]["send_date"]).is_none_or(|ts|ts<=crate::date_ui::now()+5){self.alert("Право или новое время изменились.");return true}self.send(json!({"@type":"editMessageSchedulingState","chat_id":chat,"message_id":id,"scheduling_state":ex["new_state"],"@extra":e}));}

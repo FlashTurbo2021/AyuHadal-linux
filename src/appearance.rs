@@ -234,7 +234,7 @@ pub unsafe fn draw(p: &Pen, x: i32, y: i32, w: i32, s: Settings, hot: usize) {
     );
     let theme=match s.theme{0=>"По Windows",1=>"Тёмная монохромная",_=>"Светлая монохромная"};
     let scale=format!("{}%",s.text_scale);let sidebar=if s.sidebar_width==0{"Авто".into()}else{format!("{} DIP · сброс",s.sidebar_width)};
-    for (i,id,label,value) in [(1,430,"Тема",theme),(2,431,"Ширина канала",if s.wide_channel{"Широкая"}else{"Компактная"}),(3,432,"Размер текста",scale.as_str()),(4,433,"Ширина списка чатов",sidebar.as_str()),(5,434,"Ресурсный профиль",crate::visual_data::profile_label(s.resource_profile)),(6,435,"Режим сборки",if s.build_quiet{"Вкл. · без декодеров"}else{"Выкл. · скрыть в трей"})]{
+    for (i,id,label,value) in [(1,430,"Тема",theme),(2,431,"Ось чтения",if s.wide_channel{"850 · все чаты"}else{"Каналы 590 · чаты свободно"}),(3,432,"Размер текста",scale.as_str()),(4,433,"Ширина списка чатов",sidebar.as_str()),(5,434,"Ресурсный профиль",crate::visual_data::profile_label(s.resource_profile)),(6,435,"Режим сборки",if s.build_quiet{"Вкл. · без декодеров"}else{"Выкл. · скрыть в трей"})]{
         let y=top+i*(ROW+8);let fill=if hot==id{0x292929}else{CARD};p.pill(x,y,w,ROW,14,fill,BG);p.text(x+18,y,w/2-18,ROW,label,BODY,INK,DT_LEFT);p.text(x+w/2,y,w/2-18,ROW,value,SUB,SOFT,DT_RIGHT);
     }
     let note=if !crate::visual_system::wallpaper_allowed(){"Обои на паузе в светлой / контрастной теме."}
@@ -250,5 +250,5 @@ pub(crate) fn accessible_items(x:i32,y:i32,w:i32)->Vec<(usize,&'static str,[i32;
     }).collect::<Vec<_>>();
     out.extend([(303,"Анимация (с учётом Windows)",[x,y+TOGGLE,w,ROW]),
         (430,"Тема",[x,y+TOGGLE+ROW+8,w,ROW]),
-        (431,"Ширина канала",[x,y+TOGGLE+2*(ROW+8),w,ROW]),(432,"Размер текста",[x,y+TOGGLE+3*(ROW+8),w,ROW]),(433,"Ширина списка чатов",[x,y+TOGGLE+4*(ROW+8),w,ROW]),(434,"Ресурсный профиль",[x,y+TOGGLE+5*(ROW+8),w,ROW]),(435,"Режим сборки",[x,y+TOGGLE+6*(ROW+8),w,ROW])]);out
+        (431,"Ось чтения",[x,y+TOGGLE+2*(ROW+8),w,ROW]),(432,"Размер текста",[x,y+TOGGLE+3*(ROW+8),w,ROW]),(433,"Ширина списка чатов",[x,y+TOGGLE+4*(ROW+8),w,ROW]),(434,"Ресурсный профиль",[x,y+TOGGLE+5*(ROW+8),w,ROW]),(435,"Режим сборки",[x,y+TOGGLE+6*(ROW+8),w,ROW])]);out
 }

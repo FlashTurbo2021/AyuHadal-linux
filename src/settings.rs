@@ -679,7 +679,7 @@ impl App {
                 let (label,checked)=match id{
                     303=>(label.into(),prefs.motion),
                     430=>(format!("{label}: {}",match prefs.theme{0=>"По Windows",1=>"Тёмная монохромная",_=>"Светлая монохромная"}),false),
-                    431=>(format!("{label}: {}",if prefs.wide_channel{"Широкая"}else{"Компактная"}),prefs.wide_channel),
+                    431=>(format!("{label}: {}",if prefs.wide_channel{"850 · все чаты"}else{"Каналы 590 · чаты свободно"}),prefs.wide_channel),
                     432=>(format!("{label}: {}%",prefs.text_scale),false),433=>(format!("{label}: {} DIP, нажать для сброса",self.geo.get().side),false),434=>(format!("{label}: {}",crate::visual_data::profile_label(prefs.resource_profile)),false),435=>(format!("{label}: скрыть окно и приостановить автоматические медиа"),prefs.build_quiet),
                     _=>(label.into(),prefs.wallpaper as usize==id-300),
                 };

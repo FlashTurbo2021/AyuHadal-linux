@@ -38,6 +38,8 @@ pub struct Resume {
     pub notices: crate::notice::Prefs,
     pub tabs:crate::chat_tabs_data::Tabs,
     pub tab_pending:Option<(u64,crate::chat_tabs_data::Key)>,
+    pub tab_metadata:Vec<(crate::chat_tabs_data::Key,bool)>,
+    pub tab_probe:Option<(u64,crate::chat_tabs_data::Key,bool,std::time::Instant)>,
     pub ghost: bool,
     pub overrides: HashMap<i64, bool>,
 }

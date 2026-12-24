@@ -14,6 +14,7 @@ pub struct Preview {
     pub thumb: Option<File>,
     pub above: bool,
     pub instant: bool,
+    pub instant_version:i64,
 }
 
 fn field<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -80,6 +81,7 @@ impl Preview {
                     .filter(|f| f.size > 0 && f.size <= 2*1024*1024)),
             above: v["show_above_text"] == true,
             instant: v["instant_view_version"].as_i64().unwrap_or(0) > 0,
+            instant_version:v["instant_view_version"].as_i64().unwrap_or(0),
         })
     }
 
@@ -282,6 +284,31 @@ pub(super) enum Block {
     Anchor { key:String },
 }
 impl Block{
+    pub(super) fn cache_bytes(&self)->Option<usize>{
+        let rich=|r:&Rich|->Option<usize>{
+            if !r.icons.is_empty()||!r.entities.is_empty(){return None}
+            Some(r.text.capacity().saturating_add(r.anchors.capacity()*std::mem::size_of::<String>())
+                .saturating_add(r.anchors.iter().map(|s|s.capacity()).sum::<usize>()))
+        };
+        match self{
+            Self::Text{content,..}|Self::Details{content,..}=>rich(content),
+            Self::Link{label,url,..}=>Some(label.capacity().saturating_add(url.capacity())),
+            Self::Anchor{key}=>Some(key.capacity()),
+            Self::Date{..}=>Some(0),
+            // Media references and rich entities are never retained in this
+            // optional cache; they require a fresh authorized TDLib response.
+            _=>None,
+        }
+    }
+    pub(super) fn wipe_cache_text(&mut self){
+        let wipe=|s:&mut String|{unsafe{for b in s.as_bytes_mut(){std::ptr::write_volatile(b,0)}}s.clear();};
+        match self{
+            Self::Text{content,..}|Self::Details{content,..}=>{wipe(&mut content.text);for a in &mut content.anchors{wipe(a)}},
+            Self::Link{label,url,..}=>{wipe(label);wipe(url)},
+            Self::Anchor{key}=>wipe(key),
+            _=>{},
+        }
+    }
     pub fn depth(&self)->i32{match self{Self::Text{depth,..}|Self::Media{depth,..}|Self::DirectEmbed{depth,..}|Self::Album{depth,..}|Self::Map{depth,..}|Self::Date{depth,..}|Self::Link{depth,..}|Self::Table{depth,..}|Self::Details{depth,..}=>*depth,Self::Anchor{..}=>0}}
     pub fn matches_anchor(&self,key:&str)->bool{
         match self{
