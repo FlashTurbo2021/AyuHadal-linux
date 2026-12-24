@@ -32,28 +32,39 @@ struct SceneLayout{
 impl SceneLayout{
     fn remove(&mut self,id:i64){self.rows.remove(&id);self.dirty=true;}
     fn clear(&mut self){*self=Self::default();}
-    unsafe fn ensure(&mut self,dc:HDC,rows:&BTreeMap<i64,Projected>,width:i32,dpi:i32){
+    fn ready(&self)->bool{self.key.is_some()&&!self.dirty}
+    // One UI-thread native measure may exceed the budget itself, but never
+    // start another after 12 new rows or 5ms. Publish positions and exact
+    // total only once all rows for the current projection/key are measured.
+    unsafe fn ensure(&mut self,dc:HDC,rows:&BTreeMap<i64,Projected>,width:i32,dpi:i32)->bool{
         let key=(width,dpi,crate::visual_system::text_scale());
         if self.key!=Some(key){self.rows.clear();self.positions.clear();self.key=Some(key);self.dirty=true;}
-        if !self.dirty{return}
-        self.positions.clear();
-        let mut total=0i32;
+        if !self.dirty{return true}
+        let began=Instant::now();
+        let mut measured=0usize;
         for row in rows.values(){
-            #[cfg(test)] if !self.rows.contains_key(&row.id){self.measures+=1;}
-            let entry=self.rows.entry(row.id).or_insert_with(||{
-                let body=accounts::wide(&row.text);
-                let mut area=RECT{left:0,top:0,right:width-scale(24,dpi),bottom:0};
-                DrawTextW(dc,body.as_ptr(),(body.len().saturating_sub(1))as i32,&mut area,DT_WORDBREAK|DT_CALCRECT|DT_NOPREFIX|DT_EDITCONTROL);
-                SceneText{body,height:(area.bottom+scale(38,dpi)).max(scale(55,dpi))}
-            });
-            self.positions.push((row.id,total,entry.height));
-            total=total.saturating_add(entry.height+scale(8,dpi));
+            if self.rows.contains_key(&row.id){continue}
+            if measured>=12||measured>0&&began.elapsed()>=Duration::from_millis(5){return false}
+            let body=accounts::wide(&row.text);
+            let mut area=RECT{left:0,top:0,right:width-scale(24,dpi),bottom:0};
+            DrawTextW(dc,body.as_ptr(),(body.len().saturating_sub(1))as i32,&mut area,DT_WORDBREAK|DT_CALCRECT|DT_NOPREFIX|DT_EDITCONTROL);
+            self.rows.insert(row.id,SceneText{body,height:(area.bottom+scale(38,dpi)).max(scale(55,dpi))});
+            measured+=1;
+            #[cfg(test)]{self.measures+=1;}
+        }
+        let mut total=0i32;
+        self.positions.clear();
+        for row in rows.values(){
+            let height=self.rows[&row.id].height;
+            self.positions.push((row.id,total,height));
+            total=total.saturating_add(height+scale(8,dpi));
         }
         self.total=total;
         self.dirty=false;
+        true
     }
 }
-struct Aux{hwnd:HWND,session:SessionKey,token:u64,chat:i64,lane:Lane,mode:Mode,title:String,policy:archive_data::Policy,verified:BTreeSet<i64>,group_keys:BTreeSet<(bool,i64)>,topic_ok:bool,pending:Option<(Check,Instant)>,ready:bool,blocked:bool,rows:BTreeMap<i64,Projected>,layout:SceneLayout,fonts:Option<((i32,u16),Fonts)>,deleted:BTreeSet<i64>,refreshing:BTreeSet<i64>,mutated:BTreeSet<i64>,dirty:BTreeSet<i64>,cursor:i64,more:bool,offset:i32,max_offset:i32,visible:Option<(i64,i32)>,anchor:Option<(i64,i32)>,notice:&'static str}
+struct Aux{hwnd:HWND,session:SessionKey,token:u64,chat:i64,lane:Lane,mode:Mode,title:String,policy:archive_data::Policy,verified:BTreeSet<i64>,group_keys:BTreeSet<(bool,i64)>,topic_ok:bool,pending:Option<(Check,Instant)>,ready:bool,blocked:bool,rows:BTreeMap<i64,Projected>,layout:SceneLayout,fonts:Option<((i32,u16),Fonts)>,deleted:BTreeSet<i64>,refreshing:BTreeSet<i64>,mutated:BTreeSet<i64>,dirty:BTreeSet<i64>,cursor:i64,more:bool,offset:i32,max_offset:i32,pending_scroll:i32,page_after_layout:bool,visible:Option<(i64,i32)>,anchor:Option<(i64,i32)>,notice:&'static str}
 impl Drop for Aux{fn drop(&mut self){config::wipe(&mut self.title);}}
 #[derive(Default)]pub struct State{next:u64,filter:Option<FilterState>,aux:Option<Aux>,resetting:bool}
 impl State{fn token(&mut self)->u64{self.next=self.next.wrapping_add(1).max(1);self.next}}
@@ -70,7 +81,7 @@ impl Aux{
     }
     fn clear_rows(&mut self){self.layout.clear();self.rows.clear();}
     fn remember(&mut self){if self.offset>0&&self.anchor.is_none(){self.anchor=self.visible}}
-    fn block(&mut self,reason:&'static str){self.clear_rows();self.deleted.clear();self.refreshing.clear();self.mutated.clear();self.dirty.clear();self.pending=None;self.offset=0;self.max_offset=0;self.anchor=None;self.visible=None;self.ready=false;self.blocked=true;self.notice=reason;}
+    fn block(&mut self,reason:&'static str){self.clear_rows();self.deleted.clear();self.refreshing.clear();self.mutated.clear();self.dirty.clear();self.pending=None;self.offset=0;self.max_offset=0;self.pending_scroll=0;self.page_after_layout=false;self.anchor=None;self.visible=None;self.ready=false;self.blocked=true;self.notice=reason;}
     fn add(&mut self,raw:&Value){let id=live::number(&raw["id"]);if id<=0||self.deleted.contains(&id){return}
         self.remember();if let Some(row)=data::project(raw,self.chat,&self.lane,self.mode){if self.rows.len()>=ROW_CAP&&self.offset>0&&self.rows.keys().next_back().is_some_and(|last|id>*last){self.notice="Есть новые сообщения · Обновить";return}self.insert_row(id,row);while self.rows.len()>ROW_CAP{if let Some(id)=self.rows.keys().next().copied(){self.remove_row(id);self.more=true;}}}else{self.remove_row(id);}}
     fn apply_page(&mut self,raw:&Value,from:i64)->bool{let Some(rows)=raw["messages"].as_array().filter(|_|raw["@type"]=="messages")else{return false};self.remember();let mut oldest=None;for row in rows.iter().take(100){let id=live::number(&row["id"]);if id<=0||!self.lane.accepts(self.chat,row)||from>0&&id>=from{continue}oldest=Some(oldest.map_or(id,|v:i64|v.min(id)));if self.deleted.contains(&id)||self.mutated.contains(&id)||self.refreshing.contains(&id){continue}if let Some(p)=data::project(row,self.chat,&self.lane,self.mode){self.insert_row(id,p);}}
@@ -128,7 +139,7 @@ impl App{
         let detail=format!("Разрешить показ текста чата «{name}», область: {context}?\n\nВ OBS выбери только отдельное окно «Hadal · Стрим-сцена». В нём нет имён, фотографий, исходных ссылок, историй, цитат и композера. Основное окно и другие приложения не являются безопасной сценой; захват всего рабочего стола не защищён. Защита от стороннего захвата не гарантируется.");if !self.approve("Открыть отдельную стрим-сцену?",&detail,"Разрешить этот чат"){return}if self.reading_session().as_ref()!=Some(&session)||self.model.borrow().current_id()!=Some(chat)||Self::reading_lane(&self.model.borrow()).as_ref()!=Some(&lane){return}self.reading_aux_open(session,chat,lane,Mode::Scene,String::new());
     }
     unsafe fn reading_aux_open(&self,session:SessionKey,chat:i64,lane:Lane,mode:Mode,title:String){let old=self.reading.borrow().aux.as_ref().map(|a|a.hwnd);if let Some(h)=old{DestroyWindow(h);}if lane.request(chat,0).is_none(){return}self.nav.suppress_read.set(true);let wc=WNDCLASSW{lpfnWndProc:Some(aux_proc),hInstance:GetModuleHandleW(null()),lpszClassName:CLASS.as_ptr(),hCursor:LoadCursorW(null_mut(),IDC_ARROW),..zeroed()};RegisterClassW(&wc);let hwnd=CreateWindowExW(WS_EX_APPWINDOW,CLASS.as_ptr(),w!("Hadal · Стрим-сцена"),WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,660,660,self.hwnd,null_mut(),GetModuleHandleW(null()),(self as *const App).cast());if hwnd.is_null(){self.alert("Не удалось открыть отдельное окно чтения.");return}
-        let mut s=self.reading.borrow_mut();let token=s.token();s.aux=Some(Aux{hwnd,session,token,chat,lane,mode,title,policy:Default::default(),verified:Default::default(),group_keys:Default::default(),topic_ok:false,pending:None,ready:false,blocked:false,rows:Default::default(),layout:Default::default(),fonts:None,deleted:Default::default(),refreshing:Default::default(),mutated:Default::default(),dirty:Default::default(),cursor:0,more:true,offset:0,max_offset:0,visible:None,anchor:None,notice:"Проверяю право доступа…"});drop(s);if mode==Mode::Scene{self.sync_notices();self.redraw();}ShowWindow(hwnd,SW_SHOW);SetFocus(hwnd);SetTimer(self.hwnd,TIMER,250,None);self.reading_aux_step();}
+        let mut s=self.reading.borrow_mut();let token=s.token();s.aux=Some(Aux{hwnd,session,token,chat,lane,mode,title,policy:Default::default(),verified:Default::default(),group_keys:Default::default(),topic_ok:false,pending:None,ready:false,blocked:false,rows:Default::default(),layout:Default::default(),fonts:None,deleted:Default::default(),refreshing:Default::default(),mutated:Default::default(),dirty:Default::default(),cursor:0,more:true,offset:0,max_offset:0,pending_scroll:0,page_after_layout:false,visible:None,anchor:None,notice:"Проверяю право доступа…"});drop(s);if mode==Mode::Scene{self.sync_notices();self.redraw();}ShowWindow(hwnd,SW_SHOW);SetFocus(hwnd);SetTimer(self.hwnd,TIMER,250,None);self.reading_aux_step();}
     unsafe fn reading_aux_closed(&self,hwnd:HWND){let (scene,resetting)={let mut s=self.reading.borrow_mut();if s.aux.as_ref().is_none_or(|a|a.hwnd!=hwnd){return}(s.aux.take().is_some_and(|a|a.mode==Mode::Scene),s.resetting)};if scene&&!resetting{self.sync_notices();self.redraw();}}
     pub(crate) unsafe fn reading_reset(&self){let hwnd={let mut s=self.reading.borrow_mut();s.filter=None;s.resetting=true;s.aux.as_ref().map(|a|a.hwnd)};if let Some(h)=hwnd{DestroyWindow(h);}self.reading.borrow_mut().resetting=false;KillTimer(self.hwnd,TIMER);}
     unsafe fn reading_aux_step(&self){let mut s=self.reading.borrow_mut();let Some(a)=s.aux.as_mut()else{return};if a.blocked||a.pending.is_some(){return}let mut req=None;for chat in [Some(a.chat),a.lane.origin().filter(|id|*id!=a.chat)].into_iter().flatten(){if !a.verified.contains(&chat){req=Some((Check::Chat(chat),json!({"@type":"getChat","chat_id":chat})));break}if a.policy.denied(chat){a.block("Доступ закрыт или включена защита.");let hwnd=a.hwnd;drop(s);InvalidateRect(hwnd,null(),0);UpdateWindow(hwnd);return}if !a.policy.allowed(chat){if let Some(q)=a.policy.verification_request(chat){let k=match q["@type"].as_str(){Some("getBasicGroup")=>Check::Basic(live::number(&q["basic_group_id"])),Some("getSupergroup")=>Check::Super(live::number(&q["supergroup_id"])),_=>Check::Chat(chat)};req=Some((k,q));break}}}
@@ -137,8 +148,8 @@ impl App{
         let Some((kind,mut q))=req else{return};q["@extra"]=json!({"op":"reading_aux_request","token":a.token});a.pending=Some((kind,Instant::now()));a.notice=if matches!(kind,Check::Page(_)){"Загружаю сообщения…"}else{"Проверяю право доступа…"};let hwnd=a.hwnd;drop(s);if !self.send(q){let mut s=self.reading.borrow_mut();if let Some(a)=s.aux.as_mut(){a.pending=None;a.notice="Запрос не отправлен · Обновить";}}InvalidateRect(hwnd,null(),0);
     }
     unsafe fn reading_aux_page(&self){let mut s=self.reading.borrow_mut();let Some(a)=s.aux.as_mut().filter(|a|a.ready&&!a.blocked&&a.more&&a.pending.is_none()&&valid_member(a)&&a.cursor>0)else{return};let Some(mut q)=a.lane.request(a.chat,a.cursor)else{return};a.pending=Some((Check::Page(a.cursor),Instant::now()));a.notice="Загружаю более ранние…";q["@extra"]=json!({"op":"reading_aux_request","token":a.token});let hwnd=a.hwnd;drop(s);if !self.send(q){if let Some(a)=self.reading.borrow_mut().aux.as_mut(){a.pending=None;a.notice="Запрос не принят · Обновить";}}InvalidateRect(hwnd,null(),0);}
-    unsafe fn reading_aux_refresh(&self){let mut s=self.reading.borrow_mut();let token=s.token();let Some(a)=s.aux.as_mut()else{return};a.token=token;a.clear_rows();a.deleted.clear();a.refreshing.clear();a.mutated.clear();a.dirty.clear();a.policy=Default::default();a.verified.clear();a.group_keys.clear();a.topic_ok=false;a.pending=None;a.ready=false;a.blocked=false;a.cursor=0;a.more=true;a.offset=0;a.max_offset=0;a.visible=None;a.anchor=None;a.notice="Повторно проверяю доступ…";let hwnd=a.hwnd;drop(s);InvalidateRect(hwnd,null(),0);UpdateWindow(hwnd);self.reading_aux_step();}
-    unsafe fn reading_aux_scroll(&self,delta:i32){let mut s=self.reading.borrow_mut();let Some(a)=s.aux.as_mut()else{return};let next=a.offset.saturating_add(delta).clamp(0,a.max_offset);let more=delta>0&&next==a.max_offset&&a.more&&a.pending.is_none();a.offset=next;a.anchor=None;let hwnd=a.hwnd;drop(s);InvalidateRect(hwnd,null(),0);if more{self.reading_aux_page();}}
+    unsafe fn reading_aux_refresh(&self){let mut s=self.reading.borrow_mut();let token=s.token();let Some(a)=s.aux.as_mut()else{return};a.token=token;a.clear_rows();a.deleted.clear();a.refreshing.clear();a.mutated.clear();a.dirty.clear();a.policy=Default::default();a.verified.clear();a.group_keys.clear();a.topic_ok=false;a.pending=None;a.ready=false;a.blocked=false;a.cursor=0;a.more=true;a.offset=0;a.max_offset=0;a.pending_scroll=0;a.page_after_layout=false;a.visible=None;a.anchor=None;a.notice="Повторно проверяю доступ…";let hwnd=a.hwnd;drop(s);InvalidateRect(hwnd,null(),0);UpdateWindow(hwnd);self.reading_aux_step();}
+    unsafe fn reading_aux_scroll(&self,delta:i32){let mut s=self.reading.borrow_mut();let Some(a)=s.aux.as_mut()else{return};if !a.layout.ready(){if a.ready&&!a.blocked{a.pending_scroll=a.pending_scroll.saturating_add(delta);InvalidateRect(a.hwnd,null(),0);}return}let next=a.offset.saturating_add(delta).clamp(0,a.max_offset);let more=delta>0&&next==a.max_offset&&a.more&&a.pending.is_none();a.offset=next;a.anchor=None;let hwnd=a.hwnd;drop(s);InvalidateRect(hwnd,null(),0);if more{self.reading_aux_page();}}
     pub(crate) unsafe fn reading_tick(&self){self.reading_filter_tick();let mut close=None;let mut repaint=None;{let mut s=self.reading.borrow_mut();if let Some(a)=s.aux.as_mut(){if self.reading_session().as_ref()!=Some(&a.session){close=Some(a.hwnd);}else if a.pending.is_some_and(|(_,at)|at.elapsed()>Duration::from_secs(18)){let page=a.pending.take().is_some_and(|(k,_)|matches!(k,Check::Page(_)));if !page{a.block("Проверка доступа не завершилась · Обновить");}else{a.notice="Telegram не ответил · Обновить";}repaint=Some(a.hwnd);}}}if let Some(h)=close{DestroyWindow(h);}if let Some(h)=repaint{InvalidateRect(h,null(),0);}let s=self.reading.borrow();if s.aux.is_none()&&s.filter.is_none(){KillTimer(self.hwnd,TIMER);}}
     pub(crate) unsafe fn reading_extras_event(&self,v:&Value)->bool{
         let op=v["@extra"]["op"].as_str().unwrap_or_default();let token=v["@extra"]["token"].as_u64().unwrap_or_default();let ty=v["@type"].as_str().unwrap_or_default();
@@ -173,61 +184,85 @@ impl App{
 unsafe extern "system" fn aux_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize)->isize{
     if msg==WM_NCCREATE{let c=&*(lp as *const CREATESTRUCTW);SetWindowLongPtrW(hwnd,GWLP_USERDATA,c.lpCreateParams as isize);return 1}let ptr=GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const App;if ptr.is_null(){return DefWindowProcW(hwnd,msg,wp,lp)}let app=&*ptr;
     match msg{
-        WM_PAINT=>{let mut ps:PAINTSTRUCT=zeroed();let dc=BeginPaint(hwnd,&mut ps);aux_paint(app,hwnd,dc);EndPaint(hwnd,&ps);0},WM_PRINTCLIENT=>{aux_paint(app,hwnd,wp as HDC);0},WM_ERASEBKGND=>1,
+        WM_PAINT=>{let mut ps:PAINTSTRUCT=zeroed();let dc=BeginPaint(hwnd,&mut ps);let pending=aux_paint(app,hwnd,dc);EndPaint(hwnd,&ps);if pending&&IsWindowVisible(hwnd)!=0&&IsIconic(hwnd)==0{InvalidateRect(hwnd,null(),0);}else if !pending{let page=app.reading.borrow_mut().aux.as_mut().filter(|a|a.hwnd==hwnd).is_some_and(|a|std::mem::take(&mut a.page_after_layout));if page{app.reading_aux_page();}}0},WM_PRINTCLIENT=>{aux_paint(app,hwnd,wp as HDC);0},WM_ERASEBKGND=>1,
         WM_MOUSEWHEEL=>{let delta=(wp>>16)as i16 as i32;app.reading_aux_scroll(scale(delta*2,GetDpiForWindow(hwnd).max(96)as i32));0},
         WM_GETMINMAXINFO=>{let mm=&mut *(lp as *mut MINMAXINFO);let dpi=GetDpiForWindow(hwnd).max(96)as i32;mm.ptMinTrackSize.x=scale(470,dpi);mm.ptMinTrackSize.y=scale(320,dpi);0},
-        WM_SIZE=>{InvalidateRect(hwnd,null(),0);0},WM_DPICHANGED=>{let r=*(lp as *const RECT);SetWindowPos(hwnd,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);InvalidateRect(hwnd,null(),0);0},
+        WM_SIZE=>{if let Some(a)=app.reading.borrow_mut().aux.as_mut().filter(|a|a.hwnd==hwnd){a.remember();a.layout.dirty=true;}InvalidateRect(hwnd,null(),0);0},WM_DPICHANGED=>{if let Some(a)=app.reading.borrow_mut().aux.as_mut().filter(|a|a.hwnd==hwnd){a.remember();a.layout.dirty=true;}let r=*(lp as *const RECT);SetWindowPos(hwnd,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);InvalidateRect(hwnd,null(),0);0},
         WM_LBUTTONUP=>{let dpi=GetDpiForWindow(hwnd).max(96)as i32;let r=client(hwnd);let x=lp as i16 as i32;let y=(lp>>16)as i16 as i32;if y<scale(58,dpi){if x>=r.right-scale(100,dpi){DestroyWindow(hwnd);}else if x>=r.right-scale(205,dpi){app.reading_aux_refresh();}else if x>=r.right-scale(300,dpi){app.reading_aux_page();}}0},
         WM_KEYDOWN|WM_SYSKEYDOWN=>{let key=wp as u16;let ctrl=GetKeyState(VK_CONTROL as i32)<0;let alt=GetKeyState(VK_MENU as i32)<0;let shift=GetKeyState(VK_SHIFT as i32)<0;let chord=key|if ctrl{crate::hotkey_data::CTRL}else{0}|if alt{crate::hotkey_data::ALT}else{0}|if shift{crate::hotkey_data::SHIFT}else{0};let mode=app.reading.borrow().aux.as_ref().map(|a|a.mode);let action=app.preferences.get().hotkeys.action(chord,crate::hotkey_data::Context::Canvas,app.preferences.get().ctrl_enter);if key==VK_ESCAPE||matches!((mode,action),(Some(Mode::Scene),Some(crate::hotkey_data::Action::Stream))){DestroyWindow(hwnd);return 0}if msg==WM_SYSKEYDOWN{return DefWindowProcW(hwnd,msg,wp,lp)}let dpi=GetDpiForWindow(hwnd).max(96)as i32;match key{VK_UP=>app.reading_aux_scroll(scale(60,dpi)),VK_DOWN=>app.reading_aux_scroll(-scale(60,dpi)),VK_PRIOR=>app.reading_aux_scroll(client(hwnd).bottom-scale(100,dpi)),VK_NEXT=>app.reading_aux_scroll(-(client(hwnd).bottom-scale(100,dpi))),VK_HOME=>app.reading_aux_scroll(i32::MAX/2),VK_END=>app.reading_aux_scroll(-i32::MAX/2),VK_F5=>app.reading_aux_refresh(),_=>{}}0},
         WM_CLOSE=>{DestroyWindow(hwnd);0},WM_DESTROY=>{app.reading_aux_closed(hwnd);0},_=>DefWindowProcW(hwnd,msg,wp,lp)
     }
 }
-unsafe fn aux_paint(app:&App,hwnd:HWND,dc:HDC){
-    if dc.is_null(){return}let rect=client(hwnd);let dpi=GetDpiForWindow(hwnd).max(96)as i32;let sc=|x|scale(x,dpi);let t=view::theme();SetDCBrushColor(dc,rgb(t.wall));FillRect(dc,&rect,GetStockObject(DC_BRUSH));let mut s=app.reading.borrow_mut();let Some(a)=s.aux.as_mut().filter(|a|a.hwnd==hwnd)else{return};let valid=app.reading_session().as_ref()==Some(&a.session)&&a.ready&&!a.blocked&&valid_member(a);
+unsafe fn aux_paint(app:&App,hwnd:HWND,dc:HDC)->bool{
+    if dc.is_null(){return false}let rect=client(hwnd);let dpi=GetDpiForWindow(hwnd).max(96)as i32;let sc=|x|scale(x,dpi);let t=view::theme();SetDCBrushColor(dc,rgb(t.wall));FillRect(dc,&rect,GetStockObject(DC_BRUSH));let mut s=app.reading.borrow_mut();let Some(a)=s.aux.as_mut().filter(|a|a.hwnd==hwnd)else{return false};let valid=app.reading_session().as_ref()==Some(&a.session)&&a.ready&&!a.blocked&&valid_member(a);
     if !valid {a.layout.clear();}
+    let width=(rect.right-sc(44)).max(sc(90));
+    if valid&&a.layout.key!=Some((width,dpi,crate::visual_system::text_scale())){a.remember();}
     let font_key=(dpi,crate::visual_system::text_scale());
     if a.fonts.as_ref().is_none_or(|(key,_)|*key!=font_key){a.fonts=Some((font_key,Fonts::new(dpi)));}
     let fonts=&a.fonts.as_ref().unwrap().1;
     let g=Geo::from_pixels(rect.right,rect.bottom,dpi);let pen=Pen{dc,g,fonts,underlay:None};
     pen.fill(0,0,g.w,58,t.base);let label="СТРИМ-СЦЕНА · 1 чат";pen.text(10,3,(g.w-315).max(30),24,label,BOLD,t.ink,0);pen.text(10,29,(g.w-315).max(30),23,"Только текст · окно для OBS",SMALL,t.secondary,0);for (x,w,text) in [(g.w-300,95,"Раньше"),(g.w-205,105,"Обновить"),(g.w-100,100,"Закрыть Esc")]{pen.pill(x+3,8,w-6,42,8,t.field,t.base);pen.text(x+3,8,w-6,42,text,SMALL,t.ink,DT_CENTER);}
-    let top=sc(64);let bottom=(rect.bottom-sc(28)).max(top+1);let width=(rect.right-sc(44)).max(sc(90));let left=sc(16);let old=SelectObject(dc,fonts.0[BODY]);SetBkMode(dc,TRANSPARENT as i32);
-    if valid{
-        a.layout.ensure(dc,&a.rows,width,dpi);
+    let top=sc(64);let bottom=(rect.bottom-sc(28)).max(top+1);let left=sc(16);let old=SelectObject(dc,fonts.0[BODY]);SetBkMode(dc,TRANSPARENT as i32);
+    let pending=valid&&!a.layout.ensure(dc,&a.rows,width,dpi);
+    if valid&&!pending{
         let pos=&a.layout.positions;
         let total=a.layout.total;
-        a.max_offset=(total-(bottom-top)).max(0);if let Some((id,y))=a.anchor.take(){if let Some((_,at,_))=pos.iter().find(|p|p.0==id){a.offset=(y-bottom+total-*at).clamp(0,a.max_offset);}}a.offset=a.offset.clamp(0,a.max_offset);let origin=if total<bottom-top{top}else{bottom-total+a.offset};let clip=SaveDC(dc);IntersectClipRect(dc,0,top,rect.right,bottom);a.visible=None;
+        a.max_offset=(total-(bottom-top)).max(0);if let Some((id,y))=a.anchor.take(){if let Some((_,at,_))=pos.iter().find(|p|p.0==id){a.offset=(y-bottom+total-*at).clamp(0,a.max_offset);}}let delta=std::mem::take(&mut a.pending_scroll);a.offset=a.offset.saturating_add(delta).clamp(0,a.max_offset);if delta>0&&a.offset==a.max_offset&&a.more&&a.pending.is_none(){a.page_after_layout=true;}let origin=if total<bottom-top{top}else{bottom-total+a.offset};let clip=SaveDC(dc);IntersectClipRect(dc,0,top,rect.right,bottom);a.visible=None;
         let first=pos.partition_point(|&(_,at,h)|origin.saturating_add(at).saturating_add(h)<=top);
         for &(id,at,h) in &pos[first..]{let y=origin.saturating_add(at);if y>=bottom{break}if a.visible.is_none(){a.visible=Some((id,y));}let row=&a.rows[&id];let bounds=RECT{left,top:y,right:left+width,bottom:y+h};SetDCBrushColor(dc,rgb(if row.out{t.own}else{t.field}));FillRect(dc,&bounds,GetStockObject(DC_BRUSH));let who=if row.out{"Вы"}else{"Входящее"};let head=format!("{} · {}",who,live::time(row.date));SetTextColor(dc,rgb(t.secondary));let head=accounts::wide(&head);let mut hdr=RECT{left:left+sc(12),top:y+sc(4),right:left+width-sc(12),bottom:y+sc(25)};SelectObject(dc,fonts.0[SMALL]);DrawTextW(dc,head.as_ptr(),(head.len()-1)as i32,&mut hdr,DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);SelectObject(dc,fonts.0[BODY]);SetTextColor(dc,rgb(t.ink));let text=&a.layout.rows[&id].body;let mut body=RECT{left:left+sc(12),top:y+sc(27),right:left+width-sc(12),bottom:y+h-sc(8)};DrawTextW(dc,text.as_ptr(),(text.len()-1)as i32,&mut body,DT_WORDBREAK|DT_NOPREFIX|DT_EDITCONTROL);}
         RestoreDC(dc,clip);if a.rows.is_empty(){pen.text(16,82,g.w-32,80,"В этой части нет разрешённых сообщений. «Раньше» или «Обновить».",SUB,t.secondary,DT_CENTER);}
-    }else{pen.text(16,84,g.w-32,90,a.notice,SUB,t.secondary,DT_CENTER);}
+    }else if pending{pen.text(16,84,g.w-32,90,"\u{418}\u{437}\u{43c}\u{435}\u{440}\u{44f}\u{44e} \u{441}\u{43e}\u{43e}\u{431}\u{449}\u{435}\u{43d}\u{438}\u{44f}...",SUB,t.secondary,DT_CENTER);}
+    else{pen.text(16,84,g.w-32,90,a.notice,SUB,t.secondary,DT_CENTER);}
     SelectObject(dc,old);pen.fill(0,g.h-27,g.w,27,t.base);pen.text(10,g.h-27,g.w-20,27,a.notice,SMALL,t.secondary,0);
+    pending
 }
 
 #[cfg(test)]
 #[test]
 fn scene_layout_measures_only_changed_rows_on_scroll() {
     unsafe{
+        let _apartment=accessibility::Apartment::new();let _graphics=rich_layout::ThreadGraphics;
+        let started=Instant::now();eprintln!("[scene layout] start");
         let dc=CreateCompatibleDC(null_mut());
         assert!(!dc.is_null());
         let fonts=Fonts::new(96);
-        let old=SelectObject(dc,fonts.0[BODY]);
+        let old=SelectObject(dc,fonts.0[BODY]);eprintln!("[scene layout] fonts ready {:?}",started.elapsed());
         let mut rows:BTreeMap<i64,Projected>=(1..=240).map(|id|(id,Projected{
             id,date:0,out:false,sender:0,sender_chat:false,text:"Long mixed text from a synthetic message. ".repeat(120)
         })).collect();
         let mut layout=SceneLayout::default();
-        layout.ensure(dc,&rows,460,96);
+        let complete=|layout:&mut SceneLayout,rows:&BTreeMap<i64,Projected>,width:i32|{
+            for _ in 0..=rows.len(){
+                let before=layout.measures;
+                let done=layout.ensure(dc,rows,width,96);
+                assert!(layout.measures-before<=12);
+                if layout.measures/60>before/60||before==0||done{eprintln!("[scene layout] width={} measured={} completed={} elapsed={:?}",width,layout.measures,done,started.elapsed());}
+                if done{return}
+                assert!(layout.measures>before);
+                assert!(!layout.ready());
+            }
+            panic!("scene layout did not complete");
+        };
+        let text=accounts::wide(&rows[&1].text);
+        let mut area=RECT{left:0,top:0,right:460-24,bottom:0};
+        DrawTextW(dc,text.as_ptr(),(text.len()-1)as i32,&mut area,DT_WORDBREAK|DT_CALCRECT|DT_NOPREFIX|DT_EDITCONTROL);
+        let row_height=(area.bottom+38).max(55);eprintln!("[scene layout] exact independent reference height={row_height} elapsed={:?}",started.elapsed());
+        complete(&mut layout,&rows,460);
         assert_eq!(layout.measures,240);
         let total=layout.total;
-        assert!(total>1000);
-        for _ in 0..100 {layout.ensure(dc,&rows,460,96);}
+        assert_eq!(total,240*(row_height+8));
+        assert_eq!(layout.positions.len(),240);
+        for (i,&(_,at,height)) in layout.positions.iter().enumerate(){assert_eq!(at,i as i32*(row_height+8));assert_eq!(height,row_height);}
+        for _ in 0..100 {assert!(layout.ensure(dc,&rows,460,96));}
         assert_eq!(layout.measures,240);
         assert_eq!(layout.total,total);
         rows.get_mut(&120).unwrap().text="Edited".into();layout.remove(120);
-        layout.ensure(dc,&rows,460,96);assert_eq!(layout.measures,241);
+        complete(&mut layout,&rows,460);assert_eq!(layout.measures,241);
         rows.remove(&1);layout.remove(1);
-        layout.ensure(dc,&rows,460,96);assert_eq!(layout.measures,241);
-        layout.ensure(dc,&rows,520,96);assert_eq!(layout.measures,480);
+        complete(&mut layout,&rows,460);assert_eq!(layout.measures,241);
+        complete(&mut layout,&rows,520);assert_eq!(layout.measures,480);
         layout.clear();assert!(layout.rows.is_empty());assert!(layout.positions.is_empty());
-        SelectObject(dc,old);DeleteDC(dc);
+        SelectObject(dc,old);DeleteDC(dc);eprintln!("[scene layout] native DC released elapsed={:?}",started.elapsed());
     }
 }
