@@ -1,0 +1,455 @@
+use super::*;
+use crate::{
+    interaction::{Edit, Upload},
+    live::number,
+};
+use serde_json::{json, Value};
+use std::collections::{HashMap,BTreeMap};
+pub use crate::resume_data::{MAX_TEMP_BYTES,MAX_PROFILE_TEMP_BYTES};
+#[path = "bot_cache.rs"]
+mod bot_cache;
+pub use bot_cache::cutoff;
+
+#[derive(Default)]
+pub struct Resume {
+    pub draft_sync: crate::draft_sync::State,
+    pub dev_archive: crate::dev_archive::State,
+    pub file_tools: crate::file_tools::State,
+    drafts: HashMap<(i64, i32), Value>,
+    pub recover: Vec<Value>,
+    pub bot: bot_cache::BotCache,
+    bot_loaded: bool,
+    bot_read_failed: bool,
+    pub delete_bot_on_logout: bool,
+    pub bot_restore_pending: std::collections::VecDeque<i64>,
+    pub bot_revoked: bool,
+    pub loaded: bool,
+    pub load_failed:bool,
+    pub aux_critical:bool,
+    pub aux_dirty:bool,
+    pub aux_blocked:bool,
+    writer:Option<crate::resume_writer::Writer>,
+    bot_legacy:Option<Value>,
+    temp_holds:BTreeMap<String,Upload>,
+    missing:Vec<(usize,Value)>,
+    restore_job:Option<RestoreJob>,
+    pub work_points:Vec<crate::resume_data::WorkPoint>,
+
+    pub notices: crate::notice::Prefs,
+    pub tabs:crate::chat_tabs_data::Tabs,
+    pub tab_pending:Option<(u64,crate::chat_tabs_data::Key)>,
+    pub ghost: bool,
+    pub overrides: HashMap<i64, bool>,
+}
+static RESTORE_ACTIVE:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+struct RestoreLease;impl Drop for RestoreLease{fn drop(&mut self){RESTORE_ACTIVE.store(false,std::sync::atomic::Ordering::Release);}}
+struct RestoreJob{scope:(String,i64,i64,i32,Value),mode:RestoreMode,rx:std::sync::mpsc::Receiver<Vec<(usize,Value,Option<Upload>)>>}
+enum RestoreMode{Missing,Recover(Value)}
+fn key(v: &Value) -> (i64, i32) {
+    (number(&v["chat"]), number(&v["topic"]) as i32)
+}
+pub fn pack(f: &Upload) -> Result<Value, String> {
+    let digest=f.recent_digest.or_else(||f.recent_lock.as_ref().and_then(|g|g.digest()));
+    if f.temp.is_none()&&f.recent_lock.is_some()&&digest.is_none(){return Err(if f.recent_lock.as_ref().is_some_and(|g|g.failed()){"SHA-256 вложения недоступен. Удали вложение и выбери его заново."}else{"Идёт SHA-256 вложения; дождись завершения проверки перед сменой чата или выходом."}.into())}
+    let mut data = json!({"recent_digest":digest,"name":f.name,"path":f.path,"photo":f.photo,"can":f.can_photo,"kind":f.kind.key(),"info":f.info.json(),"spoiler":f.spoiler,"strip_metadata":f.strip_metadata,"conversion":f.conversion.map(|q|q.key())});
+    if let Some(t) = &f.temp {
+        let len=std::fs::metadata(&t.0).map_err(|_|"Временное вложение недоступно")?.len();if len==0||len>MAX_TEMP_BYTES{return Err("Временное вложение слишком большое для черновика.".into())}
+        data["volatile_temp"]=json!(f.path);
+        data["snapshot_size"]=json!(len);
+        data["snapshot_name"]=json!(t.0.file_name().unwrap_or_default().to_string_lossy());
+    }
+    Ok(data)
+}
+fn unpack(v:&Value,profile:Option<(&profiles::Profile,i64)>,holds:&BTreeMap<String,Upload>)->Option<Upload>{
+    if let Some(path)=v["volatile_temp"].as_str(){let mut f=holds.get(path)?.clone();f.photo=v["photo"]==true;f.spoiler=v["spoiler"]==true;f.strip_metadata=v["strip_metadata"]==true;f.conversion=v["conversion"].as_str().and_then(crate::media_input::VideoQuality::parse);return Some(f)}
+    let temp=if let Some(id)=v["snapshot_blob"].as_str(){let(p,me)=profile?;let mut bytes=profiles::draft_blob_get(p,me,id).ok()?;let result=paste::snapshot_named(&bytes,v["snapshot_name"].as_str().unwrap_or("Hadal.png"));for x in &mut bytes{unsafe{std::ptr::write_volatile(x,0)}}Some(result.ok()?)
+    }else if let Some(s) = v["snapshot"].as_str().or_else(||v["png"].as_str()) {
+        if s.len()>64*1024*1024||s.len()%2!=0{return None}
+        let bytes = s
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|p| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok())
+            .collect::<Option<Vec<_>>>()?;
+        Some(if let Some(name)=v["snapshot_name"].as_str(){paste::snapshot_named(&bytes,name).ok()?}
+             else{paste::snapshot(&bytes,true).ok()?})
+    } else {
+        None
+    };
+    let path = if let Some(t) = &temp {
+        t.0.to_str()?.to_owned()
+    } else {
+        v["path"].as_str()?.to_owned()
+    };
+    // A persisted inline snapshot contains its actual bytes (not a pointer to
+    // someone else's file). Recreate and lock it; ordinary paths await explicit
+    // SHA-256 revalidation. No file reads merely for restoring an external path.
+    let digest=serde_json::from_value::<[u8;32]>(v["recent_digest"].clone()).ok();
+    let recent_lock=if temp.is_some(){
+        let guard=crate::file_tools::LockedFile::capture_temp(&path,temp.as_ref()?.clone()).ok()?;
+        if let Some(expected)=digest{if guard.hash(&std::sync::atomic::AtomicBool::new(false)).ok()!=Some(expected){return None}}
+        Some(guard)
+    }else{None};
+    Some(Upload {
+        recent_lock,recent_digest:digest,
+        path,
+        temp,
+        name: v["name"].as_str()?.into(),
+        photo: v["photo"] == true,
+        can_photo: v["can"] == true,
+        kind:if v["kind"].is_null()&&v["can"]==true{crate::media_input::Kind::Photo}else{crate::media_input::Kind::parse(v["kind"].as_str().unwrap_or(""))},
+        info:crate::media_input::Info::from_json(&v["info"]),
+        spoiler:v["spoiler"]==true,
+        strip_metadata:v["strip_metadata"]==true,
+        conversion:v["conversion"].as_str().and_then(crate::media_input::VideoQuality::parse),
+    })
+}
+impl Resume {
+    pub fn sync_draft_supported(&self,k:(i64,i32))->bool{self.drafts.get(&k).is_none_or(|v|!v["format"]["reply_quote"].is_object()&&v["edit"].is_null()&&v["files"].as_array().is_none_or(Vec::is_empty))}
+    pub fn missing_count(&self)->usize{self.missing.len()}
+    pub fn restoring_files(&self)->bool{self.restore_job.is_some()}
+    pub fn offline_drafts(&self)->HashMap<(i64,i32),String>{
+        self.drafts.iter().filter(|((chat,_),v)|self.dev_archive.policy.allowed(*chat)&&v["edit"].is_null()).map(|(k,v)|(*k,format!("{}\nВложений: {}",crate::rich_semantics::masked(v["text"].as_str().unwrap_or(""),&v["format"]),v["files"].as_array().map_or(0,Vec::len)))).collect()
+    }
+    pub fn contains_unsent(&self,chat:i64)->bool {
+        self.drafts.iter().any(|(&(id,_),v)| id==chat && v["edit"].is_null() &&
+          (v["text"].as_str().is_some_and(|x|!x.trim().is_empty())||v["files"].as_array().is_some_and(|x|!x.is_empty())))
+    }
+
+    pub fn bot_event(&mut self, v: &Value) -> bool {
+        let revoked = self.bot.event(v, cutoff());
+        self.bot_revoked |= revoked;
+        revoked
+    }
+    fn save_bot(&mut self, p: &profiles::Profile, me: i64) -> Result<(), String> {
+        if !self.bot_loaded || !p.bot {
+            return Ok(());
+        }
+        self.bot.prune(cutoff());
+        if self.bot.dirty {
+            profiles::bot_history(p, me, Some(&self.bot.snapshot()))?;
+            self.bot.dirty = false;
+        }
+        Ok(())
+    }
+}
+impl App {
+    pub fn check_temp_budget(&self,added:&[Upload])->Result<(),String>{
+        let mut paths=BTreeMap::new();let mut blobs=BTreeMap::new();
+        fn get(v:&Value,paths:&mut BTreeMap<String,u64>,blobs:&mut BTreeMap<String,u64>){if let Some(p)=v["volatile_temp"].as_str(){paths.insert(p.to_owned(),v["snapshot_size"].as_u64().unwrap_or(MAX_TEMP_BYTES));}if let Some(p)=v["snapshot_blob"].as_str(){blobs.insert(p.to_owned(),v["snapshot_size"].as_u64().unwrap_or(MAX_TEMP_BYTES));}if let Some(o)=v.as_object(){for x in o.values(){get(x,paths,blobs)}}else if let Some(a)=v.as_array(){for x in a{get(x,paths,blobs)}}}
+        {let r=self.resume.borrow();for v in r.drafts.values().chain(r.recover.iter()){get(v,&mut paths,&mut blobs)}}
+        let pending=self.book.borrow().temp_holds();for (p,u) in pending{if u.temp.is_some(){paths.insert(p,u.recent_lock.as_ref().map(|g|g.len()).unwrap_or(MAX_TEMP_BYTES));}}
+        {let m=self.model.borrow();for c in &m.chats{for f in c.failed_uploads.iter().chain(c.topic_drafts.values().flat_map(|d|d.failed_uploads.iter())){if f.file.temp.is_some(){paths.insert(f.file.path.clone(),f.file.recent_lock.as_ref().map(|g|g.len()).unwrap_or(MAX_TEMP_BYTES));}}}}
+        for u in self.ui.borrow().uploads.iter().chain(added){if u.temp.is_some(){let len=std::fs::metadata(&u.path).map_err(|_|"Временное вложение недоступно")?.len();paths.insert(u.path.clone(),len);}}
+        if !crate::resume_data::budget_allowed(paths.into_values().chain(blobs.into_values())){Err("Превышен предел временных вложений профиля (32 МиБ на файл, 512 МиБ всего).".into())}else{Ok(())}
+    }
+    pub unsafe fn stash(&self) -> Result<(), String> {
+        if self.resume.borrow().load_failed{return Ok(())}
+        let m = self.model.borrow();
+        let Some(id) = m.current_id() else {
+            return Ok(());
+        };
+        let topic = m.chats[m.active].forum.active;
+        let ui = self.ui.borrow();
+        let text = get_text(self.editor);
+        let mut files = ui.uploads.iter().map(pack).collect::<Result<Vec<_>, _>>()?;
+        let edit = ui
+            .edit
+            .as_ref()
+            .map(|e| json!({"id":e.id,"draft":e.draft,"caption":e.caption,"pending":e.sending}));
+        let mut r = self.resume.borrow_mut();
+        for u in &ui.uploads{if u.temp.is_some(){r.temp_holds.insert(u.path.clone(),u.clone());}}
+        for (i,v) in &r.missing{files.insert((*i).min(files.len()),v.clone());}
+        if text.is_empty() && files.is_empty() && ui.reply.is_none() && edit.is_none() {
+            r.drafts.remove(&(id, topic));
+        } else {
+            r.drafts.insert((id,topic),json!({"chat":id,"topic":topic,"text":text,"files":files,"reply":ui.reply,"edit":edit,"format":ui.format,"editing":ui.editing,"split":ui.split_files}));
+        }
+        drop(r);drop(ui);drop(m);
+        self.queue_current_draft();
+        Ok(())
+    }
+    pub unsafe fn recall(&self) {
+        let Some(id) = self.model.borrow().current_id() else {
+            return;
+        };
+        let k = (id, self.current_topic());
+        let data = self.resume.borrow().drafts.get(&k).cloned();
+        self.resume.borrow_mut().missing.clear();
+        if let Some(v) = data {
+            let mut ui = self.ui.borrow_mut();
+            ui.format = v["format"].clone();
+            ui.editing = v["editing"].clone();
+            ui.split_files = v["split"] == true;
+            ui.reply = v["reply"].as_i64();
+            let p=self.profile();let me=self.model.borrow().me;let mut missing=vec![];let mut restored=vec![];
+            {let r=self.resume.borrow();for (pos,record) in v["files"].as_array().into_iter().flatten().enumerate(){match if record["snapshot_blob"].is_string()||record["snapshot"].is_string()||record["png"].is_string(){None}else{unpack(record,p.as_ref().map(|p|(p,me)),&r.temp_holds)}{Some(f)=>restored.push(f),None=>missing.push((pos,record.clone()))}}}
+            ui.uploads=restored;self.resume.borrow_mut().missing=missing;
+            let edit = &v["edit"];
+            ui.edit = edit["id"].as_i64().map(|id| Edit {
+                id,
+                draft: edit["draft"].as_str().unwrap_or_default().into(),
+                caption: edit["caption"] == true,
+                sending: false,
+            });
+            drop(ui);
+            self.update_input(&accounts::wide(v["text"].as_str().unwrap_or_default()));
+            if self.resume.borrow().missing_count()>0{self.retry_missing_draft_files();}
+            if edit["pending"] == true {
+                self.alert("Изменение не подтверждено. Проверь сообщение перед сохранением.")
+            }
+        }
+    }
+    /// Apply a remote update only to the same inactive, plain-text draft;
+    /// local files/ongoing edits are never replaced by a remote snapshot.
+    pub unsafe fn store_inactive_synced_draft(&self,k:(i64,i32),old:&Value,new:&Value)->bool{
+        let mut r=self.resume.borrow_mut();
+        if let Some(v)=r.drafts.get(&k){
+            if v["files"].as_array().is_some_and(|a|!a.is_empty())||!v["edit"].is_null()||v["format"]["reply_quote"].is_object(){return false}
+            let text=v["text"].as_str().unwrap_or_default();let fmt=crate::rich::adjust(&v["format"],text);
+            if crate::draft_data::normalize(text,&fmt,v["reply"].as_i64())!=*old{return false}
+        }else if !crate::draft_data::is_empty(old){return false}
+        if crate::draft_data::is_empty(new){r.drafts.remove(&k);}else{r.drafts.insert(k,json!({"chat":k.0,"topic":k.1,"text":new["text"],"files":[],"reply":new["reply"],"format":{"text":new["text"],"entities":new["entities"],"preview":new["preview"]},"edit":null}));}
+        drop(r);let mut m=self.model.borrow_mut();if let Some(idx)=m.ids.get(&k.0).copied(){let c=&mut m.chats[idx];let text=new["text"].as_str().unwrap_or_default().to_owned();if c.forum.active==k.1{c.draft=text;}else if let Some(d)=c.topic_drafts.get_mut(&k.1){d.text=text;}}
+        true
+    }
+    pub unsafe fn checkpoint(&self)->Result<(),String>{self.checkpoint_impl(true)}
+    pub unsafe fn checkpoint_later(&self)->Result<(),String>{self.checkpoint_impl(false)}
+    unsafe fn checkpoint_impl(&self,durable:bool) -> Result<(), String> {
+        let Some(p) = self.profile() else {
+            return Ok(());
+        };
+        if !self.resume.borrow().loaded {return if self.resume.borrow().load_failed{Err("Данные профиля не открыты".into())}else{Ok(())};}
+        self.stash()?;
+        let book = self.book.borrow().checkpoint()?;
+        let pending_holds=self.book.borrow().temp_holds();
+        let active_transfers=self.transfer_snapshot_rows();
+        let mut r = self.resume.borrow_mut();
+        {let r=&mut *r;let policy=&r.dev_archive.policy;r.work_points.retain(|p|!policy.denied(p.view.key.chat));}
+        let mut holds=r.temp_holds.clone();holds.extend(pending_holds);
+        let mut recover = r.recover.clone();
+        recover.extend(book["rows"].as_array().into_iter().flatten().cloned());
+        let m = self.model.borrow();
+        for c in &m.chats {
+            let Some(d) = &c.real else { continue };
+            for (topic, texts, uploads) in
+                std::iter::once((c.forum.active, &c.failed, &c.failed_uploads)).chain(
+                    c.topic_drafts
+                        .iter()
+                        .map(|(&t, d)| (t, &d.failed, &d.failed_uploads)),
+                )
+            {
+                for text in texts {
+                    recover.push(json!({"chat":d.id,"topic":topic,"text":text,"failed":true}));
+                }
+                for f in uploads {
+                    if f.file.temp.is_some(){holds.insert(f.file.path.clone(),f.file.clone());}
+                    recover.push(json!({"chat":d.id,"topic":topic,"text":f.caption,"file":pack(&f.file)?,"reply":f.reply,"format":f.format,"failed":true}));
+                }
+            }
+        }
+        let bot=if p.bot&&r.bot_loaded&&(r.bot.dirty||r.bot_legacy.is_some()||r.writer.as_ref().is_some_and(|w|w.error().is_some())){r.bot.prune(cutoff());Some(r.bot.snapshot())}else{None};let had_bot=bot.is_some();
+        let mut state = json!({"aux_separated":true,"notices":r.notices.value(),"ghost":r.ghost,"overrides":r.overrides,"drafts":r.drafts.values().collect::<Vec<_>>(),"recover":recover,"keys":book["keys"]});
+        state["scopes"]=json!(m.group_state.scopes.iter().map(|(key,scope)|scope.pack(*key)).collect::<Vec<_>>());
+        state["folder_view"]=json!({"id":m.folders.active,"first":m.folders.restore_first.unwrap_or(m.first)});
+        state["emoji_recents"]=json!(self.stickers.borrow().saved_recents(&format!("{}:{}",p.id,m.me)));
+        state["draft_sync"]=r.draft_sync.packet();
+
+        r.file_tools.data.prune(date_ui::now());
+        let mut file_tools=r.file_tools.data.packet();
+        // On process loss, do not silently claim in-flight transfer success.
+        let mut history=r.file_tools.data.transfer_history.clone();
+        for mut row in active_transfers{row.phase=crate::transfer_data::Phase::Unknown;row.path.clear();crate::transfer_data::insert(&mut history,row);}
+        file_tools["transfer_history"]=json!(history.iter().map(crate::transfer_data::Row::packet).collect::<Vec<_>>());
+        state["nav_views"]=self.nav_views_packet();
+        state["chat_tabs"]=r.tabs.packet();state["work_points"]=crate::resume_data::work_points_packet(&r.work_points);
+        // Preserve legacy data on a failed migration without making the
+        // new cache a prerequisite for saving drafts.
+        if p.bot{if let Some(v)=&r.bot_legacy{state["bot"]=v.clone();}}
+        let retry=r.writer.as_ref().is_some_and(|w|w.error().is_some());
+        let aux=if durable||r.dev_archive.dirty||r.aux_dirty||r.aux_critical||retry{Some(crate::resume_writer::Aux{archive:r.dev_archive.snapshot_packet(),file_tools})}else{None};
+        let critical=r.aux_critical||r.bot_revoked&&had_bot;
+        if r.writer.is_none(){r.writer=Some(crate::resume_writer::Writer::new(p.clone(),m.me)?);}
+        // Retain only temp paths referenced by the current manifest.
+        fn refs(v:&Value,out:&mut std::collections::BTreeSet<String>){if let Some(p)=v["volatile_temp"].as_str(){out.insert(p.to_owned());}if let Some(o)=v.as_object(){for x in o.values(){refs(x,out)}}else if let Some(a)=v.as_array(){for x in a{refs(x,out)}}}
+        let mut live=std::collections::BTreeSet::new();refs(&state,&mut live);holds.retain(|path,_|live.contains(path));r.temp_holds.retain(|path,_|live.contains(path));
+        let writer=r.writer.as_ref().unwrap().handle();drop(m);drop(r);
+        let result=writer.commit(Some(crate::resume_writer::Main{packet:state,holds}),aux,bot,critical,durable);
+        let mut r=self.resume.borrow_mut();if result.is_ok(){r.dev_archive.dirty=false;r.aux_dirty=false;r.aux_critical=false;r.aux_blocked=false;if had_bot{r.bot.dirty=false;r.bot_revoked=false;if durable{r.bot_legacy=None;}}}else if critical{r.aux_blocked=true;}result
+    }
+    pub fn persist_aux_now(&self){let old=self.resume.borrow().aux_blocked;if let Err(e)=self.persist_aux(false){if !old&&self.resume.borrow().aux_blocked&&!self.locked.get()&&!self.busy.get(){unsafe{self.alert(&format!("Локальные журналы заблокированы до подтверждения очистки: {e}"));}}}}
+    pub fn persist_aux_durable(&self)->Result<(),String>{self.persist_aux(true)}
+    fn persist_aux(&self,durable:bool)->Result<(),String>{
+      let Some(p)=self.profile()else{return Ok(())};let me=self.model.borrow().me;if me<=0{return Ok(())}let Ok(mut r)=self.resume.try_borrow_mut()else{return Err("Данные заняты".into())};
+      if !r.loaded||!durable&&!r.dev_archive.dirty&&!r.aux_dirty&&!r.aux_critical&&!r.bot_revoked{return Ok(())}
+      let aux=crate::resume_writer::Aux{archive:r.dev_archive.snapshot_packet(),file_tools:r.file_tools.data.packet()};
+      let bot=if p.bot&&r.bot_loaded&&r.bot_revoked{Some(r.bot.snapshot())}else{None};let had_bot=bot.is_some();let critical=r.aux_critical||had_bot;
+      if r.writer.is_none(){match crate::resume_writer::Writer::new(p,me){Ok(w)=>r.writer=Some(w),Err(e)=>{r.aux_blocked|=critical;return Err(e)}}}
+      let writer=r.writer.as_ref().unwrap().handle();drop(r);let result=writer.commit(None,Some(aux),bot,critical,durable);
+      let mut r=self.resume.borrow_mut();if result.is_ok(){r.dev_archive.dirty=false;r.aux_dirty=false;r.aux_critical=false;r.aux_blocked=false;if had_bot{r.bot.dirty=false;r.bot_revoked=false;}}else if critical{r.aux_blocked=true;}result
+    }
+    pub unsafe fn restore_session(&self, p: &profiles::Profile, me: i64) {
+        if self.resume.borrow().loaded {
+            return;
+        }
+        let Ok(data) = profiles::resume(p, me, None) else {
+            self.resume.borrow_mut().load_failed=true;self.input_visible();self.alert("Не удалось открыть сохранённые данные; редактор отключён. F5 повторяет чтение.");
+            return;
+        };
+        let aux=profiles::resume_aux(p,me,None);let fence=profiles::resume_fence(p,me,None);
+        let fail_closed=crate::resume_data::auxiliary_fail_closed(fence.as_ref().ok(),aux.as_ref().ok(),data["aux_separated"]==true);
+        let aux=aux.ok().filter(Value::is_object).unwrap_or_else(||json!({"dev_archive":data["dev_archive"],"file_tools":data["file_tools"]}));
+        let mut r = self.resume.borrow_mut();
+        r.loaded=true;r.load_failed=false;r.aux_dirty=true;r.aux_critical=fail_closed;r.aux_blocked=fail_closed;
+        r.draft_sync=crate::draft_sync::State::restore(&data["draft_sync"]);
+        let policy=std::mem::take(&mut r.dev_archive.policy);
+        r.dev_archive=if fail_closed{crate::dev_archive::State::load(&json!({"scope":"all_ordinary","deleted":aux["dev_archive"]["deleted"],"edited":aux["dev_archive"]["edited"]}))}else{crate::dev_archive::State::load(&aux["dev_archive"])};
+        r.dev_archive.policy=policy;
+        if r.dev_archive.purge_denied(){r.aux_critical=true;}
+        r.file_tools.data=crate::file_tools_data::State::load(&aux["file_tools"],date_ui::now());if fail_closed{r.file_tools.data.chats.clear();r.file_tools.data.last_download=None;r.file_tools.data.transfer_history.clear();}
+        {let r=&mut *r;r.file_tools.data.chats.retain(|id,_|!r.dev_archive.policy.denied(*id));}
+        if let Some(id)=data["folder_view"]["id"].as_i64().and_then(|n|i32::try_from(n).ok()){
+            let first=data["folder_view"]["first"].as_u64().unwrap_or(0).min(1500) as usize;
+            let mut m=self.model.borrow_mut();
+            if m.folders.choices().iter().any(|c|c.0==id){m.folders.active=id;m.first=first;m.folders.restore_first=Some(first);}
+            else {m.folders.restore=Some((id,first));}
+        }
+        self.model.borrow_mut().group_state.scopes=data["scopes"].as_array().into_iter().flatten().filter_map(crate::group_data::Scope::unpack).collect();
+        self.stickers.borrow_mut().restore_recents(format!("{}:{}",p.id,me),&data["emoji_recents"]);
+        self.restore_nav_views(&data["nav_views"]);
+        r.notices = crate::notice::Prefs::parse(&data["notices"]);
+        r.tabs=crate::chat_tabs_data::Tabs::load(&data["chat_tabs"]);r.work_points=crate::resume_data::work_points_load(&data["work_points"]);
+        r.ghost = data["ghost"] == true;
+        r.overrides = serde_json::from_value(data["overrides"].clone()).unwrap_or_default();
+        self.book.borrow_mut().restore_keys(&data["keys"]);
+        for d in data["drafts"].as_array().into_iter().flatten() {
+            r.drafts.insert(key(d), d.clone());
+        }
+        r.recover = data["recover"].as_array().cloned().unwrap_or_default();
+        let unknown = r.recover.iter().filter(|v| v["failed"] != true).count();
+        let mut bot_error = false;
+        if p.bot {
+            if fail_closed{r.bot.clear();r.bot_loaded=true;r.bot_revoked=true;}else{match profiles::bot_history(p,me,None){
+                Ok(snapshot)=>{let legacy=data["bot"].is_array();r.bot.restore(snapshot.as_ref().unwrap_or(&data["bot"]),cutoff());r.bot_loaded=true;if legacy{r.bot_legacy=Some(data["bot"].clone());r.bot.dirty=true;}}
+                Err(_)=>{r.bot_read_failed=true;bot_error=true;if data["bot"].is_array(){r.bot_legacy=Some(data["bot"].clone());}}
+            }}
+            let chats: std::collections::BTreeSet<_> = r.bot.chats().collect();
+            r.bot_restore_pending.extend(chats);
+
+        }
+        drop(r);
+        self.persist_aux_now();self.input_visible();self.sync_draft_later();
+        self.pump_bot_restore();
+        if bot_error {
+            self.alert("Не удалось открыть или перенести историю бота. Старый файл оставлен; вход и черновики не затронуты.");
+        }
+        if unknown > 0 {
+            self.alert(&format!("Без подтверждения осталось сообщений: {unknown}. Автоповтора нет. Проверь переписку. В исходном чате: «Данные и чтение → Восстановить неотправленное» или сочетание {}.",self.shortcut_label(crate::hotkey_data::Action::RestoreFailed)));
+        }
+    }
+    pub fn pump_bot_restore(&self) {
+        let mut r = self.resume.borrow_mut();
+        for _ in 0..24 {
+            let Some(&id) = r.bot_restore_pending.front() else { break };
+            if !self.send(json!({"@type":"getChat","chat_id":id,"@extra":{"op":"bot_restore","chat":id}})) {
+                break;
+            }
+            r.bot_restore_pending.pop_front();
+        }
+    }
+    pub fn flush_bot_cache(&self)->Result<(),String>{self.persist_aux(false)}
+    pub unsafe fn finish_bot_logout(&self){
+        let Some(p)=self.profile()else{return};if !p.bot||!self.resume.borrow().delete_bot_on_logout{return}
+        {let mut r=self.resume.borrow_mut();r.delete_bot_on_logout=false;r.bot_read_failed=false;r.bot.clear();r.bot_loaded=true;r.bot_revoked=true;r.bot_legacy=None;r.bot_restore_pending.clear();}
+        match self.persist_aux(true){Ok(())=>{self.resume.borrow_mut().bot_loaded=false;let _=self.checkpoint_later();},Err(e)=>self.alert(&format!("Не удалось очистить историю бота: {e}"))}
+    }
+    pub unsafe fn recover_send(&self) -> bool {
+        let Some(chat) = self.model.borrow().current_id() else {
+            return false;
+        };
+        let k = (chat, self.current_topic());let target=self.current_topic_target();let profile=self.profile();let me=self.model.borrow().me;if !self.empty_recover_composer(){self.alert("Сначала сохрани или отправь текущий черновик.");return true}
+        let r = self.resume.borrow();
+        let Some(i) = r
+            .recover
+            .iter()
+            .position(|v| {let route=&v["format"]["_hadal_send_route"];let matching=if route.is_object(){key(v).0==chat&&route["target"]==target}else{key(v)==k};matching&&(v["text"].is_string()||v["file"].is_object()||v["format"]["_hadal_remote"].is_object())})
+        else {
+            return false;
+        };
+        let v = r.recover[i].clone();
+        drop(r);
+        if v["failed"] != true {
+            self.busy.set(true);
+            let yes=modal::confirm(self.hwnd,"Статус неизвестен","Сообщение могло дойти. Проверь переписку перед повторной отправкой. Вернуть в поле ввода?","Восстановить");
+            self.busy.set(false);
+            if !yes {
+                return true;
+            }
+        }
+        if self.model.borrow().current_id()!=Some(k.0)||self.current_topic()!=k.1||self.current_topic_target()!=target||self.profile()!=profile||self.model.borrow().me!=me||!self.show_editor()||!self.empty_recover_composer(){return true}
+        if v["format"]["_hadal_remote"].is_object(){
+            if self.restore_remote_send(&v){{let mut r=self.resume.borrow_mut();if let Some(i)=r.recover.iter().position(|row|row==&v){r.recover.remove(i);}}let _=self.checkpoint_later();}return true
+        }
+        if v["file"].is_object(){self.start_restore(vec![(0,v["file"].clone())],RestoreMode::Recover(v));}else{self.commit_recovered(v,None);}
+        true
+    }
+    unsafe fn empty_recover_composer(&self)->bool{let ui=self.ui.borrow();get_text(self.editor).is_empty()&&ui.uploads.is_empty()&&ui.edit.is_none()&&ui.reply.is_none()&&ui.forward.is_empty()&&self.resume.borrow().missing.is_empty()}
+    unsafe fn commit_recovered(&self,v:Value,file:Option<Upload>){if !self.empty_recover_composer(){return}let mut r=self.resume.borrow_mut();let Some(index)=r.recover.iter().position(|row|row==&v)else{return};r.recover.remove(index);drop(r);
+        let mut ui=self.ui.borrow_mut();if let Some(f)=file{ui.uploads.push(f);}ui.format=v["format"].clone();ui.reply=v["reply"].as_i64();drop(ui);self.update_input(&accounts::wide(v["text"].as_str().unwrap_or_default()));self.refresh_ui();let _=self.checkpoint_later();
+    }
+    fn restore_scope(&self)->Option<(String,i64,i64,i32,Value)>{let p=self.profile()?;let m=self.model.borrow();let chat=m.current_id()?;let me=m.me;drop(m);Some((p.id,me,chat,self.current_topic(),self.current_topic_target()))}
+    unsafe fn start_restore(&self,records:Vec<(usize,Value)>,mode:RestoreMode){
+        if records.is_empty()||self.resume.borrow().restore_job.is_some(){return}let Some(scope)=self.restore_scope()else{return};let Some(p)=self.profile()else{return};let me=scope.1;let holds=self.resume.borrow().temp_holds.clone();let (tx,rx)=std::sync::mpsc::sync_channel(1);let hwnd=self.hwnd as usize;if RESTORE_ACTIVE.swap(true,std::sync::atomic::Ordering::AcqRel){return}let lease=RestoreLease;
+        if std::thread::Builder::new().name("Hadal draft restore".into()).spawn(move||{let _lease=lease;let result=records.into_iter().map(|(i,v)|{let f=unpack(&v,Some((&p,me)),&holds);(i,v,f)}).collect::<Vec<_>>();if tx.send(result).is_ok(){unsafe{PostMessageW(hwnd as HWND,network::NEW,0,0);}}}).is_ok(){self.resume.borrow_mut().restore_job=Some(RestoreJob{scope,mode,rx});self.redraw();}
+    }
+    pub unsafe fn retry_missing_draft_files(&self){let missing=self.resume.borrow().missing.clone();self.start_restore(missing,RestoreMode::Missing);}
+    pub unsafe fn poll_draft_restore(&self){
+        let result={let mut r=self.resume.borrow_mut();let Some(job)=r.restore_job.as_ref()else{return};match job.rx.try_recv(){Ok(v)=>Some((r.restore_job.take().unwrap(),v)),Err(std::sync::mpsc::TryRecvError::Empty)=>None,Err(std::sync::mpsc::TryRecvError::Disconnected)=>{r.restore_job=None;return}}};let Some((job,rows))=result else{return};
+        if self.locked.get()||self.restore_scope().as_ref()!=Some(&job.scope){if !self.locked.get()&&self.resume.borrow().missing_count()>0{self.retry_missing_draft_files();}return}
+        match job.mode{
+          RestoreMode::Missing=>{for (pos,v,file) in rows{let Some(f)=file else{continue};let mut r=self.resume.borrow_mut();let Some(index)=r.missing.iter().position(|(i,x)|*i==pos&&x==&v)else{continue};r.missing.remove(index);let prior_missing=r.missing.iter().filter(|(i,_)|*i<pos).count();drop(r);let mut ui=self.ui.borrow_mut();let pos=pos.saturating_sub(prior_missing).min(ui.uploads.len());ui.uploads.insert(pos,f);}if self.resume.borrow().missing_count()>0{self.alert("Некоторые вложения недоступны. Исходные записи сохранены; повтори попытку или явно удали недоступные через меню вложений.");}self.refresh_ui();}
+          RestoreMode::Recover(v)=>{if let Some((_,_,Some(f)))=rows.into_iter().next(){self.commit_recovered(v,Some(f));}else{self.alert("Не удалось восстановить файл. Запись оставлена для повторной попытки.");}}
+        }
+    }
+    pub unsafe fn discard_missing_draft_files(&self){let scope=(self.profile().map(|p|p.id),self.model.borrow().current_id(),self.current_topic());let before=self.resume.borrow().missing.clone();if !before.is_empty()&&self.approve("Недоступные вложения","Удалить сохранённые недоступные вложения из этого черновика? Это нельзя отменить.","Удалить")&&scope==(self.profile().map(|p|p.id),self.model.borrow().current_id(),self.current_topic())&&self.resume.borrow().missing==before{self.resume.borrow_mut().missing.clear();let _=self.checkpoint_later();self.refresh_ui();}}
+    pub fn work_point_allowed(&self,chat:i64)->bool{!self.locked.get()&&self.model.borrow().ready&&!self.model.borrow().stream&&self.resume.borrow().loaded&&self.resume.borrow().dev_archive.policy.allowed(chat)}
+    pub unsafe fn save_work_point(&self){
+        let Some(view)=self.nav_current_view()else{return};if !self.work_point_allowed(view.key.chat){self.alert("Точка возврата доступна только в разрешённом обычном чате.");return}
+        let scope=(self.profile().map(|p|p.id),self.model.borrow().me,view.key,self.current_topic_target());
+        // A reference to the actual saved draft, not a duplicated message/body.
+        let Some(task)=modal::prompt(self.hwnd,"Точка возврата к работе","Название локальной задачи. Точка запоминает чат, тему, позицию и ссылку на актуальный черновик; не копирует сообщения.",false,80)else{return};let task=task.trim().to_owned();if task.is_empty()||task.chars().count()>80||task.chars().any(char::is_control){return}
+        if !self.work_point_allowed(view.key.chat)||scope!=(self.profile().map(|p|p.id),self.model.borrow().me,crate::nav_data::Key{chat:self.model.borrow().current_id().unwrap_or(0),topic:self.current_topic()},self.current_topic_target())||self.nav_current_view()!=Some(view){self.alert("Контекст изменился. Сохрани точку заново.");return}
+        if let Err(e)=self.stash(){self.alert(&e);return}
+        let old=self.resume.borrow().work_points.clone();let draft=self.resume.borrow().drafts.contains_key(&(view.key.chat,view.key.topic));
+        {let mut r=self.resume.borrow_mut();r.work_points.retain(|p|p.view.key!=view.key||p.task!=task);r.work_points.insert(0,crate::resume_data::WorkPoint{view,task,at:date_ui::now(),draft});r.work_points.truncate(32);}
+        if let Err(e)=self.checkpoint(){self.resume.borrow_mut().work_points=old;self.alert(&e);}
+    }
+    pub unsafe fn open_work_point(&self,point:crate::resume_data::WorkPoint){if !self.work_point_allowed(point.view.key.chat)||!self.resume.borrow().work_points.contains(&point){return}self.nav_leave_current(true);if !self.nav_restore_view(point.view){self.alert("Чат или тема точки недоступны.");}}
+    pub unsafe fn remove_work_points(&self){let old=self.resume.borrow().work_points.clone();let scope=(self.profile().map(|p|p.id),self.model.borrow().me);if old.is_empty()||!self.approve("Удалить точки возврата?","Черновики и сообщения не затрагиваются.","Удалить")||scope!=(self.profile().map(|p|p.id),self.model.borrow().me)||self.resume.borrow().work_points!=old{return}self.resume.borrow_mut().work_points.clear();if let Err(e)=self.checkpoint(){self.resume.borrow_mut().work_points=old;self.alert(&e);}}
+    pub unsafe fn leave_ready(&self) -> bool {
+        if !self.attachment_wait(){return false}
+        if !self.record_confirm_leave(){return false;}
+        if self.book.borrow().pending() > 0
+            || self.ui.borrow().edit.as_ref().is_some_and(|e| e.sending)
+        {
+            self.busy.set(true);
+            let leave=modal::confirm(self.hwnd,"Ожидание Telegram","Есть неподтверждённые отправки. Продолжить и сохранить их со статусом «неизвестно»? Для ожидания выбери отмену.","Продолжить");
+            self.busy.set(false);
+            if !leave {
+                return false;
+            }
+        }
+        let transfers=self.transfer_pending_count();
+        if transfers>0&&!self.approve("Незавершённые передачи",&format!("Активных передач: {transfers}. При выходе или смене профиля задачи не переносятся; неподтверждённые результаты сохраняются как «неизвестно». Локальное сохранение может быть отменено. Продолжить?"),"Продолжить"){return false;}
+        if self.resume.borrow().load_failed{if !self.approve("Данные профиля недоступны","Старая сохранённая копия не изменена; ввод был отключён. Завершить сеанс?","Выйти"){return false}}else if self.checkpoint().is_err() {
+            self.alert("Не удалось сохранить данные. Переход отменён.");
+            return false;
+        }
+        self.live_location_stop();
+        if self.live_location_active(){
+            // The sensor is already stopped. Do not claim server acknowledgement
+            // or block exit indefinitely when TDLib is unable to reach Telegram.
+            if !self.approve("Геопозиция ещё останавливается","Новые координаты больше не собираются. Telegram пока не подтвердил остановку сообщения. Можно отменить выход и дождаться подтверждения; при выходе Hadal повторит запрос и восстановит очистку при следующем входе. Само сообщение ограничено выбранным сроком.","Выйти сейчас"){return false}
+        }
+        true
+    }
+}
