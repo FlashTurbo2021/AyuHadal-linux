@@ -136,3 +136,31 @@ pub fn opus_duration<R:std::io::Read+std::io::Seek>(r:&mut R,len:u64)->Option<i3
 pub fn confirmed_deadline(at:std::time::Instant,ttl:Option<u64>,hold:bool,confirmed:bool)->Option<std::time::Instant>{if hold||!confirmed{return None}ttl.map(|n|at+std::time::Duration::from_secs(n.min(366*86400)))}
 pub fn content_open_update(tag:&str)->bool{tag=="updateMessageContentOpened"}
 #[cfg(test)]mod confirmation_tests{use super::*;#[test]fn rejected_view_never_expires(){let at=std::time::Instant::now();assert_eq!(confirmed_deadline(at,Some(10),false,false),None);assert_eq!(confirmed_deadline(at,Some(10),false,true),Some(at+std::time::Duration::from_secs(10)));assert_eq!(confirmed_deadline(at,Some(10),true,true),None);assert!(content_open_update("updateMessageContentOpened"));}}
+
+/// Match the echoed request to the exact secret media viewer attempt, not
+/// merely its chat window generation. Never allow ACK from a previously
+/// closed viewer (even the same message/file) to authorize another viewer.
+pub fn media_reply_matches(ex:&Value,chat:i64,generation:u64,token:u64,mid:i64,file:i64)->bool{
+    token!=0&&ex["op"]=="secret_chat"&&num(&ex["chat"])==chat&&ex["generation"].as_u64()==Some(generation)&&ex["view_token"].as_u64()==Some(token)
+    &&match ex["action"].as_str(){
+        Some("media_check"|"media_open")=>mid!=0&&num(&ex["message"])==mid,
+        Some("media_download")=>file>0&&num(&ex["file"])==file,
+        _=>false,
+    }
+}
+#[cfg(test)]mod media_attempt_tests{
+    use super::*;
+    use serde_json::json;
+    #[test]fn a_late_open_ack_cannot_authorize_another_secret_view(){
+        let mut ex=json!({"op":"secret_chat","chat":-2000000000001i64,"generation":2,"view_token":11,"action":"media_open","message":4,"file":0});
+        assert!(media_reply_matches(&ex,-2000000000001,2,11,4,9));
+        assert!(!media_reply_matches(&ex,-2000000000001,2,12,4,9));
+        assert!(!media_reply_matches(&ex,-2000000000001,2,11,8,9));
+        assert!(!media_reply_matches(&ex,-2000000000001,3,11,4,9));
+        assert!(!media_reply_matches(&ex,-2000000000002,2,11,4,9));
+        ex["action"]=json!("media_download");ex["file"]=json!(9);
+        assert!(media_reply_matches(&ex,-2000000000001,2,11,4,9));
+        assert!(!media_reply_matches(&ex,-2000000000001,2,11,4,10));
+        ex["action"]=json!("media_delete");assert!(!media_reply_matches(&ex,-2000000000001,2,11,4,9));
+    }
+}

@@ -5,7 +5,7 @@ use super::*;
 #[path="secret_playback.rs"]mod playback;
 use crate::tgs::codec::{self,SecretBytes};
 use data::MediaKind;
-use std::{io::{Read,Write},path::Path,os::windows::fs::{MetadataExt,OpenOptionsExt},sync::{Arc,atomic::{AtomicBool,Ordering},mpsc::{self,Receiver}}};
+use std::{io::{Read,Write},path::Path,os::windows::fs::{MetadataExt,OpenOptionsExt},sync::{Arc,atomic::{AtomicBool,AtomicU64,Ordering},mpsc::{self,Receiver}}};
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT,FILE_ATTRIBUTE_OFFLINE,FILE_ATTRIBUTE_DEVICE,FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]enum Phase{Checking,Downloading,Preparing,AwaitHold,Opening,Playing}
@@ -14,8 +14,9 @@ struct SensitiveText(String);
 impl Drop for SensitiveText{fn drop(&mut self){config::wipe(&mut self.0);}}
 struct PrivatePath(String);
 impl Drop for PrivatePath{fn drop(&mut self){config::wipe(&mut self.0);}}
+static NEXT_MEDIA_VIEW:AtomicU64=AtomicU64::new(1);
 pub(super) struct MediaView{
-    pub mid:i64,pub desc:data::Media,phase:Phase,path:PrivatePath,phase_since:Instant,hold_pressed:bool,revealed_at:Option<Instant>,
+    token:u64,pub mid:i64,pub desc:data::Media,phase:Phase,path:PrivatePath,phase_since:Instant,hold_pressed:bool,revealed_at:Option<Instant>,
     frame_rx:Option<Receiver<Option<pictures::SecretFrame>>>,frame:Option<pictures::SecretFrame>,
     codec_rx:Option<Receiver<Option<MemoryInput>>>,cancel:Arc<AtomicBool>,player:Option<playback::Playback>,child:HWND,
     gif:Option<crate::gif_player::GifPlayer>,sticker:Option<crate::tgs::SecretTgs>,text:Option<SensitiveText>,caption:Option<SensitiveText>,
@@ -23,7 +24,7 @@ pub(super) struct MediaView{
 }
 impl Drop for MediaView{fn drop(&mut self){self.cancel.store(true,Ordering::Release);unsafe{if !self.child.is_null(){ShowWindow(self.child,SW_HIDE);}}self.player.take();self.gif.take();self.sticker.take();self.frame.take();self.text.take();self.caption.take();unsafe{if !self.child.is_null(){DestroyWindow(self.child);}}}}
 impl MediaView{
-    fn new(mid:i64,desc:data::Media,export_target:Option<String>)->Self{Self{mid,desc,phase:Phase::Checking,path:PrivatePath(String::new()),phase_since:Instant::now(),hold_pressed:false,revealed_at:None,frame_rx:None,frame:None,codec_rx:None,cancel:Arc::new(AtomicBool::new(false)),player:None,child:null_mut(),gif:None,sticker:None,text:None,caption:None,export_target:export_target.map(PrivatePath),cleanup:false,converted:false}}
+    fn new(token:u64,mid:i64,desc:data::Media,export_target:Option<String>)->Self{Self{token,mid,desc,phase:Phase::Checking,path:PrivatePath(String::new()),phase_since:Instant::now(),hold_pressed:false,revealed_at:None,frame_rx:None,frame:None,codec_rx:None,cancel:Arc::new(AtomicBool::new(false)),player:None,child:null_mut(),gif:None,sticker:None,text:None,caption:None,export_target:export_target.map(PrivatePath),cleanup:false,converted:false}}
     fn phase(&mut self,p:Phase){self.phase=p;self.phase_since=Instant::now();}
     pub(super) unsafe fn paint(&self,dc:HDC,r:RECT){if self.phase!=Phase::Playing{return}if let Some(f)=&self.frame{f.paint(dc,r)}if let Some(g)=&self.gif{g.draw(dc,r);}if let Some(s)=&self.sticker{s.paint(dc,r);}if let Some(text)=&self.text{let mut rect=r;let mut w=accounts::wide(&text.0);SetTextColor(dc,rgb(view::theme().ink));DrawTextW(dc,w.as_ptr(),(w.len()-1)as i32,&mut rect,DT_WORDBREAK|DT_NOPREFIX|DT_EDITCONTROL|DT_END_ELLIPSIS);for x in &mut w{std::ptr::write_volatile(x,0);}}if let Some(c)=&self.caption{let mut rect=RECT{left:r.left,top:r.bottom+4,right:r.right,bottom:r.bottom+52};let mut w=accounts::wide(&c.0);SetTextColor(dc,rgb(view::theme().ink));DrawTextW(dc,w.as_ptr(),(w.len()-1)as i32,&mut rect,DT_WORDBREAK|DT_NOPREFIX|DT_EDITCONTROL|DT_END_ELLIPSIS);for x in &mut w{std::ptr::write_volatile(x,0);}}}
     pub(super) unsafe fn place(&self,r:RECT){if !self.child.is_null(){let (width,height)=((r.right-r.left).max(1),(r.bottom-r.top).max(1));MoveWindow(self.child,r.left,r.top,width,height,1);if let Some(p)=&self.player{p.resize(width,height);}}}
@@ -71,9 +72,10 @@ impl App{
         if self.secret.borrow().win.as_ref().is_some_and(|w|w.media.is_some()){self.secret_media_close();return}
         let Some((chat,gen,hwnd,mid,desc,mut name))=({let s=self.secret.borrow();s.win.as_ref().and_then(|w|{let m=s.chats.get(&w.chat)?;if m.state!="ready"||!m.verified||w.fingerprint{return None}if w.send_pending{return None}let mid=w.selected?;let row=w.rows.get(&mid)?;if row.ttl.is_some()&&w.view_pending.as_ref().is_some_and(|(_,ids,_)|ids.contains(&mid)){return None}Some((w.chat,w.generation,w.hwnd,mid,row.media?,row.media_name.clone().unwrap_or_else(||"Файл".into())))})})else{return};
         let target=if export{if !desc.export{config::wipe(&mut name);return}let dest=file_ui::destination(hwnd,&name);config::wipe(&mut name);match dest{Ok(Some(p))=>Some(p),_=>return}}else{config::wipe(&mut name);None};
-        let mut target=target;let still={let s=self.secret.borrow();s.win.as_ref().is_some_and(|w|w.chat==chat&&w.generation==gen&&w.selected==Some(mid)&&w.rows.get(&mid).is_some_and(|r|r.media==Some(desc))&&s.chats.get(&chat).is_some_and(|m|m.verified&&m.state=="ready"))};if !still||!self.secret_allowed(){if let Some(p)=target.as_mut(){config::wipe(p);}return}
-        if !self.secret_req(chat,gen,"media_check",json!({"@type":"getMessage","chat_id":chat,"message_id":mid})){if let Some(p)=target.as_mut(){config::wipe(p);}return}
-        if let Some(w)=self.secret.borrow_mut().win.as_mut().filter(|w|w.generation==gen){w.media=Some(MediaView::new(mid,desc,target.take()));SetTimer(w.hwnd,TIMER,50,None);scrubbed_notice(w,"");InvalidateRect(w.hwnd,null(),0);}if let Some(p)=target.as_mut(){config::wipe(p);}
+        let mut target=target;let still={let s=self.secret.borrow();s.win.as_ref().is_some_and(|w|w.chat==chat&&w.generation==gen&&w.selected==Some(mid)&&w.media.is_none()&&w.rows.get(&mid).is_some_and(|r|r.media==Some(desc))&&s.chats.get(&chat).is_some_and(|m|m.verified&&m.state=="ready"))};if !still||!self.secret_allowed(){if let Some(p)=target.as_mut(){config::wipe(p);}return}
+        let token=NEXT_MEDIA_VIEW.fetch_add(1,Ordering::Relaxed);if token==0{return}
+        if !self.secret_req(chat,gen,"media_check",json!({"@type":"getMessage","chat_id":chat,"message_id":mid,"@extra":{"view_token":token}})){if let Some(p)=target.as_mut(){config::wipe(p);}return}
+        if let Some(w)=self.secret.borrow_mut().win.as_mut().filter(|w|w.generation==gen){w.media=Some(MediaView::new(token,mid,desc,target.take()));SetTimer(w.hwnd,TIMER,50,None);scrubbed_notice(w,"");InvalidateRect(w.hwnd,null(),0);}if let Some(p)=target.as_mut(){config::wipe(p);}
     }
     pub(super) unsafe fn secret_hold_down(&self,hwnd:HWND,x:i32,y:i32)->bool{
         let r=hold_rect(hwnd);if x<r.left||x>=r.right||y<r.top||y>=r.bottom{return false}
@@ -82,7 +84,7 @@ impl App{
     }
     pub(super) unsafe fn secret_hold_release(&self,hwnd:HWND)->bool{let was=self.secret.borrow().win.as_ref().filter(|w|w.hwnd==hwnd).and_then(|w|w.media.as_ref()).is_some_and(|v|v.hold_pressed);if was{self.secret_media_close();}was}
     pub(super) fn secret_media_retry(&self){let now=Instant::now();let ids={let mut s=self.secret.borrow_mut();if s.cleanup_last.is_some_and(|x|now.duration_since(x)<Duration::from_secs(8)){return}s.cleanup_last=Some(now);let active=s.win.as_ref().and_then(|w|w.media.as_ref()).map(|m|m.desc.file);s.cleanup.iter().copied().filter(|id|Some(*id)!=active).collect::<Vec<_>>()};for id in ids{self.media_cleanup(id);}}
-    pub(super) fn secret_media_valid(&self)->bool{let s=self.secret.borrow();s.win.as_ref().is_some_and(|w|s.chats.get(&w.chat).is_some_and(|m|m.verified&&m.state=="ready")&&w.media.as_ref().is_some_and(|v|w.rows.get(&v.mid).is_some_and(|r|r.media==Some(v.desc)&&r.expiry.is_none_or(|e|e>Instant::now()))))}
+    pub(super) fn secret_media_valid(&self)->bool{if !self.secret_allowed(){return false}let s=self.secret.borrow();s.win.as_ref().is_some_and(|w|s.chats.get(&w.chat).is_some_and(|m|m.verified&&m.state=="ready")&&w.media.as_ref().is_some_and(|v|w.rows.get(&v.mid).is_some_and(|r|r.media==Some(v.desc)&&r.expiry.is_none_or(|e|e>Instant::now()))))}
     pub(super) unsafe fn secret_media_tick(&self,active:bool){
         if !self.secret.borrow().win.as_ref().is_some_and(|w|w.media.is_some()){return}
         if !active||!self.secret_media_valid(){self.secret_media_close();return}
@@ -112,8 +114,8 @@ impl App{
     }
     // Start the server timer only when the image/decoder is ready and the
     // user actually starts the protected hold; never during prefetch.
-    unsafe fn media_request_open(&self){if !self.secret_media_valid(){self.secret_media_close();return}let data={let mut s=self.secret.borrow_mut();let Some(w)=s.win.as_mut()else{return};let Some(v)=w.media.as_mut()else{return};if !matches!(v.phase,Phase::Preparing|Phase::AwaitHold)||!MediaView::focused(w.hwnd)||v.desc.hold&&(!v.hold_pressed||GetCapture()!=w.hwnd||GetAsyncKeyState(VK_LBUTTON as i32)>=0){return}v.phase(Phase::Opening);(w.chat,w.generation,v.mid)};
-        if !self.secret_req(data.0,data.1,"media_open",json!({"@type":"openMessageContent","chat_id":data.0,"message_id":data.2})){self.secret_media_close();}
+    unsafe fn media_request_open(&self){if !self.secret_media_valid(){self.secret_media_close();return}let data={let mut s=self.secret.borrow_mut();let Some(w)=s.win.as_mut()else{return};let Some(v)=w.media.as_mut()else{return};if !matches!(v.phase,Phase::Preparing|Phase::AwaitHold)||!MediaView::focused(w.hwnd)||v.desc.hold&&(!v.hold_pressed||GetCapture()!=w.hwnd||GetAsyncKeyState(VK_LBUTTON as i32)>=0){return}v.phase(Phase::Opening);(w.chat,w.generation,v.mid,v.token)};
+        if !self.secret_req(data.0,data.1,"media_open",json!({"@type":"openMessageContent","chat_id":data.0,"message_id":data.2,"@extra":{"view_token":data.3}})){self.secret_media_close();}
     }
     pub(super) unsafe fn secret_media_event(&self,v:&Value)->bool{
         let ty=v["@type"].as_str().unwrap_or("");let action=v["@extra"]["action"].as_str().unwrap_or("");let id=data::num(&v["@extra"]["file"]);
@@ -124,7 +126,7 @@ impl App{
             if self.secret.borrow().win.as_ref().and_then(|w|w.media.as_ref()).is_some_and(|m|m.desc.file==id&&m.phase==Phase::Downloading){self.media_download(f);}else if self.secret.borrow().cleanup.contains(&id)&&!self.secret.borrow().win.as_ref().and_then(|w|w.media.as_ref()).is_some_and(|m|m.desc.file==id){self.media_discard_file(id,f);}return true}
         if v["@extra"]["op"]!="secret_chat"||!action.starts_with("media_"){return false}
         let chat=data::num(&v["@extra"]["chat"]);let gen=v["@extra"]["generation"].as_u64().unwrap_or_default();
-        let Some((mid,desc,phase))=self.secret.borrow().win.as_ref().filter(|w|w.chat==chat&&w.generation==gen).and_then(|w|w.media.as_ref().map(|m|(m.mid,m.desc,m.phase)))else{return true};
+        let Some((mid,desc,phase,token))=self.secret.borrow().win.as_ref().filter(|w|w.chat==chat&&w.generation==gen).and_then(|w|w.media.as_ref().filter(|m|data::media_reply_matches(&v["@extra"],w.chat,w.generation,m.token,m.mid,m.desc.file)).map(|m|(m.mid,m.desc,m.phase,m.token)))else{return true};
         if ty=="error"||!self.secret_media_valid(){self.media_fail("Telegram отклонил просмотр или сообщение уже недоступно.");return true}
         match action{
             "media_check" if ty=="message"&&phase==Phase::Checking=>{
@@ -142,7 +144,7 @@ impl App{
                 if f["local"]["is_downloading_completed"]==true&&owned.is_none(){self.media_fail("Файл вне защищённой папки Telegram.");return true}
                 let mut pending=self.secret.borrow().cleanup.clone();if !self.secret.borrow().cleanup_ready||pending.len()>=64||pending.contains(&desc.file){self.media_fail("Предыдущая очистка защищённого файла ещё не завершена.");return true}pending.insert(desc.file);if !self.media_journal(&pending){self.media_fail("Не удалось создать журнал обязательной очистки.");return true}
                 {let mut s=self.secret.borrow_mut();s.cleanup=pending;if let Some(m)=s.win.as_mut().and_then(|w|w.media.as_mut()){m.cleanup=true;m.phase(Phase::Downloading);}}
-                if let Some(path)=owned.filter(|p|same_file_size(f,p)){self.media_begin_prepare(path,true);}else if !self.secret_req(chat,gen,"media_download",json!({"@type":"downloadFile","file_id":desc.file,"priority":16,"offset":0,"limit":0,"synchronous":false})){self.secret_media_close();}
+                if let Some(path)=owned.filter(|p|same_file_size(f,p)){self.media_begin_prepare(path,true);}else if !self.secret_req(chat,gen,"media_download",json!({"@type":"downloadFile","file_id":desc.file,"priority":16,"offset":0,"limit":0,"synchronous":false,"@extra":{"view_token":token}})){self.secret_media_close();}
             },
             "media_download" if ty=="file"&&phase==Phase::Downloading=>self.media_download(v),
             "media_open" if ty=="ok"&&phase==Phase::Opening=>{
