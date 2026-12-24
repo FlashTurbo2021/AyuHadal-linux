@@ -500,7 +500,11 @@ mod work_point_native_tests{
   let root=std::env::temp_dir().join(format!("Hadal-workpoint-test-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
   std::fs::create_dir(&root).unwrap();
   struct Fixture(std::path::PathBuf);
-  impl Drop for Fixture{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+  impl Drop for Fixture{fn drop(&mut self){
+      if let (Ok(parent),Ok(path))=(std::env::temp_dir().canonicalize(),self.0.canonicalize()){
+          if path.parent()==Some(parent.as_path())&&path.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("Hadal-workpoint-test-")){let _=std::fs::remove_dir_all(path);}
+      }
+  }}
   let root=Fixture(root);
   use std::os::windows::process::CommandExt;
   let mut child=std::process::Command::new(std::env::current_exe().unwrap())
@@ -517,6 +521,7 @@ mod work_point_native_tests{
   assert_eq!(std::env::var_os("LOCALAPPDATA"),Some(root.clone()));
   assert!(std::path::Path::new(&root).file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("Hadal-workpoint-test-")));
   unsafe{
+   let _apartment=accessibility::Apartment::new();let _graphics=rich_layout::ThreadGraphics;
    let p=profiles::create("Synthetic work point",false).unwrap();
    let a=crate::create().unwrap();
    let (mut session,commands,_events)=network::memory_session();

@@ -544,7 +544,6 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
         model.sort_live();
         assert!(model.may_send(model.ids[&222]));
         let app = App {
-            session_ending:Cell::new(false),
             resize_pending:Cell::new(false),
             sidebar_drag:Cell::new(None),
             reading: RefCell::default(),
