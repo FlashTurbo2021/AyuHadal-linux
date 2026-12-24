@@ -546,6 +546,24 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
             clock: RefCell::default(),
             frame: RefCell::default(),
         };
+        // Actual strip hit-testing and account-local pending lookup route.
+        // No real Telegram account or DPAPI write is used here.
+        {
+            let prior=app.model.borrow().active;
+            let active=app.model.borrow().ids[&222];app.model.borrow_mut().active=active;
+            {let mut r=app.resume.borrow_mut();r.loaded=true;r.tabs.add(crate::chat_tabs_data::Key{chat:222,topic:0});r.tabs.add(crate::chat_tabs_data::Key{chat:333,topic:0});}
+            let control={let m=app.model.borrow();assert_eq!(app.chat_tabs_height(&m),36);app.chat_tabs_accessible(&m).into_iter().find(|(key,_,_,_)|key=="tab:333:0").unwrap().2};
+            assert!(app.chat_tabs_click(control[0]+2,control[1]+2));
+            let req=commands.try_recv().unwrap();assert_eq!(req["@type"],"getChat");assert_eq!(req["chat_id"],333);
+            // Normal topic navigation supersedes an old lookup, even when
+            // its requested destination cannot itself be opened.
+            app.switch_topic(0);
+            assert!(app.chat_tabs_event(&json!({"@type":"chat","id":333,"type":{"@type":"chatTypePrivate","user_id":333},"title":"Старый запрос","@extra":req["@extra"]})));
+            assert!(!app.model.borrow().ids.contains_key(&333));
+            app.locked.set(true);assert_eq!(app.chat_tabs_height(&app.model.borrow()),0);app.locked.set(false);
+            {let mut r=app.resume.borrow_mut();r.loaded=false;r.tabs=Default::default();r.tab_pending=None;}
+            app.model.borrow_mut().active=prior;
+        }
         // The same exact-ID batch entry used by the selection context menu:
         // verify rows and per-message rights, request fresh chat authorization,
         // then cancel when the explicit selection changes before its reply.

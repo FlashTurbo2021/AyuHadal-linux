@@ -919,11 +919,3 @@ pub(crate) fn secret_photo_bytes(mut bytes:Vec<u8>)->Option<Receiver<Option<Secr
     if bytes.len() as u64>10*1024*1024||SECRET_PHOTO_ACTIVE.swap(true,Ordering::AcqRel){wipe_secret_bytes(&mut bytes);return None}
     let (tx,rx)=sync_channel(1);thread::spawn(move||{let frame=decode_secret_photo(bytes);let _=tx.send(frame);SECRET_PHOTO_ACTIVE.store(false,Ordering::Release);});Some(rx)
 }
-
-
-// Small, ordinary Telegram minithumbnails already carried in a message.
-// Isolated from the shared photo cache; ownership ends with auxiliary row.
-pub(crate) fn reading_minithumbnail(bytes:&[u8])->Option<SecretFrame>{
-    if bytes.len()>16*1024||!crate::archive_data::image_bytes_valid(bytes){return None}
-    wic::decode(bytes,Some(Target{size:(100,100),shape:Shape::Image(0)})).map(SecretFrame)
-}

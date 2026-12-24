@@ -209,6 +209,7 @@ impl App {
         }
     }
     pub unsafe fn switch_topic(&self, id: i32) {
+        self.resume.borrow_mut().tab_pending=None;
         if self.busy.get(){return}
         let (chat,scope) = {
             let m = self.model.borrow();
@@ -410,6 +411,7 @@ impl App {
             }
             .into(),
         ));
+        if !self.model.borrow().stream{items.push((311,"Открыть во вкладке".into()));}
         items.push((309, "Уведомления Hadal…".into()));
         if !self.model.borrow().stream{items.push((310,"Информация и уведомления Telegram…".into()));}
         items.push((307, "К первому непрочитанному".into()));
@@ -443,6 +445,7 @@ impl App {
             }
             302 => self.membership_menu(id, x, y),
             310 => self.open_chat_profile(id),
+            311=>{let topic=self.model.borrow().chats[i].forum.active;self.chat_tab_open(id,topic);},
             309=>self.notice_menu(id,x,y),305 => self.select(i),
             306=>{if !self.send(json!({"@type":"toggleChatIsMarkedAsUnread","chat_id":id,"is_marked_as_unread":!marked,"@extra":{"op":"mark","chat":id,"value":!marked}})){self.alert("Не удалось изменить отметку.");}},
             307=>{if self.model.borrow().chats[i].unread>0{self.model.borrow_mut().chats[i].position=None;self.select(i);}else{self.alert("Новых сообщений нет.")}},

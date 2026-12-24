@@ -24,6 +24,8 @@ pub struct Resume {
     pub bot_revoked: bool,
     pub loaded: bool,
     pub notices: crate::notice::Prefs,
+    pub tabs:crate::chat_tabs_data::Tabs,
+    pub tab_pending:Option<(u64,crate::chat_tabs_data::Key)>,
     pub ghost: bool,
     pub overrides: HashMap<i64, bool>,
 }
@@ -228,6 +230,7 @@ impl App {
         for mut row in active_transfers{row.phase=crate::transfer_data::Phase::Unknown;row.path.clear();crate::transfer_data::insert(&mut history,row);}
         state["file_tools"]["transfer_history"]=json!(history.iter().map(crate::transfer_data::Row::packet).collect::<Vec<_>>());
         state["nav_views"]=self.nav_views_packet();
+        state["chat_tabs"]=r.tabs.packet();
         // Preserve legacy data on a failed migration without making the
         // new cache a prerequisite for saving drafts.
         if p.bot && (bot_result.is_err() || r.bot_read_failed) {
@@ -270,6 +273,7 @@ impl App {
         self.stickers.borrow_mut().restore_recents(format!("{}:{}",p.id,me),&data["emoji_recents"]);
         self.restore_nav_views(&data["nav_views"]);
         r.notices = crate::notice::Prefs::parse(&data["notices"]);
+        r.tabs=crate::chat_tabs_data::Tabs::load(&data["chat_tabs"]);
         r.ghost = data["ghost"] == true;
         r.overrides = serde_json::from_value(data["overrides"].clone()).unwrap_or_default();
         self.book.borrow_mut().restore_keys(&data["keys"]);

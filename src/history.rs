@@ -651,7 +651,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
     let g = p.g;
     let dc = p.dc;
     let filter=a.reading_filter_active_for(m);
-    let viewport_top=HEAD+a.pinned_height(m)+a.reading_filter_height(m);
+    let viewport_top=HEAD+a.pinned_height(m)+a.chat_tabs_height(m)+a.reading_filter_height(m);
     a.ui.borrow_mut().clear_hits();
     let Some(chat) = m.selected() else {a.nav.scroll.borrow_mut().clear();return 0 };
     let bar = (if a.ui.borrow().bar() { 48 } else { 0 }) + a.sender_strip();

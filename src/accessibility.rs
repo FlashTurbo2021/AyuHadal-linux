@@ -183,6 +183,7 @@ unsafe fn nodes(a:&App)->Vec<Node>{
             if c.forum.scope.is_some(){add(&mut out,"scope-back","Назад",[g.w-115,18,96,38],BUTTON,false);}
             else if a.forum_active(){add(&mut out,"topics","Темы",[g.w-115,18,96,38],BUTTON,a.nav.open.get());}
         }
+        for (key,label,rect,selected) in a.chat_tabs_accessible(&m){add(&mut out,key,label,rect,BUTTON,selected);}
         if a.history_header_available(&m){out.push(Node::new("history-nav","Переход по истории",a.history_header_rect(),BUTTON,false,Action::HistoryNav));}
         if let Some(rect)=a.history_jump_rect(){out.push(Node::new("history-latest","К последнему сообщению",rect,BUTTON,false,Action::HistoryNav));}
         let pin=a.pinned_height(&m);

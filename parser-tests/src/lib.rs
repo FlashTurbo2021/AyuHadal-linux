@@ -68,6 +68,8 @@ mod notice_data;
 mod preview_privacy;
 #[path="../../src/reading_extras_data.rs"]
 mod reading_extras_data;
+#[path="../../src/chat_tabs_data.rs"]
+mod chat_tabs_data;
 #[path="../../src/tray_policy.rs"]
 mod tray_policy;
 #[path="../../src/nav_data.rs"]

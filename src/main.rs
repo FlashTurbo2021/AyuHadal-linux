@@ -119,6 +119,8 @@ mod prefs_bundle;
 mod prefs_ui;
 mod privacy;
 mod reading;
+mod chat_tabs;
+mod chat_tabs_data;
 mod reading_extras;
 mod reading_extras_data;
 mod receipts;
@@ -426,6 +428,7 @@ impl App {
         self.apply_editor_format();
     }
     unsafe fn select(&self, idx: usize) {
+        self.resume.borrow_mut().tab_pending=None;
         if !self.ui.borrow().forward.is_empty() {
             self.forward_to(idx);
             return;
@@ -530,6 +533,7 @@ impl App {
         }
         if self.picker_click(x, y) { return; }
         if self.contact_click(x,y) {return;}
+        if self.chat_tabs_click(x,y){return;}
         if self.reading_filter_click(x,y){return;}
         if self.pinned_click(x,y){return;}
         self.discard_context();
@@ -888,6 +892,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let (x, y) = (g.hit_unit(lp as i16 as i32), g.hit_unit((lp >> 16) as i16 as i32));
             if a.contact_is_open()&&(a.contact_overlay()||x>=g.side){return 0;}
             if a.picker_context(x,y) { return 0; }
+            if a.chat_tabs_hit(x,y){return 0;}
             if a.send_mode_menu(x,y){return 0;}
             let history_day=a.ui.borrow().day_hits.iter().find(|([l,t,w,h],_)|(*l..*l+*w).contains(&x)&&(*t..*t+*h).contains(&y)).map(|(_,d)|*d);
             if let Some(day)=history_day{a.history_date(day,x,y);return 0;}
@@ -1003,7 +1008,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
         }
         WM_LBUTTONDOWN=>{accessibility::mouse(a);let(x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));if !a.history_scroll_press(x,y){a.quick_reaction_press(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);a.click_pixel(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);}},
-        WM_LBUTTONDBLCLK=>{let(x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));if !a.history_nav_hit(x,y){a.quick_reaction_double(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);}},
+        WM_LBUTTONDBLCLK=>{let(x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));if !a.chat_tabs_hit(x,y)&&!a.history_nav_hit(x,y){a.quick_reaction_double(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);}},
         WM_LBUTTONUP|WM_CAPTURECHANGED=>{if !a.history_scroll_release(){a.picker_end_drag();}},
         WM_MOUSEMOVE => {
             let (x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16) as i16 as i32));
@@ -1023,7 +1028,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             GetCursorPos(&mut pt);
             ScreenToClient(hwnd, &mut pt);
             let (x, y) = (g.hit_unit(pt.x), g.hit_unit(pt.y));
-            let hit = if a.reading_filter_hit(x,y)||a.history_nav_hit(x,y)||a.call_control_hit(x,y)||a.update_button_hit(x,y)||a.pinned_hit(x,y){true}else if a.contact_is_open()&&(a.contact_overlay()||x>=g.side) {true} else if a.picker_contains(x,y) {true} else if a.panel.open() {
+            let hit = if a.chat_tabs_hit(x,y)||a.reading_filter_hit(x,y)||a.history_nav_hit(x,y)||a.call_control_hit(x,y)||a.update_button_hit(x,y)||a.pinned_hit(x,y){true}else if a.contact_is_open()&&(a.contact_overlay()||x>=g.side) {true} else if a.picker_contains(x,y) {true} else if a.panel.open() {
                 a.settings_hit(x, y) != 0
             } else if a.nav_hit(x, y) {
                 true

@@ -37,7 +37,9 @@ registry!(
     (Profile,"profile","Мой профиль",c(b'P',CTRL|ALT),ALL),
     (Stream,"stream","Безопасная сцена стрима",c(b'W',CTRL|SHIFT),ALL),
     (ReadingFilter,"reading_filter","Фильтр чтения",c(b'F',CTRL|ALT),ALL),
-    (ReadingAux,"reading_aux","Дополнительное окно чтения",c(b'R',CTRL|ALT),ALL),
+    (ReadingAux,"reading_aux","Добавить или открыть вкладку",c(b'R',CTRL|ALT),ALL),
+    (TabNext,"tab_next","Следующая вкладка",c(0x09,CTRL),ALL),
+    (TabPrev,"tab_prev","Предыдущая вкладка",c(0x09,CTRL|SHIFT),ALL),
     (Lock,"lock","Заблокировать Hadal",c(b'L',CTRL|ALT),ALL),
     (Dev,"dev","Настройки Dev",c(b'D',CTRL|ALT|SHIFT),ALL),
     (LocationStop,"location_stop","Остановить геопозицию",c(b'G',CTRL|ALT),ALL),
@@ -119,7 +121,7 @@ impl Bindings{
 pub fn validate_chord(a:Action,chord:u16)->Result<(),String>{
     let key=chord&0xff;let mods=chord&!0xff;
     if mods&!(CTRL|SHIFT|ALT)!=0{return Err("Недопустимые модификаторы.".into())}
-    if key==0x0d {
+    if key==0x09{if !matches!(a,Action::TabNext|Action::TabPrev)||!matches!(mods,CTRL|0x300){return Err("Tab зарезервирован для вкладок.".into())}}else if key==0x0d {
         if !matches!(a,Action::Send|Action::Newline)||!matches!(mods,0|SHIFT|CTRL|0x300){return Err("Enter зарезервирован для отправки и переноса строки.".into())}
     }else{
         let f=(0x70..=0x7b).contains(&key);
@@ -138,7 +140,7 @@ pub fn validate_chord(a:Action,chord:u16)->Result<(),String>{
     }
     Ok(())
 }
-fn keyname(key:u16)->String{match key{0x08=>"Backspace".into(),0x0d=>"Enter".into(),0x23=>"End".into(),0x24=>"Home".into(),0x25=>"Left".into(),0x27=>"Right".into(),0x70..=0x7b=>format!("F{}",key-0x6f),0x30..=0x39|0x41..=0x5a=>char::from_u32(key as u32).unwrap().to_string(),0xba=>";".into(),0xbb=>"=".into(),0xbc=>",".into(),0xbd=>"-".into(),0xbe=>".".into(),0xbf=>"/".into(),0xc0=>"`".into(),0xdb=>"[".into(),0xdc=>"\\".into(),0xdd=>"]".into(),0xde=>"'".into(),_=>"?".into()}}
+fn keyname(key:u16)->String{match key{0x08=>"Backspace".into(),0x09=>"Tab".into(),0x0d=>"Enter".into(),0x23=>"End".into(),0x24=>"Home".into(),0x25=>"Left".into(),0x27=>"Right".into(),0x70..=0x7b=>format!("F{}",key-0x6f),0x30..=0x39|0x41..=0x5a=>char::from_u32(key as u32).unwrap().to_string(),0xba=>";".into(),0xbb=>"=".into(),0xbc=>",".into(),0xbd=>"-".into(),0xbe=>".".into(),0xbf=>"/".into(),0xc0=>"`".into(),0xdb=>"[".into(),0xdc=>"\\".into(),0xdd=>"]".into(),0xde=>"'".into(),_=>"?".into()}}
 pub fn name(chord:u16)->String{
     if chord==0{return "Не назначено".into()}
     let mut out=String::new();for (mask,s) in [(CTRL,"Ctrl+"),(ALT,"Alt+"),(SHIFT,"Shift+")]{if chord&mask!=0{out.push_str(s)}}

@@ -480,12 +480,15 @@ pub unsafe fn draw(
         return 0;
     }
     let mut pos = offset;
-    let filter_top=HEAD+app.pinned_height(m);
+    let tabs_top=HEAD+app.pinned_height(m);
+    let tabs_h=app.chat_tabs_height(m);
+    let filter_top=tabs_top+tabs_h;
     let filter_h=app.reading_filter_height(m);
     let history_top=filter_top+filter_h;
     if RectVisible(
         p.dc,&g.rect(g.side,HEAD,g.w-g.side,app.pinned_height(m)),
     )!=0{app.draw_pinned(p,m,&t);}
+    if tabs_h>0&&RectVisible(p.dc,&g.rect(g.side,tabs_top,g.w-g.side,tabs_h))!=0{app.chat_tabs_draw(p,m,&t);}
     if filter_h>0&&RectVisible(p.dc,&g.rect(g.side,filter_top,g.w-g.side,filter_h))!=0{app.reading_filter_draw(p,m,&t);}
     if RectVisible(
         p.dc,

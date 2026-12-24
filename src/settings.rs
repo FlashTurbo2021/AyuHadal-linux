@@ -178,7 +178,7 @@ impl App {
                     );
                     hide.checked = Some(r.notices.stream);
                     rows.push(hide);
-                    if !m.bot{rows.extend([row(423,"","Отдельная стрим-сцена","Только явно разрешённый чат, отдельное окно без имён и медиа"),row(424,"","Вторая лента","Временное отдельное окно только чтения; текст и подписи"),row(425,"","Фильтр текущей ленты","Упоминания, ответы мне, закреплённые, файлы или ссылки")]);}
+                    if !m.bot{rows.extend([row(423,"","Отдельная стрим-сцена","Только явно разрешённый чат, отдельное окно без имён и медиа"),row(424,"","Вкладки чатов","Добавить чат / тему; переключение Ctrl+Tab и Ctrl+Shift+Tab"),row(425,"","Фильтр текущей ленты","Упоминания, ответы мне, закреплённые, файлы или ссылки")]);}
                     if !m.bot {
                         let mut banners = row(
                             406,
@@ -430,7 +430,7 @@ impl App {
             }
             406 | 407 | 418 | 419 | 420 | 421 | 422 => self.notice_pref(id, None),
             423=>self.reading_safe_scene_toggle(),
-            424=>self.reading_aux_toggle(),
+            424=>self.chat_tabs_menu(),
             425=>self.reading_filter_menu(),
             408 => self.lock_configure(),
             409 => {self.close_settings();self.lock_app();},

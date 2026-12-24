@@ -1,0 +1,51 @@
+//! Native tabs route through the normal chat/topic navigation and composer.
+use super::*;
+use serde_json::{json,Value};
+use crate::chat_tabs_data::{Key,Tabs,LIMIT,visible};
+const HEIGHT:i32=36;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]enum Hit{Tab(Key),Close(Key),Add,Overflow}
+#[derive(Clone)]struct Control{hit:Hit,label:String,rect:[i32;4],active:bool}
+fn inside(r:[i32;4],x:i32,y:i32)->bool{(r[0]..r[0]+r[2]).contains(&x)&&(r[1]..r[1]+r[3]).contains(&y)}
+fn current(m:&Model)->Option<Key>{let c=m.selected()?;let chat=c.real.as_ref()?.id;(!crate::secret_data::is_secret(chat)).then_some(Key{chat,topic:c.forum.active})}
+fn title(m:&Model,k:Key)->String{let Some(c)=m.ids.get(&k.chat).and_then(|i|m.chats.get(*i))else{return "Чат".into()};let name=notice_data::safe_text(&c.name,100);if k.topic==0{return name}let topic=if k.topic>0{c.forum.topics.iter().find(|t|t.id==k.topic).map(|t|t.name.as_str())}else{m.group_state.scopes.get(&k.topic).filter(|s|s.chat==k.chat).map(|s|s.title.as_str())};format!("{name} · {}",topic.unwrap_or("Тема"))}
+impl App{
+    fn tabs_allowed(&self,m:&Model)->bool{!self.locked.get()&&!m.stream&&!m.bot&&!m.demo&&m.ready&&m.me>0&&self.resume.try_borrow().is_ok_and(|r|r.loaded)}
+    fn tabs_controls(&self,m:&Model)->Vec<Control>{
+        if !self.tabs_allowed(m){return vec![]}let r=self.resume.borrow();let tabs=&r.tabs.rows;if tabs.is_empty(){return vec![]}let g=self.geo.get();let width=g.w-g.side;if width<130{return vec![]}let y=HEAD+self.pinned_height(m);let n=tabs.len();let usable=width-42;let overflow=n as i32*104>usable;let available=usable-if overflow{38}else{0};let cap=(available/104).max(1)as usize;let active=current(m);let range=visible(n,active.and_then(|k|tabs.iter().position(|x|*x==k)),cap);let count=range.len().max(1)as i32;let w=(available/count).clamp(52,190);let mut controls=Vec::new();let mut x=g.side+4;for i in range{let k=tabs[i];let selected=active==Some(k);controls.push(Control{hit:Hit::Tab(k),label:title(m,k),rect:[x,y+3,w-26,30],active:selected});controls.push(Control{hit:Hit::Close(k),label:"Закрыть вкладку".into(),rect:[x+w-26,y+3,23,30],active:selected});x+=w;}
+        if overflow{controls.push(Control{hit:Hit::Overflow,label:"Все вкладки".into(),rect:[g.w-79,y+3,35,30],active:false});}
+        controls.push(Control{hit:Hit::Add,label:"Добавить вкладку".into(),rect:[g.w-40,y+3,35,30],active:false});controls
+    }
+    pub fn chat_tabs_height(&self,m:&Model)->i32{if self.tabs_allowed(m)&&self.resume.borrow().tabs.rows.len()>0&&self.geo.get().w-self.geo.get().side>=130{HEIGHT}else{0}}
+    pub unsafe fn chat_tabs_draw(&self,p:&Pen,m:&Model,t:&view::Theme){if self.chat_tabs_height(m)==0{return}let g=p.g;let y=HEAD+self.pinned_height(m);p.fill(g.side,y,g.w-g.side,HEIGHT,t.base);p.fill(g.side,y+HEIGHT-1,g.w-g.side,1,t.line);for c in self.tabs_controls(m){let [x,y,w,h]=c.rect;match c.hit{
+        Hit::Tab(_)=>{p.pill(x,y,w+23,h,9,if c.active{t.picked}else{t.field},t.base);p.text(x+8,y,(w-10).max(1),h,&c.label,SMALL,if c.active{t.accent}else{t.ink},0);if c.active{p.fill(x+8,y+h-2,(w-10).max(1),2,t.accent);}}
+        Hit::Close(_)=>p.text(x,y,w,h,"×",SUB,t.secondary,DT_CENTER),
+        Hit::Add=>p.text(x,y,w,h,"+",NAME,t.accent,DT_CENTER),
+        Hit::Overflow=>p.text(x,y,w,h,"⋯",NAME,t.ink,DT_CENTER),
+    }}}
+    pub fn chat_tabs_accessible(&self,m:&Model)->Vec<(String,String,[i32;4],bool)>{self.tabs_controls(m).into_iter().map(|c|{let key=match c.hit{Hit::Tab(k)=>format!("tab:{}:{}",k.chat,k.topic),Hit::Close(k)=>format!("close-tab:{}:{}",k.chat,k.topic),Hit::Add=>"tab-add".into(),Hit::Overflow=>"tab-overflow".into()};(key,c.label,c.rect,c.active)}).collect()}
+    fn tabs_hit(&self,x:i32,y:i32)->Option<Hit>{if self.panel.open()||self.picker_open()||self.contact_is_open(){return None}self.tabs_controls(&self.model.borrow()).into_iter().find(|c|inside(c.rect,x,y)).map(|c|c.hit)}
+    pub fn chat_tabs_hit(&self,x:i32,y:i32)->bool{self.tabs_hit(x,y).is_some()}
+    pub unsafe fn chat_tabs_click(&self,x:i32,y:i32)->bool{let Some(hit)=self.tabs_hit(x,y)else{let m=self.model.borrow();let g=self.geo.get();let top=HEAD+self.pinned_height(&m);return x>=g.side&&(top..top+self.chat_tabs_height(&m)).contains(&y)};match hit{Hit::Tab(k)=>{self.chat_tab_activate(k);},Hit::Close(k)=>self.chat_tab_close(k),Hit::Add=>self.chat_tabs_menu(),Hit::Overflow=>self.chat_tabs_overflow()};true}
+    fn tabs_can_switch(&self)->bool{!self.busy.get()&&!self.locked.get()&&self.tabs_allowed(&self.model.borrow())&&{let ui=self.ui.borrow();ui.forward.is_empty()&&ui.zoom.is_none()&&ui.edit.as_ref().is_none_or(|e|!e.sending)&&ui.recording.is_none()}}
+    unsafe fn tabs_save(&self,old:Tabs)->bool{if let Err(e)=self.checkpoint(){self.resume.borrow_mut().tabs=old;self.alert(&e);self.redraw();false}else{self.redraw();true}}
+    pub unsafe fn chat_tab_open(&self,chat:i64,topic:i32){if !self.tabs_can_switch(){return}let key=Key{chat,topic};let now=current(&self.model.borrow());let old=self.resume.borrow().tabs.clone();let mut next=old.clone();if next.rows.is_empty(){if let Some(k)=now{next.add(k);}}if !next.add(key){self.alert(&format!("Не больше {LIMIT} вкладок. Закрой одну, чтобы открыть новую."));return}self.resume.borrow_mut().tabs=next;if self.tabs_save(old){self.chat_tab_activate(key);}}
+    unsafe fn chat_tab_activate(&self,k:Key)->bool{
+        if !self.tabs_can_switch(){return false}let idx={let m=self.model.borrow();m.ids.get(&k.chat).copied()};
+        let Some(i)=idx else{let nonce=crate::chat_tabs::next_token();self.resume.borrow_mut().tab_pending=Some((nonce,k));if !self.send(json!({"@type":"getChat","chat_id":k.chat,"@extra":{"op":"chat_tab_lookup","token":nonce}})){self.resume.borrow_mut().tab_pending=None;self.alert("Не удалось запросить чат.");}return false};
+        let valid={let m=self.model.borrow();let c=&m.chats[i];if k.topic<0{m.group_state.scopes.get(&k.topic).is_some_and(|s|s.chat==k.chat)}else if k.topic>0{m.is_forum(i)&&c.forum.topics.iter().any(|t|t.id==k.topic)}else{true}};
+        if !valid{if k.topic>0{let nonce=next_token();self.resume.borrow_mut().tab_pending=Some((nonce,k));if !self.send(json!({"@type":"getForumTopic","chat_id":k.chat,"forum_topic_id":k.topic,"@extra":{"op":"chat_tab_topic","token":nonce}})){self.resume.borrow_mut().tab_pending=None;self.alert("Не удалось запросить тему.");}}else{self.alert("Ветка недоступна.");}return false}
+        self.resume.borrow_mut().tab_pending=None;
+        if current(&self.model.borrow())==Some(k){self.redraw();return true}
+        self.reading_filter_leave_for_tab();
+        if self.model.borrow().current_id()!=Some(k.chat){self.select(i);}
+        if self.model.borrow().current_id()!=Some(k.chat){return false}
+        if self.current_topic()!=k.topic{self.switch_topic(k.topic);}
+        let ok=current(&self.model.borrow())==Some(k);self.redraw();ok
+    }
+    pub unsafe fn chat_tabs_event(&self,v:&Value)->bool{let op=v["@extra"]["op"].as_str().unwrap_or("");if !matches!(op,"chat_tab_lookup"|"chat_tab_topic"){return false}let pending=self.resume.borrow_mut().tab_pending.take();let Some((nonce,k))=pending else{return true};if v["@extra"]["token"].as_u64()!=Some(nonce){self.resume.borrow_mut().tab_pending=Some((nonce,k));return true}if !self.tabs_can_switch()||!self.resume.borrow().tabs.rows.contains(&k){return true}if op=="chat_tab_lookup"&&v["@type"]=="chat"&&live::number(&v["id"])==k.chat&&!crate::secret_data::is_secret(k.chat){{let mut m=self.model.borrow_mut();m.chat_update(v);m.topic_update(v);}}else if op=="chat_tab_topic"&&v["@type"]=="forumTopic"&&live::number(&v["info"]["chat_id"])==k.chat&&live::number(&v["info"]["forum_topic_id"])==i64::from(k.topic)&&v["info"]["is_hidden"]!=true{self.model.borrow_mut().topic_update(v);}else{self.alert("Чат или тема недоступны. Вкладку можно закрыть.");return true}self.chat_tab_activate(k);true}
+    pub unsafe fn chat_tabs_cycle(&self,back:bool){if !self.tabs_can_switch(){return}let active=current(&self.model.borrow());let next=self.resume.borrow().tabs.cycle(active,back);if let Some(k)=next{self.chat_tab_activate(k);}}
+    unsafe fn chat_tab_close(&self,k:Key){if !self.tabs_can_switch(){return}self.resume.borrow_mut().tab_pending=None;let old=self.resume.borrow().tabs.clone();if !old.rows.contains(&k){return}if current(&self.model.borrow())==Some(k){if let Some(next)=old.neighbor(k){let _=self.chat_tab_activate(next);}}let mut tabs=old.clone();tabs.remove(k);self.resume.borrow_mut().tabs=tabs;self.tabs_save(old);}
+    pub unsafe fn chat_tabs_menu(&self){if self.panel.open(){self.close_settings();}if !self.tabs_can_switch(){return}let (now,choices)={let m=self.model.borrow();(current(&m),m.chats.iter().filter_map(|c|{let d=c.real.as_ref()?;(!crate::secret_data::is_secret(d.id)).then(||(Key{chat:d.id,topic:c.forum.active},notice_data::safe_text(&c.name,100)))}).take(500).collect::<Vec<_>>())};let mut items=vec![];if now.is_some(){items.push((1,"Добавить текущий чат / тему".into()));}items.extend(choices.iter().enumerate().map(|(i,(_,name))|(100+i,name.clone())));let g=self.geo.get();self.busy.set(true);let id=popup::show(self.hwnd,&items,g.s(g.w-115),g.s(HEAD+HEIGHT));self.busy.set(self.locked.get());if let Some(k)=if id==1{now}else{id.checked_sub(100).and_then(|i|choices.get(i).map(|(k,_)|*k))}{self.chat_tab_open(k.chat,k.topic)}}
+    unsafe fn chat_tabs_overflow(&self){if !self.tabs_can_switch(){return}let old=self.resume.borrow().tabs.clone();let choices={let m=self.model.borrow();old.rows.iter().enumerate().map(|(i,k)|(100+i,format!("{}{}",if current(&m)==Some(*k){"✓ "}else{"  "},title(&m,*k)))).chain(old.rows.iter().enumerate().map(|(i,k)|(200+i,format!("× Закрыть {}",title(&m,*k))))).collect::<Vec<_>>()};let g=self.geo.get();self.busy.set(true);let id=popup::show(self.hwnd,&choices,g.s(g.w-90),g.s(HEAD+HEIGHT));self.busy.set(self.locked.get());if let Some(k)=id.checked_sub(200).and_then(|i|old.rows.get(i)){self.chat_tab_close(*k);}else if let Some(k)=id.checked_sub(100).and_then(|i|old.rows.get(i)){self.chat_tab_activate(*k);}}
+}
+fn next_token()->u64{static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)}

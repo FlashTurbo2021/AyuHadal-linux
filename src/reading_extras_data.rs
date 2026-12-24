@@ -41,9 +41,9 @@ impl Lane{
 pub fn exact_chat(chat:i64,raw:&Value)->bool{
     raw["@type"]=="chat"&&n(&raw["id"])==chat&&chat!=0&&!crate::secret_data::is_secret(chat)&&raw["has_protected_content"]==false&&raw["message_auto_delete_time"].as_i64()==Some(0)&&match raw["type"]["@type"].as_str(){Some("chatTypePrivate")=>true,Some("chatTypeBasicGroup")=>n(&raw["type"]["basic_group_id"])>0,Some("chatTypeSupergroup")=>n(&raw["type"]["supergroup_id"])>0,_=>false}
 }
-#[derive(Clone,Copy,Debug,Eq,PartialEq)]pub enum Mode{Pair,Scene}
-#[derive(Debug,PartialEq,Eq)]pub struct Projected{pub id:i64,pub date:i64,pub out:bool,pub sender:i64,pub sender_chat:bool,pub text:String,pub preview:Option<Vec<u8>>}
-impl Drop for Projected{fn drop(&mut self){unsafe{for b in self.text.as_bytes_mut(){std::ptr::write_volatile(b,0)}if let Some(bytes)=self.preview.as_mut(){for b in bytes{std::ptr::write_volatile(b,0)}}}}}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]pub enum Mode{Scene}
+#[derive(Debug,PartialEq,Eq)]pub struct Projected{pub id:i64,pub date:i64,pub out:bool,pub sender:i64,pub sender_chat:bool,pub text:String}
+impl Drop for Projected{fn drop(&mut self){unsafe{for b in self.text.as_bytes_mut(){std::ptr::write_volatile(b,0)}}}}
 fn visible_text(fmt:&Value,mode:Mode)->String{
     let raw=fmt["text"].as_str().unwrap_or_default();let mut s=crate::rich_semantics::masked(raw,fmt);
     // In the capture window, even visible contact/URL text can disclose hidden
@@ -62,14 +62,14 @@ pub fn project(raw:&Value,chat:i64,lane:&Lane,mode:Mode)->Option<Projected>{
     if matches!(ty,"messagePaidMedia"|"messageStory"|"messageUnsupported"|"messageInvoice"|"messagePassportDataSent"|"messagePassportDataReceived"){return None}
     let sender=n(&raw["sender_id"]["user_id"]).max(0);let sender_chat=raw["sender_id"]["@type"]=="messageSenderChat";let sender=if sender_chat{n(&raw["sender_id"]["chat_id"])}else{sender};
     let fmt=if ty=="messageText"{&c["text"]}else{&c["caption"]};let raw_text=fmt["text"].as_str().unwrap_or_default();
-    let sensitive=crate::preview_privacy::sensitive(chat,sender,raw_text);let preview=if mode==Mode::Pair&&!sensitive&&ty=="messagePhoto"&&c["has_spoiler"]==false&&c["is_secret"]==false{let mini=&c["photo"]["minithumbnail"];if (1..=100).contains(&n(&mini["width"]))&&(1..=100).contains(&n(&mini["height"])){mini["data"].as_str().and_then(|s|crate::calls_data::b64_decode(s,16*1024)).filter(|b|crate::archive_data::image_bytes_valid(b))}else{None}}else{None};
-    let caption=visible_text(fmt,mode);let label=match ty{"messageText"=>"","messagePhoto"=>if preview.is_some(){"Фото · миниатюра"}else{"Фото · без изображения"},"messageVideo"=>"Видео · без видео","messageDocument"=>"Файл · без загрузки","messageAudio"=>"Аудио · без воспроизведения","messageVoiceNote"=>"Голосовое · без воспроизведения","messageVideoNote"=>"Видеосообщение","messageAnimation"=>"Анимация","messageSticker"=>"Стикер","messagePoll"=>"Опрос","messageChecklist"=>"Список задач","messageLocation"|"messageVenue"|"messageLiveLocation"=>"Геопозиция · скрыта","messageContact"=>"Контакт · скрыт",_=>"Служебное сообщение"};
+    let sensitive=crate::preview_privacy::sensitive(chat,sender,raw_text);
+    let caption=visible_text(fmt,mode);let label=match ty{"messageText"=>"","messagePhoto"=>"Фото · без изображения","messageVideo"=>"Видео · без видео","messageDocument"=>"Файл · без загрузки","messageAudio"=>"Аудио · без воспроизведения","messageVoiceNote"=>"Голосовое · без воспроизведения","messageVideoNote"=>"Видеосообщение","messageAnimation"=>"Анимация","messageSticker"=>"Стикер","messagePoll"=>"Опрос","messageChecklist"=>"Список задач","messageLocation"|"messageVenue"|"messageLiveLocation"=>"Геопозиция · скрыта","messageContact"=>"Контакт · скрыт",_=>"Служебное сообщение"};
 
     let text=if sensitive{crate::preview_privacy::HIDDEN.into()}else if label.is_empty(){crate::preview_privacy::redact(chat,sender,raw_text,&caption)}else if caption.is_empty(){label.into()}else{format!("{label}\n{}",crate::preview_privacy::redact(chat,sender,raw_text,&caption))};
     // Bound the isolated display independently of the main history. Telegram
     // text/caption limits fit normally; malformed excessive rows are labelled.
     let clipped=text.chars().filter(|c|!c.is_control()||matches!(c,'\n'|'\t')).filter(|c|!matches!(*c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')).take(8192).collect::<String>();let truncated=text.chars().count()>8192;let mut text=clipped;if truncated{text.push_str("\n… сокращено");}if text.is_empty(){text="Сообщение".into()}
-    Some(Projected{id:n(&raw["id"]),date:n(&raw["date"]),out:raw["is_outgoing"]==true,sender,sender_chat,text,preview})
+    Some(Projected{id:n(&raw["id"]),date:n(&raw["date"]),out:raw["is_outgoing"]==true,sender,sender_chat,text})
 }
 #[cfg(test)]mod tests{
     use super::*;
@@ -77,14 +77,7 @@ pub fn project(raw:&Value,chat:i64,lane:&Lane,mode:Mode)->Option<Projected>{
     #[test]fn link_only_semantic_ranges(){let f=json!({"text":"ссылка","entities":[{"offset":0,"length":6,"type":{"@type":"textEntityTypeTextUrl","url":"https://example.org"}}]});assert!(has_link(&f,false));assert!(!has_link(&json!({"text":"http://copied"}),false));assert!(has_link(&Value::Null,true));}
     #[test]fn replies_bound_to_original_chat_and_source(){let good=json!({"@type":"message","id":10,"chat_id":7,"is_outgoing":true});let wrong=json!({"@type":"message","id":11,"chat_id":8,"is_outgoing":true});let r=verify_replies(&json!({"@type":"messages","messages":[good,wrong,null]}),7,&[10,11,12],5);assert_eq!(r[&10],ReplyOwner::Own);assert_eq!(r[&11],ReplyOwner::Unknown);assert_eq!(r[&12],ReplyOwner::Unknown);}
     fn msg()->Value{json!({"@type":"message","id":10,"chat_id":7,"date":100,"can_be_saved":true,"sender_id":{"@type":"messageSenderUser","user_id":30},"content":{"@type":"messageText","text":{"text":"Ссылка https://example.org и пароль","entities":[{"offset":7,"length":19,"type":{"@type":"textEntityTypeUrl"}},{"offset":29,"length":6,"type":{"@type":"textEntityTypeSpoiler"}}]}}})}
-    #[test]fn isolated_projection_blocks_protected_wrong_scope_and_otp(){let mut v=msg();let lane=Lane::All;let p=project(&v,7,&lane,Mode::Scene).unwrap();assert!(!p.text.contains("https://"));assert!(!p.text.contains("пароль"));assert!(project(&v,8,&lane,Mode::Pair).is_none());assert!(project(&v,7,&Lane::Forum(3),Mode::Pair).is_none());v["can_be_saved"]=json!(false);assert!(project(&v,7,&lane,Mode::Scene).is_none());v["can_be_saved"]=json!(true);v["self_destruct_in"]=json!(1.0);assert!(project(&v,7,&lane,Mode::Pair).is_none());v["self_destruct_in"]=json!(0.0);v["content"]=json!({"@type":"messageText","text":{"text":"login code: 000000"}});assert_eq!(project(&v,7,&lane,Mode::Scene).unwrap().text,crate::preview_privacy::HIDDEN);}
+    #[test]fn isolated_projection_blocks_protected_wrong_scope_and_otp(){let mut v=msg();let lane=Lane::All;let p=project(&v,7,&lane,Mode::Scene).unwrap();assert!(!p.text.contains("https://"));assert!(!p.text.contains("пароль"));assert!(project(&v,8,&lane,Mode::Scene).is_none());assert!(project(&v,7,&Lane::Forum(3),Mode::Scene).is_none());v["can_be_saved"]=json!(false);assert!(project(&v,7,&lane,Mode::Scene).is_none());v["can_be_saved"]=json!(true);v["self_destruct_in"]=json!(1.0);assert!(project(&v,7,&lane,Mode::Scene).is_none());v["self_destruct_in"]=json!(0.0);v["content"]=json!({"@type":"messageText","text":{"text":"login code: 000000"}});assert_eq!(project(&v,7,&lane,Mode::Scene).unwrap().text,crate::preview_privacy::HIDDEN);}
     #[test]fn native_page_routes_never_actions(){for lane in [Lane::All,Lane::Forum(5),Lane::Thread{thread:10,origin_chat:7,origin_message:6},Lane::Saved(5)]{let q=lane.request(7,0).unwrap();assert!(q["@type"].as_str().unwrap().starts_with("get"));assert!(q.get("force_read").is_none());assert_eq!(q["limit"],48);}assert!(Lane::All.request(crate::secret_data::chat_id(1).unwrap(),0).is_none());}
-    #[test]fn only_pair_ordinary_photo_carries_embedded_thumbnail(){
-        let bytes=include_bytes!("../fixtures/reading-mini.jpg");let lane=Lane::All;let mut v=msg();v["content"]=json!({"@type":"messagePhoto","has_spoiler":false,"is_secret":false,"photo":{"minithumbnail":{"width":80,"height":53,"data":crate::calls_data::b64_encode(bytes)}},"caption":{"text":"ordinary photo"}});
-        assert_eq!(project(&v,7,&lane,Mode::Pair).unwrap().preview.as_deref(),Some(bytes.as_slice()));
-        assert!(project(&v,7,&lane,Mode::Scene).unwrap().preview.is_none());
-        v["content"]["has_spoiler"]=json!(true);assert!(project(&v,7,&lane,Mode::Pair).unwrap().preview.is_none());
-        v["content"]["has_spoiler"]=json!(false);v["can_be_saved"]=json!(false);assert!(project(&v,7,&lane,Mode::Pair).is_none());
-    }
     #[test]fn explicit_chat_protection_gate(){let mut c=json!({"@type":"chat","id":7,"type":{"@type":"chatTypePrivate"},"has_protected_content":false,"message_auto_delete_time":0});assert!(exact_chat(7,&c));assert!(!exact_chat(8,&c));c["has_protected_content"]=json!(true);assert!(!exact_chat(7,&c));c["has_protected_content"]=json!(false);c["message_auto_delete_time"]=json!(12);assert!(!exact_chat(7,&c));}
 }

@@ -384,6 +384,7 @@ impl App {
     }
     unsafe fn event(&self, mut v: Value) {
         if self.secret_event(&mut v){return;}
+        if self.chat_tabs_event(&v){config::clear_value(&mut v);return;}
         if self.reading_extras_event(&v){config::clear_value(&mut v);return;}
         if self.nav_unread_event(&v)||self.nav_restore_event(&v){return;}
         self.nav_invalidate_event(&v);
