@@ -63,6 +63,35 @@ impl Inline{
 impl Drop for Inline{
     fn drop(&mut self){unsafe{self.close();}}
 }
+/// Shared file updates must continue through the rest of the transfer pipeline.
+/// Explicit responses are owned by this session, but a stale token cannot
+/// begin playback even if the returned file ID happens to match.
+fn emoji_event_route(v:&serde_json::Value,pending:bool,token:u64)->(bool,bool){
+    let op=v["@extra"]["op"].as_str().unwrap_or("");
+    let shared=v["@type"]=="updateFile";
+    if shared{return (pending,false)}
+    match op{
+        "emoji_sound_cancel"=>(false,true),
+        "emoji_sound"=>(pending&&v["@extra"]["token"].as_u64()==Some(token),true),
+        _=>(false,false),
+    }
+}
+#[cfg(test)]
+mod emoji_event_tests{
+    use super::*;
+    use serde_json::json;
+    #[test]fn only_exact_emoji_reply_is_consumed_and_shared_updates_propagate(){
+        let update=json!({"@type":"updateFile","file":{"id":7}});
+        assert_eq!(emoji_event_route(&update,true,9),(true,false));
+        assert_eq!(emoji_event_route(&update,false,9),(false,false));
+        let reply=json!({"@type":"file","id":7,"@extra":{"op":"emoji_sound","token":9}});
+        assert_eq!(emoji_event_route(&reply,true,9),(true,true));
+        assert_eq!(emoji_event_route(&reply,true,10),(false,true));
+        assert_eq!(emoji_event_route(&reply,false,9),(false,true));
+        assert_eq!(emoji_event_route(&json!({"@type":"ok","@extra":{"op":"emoji_sound_cancel"}}),true,9),(false,true));
+        assert_eq!(emoji_event_route(&json!({"@type":"file","id":7,"@extra":{"op":"attachment","token":9}}),true,9),(false,false));
+    }
+}
 fn stamp(value:f64)->String{
     let sec=value.clamp(0.,86400.) as u64;
     format!("{}:{:02}",sec/60,sec%60)
@@ -100,6 +129,7 @@ impl App{
         if !self.preferences.get().emoji_sound||!crate::visual_system::motion_enabled(self.preferences.get().effective_motion())||self.locked.get()||msg.protected||msg.restricted||!msg.archive_safe||!self.media_visible(msg)||!self.file_tools_allowed(msg.chat_id){return}
         if !self.model.borrow().current_id().is_some_and(|c|c==msg.chat_id)||self.model.borrow().stream{return}
         let Some(sound)=msg.attachment.as_ref().and_then(|a|a.emoji_sound.as_ref())else{return};
+        let sound=self.files.borrow().latest(sound).clone();
         if self.files.borrow().secret_excluded(sound.id){return}
         self.audio_stop();
         let token=SOUND_SERIAL.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
@@ -125,23 +155,28 @@ impl App{
         state.fallback(true,"Звук эмодзи не поддерживается.".into());
     }
     pub(crate) unsafe fn emoji_sound_event(&self,v:&serde_json::Value)->bool{
-        let op=v["@extra"]["op"].as_str().unwrap_or("");if op=="emoji_sound_cancel"{return true}
-        let update=v["@type"]=="updateFile";if !update&&op!="emoji_sound"{return false}
+        let update=v["@type"]=="updateFile";
         let (id,token,pending)={let s=self.gallery.audio.borrow();(s.file,s.emoji_token,s.emoji&&s.emoji_pending)};
-        if !pending||!update&&v["@extra"]["token"].as_u64()!=Some(token){return !update}
-        if !self.audio_valid(){self.audio_stop();return !update}
+        let (process,consume)=emoji_event_route(v,pending,token);
+        if !process{return consume}
+        if !self.audio_valid(){self.audio_stop();return consume}
         if v["@type"]=="error"{self.audio_stop();self.alert("Telegram не вернул звук эмодзи.");return true}
         let Some(f)=crate::media::File::parse(if update{&v["file"]}else{v}).filter(|f|f.id==id)else{return !update};
-        if f.size>2*1024*1024||f.downloaded>2*1024*1024{self.audio_stop();return true}
+        if f.size>2*1024*1024||f.downloaded>2*1024*1024{self.audio_stop();return consume}
         if !f.path.is_empty(){if crate::file_tools::fingerprint(&f.path).is_some_and(|p|p.0>0&&p.0<=2*1024*1024){self.start_emoji_sound(&f.path);}else{self.audio_stop();self.alert("Файл звука недоступен.");}}
         else if !f.active&&!update{self.audio_stop();self.alert("Загрузка звука эмодзи не завершилась.");}
-        true
+        // A shared TDLib updateFile belongs to all listeners, even when
+        // this emoji finishes. Only consume an explicitly routed response.
+        consume
     }
     pub unsafe fn audio_action(&self,msg:&Message,rect:[i32;4],x:i32,y:i32){
         let Some(media)=msg.attachment.as_ref().filter(|a|a.is_audio())else{return};
         if self.model.borrow().stream||!self.media_visible(msg){return}
         let current=self.audio_requested(msg.chat_id,msg.id);
         if current{
+            // A pointer event can arrive before the idle reconcile timer.
+            // Never toggle/seek a stale native player after access changed.
+            if !self.audio_valid(){self.audio_stop();self.redraw();return}
             let mut s=self.gallery.audio.borrow_mut();
             if let Some(player)=s.player.as_ref(){
                 if x>=rect[0]+54&&(rect[1]+16..rect[1]+39).contains(&y){

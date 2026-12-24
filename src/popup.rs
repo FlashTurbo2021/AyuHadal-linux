@@ -73,6 +73,8 @@ struct Slot<'a> {
     y: i32,
     w: i32,
     line: bool,
+    h: i32,
+    text_h: i32,
 }
 
 struct Menu<'a> {
@@ -92,15 +94,27 @@ struct Menu<'a> {
 
 impl<'a> Menu<'a> {
     unsafe fn new(items: &'a [MenuItem], app:Option<&'a crate::App>,dpi: i32, width: i32, height: i32) -> Self {
-        let w = width.min(264);
+        let mut fonts = Fonts::new(dpi);
+        let dc = CreateCompatibleDC(null_mut());
+        let previous=if dc.is_null(){null_mut()}else{SelectObject(dc,fonts.0[SUB])};
+        let measure=|label:&str, limit:Option<i32>| -> (i32,i32) {
+            if dc.is_null(){return (label.chars().count() as i32*9, 18)}
+            let text:Vec<u16>=label.encode_utf16().collect();
+            let mut r=RECT{left:0,top:0,right:limit.map_or(0,|n|scale(n,dpi)),bottom:0};
+            DrawTextW(dc,text.as_ptr(),text.len() as i32,&mut r,DT_CALCRECT|DT_NOPREFIX|if limit.is_some(){DT_WORDBREAK|DT_EDITCONTROL}else{DT_SINGLELINE});
+            let dip=|p:i32|(p*96+dpi-1)/dpi;
+            (dip(r.right-r.left),dip(r.bottom-r.top))
+        };
+        let w=items.iter().filter(|i|matches!(i.kind,Kind::Action|Kind::MessageAction{..}))
+            .map(|i|measure(&i.label,None).0.saturating_add(65))
+            .max().unwrap_or(264).max(264).min(width);
         let inner = w - PAD * 2;
         let mut slots = Vec::new();
         let mut y = PAD;
         for item in items.iter().filter(|i|matches!(i.kind,Kind::Reaction(_))) {
-            slots.push(Slot {ready:Cell::new(!matches!(&item.kind,Kind::Reaction(k) if crate::social::custom_id(k).is_some())),kind:&item.kind,id:item.id,label:&item.label,x:0,y,w:0,line:false});
+            slots.push(Slot {ready:Cell::new(!matches!(&item.kind,Kind::Reaction(k) if crate::social::custom_id(k).is_some())),kind:&item.kind,id:item.id,label:&item.label,x:0,y,w:0,line:false,h:ROW,text_h:ROW});
         }
         let reactions = slots.len();
-        let mut fonts = Fonts::new(dpi);
         if reactions > 0 {
             let face = CreateFontW(
                 -scale(21, dpi),
@@ -133,9 +147,13 @@ impl<'a> Menu<'a> {
         for item in items{
             match item.kind{Kind::Reaction(_)=>continue,Kind::Separator=>{line=!slots.is_empty();continue},_=>{}}
             if line{y+=9;}
-            slots.push(Slot{ready:Cell::new(true),kind:&item.kind,id:item.id,label:&item.label,x:PAD,y,w:inner,line});
-            y+=ROW;line=false;
+            let left=if matches!(item.kind,Kind::MessageAction{icon,..} if !icon.is_empty()){49}else{16};
+            let text_h=measure(&item.label,Some(w-left-16)).1.max(18);
+            let h=ROW.max(text_h+12);
+            slots.push(Slot{ready:Cell::new(true),kind:&item.kind,id:item.id,label:&item.label,x:PAD,y,w:inner,line,h,text_h});
+            y+=h;line=false;
         }
+        if !dc.is_null(){SelectObject(dc,previous);DeleteDC(dc);}
         let full = y + PAD;
         let h = height.min(full);
         Self {
@@ -169,7 +187,7 @@ impl<'a> Menu<'a> {
         self.slots
             .iter()
             .position(|s| {
-                let r = self.g.rect(s.x, s.y - self.offset.get(), s.w, ROW);
+                let r = self.g.rect(s.x, s.y - self.offset.get(), s.w, s.h);
                 (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
             })
             .unwrap_or(NONE)
@@ -223,8 +241,8 @@ impl<'a> Menu<'a> {
     fn focus(&self, index: usize) {
         if let Some(slot) = self.slots.get(index) {
             let top = slot.y - PAD;
-            let bottom = slot.y + ROW + PAD - self.g.h;
-            self.offset.set(self.offset.get().max(bottom).min(top));
+            let bottom = slot.y + slot.h + PAD - self.g.h;
+            self.offset.set(self.offset.get().max(bottom).min(top).clamp(0,self.overflow));
             self.hot.set(index);
         }
     }
@@ -244,7 +262,7 @@ impl<'a> Menu<'a> {
             IntersectClipRect(dc, 0, g.s(PAD), g.s(g.w), g.s(g.h - PAD));
             for (i, item) in self.slots.iter().enumerate() {
                 let y = item.y - self.offset.get();
-                if y + ROW <= PAD || y - 9 >= g.h - PAD {
+                if y + item.h <= PAD || y - 9 >= g.h - PAD {
                     continue;
                 }
                 if item.line {
@@ -289,7 +307,7 @@ impl<'a> Menu<'a> {
                         item.x,
                         y,
                         item.w,
-                        ROW,
+                        item.h,
                         8,
                         if danger { 0x482d2d } else { 0x393939 },
                         BASE,
@@ -301,13 +319,18 @@ impl<'a> Menu<'a> {
                     10,
                     y,
                     34,
-                    ROW,
+                    item.h,
                     glyph,
                     TINY_ICON,
                     icon,
                     DT_CENTER,
                 );
-                let left=if glyph.is_empty(){16}else{49};p.text(left, y - 1, g.w-left-16, ROW, item.label, SUB, ink, DT_LEFT);
+                let left=if glyph.is_empty(){16}else{49};
+                let mut r=g.rect(left,y+(item.h-item.text_h)/2,g.w-left-16,item.text_h);
+                let text:Vec<u16>=item.label.encode_utf16().collect();
+                SelectObject(dc,self.fonts.0[SUB]);
+                SetTextColor(dc,rgb(ink));SetBkMode(dc,TRANSPARENT as i32);
+                DrawTextW(dc,text.as_ptr(),text.len() as i32,&mut r,DT_WORDBREAK|DT_NOPREFIX|DT_EDITCONTROL);
             }
             if self.overflow > 0 {
                 let track = g.h - PAD * 2;
@@ -621,7 +644,7 @@ pub(crate) unsafe fn accessible_nodes(hwnd:HWND)->Option<Vec<crate::accessibilit
     let menu=(GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Menu).as_ref()?;
     if menu.closed.get(){return None}
     Some(menu.slots.iter().enumerate().map(|(i,s)|crate::accessibility::Node::new(format!("slot:{i}"),&match s.kind{Kind::Reaction(key) if crate::social::custom_id(key).is_some()=>format!("Пользовательская реакция · {key}{}",if s.ready.get(){""}else{" · предпросмотр недоступен"}),_=>s.label.into()},
-        [s.x,s.y-menu.offset.get(),s.w,ROW],0x0c,false,crate::accessibility::Action::Popup(i))).collect())
+        [s.x,s.y-menu.offset.get(),s.w,s.h],0x0c,false,crate::accessibility::Action::Popup(i))).collect())
 }
 pub(crate) unsafe fn accessible_focus_key(hwnd:HWND)->Option<String>{
     let menu=(GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Menu).as_ref()?;
@@ -653,4 +676,22 @@ pub(crate) unsafe fn accessible_action(hwnd:HWND,i:usize)->bool{
     let mut items=reactions(&keys,str::to_owned);items.extend(actions(&[(15,"Выделить фрагмент".into()),(5,"Удалить".into())],true));
     let m=Menu::new(&items,None,96,264,600);assert_eq!(m.reactions,6);assert_eq!(m.slots.len(),8);
     assert!(matches!(m.slots[6].kind,Kind::MessageAction{danger:false,..}));assert!(matches!(m.slots[7].kind,Kind::MessageAction{danger:true,..}));
+}}
+
+#[test]fn long_action_labels_fit_shared_hit_geometry(){unsafe{
+    let label="Копировать безопасное представление сообщения без скрытых данных";
+    let items=actions(&[(3,label.into()),(5,"Удалить".into())],true);
+    for dpi in [96,120,144]{
+        let wide=Menu::new(&items,None,dpi,1000,600);
+        assert!(wide.g.w>264);
+        let narrow=Menu::new(&items,None,dpi,170,600);
+        assert_eq!(narrow.g.w,170);
+        let first=&narrow.slots[0];
+        let second=&narrow.slots[1];
+        assert!(first.h>ROW);
+        assert_eq!(second.y,first.y+first.h);
+        assert_eq!(narrow.hit(narrow.g.s(20),narrow.g.s(first.y+first.h-2)),0);
+        assert_eq!(narrow.hit(narrow.g.s(20),narrow.g.s(second.y+2)),1);
+        assert_eq!(first.label,label);
+    }
 }}

@@ -179,6 +179,17 @@ pub unsafe fn draw(p: &Pen, x: i32, y: i32, w: i32, s: Settings, hot: usize) {
         let d = if selected { 2 } else { 1 };
         card(p, left, y, width, d, border);
         preview(p, left + 7, y + 7, width - 14, kind);
+        // A static sample of incoming/outgoing chat bubbles, drawn only for visible cards.
+        let sample=(width-32).min(126);
+        if sample>=52{
+            let bx=left+16;
+            let by=y+57;
+            p.pill(bx,by,sample-10,23,9,0x292929,0x141414);
+            p.text(bx+5,by,sample-20,23,"Привет",SUB,INK,DT_LEFT);
+            p.pill(left+width-16-sample+10,by+31,sample-10,23,9,0x404040,0x141414);
+            p.text(left+width-16-sample+15,by+31,sample-20,23,"Привет!",SUB,INK,DT_LEFT);
+        }
+
         if selected {
             let badge = left + width - 39;
             let base = if kind == 0 { 0x131313 } else { 0x121212 };
