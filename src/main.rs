@@ -1032,6 +1032,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             a.search_changed()
         }
         WM_COMMAND if (wp & 0xffff) == TYPE && (wp >> 16) == EN_CHANGE as usize => {
+            if !a.locked.get(){ui_bench::live_change();}
             editor_snapshot::invalidate(a.editor);a.schedule_resize();
             a.track_text();
             a.bot_text_changed();

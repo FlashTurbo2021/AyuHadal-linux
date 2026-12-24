@@ -57,6 +57,7 @@ pub fn scale(n: i32, dpi: i32) -> i32 {
 pub struct Fonts(pub [HFONT; 8]);
 impl Fonts {
     pub unsafe fn new(dpi: i32) -> Self {
+        crate::ui_bench::gdi_font_set();
         let spec = [
             (16, 400),
             (16, 600),
@@ -208,11 +209,13 @@ unsafe fn sprite_label(dc:HDC,rect:RECT,text:&str,align:u32)->bool{
 
 impl Pen<'_> {
     pub unsafe fn fill(&self, x: i32, y: i32, w: i32, h: i32, c: u32) {
+        crate::ui_bench::gdi_fill();
         let color=if crate::visual_system::high_contrast()&&(w==1||h==1){0xffffff}else{c};
         SetDCBrushColor(self.dc, rgb(color));
         FillRect(self.dc, &self.g.rect(x, y, w, h), GetStockObject(DC_BRUSH));
     }
     pub unsafe fn pill(&self, x: i32, y: i32, w: i32, h: i32, r: i32, c: u32, bg: u32) {
+        let _measure=crate::ui_bench::measure(crate::ui_bench::Phase::Corner);crate::ui_bench::gdi_pill();
         let b = self.g.rect(x, y, w, h);
         let r = self
             .g
@@ -302,6 +305,7 @@ impl Pen<'_> {
                     tile[(j * r + i) as usize] = if remap{crate::visual_system::resolve(px)}else{px};
                 }
             }
+            crate::ui_bench::gdi_corner_tile();
             StretchDIBits(
                 self.dc,
                 x0,

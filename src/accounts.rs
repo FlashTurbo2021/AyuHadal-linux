@@ -68,6 +68,7 @@ impl App {
     }
 
     pub fn disconnect(&self) {
+        crate::ui_bench::live_clear();
         unsafe{self.reading_reset();}
         self.local_extras.borrow_mut().clear();
         self.story_reset();self.reader_media_disconnect();self.poll_voters_reset();self.checklist_reset();self.article_map_reset();

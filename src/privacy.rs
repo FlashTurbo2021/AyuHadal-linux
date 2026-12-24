@@ -150,6 +150,7 @@ impl App {
     }
     pub unsafe fn lock_app(&self){
         if !self.privacy.enabled()||self.locked.replace(true){return}
+        crate::ui_bench::live_clear();
         self.attachment_cancel();
         self.reading_reset();
         if let Ok(mut mcp)=self.mcp_scope.try_borrow_mut(){mcp.help=None;mcp.work_link=None;}
