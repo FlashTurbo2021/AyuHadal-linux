@@ -93,22 +93,29 @@ fn new_stage(parent:&Path)->Result<Stage>{
 fn safe_stage(parent:&Path,path:&Path)->bool{path.parent()==Some(parent)&&path.file_name().and_then(|s|s.to_str()).is_some_and(installer_data::stage_name)&&is_dir(path)&&update_winfile::lock_dirs(path).is_ok()}
 fn clean(stage:&Path){
     let Some(parent)=stage.parent()else{return};if !safe_stage(parent,stage){return}let Ok(stage_lock)=update_winfile::lock_dirs(stage)else{return};
-    for d in ["new","backup","restore"]{let dir=stage.join(d);if is_dir(&dir){if let Ok(lock)=update_winfile::lock_dirs(&dir){for name in FILES{let _=remove_regular(&dir.join(name));}drop(lock);let _=fs::remove_dir(dir);}}}
-    for n in ["package.zip","transaction.json","maintenance.exe"]{let _=remove_regular(&stage.join(n));}drop(stage_lock);let _=fs::remove_dir(stage);
+    for d in ["new","backup","restore"]{let dir=stage.join(d);if is_dir(&dir){if let Ok(lock)=update_winfile::lock_dirs(&dir){for name in FILES{let _=remove_regular(&dir.join(name));}if d=="new"{let _=remove_regular(&dir.join(crate::runtime_ownership::NAME));}drop(lock);let _=fs::remove_dir(dir);}}}
+    for n in ["package.zip","transaction.json","maintenance.exe","manifest","signature"]{let _=remove_regular(&stage.join(n));}drop(stage_lock);let _=fs::remove_dir(stage);
 }
 fn checked_package(stage:&Path,rel:&Release,offline:Option<&Path>,progress:&AtomicU64,cancel:&AtomicBool,phase:&AtomicU8)->Result<(BTreeMap<&'static str,[u8;32]>,crate::release_signature::Manifest)>{
-    let signed=if let Some(dir)=offline{crate::release_signature::local(dir)?}else{update_http::signed(rel,cancel)?}.check(rel)?;
+    let envelope=if let Some(dir)=offline{crate::release_signature::local(dir)?}else{update_http::signed(rel,cancel)?};
+    let signed=envelope.check(rel)?;
+    write_new(&stage.join("manifest"),&envelope.manifest)?;
+    write_new(&stage.join("signature"),&envelope.signature)?;
     let path=stage.join("package.zip");let mut out=create_file(&path)?;
     if let Some(dir)=offline{let _dirs=update_winfile::lock_dirs(dir)?;let mut f=open_read(&dir.join(update_data::ASSET))?;if f.metadata().map_err(|e|e.to_string())?.len()!=rel.size{return Err("Размер локального архива не совпал с подписью.".into())}let mut buffer=[0u8;65536];let mut copied=0u64;loop{if cancel.load(Ordering::Acquire){return Err("Установка отменена.".into())}let n=f.read(&mut buffer).map_err(|e|e.to_string())?;if n==0{break}copied+=n as u64;if copied>rel.size{return Err("Размер архива изменился.".into())}out.write_all(&buffer[..n]).map_err(|e|e.to_string())?;progress.store(copied,Ordering::Release);}}
     else{update_http::download(rel,&mut out,progress,cancel)?;}out.sync_all().map_err(|e|err("Не удалось завершить загрузку",e))?;drop(out);
     phase.compare_exchange(DOWNLOAD,VERIFY,Ordering::AcqRel,Ordering::Acquire).map_err(|_|"Установка отменена")?;
     let mut f=open_read(&path)?;if f.metadata().map_err(|e|err("Не удалось проверить пакет",e))?.len()!=rel.size||update_winfile::sha256(&mut f)?!=rel.digest{return Err("SHA-256 или размер пакета не совпал с GitHub.".into())}
-    f.seek(SeekFrom::Start(0)).map_err(|e|err("Не удалось перечитать пакет",e))?;
-    let mut bytes=Vec::new();f.take(rel.size+1).read_to_end(&mut bytes).map_err(|e|err("Не удалось прочитать пакет",e))?;
-    if bytes.len()as u64!=rel.size{return Err("Пакет скачан не полностью.".into())}
-    let entries=update_data::entries(&bytes).ok_or("Пакет не соответствует официальной структуре ZIP/PE Hadal.")?;
+    let entries=update_data::stored_entries(&mut f).ok_or("Недопустимый формат ZIP установщика")?;
     let dir=stage.join("new");fs::create_dir(&dir).map_err(|e|err("Не удалось создать папку извлечения",e))?;let _dirs=update_winfile::lock_dirs(&dir)?;
-    let mut hashes=BTreeMap::new();for entry in entries{if signed.sizes[entry.name]!=entry.bytes.len()as u64{return Err("Размер файла не совпал с подписью.".into())}if cancel.load(Ordering::Acquire){return Err("Установка отменена".into())}let path=dir.join(entry.name);write_new(&path,entry.bytes)?;hashes.insert(entry.name,hash_file(&path)?);}
+    let mut hashes=BTreeMap::new();
+    for entry in entries{
+        if signed.sizes[entry.name]!=entry.size{return Err("Размер файла не совпал с подписью.".into())}
+        let path=dir.join(entry.name);let mut out=create_file(&path)?;
+        entry.copy_to(&mut f,&mut out,||cancel.load(Ordering::Acquire)).map_err(|e|err("Не удалось извлечь ZIP",e))?;
+        out.sync_all().map_err(|e|err("Не удалось сохранить файл",e))?;drop(out);
+        hashes.insert(entry.name,hash_file(&path)?);
+    }
     if hashes!=signed.files{return Err("Хэши файлов не совпали с подписью.".into())}
     let exe=dir.join("Hadal.exe");if update_winfile::file_version(&exe)?!=rel.version||update_winfile::file_product(&exe)?!="Hadal"{return Err("Двоичный Hadal.exe не соответствует тегу или продукту релиза.".into())}
     update_winfile::probe_runtime(&dir)?;crate::install_integration::prepare(stage,rel,&signed,offline,cancel)?;
@@ -141,7 +148,28 @@ pub fn recover(root:&Path,profile:&Path)->Result<()>{
     target(&root.to_string_lossy(),profile)?;let _root=update_winfile::lock_dirs(root)?;target(&root.to_string_lossy(),profile)?;crate::update_install::ensure_closed(root)?;let f=open_read(&root.join(JOURNAL))?;let mut bytes=Vec::new();f.take(16385).read_to_end(&mut bytes).map_err(|e|err("Не удалось прочитать журнал установки",e))?;
     let journal=Journal::parse(&bytes).ok_or("Журнал незавершённой установки повреждён; файлы не изменены.")?;let parent=root.parent().ok_or("Некорректная папка")?;let stage=parent.join(&journal.stage);
     if !safe_stage(parent,&stage){return Err("Резервная папка отсутствует или небезопасна.".into())}
-    {let _stage=update_winfile::lock_dirs(&stage)?;restore(root,&stage,&journal)?;}
+    {let _stage=update_winfile::lock_dirs(&stage)?;
+        let receipt=crate::runtime_ownership::Ownership{version:journal.version,hashes:journal.after.clone()};
+        let all_after=FILES.into_iter().all(|n|hash_optional(&root.join(n)).is_ok_and(|h|h==Some(journal.after[n])));
+        // Only a signed journal matching all new file hashes may be finished.
+        // Old journals (without the signature) retain their rollback behavior.
+        let verified=(||->Result<bool>{
+            let mut manifest=Vec::new();open_read(&stage.join("manifest"))?.take(8193).read_to_end(&mut manifest).map_err(|e|e.to_string())?;
+            let mut signature=Vec::new();open_read(&stage.join("signature"))?.take(385).read_to_end(&mut signature).map_err(|e|e.to_string())?;
+            let envelope=crate::release_signature::Signed{manifest,signature};let rel=envelope.release()?;
+            let signed=envelope.check(&rel)?;
+            Ok(rel.version==journal.version&&signed.files==journal.after)
+        })().unwrap_or(false);
+        if all_after&&verified{
+            crate::runtime_ownership::publish(root,&receipt)?;
+            remove_regular(&root.join(JOURNAL))?;
+        }else{
+            // A previously published new receipt must never be left paired
+            // with old files if the stage was tampered with.
+            if crate::runtime_ownership::read(root)?.as_ref()==Some(&receipt){return Err("Запись владения обновлена, но новая установка изменена. Резерв сохранён.".into())}
+            restore(root,&stage,&journal)?;
+        }
+    }
     clean(&stage);Ok(())
 }
 #[derive(Debug)]pub struct Installed{pub root:PathBuf,pub version:Version,pub ownership_ready:bool,pub integration_error:Option<String>,verified:BTreeMap<&'static str,[u8;32]>}
@@ -162,6 +190,8 @@ pub fn install(root:PathBuf,profile:PathBuf,plan:Plan,rel:Release,offline:Option
     if plan==Plan::Missing{
         // One same-volume directory rename publishes the entire verified new
         // install; no partially installed target if power is interrupted.
+        let receipt=crate::runtime_ownership::Ownership{version:rel.version,hashes:verified.clone()};
+        crate::runtime_ownership::publish(&stage.path.join("new"),&receipt)?;
         mv(&stage.path.join("new"),&root,false)?;
     }else{
         // Existing/empty folder: preserve every unknown file and all profile
@@ -174,9 +204,14 @@ pub fn install(root:PathBuf,profile:PathBuf,plan:Plan,rel:Release,offline:Option
         let apply=(||->Result<()>{
             for name in update_data::install_order(){let destination=root.join(name);let before=journal.before[name];if hash_optional(&destination)?!=before{return Err(format!("Файл {name} изменился перед установкой"))};let new=stage.path.join("new").join(name);if hash_file(&new)?!=journal.after[name]{return Err(format!("Подготовленный файл {name} изменился"))};mv(&new,&destination,before.is_some())?;}
             for name in FILES{if hash_file(&root.join(name))?!=journal.after[name]{return Err(format!("Не совпал установленный файл {name}"))}}
-            remove_regular(&root.join(JOURNAL))?;Ok(())
+            Ok(())
         })();
         if let Err(e)=apply{match restore(&root,&stage.path,&journal){Ok(())=>{stage.keep=false;return Err(format!("Установка отменена, прежние файлы восстановлены. {e}"))},Err(restore)=>return Err(format!("Установка прервана. {e}. {restore}. Резерв: {}. Запусти установщик и нажми «Восстановить».",stage.path.display()))}}
+        // A crash once all members have moved is recoverable by checking
+        // the signed manifest and publishing the exact receipt again.
+        let receipt=crate::runtime_ownership::Ownership{version:rel.version,hashes:verified.clone()};
+        crate::runtime_ownership::publish(&root,&receipt)?;
+        remove_regular(&root.join(JOURNAL))?;
         stage.keep=false;
     }
     // Keep parent/root handles until publishing is done. Stage lock must be

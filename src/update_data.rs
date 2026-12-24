@@ -80,71 +80,110 @@ pub fn cdn(url:&str)->Option<(&str,&str)>{
 fn u16le(b:&[u8],p:usize)->Option<u16>{Some(u16::from_le_bytes(b.get(p..p.checked_add(2)?)?.try_into().ok()?))}
 fn u32le(b:&[u8],p:usize)->Option<u32>{Some(u32::from_le_bytes(b.get(p..p.checked_add(4)?)?.try_into().ok()?))}
 fn n32(b:&[u8],p:usize)->Option<usize>{Some(u32le(b,p)? as usize)}
-fn crc32(bytes:&[u8])->u32{
+use std::io::{self, Read, Seek, SeekFrom, Write};
+fn crc_table()->[u32;256]{
     let mut table=[0u32;256];
     for i in 0..256{let mut n=i as u32;for _ in 0..8{n=if n&1==1{(n>>1)^0xedb88320}else{n>>1}}table[i]=n;}
-    let mut crc=!0u32;
-    for b in bytes {crc=(crc>>8)^table[((crc^u32::from(*b))&255)as usize];}
-    !crc
+    table
 }
+fn crc_chunk(mut crc:u32, bytes:&[u8], table:&[u32;256])->u32{
+    for b in bytes {crc=(crc>>8)^table[((crc^u32::from(*b))&255)as usize];}
+    crc
+}
+#[cfg(test)]
+fn crc32(bytes:&[u8])->u32{!crc_chunk(!0,bytes,&crc_table())}
 #[derive(Debug)]
-pub struct Entry<'a>{pub name:&'static str,pub bytes:&'a[u8]}
-/// The only supported distribution format is an exact flat, uncompressed,
-/// non-ZIP64 ZIP. Validate local and central records, CRCs, file names/types,
-/// sizes, data extents and full coverage before writing *any* files.
-pub fn entries(bytes:&[u8])->Option<Vec<Entry<'_>>>{
-    if bytes.len() as u64>MAX_PACKAGE || bytes.len()<22{return None}
-    let end=bytes.len()-22;
-    if u32le(bytes,end)?!=0x06054b50 || u16le(bytes,end+4)?!=0 || u16le(bytes,end+6)?!=0
-        || u16le(bytes,end+8)? as usize!=FILES.len() || u16le(bytes,end+10)? as usize!=FILES.len()
-        || u16le(bytes,end+20)?!=0{return None}
-    let central=n32(bytes,end+16)?;
-    if central.checked_add(n32(bytes,end+12)?)?!=end{return None}
+pub struct StoredEntry{pub name:&'static str,pub size:u64,body:u64,crc:u32}
+fn read_at(r:&mut (impl Read+Seek),offset:u64,buf:&mut [u8])->Option<()>{
+    r.seek(SeekFrom::Start(offset)).ok()?;
+    r.read_exact(buf).ok()
+}
+/// Validate the exact flat ZIP_STORED structure before creating any files.
+/// Every header read is bounded (fixed stack buffers); every payload extent
+/// is disjoint and covers the archive precisely. CRC is checked while copying.
+pub fn stored_entries(r:&mut (impl Read+Seek))->Option<Vec<StoredEntry>>{
+    let len=r.seek(SeekFrom::End(0)).ok()?;
+    if !(22..=MAX_PACKAGE).contains(&len){return None}
+    let end=len-22;
+    let mut e=[0;22];read_at(r,end,&mut e)?;
+    if u32le(&e,0)?!=0x06054b50 || u16le(&e,4)?!=0 || u16le(&e,6)?!=0
+        || u16le(&e,8)? as usize!=FILES.len() || u16le(&e,10)? as usize!=FILES.len()
+        || u16le(&e,20)?!=0{return None}
+    let central=u32le(&e,16)? as u64;
+    if central.checked_add(u32le(&e,12)? as u64)?!=end{return None}
     let mut at=central;
     let mut names=BTreeSet::new();
     let mut ranges=Vec::new();
     let mut result=Vec::new();
     for _ in FILES {
-        if at.checked_add(46)?>end || u32le(bytes,at)?!=0x02014b50{return None}
-        let made=u16le(bytes,at+4)?;
-        let flags=u16le(bytes,at+8)?;
-        let method=u16le(bytes,at+10)?;
-        let crc=u32le(bytes,at+16)?;
-        let size=n32(bytes,at+24)?;
-        let name_len=u16le(bytes,at+28)? as usize;
-        let extra=u16le(bytes,at+30)? as usize;
-        let comment=u16le(bytes,at+32)? as usize;
-        let attr=u32le(bytes,at+38)?;
-        let local=n32(bytes,at+42)?;
-        if flags!=0 || method!=0 || size==0 || size!=n32(bytes,at+20)? || name_len==0 || extra!=0 || comment!=0 || u16le(bytes,at+34)?!=0 || attr&0x10!=0{return None}
-        // Unix creator: allow only regular files or unspecified mode;
-        // reject symlink/device/directory members.
+        let mut c=[0;46];if at+46>end{return None}read_at(r,at,&mut c)?;
+        if u32le(&c,0)?!=0x02014b50{return None}
+        let made=u16le(&c,4)?;let flags=u16le(&c,8)?;let method=u16le(&c,10)?;
+        let crc=u32le(&c,16)?;let size=u32le(&c,24)? as u64;
+        let name_len=u16le(&c,28)? as usize;
+        let attr=u32le(&c,38)?;let local=u32le(&c,42)? as u64;
+        if flags!=0 || method!=0 || size==0 || size!=u32le(&c,20)? as u64
+            || name_len==0 || name_len>64 || u16le(&c,30)?!=0 || u16le(&c,32)?!=0
+            || u16le(&c,34)?!=0 || attr&0x10!=0{return None}
         if made>>8==3 && !matches!((attr>>16)&0xf000,0|0x8000){return None}
-        let next=at.checked_add(46)?.checked_add(name_len)?;
+        let next=at+46+name_len as u64;
         if next>end{return None}
-        let name=std::str::from_utf8(bytes.get(at+46..next)?).ok()?;
-        let name=*FILES.iter().find(|f|**f==name)?;
+        let mut name_bytes=[0;64];read_at(r,at+46,&mut name_bytes[..name_len])?;
+        let name=*FILES.iter().find(|f|f.as_bytes()==&name_bytes[..name_len])?;
         if !names.insert(name){return None}
-        if local.checked_add(30)?>central || u32le(bytes,local)?!=0x04034b50{return None}
-        if u16le(bytes,local+6)?!=flags || u16le(bytes,local+8)?!=method
-            || u32le(bytes,local+14)?!=crc || n32(bytes,local+18)?!=size || n32(bytes,local+22)?!=size
-            || u16le(bytes,local+26)? as usize!=name_len || u16le(bytes,local+28)?!=0{return None}
-        let body=local.checked_add(30)?.checked_add(name_len)?;
-        if bytes.get(local+30..body)?!=name.as_bytes(){return None}
+        let mut l=[0;30];if local+30>central{return None}read_at(r,local,&mut l)?;
+        if u32le(&l,0)?!=0x04034b50 || u16le(&l,6)?!=flags || u16le(&l,8)?!=method
+            || u32le(&l,14)?!=crc || u32le(&l,18)? as u64!=size || u32le(&l,22)? as u64!=size
+            || u16le(&l,26)? as usize!=name_len || u16le(&l,28)?!=0{return None}
+        let body=local+30+name_len as u64;
         let finish=body.checked_add(size)?;
         if finish>central{return None}
-        let data=bytes.get(body..finish)?;
-        if crc32(data)!=crc || !pe_x64(data,name.ends_with(".dll")) {return None}
-        ranges.push((local,finish));
-        result.push(Entry{name,bytes:data});
-        at=next;
+        read_at(r,local+30,&mut name_bytes[..name_len])?;
+        if &name_bytes[..name_len]!=name.as_bytes(){return None}
+        // PE signature and architecture are checked without reading the whole
+        // image or allocating according to its untrusted e_lfanew.
+        let mut dos=[0;64];if size<64{return None}read_at(r,body,&mut dos)?;
+        let pe=u32le(&dos,60)? as u64;
+        if &dos[..2]!=b"MZ" || !(64..=1024*1024).contains(&pe) || pe+26>size{return None}
+        let mut header=[0;26];read_at(r,body+pe,&mut header)?;
+        if &header[..4]!=b"PE\0\0" || u16le(&header,4)?!=0x8664 || u16le(&header,24)?!=0x20b
+            || !u16le(&header,22).is_some_and(|v|v&2!=0 && (v&0x2000!=0)==name.ends_with(".dll")){return None}
+        ranges.push((local,finish));result.push(StoredEntry{name,size,body,crc});at=next;
     }
     if at!=end || names.len()!=FILES.len(){return None}
-    ranges.sort_unstable();
-    let mut cursor=0;
+    ranges.sort_unstable();let mut cursor=0;
     for (start,finish) in ranges {if start!=cursor{return None}cursor=finish;}
-    if cursor!=central{return None}
-    Some(result)
+    (cursor==central).then_some(result)
+}
+impl StoredEntry{
+    /// Copy only into an unpublished staging file. Caller must compare its
+    /// signed SHA-256 before publication; failure/cancellation discards stage.
+    pub fn copy_to(&self,r:&mut (impl Read+Seek),out:&mut impl Write,mut cancelled:impl FnMut()->bool)->io::Result<()>{
+        r.seek(SeekFrom::Start(self.body))?;
+        let mut left=self.size;
+        let mut buf=[0;65536];let table=crc_table();let mut crc=!0;
+        while left>0{
+            if cancelled(){return Err(io::Error::new(io::ErrorKind::Interrupted,"cancelled"))}
+            let n=left.min(buf.len() as u64) as usize;
+            r.read_exact(&mut buf[..n])?;
+            crc=crc_chunk(crc,&buf[..n],&table);
+            out.write_all(&buf[..n])?;
+            left-=n as u64;
+        }
+        if !crc!=self.crc{return Err(io::Error::new(io::ErrorKind::InvalidData,"ZIP member CRC mismatch"))}
+        Ok(())
+    }
+}
+#[cfg(test)]
+#[derive(Debug)]
+pub struct Entry<'a>{pub name:&'static str,pub bytes:&'a[u8]}
+#[cfg(test)]
+pub fn entries(bytes:&[u8])->Option<Vec<Entry<'_>>>{
+    let mut r=io::Cursor::new(bytes);
+    stored_entries(&mut r)?.into_iter().map(|e|{
+        e.copy_to(&mut r,&mut io::sink(),||false).ok()?;
+        Some(Entry{name:e.name,bytes:bytes.get(e.body as usize..(e.body+e.size) as usize)?})
+    }).collect()
 }
 pub fn pe_x64(b:&[u8], dll:bool)->bool{
     let Some(pe)=n32(b,0x3c)else{return false};
@@ -168,6 +207,16 @@ mod tests{
         put32(&mut b,0x04034b50);for x in [20,0,0,0,0]{put16(&mut b,x)}for x in [crc,size,size]{put32(&mut b,x)}put16(&mut b,n.len()as u16);put16(&mut b,0);b.extend_from_slice(n.as_bytes());b.extend_from_slice(&data);
         put32(&mut c,0x02014b50);for x in [0x314,20,0,0,0,0]{put16(&mut c,x)}for x in [crc,size,size]{put32(&mut c,x)}for x in [n.len()as u16,0,0,0,0]{put16(&mut c,x)}put32(&mut c,0x81a40000);put32(&mut c,start);c.extend_from_slice(n.as_bytes());
     }let start=b.len()as u32;let count=c.len()as u32;b.extend(c);put32(&mut b,0x06054b50);for x in [0,0,8,8]{put16(&mut b,x)}put32(&mut b,count);put32(&mut b,start);put16(&mut b,0);b}
+    #[test] fn stream_cancels_and_checks_crc(){
+        let mut data=zip(FILES);let mut cursor=io::Cursor::new(&data);
+        let entries=stored_entries(&mut cursor).unwrap();
+        assert_eq!(entries[0].copy_to(&mut cursor,&mut io::sink(),||true).unwrap_err().kind(),io::ErrorKind::Interrupted);
+        let mut result=Vec::new();entries[0].copy_to(&mut cursor,&mut result,||false).unwrap();
+        assert_eq!(result,pe(false));
+        data[entries[0].body as usize+5]^=1;
+        let mut cursor=io::Cursor::new(&data);
+        assert!(entries[0].copy_to(&mut cursor,&mut io::sink(),||false).is_err());
+    }
     #[test]fn zip_validates_every_member(){let b=zip(FILES);assert_eq!(entries(&b).unwrap().len(),8);let mut bad=b.clone();bad[30+FILES[0].len()+5]^=1;assert!(entries(&bad).is_none());let mut names=FILES;names[0]="../Hadal.exe";assert!(entries(&zip(names)).is_none());let mut names=FILES;names[0]=FILES[1];assert!(entries(&zip(names)).is_none());let mut bad=b.clone();let central=u32le(&b,b.len()-6).unwrap()as usize;bad[central+38..central+42].copy_from_slice(&0xa0000000u32.to_le_bytes());assert!(entries(&bad).is_none());let mut bad=b.clone();bad.push(0);assert!(entries(&bad).is_none());}
 }
 
@@ -202,8 +251,10 @@ pub fn replace_group<E>(mut apply:impl FnMut(&'static str)->Result<(),E>,restore
 #[cfg(test)]mod package_smoke{
     #[test]fn real_release_asset_if_provided(){
         if let Some(path)=std::env::var_os("HADAL_UPDATE_BUNDLE"){
-            let b=std::fs::read(path).expect("release update ZIP readable");
-            assert_eq!(super::entries(&b).expect("real release update ZIP valid").len(),super::FILES.len());
+            let mut f=std::fs::File::open(path).expect("release update ZIP readable");
+            let entries=super::stored_entries(&mut f).expect("real release update ZIP valid");
+            assert_eq!(entries.len(),super::FILES.len());
+            for e in entries{e.copy_to(&mut f,&mut std::io::sink(),||false).unwrap();}
         }
     }
 }

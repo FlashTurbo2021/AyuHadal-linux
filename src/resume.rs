@@ -142,7 +142,8 @@ impl App {
         for u in self.ui.borrow().uploads.iter().chain(added){if u.temp.is_some(){let len=std::fs::metadata(&u.path).map_err(|_|"Временное вложение недоступно")?.len();paths.insert(u.path.clone(),len);}}
         if !crate::resume_data::budget_allowed(paths.into_values().chain(blobs.into_values())){Err("Превышен предел временных вложений профиля (32 МиБ на файл, 512 МиБ всего).".into())}else{Ok(())}
     }
-    pub unsafe fn stash(&self) -> Result<(), String> {
+    pub unsafe fn stash(&self) -> Result<(), String> {self.stash_impl(true)}
+    unsafe fn stash_impl(&self,sync:bool) -> Result<(), String> {
         if self.resume.borrow().load_failed{return Ok(())}
         let m = self.model.borrow();
         let Some(id) = m.current_id() else {
@@ -165,7 +166,7 @@ impl App {
             r.drafts.insert((id,topic),json!({"chat":id,"topic":topic,"text":text,"files":files,"reply":ui.reply,"edit":edit,"format":ui.format,"editing":ui.editing,"split":ui.split_files}));
         }
         drop(r);drop(ui);drop(m);
-        self.queue_current_draft();
+        if sync{self.queue_current_draft();}
         Ok(())
     }
     pub unsafe fn recall(&self) {
@@ -212,14 +213,32 @@ impl App {
         drop(r);let mut m=self.model.borrow_mut();if let Some(idx)=m.ids.get(&k.0).copied(){let c=&mut m.chats[idx];let text=new["text"].as_str().unwrap_or_default().to_owned();if c.forum.active==k.1{c.draft=text;}else if let Some(d)=c.topic_drafts.get_mut(&k.1){d.text=text;}}
         true
     }
-    pub unsafe fn checkpoint(&self)->Result<(),String>{self.checkpoint_impl(true)}
-    pub unsafe fn checkpoint_later(&self)->Result<(),String>{self.checkpoint_impl(false)}
-    unsafe fn checkpoint_impl(&self,durable:bool) -> Result<(), String> {
+    pub unsafe fn checkpoint(&self)->Result<(),String>{self.checkpoint_impl(true,None)}
+    pub unsafe fn checkpoint_later(&self)->Result<(),String>{self.checkpoint_impl(false,None)}
+    /// No modal draft-sync overflow or unbounded disk acknowledgement during
+    /// OS shutdown. A failed QUERYENDSESSION may still be cancelled normally.
+    pub unsafe fn checkpoint_session_end(&self)->Result<(),String>{
+        if self.session.try_borrow().is_err()||self.resume.try_borrow_mut().is_err()||self.model.try_borrow_mut().is_err()||self.ui.try_borrow_mut().is_err()||self.files.try_borrow_mut().is_err()||self.book.try_borrow_mut().is_err(){return Err("Checkpoint state busy".into())}
+        self.checkpoint_impl(true,Some(std::time::Instant::now()+std::time::Duration::from_secs(2)))
+    }
+    pub unsafe fn finish_session_end(&self){
+        // Keep cleanup bound to the old session and stop accepting new TDLib
+        // commands without waiting for network or disk in the OS callback.
+        self.reader_media_session_end();
+        if let Ok(mut slot)=self.session.try_borrow_mut(){
+            if let Some(session)=slot.take(){
+                if let Ok(mut book)=self.book.try_borrow_mut(){let _=session.retire_with_uploads(std::mem::take(&mut *book));}
+                else{let _=session.retire();}
+            }
+        }
+        if let Ok(mut r)=self.resume.try_borrow_mut(){if let Some(writer)=r.writer.take(){writer.detach();}}
+    }
+    unsafe fn checkpoint_impl(&self,durable:bool,deadline:Option<std::time::Instant>) -> Result<(), String> {
         let Some(p) = self.profile() else {
             return Ok(());
         };
         if !self.resume.borrow().loaded {return if self.resume.borrow().load_failed{Err("Данные профиля не открыты".into())}else{Ok(())};}
-        self.stash()?;
+        self.stash_impl(deadline.is_none())?;
         let book = self.book.borrow().checkpoint()?;
         let pending_holds=self.book.borrow().temp_holds();
         let active_transfers=self.transfer_snapshot_rows();
@@ -273,7 +292,8 @@ impl App {
         fn refs(v:&Value,out:&mut std::collections::BTreeSet<String>){if let Some(p)=v["volatile_temp"].as_str(){out.insert(p.to_owned());}if let Some(o)=v.as_object(){for x in o.values(){refs(x,out)}}else if let Some(a)=v.as_array(){for x in a{refs(x,out)}}}
         let mut live=std::collections::BTreeSet::new();refs(&state,&mut live);holds.retain(|path,_|live.contains(path));r.temp_holds.retain(|path,_|live.contains(path));
         let writer=r.writer.as_ref().unwrap().handle();drop(m);drop(r);
-        let result=writer.commit(Some(crate::resume_writer::Main{packet:state,holds}),aux,bot,critical,durable);
+        let main=Some(crate::resume_writer::Main{packet:state,holds});
+        let result=if let Some(end)=deadline{writer.commit_until(main,aux,bot,critical,end)}else{writer.commit(main,aux,bot,critical,durable)};
         let mut r=self.resume.borrow_mut();if result.is_ok(){r.dev_archive.dirty=false;r.aux_dirty=false;r.aux_critical=false;r.aux_blocked=false;if had_bot{r.bot.dirty=false;r.bot_revoked=false;if durable{r.bot_legacy=None;}}}else if critical{r.aux_blocked=true;}result
     }
     pub fn persist_aux_now(&self){let old=self.resume.borrow().aux_blocked;if let Err(e)=self.persist_aux(false){if !old&&self.resume.borrow().aux_blocked&&!self.locked.get()&&!self.busy.get(){unsafe{self.alert(&format!("Локальные журналы заблокированы до подтверждения очистки: {e}"));}}}}

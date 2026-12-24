@@ -22,17 +22,33 @@ impl Writer{
  }
  pub fn handle(&self)->Handle{Handle{shared:self.shared.clone(),fence:self.fence.as_ref().expect("active writer").clone()}}
  pub fn error(&self)->Option<String>{self.handle().error()}
+ /// On confirmed OS session end only, let the worker finish any accepted
+ /// transaction without joining a blocked disk or privacy-fence thread.
+ pub fn detach(mut self){
+  let(lock,cv)=&*self.shared;if let Ok(mut q)=lock.lock(){q.stop=true;cv.notify_one();}
+  self.thread.take();self.fence_thread.take();self.fence.take();
+ }
 }
 impl Handle{
  pub fn commit(&self,main:Option<Main>,aux:Option<Aux>,bot:Option<Value>,critical:bool,wait:bool)->Result{
+  self.commit_impl(main,aux,bot,critical,wait,None)
+ }
+ pub fn commit_until(&self,main:Option<Main>,aux:Option<Aux>,bot:Option<Value>,critical:bool,deadline:std::time::Instant)->Result{
+  self.commit_impl(main,aux,bot,critical,true,Some(deadline))
+ }
+ fn commit_impl(&self,main:Option<Main>,aux:Option<Aux>,bot:Option<Value>,critical:bool,wait:bool,deadline:Option<std::time::Instant>)->Result{
+  fn acknowledged(rx:mpsc::Receiver<Result>,deadline:Option<std::time::Instant>)->Result{
+   if let Some(end)=deadline{rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())).map_err(|e|format!("Checkpoint acknowledgement: {e}"))?}
+   else{rx.recv().map_err(|e|format!("Checkpoint acknowledgement: {e}"))?}
+  }
   let (f_tx,f_rx)=mpsc::sync_channel(1);let (a_tx,a_rx)=mpsc::sync_channel(1);
   {let(lock,cv)=&*self.shared;let mut q=lock.lock().map_err(|_|"Очередь сохранения недоступна")?;if q.stop{return Err("Очередь остановлена".into())}
    let generation=q.generation.checked_add(1).ok_or("Исчерпан счётчик сохранения")?;q.generation=generation;
    if critical{if aux.is_none()&&bot.is_none(){return Err("Нет данных для отзыва".into())}self.fence.send(Fence::Mark{generation,aux:aux.is_some(),bot:bot.is_some(),ack:f_tx}).map_err(|_|"Очередь отзыва недоступна")?;}
    let j=q.job.get_or_insert_with(Job::default);j.generation=generation;if let Some(main)=main{j.main=Some(main)}if let Some(aux)=aux{j.aux=Some((generation,aux))}if let Some(bot)=bot{j.bot=Some((generation,bot))}if wait{j.acks.push(a_tx)}cv.notify_one();
   }
-  if critical{f_rx.recv().map_err(|_|"Не удалось подтвердить запись отзыва")??;}
-  if wait{a_rx.recv().map_err(|_|"Не удалось подтвердить сохранение")??;}
+  if critical{acknowledged(f_rx,deadline)?;}
+  if wait{acknowledged(a_rx,deadline)?;}
   Ok(())
  }
  pub fn error(&self)->Option<String>{self.shared.0.lock().ok().and_then(|q|q.error.clone())}
@@ -95,6 +111,12 @@ pub fn test_writer_commit(p:&profiles::Profile){
  let(entered,entered_rx)=mpsc::sync_channel(1);let(release,release_rx)=mpsc::sync_channel(1);
  {let(lock,cv)=&*writer.shared;let mut q=lock.lock().unwrap();let generation=q.generation;q.job=Some(Job{aux:Some((generation,Aux{archive:archive.snapshot_packet(),file_tools:json!({"cache":["old"]})})),generation,pause:Some((entered,release_rx)),..Default::default()});cv.notify_one();}
  entered_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();let(done,done_rx)=mpsc::sync_channel(1);let h=handle.clone();let a=aux();let t=thread::spawn(move||{let _=done.send(h.commit(None,Some(a),None,true,false));});
+ // Deadline must not join the deliberately paused bulk worker; the
+ // accepted job remains queued and a later durable transaction fences it.
+ let started=std::time::Instant::now();
+ let timeout=handle.commit_until(Some(main(json!({"marker":"bounded"}))),None,None,false,started+std::time::Duration::from_millis(50));
+ let elapsed=started.elapsed();
  let mark=done_rx.recv_timeout(std::time::Duration::from_secs(20));let pending=profiles::resume_fence(p,me,None).map(|v|v["pending"]==true);let _=release.send(());t.join().unwrap();mark.expect("critical ack blocked by bulk").unwrap();assert!(pending.unwrap());
+ assert!(timeout.is_err());assert!(elapsed<std::time::Duration::from_secs(2));
  handle.commit(None,Some(aux()),None,false,true).unwrap();assert_eq!(profiles::resume_fence(p,me,None).unwrap()["pending"],false);assert_eq!(profiles::resume_aux(p,me,None).unwrap()["file_tools"]["cache"],json!([]));
 }

@@ -75,9 +75,10 @@ impl Operation{
 pub fn verify_existing(root:&Path,version:Version,allow_missing:bool)->Result<Ownership>{
  let receipt=match read(root)?{
  Some(r)if r.version==version=>r,Some(_)=>return Err("Запись владения другой версии.".into()),None=>{
- let rel=crate::update_http::exact(version)?;let mut bytes=Vec::new();crate::update_http::download(&rel,&mut bytes,&std::sync::atomic::AtomicU64::new(0),&std::sync::atomic::AtomicBool::new(false))?;
- if bytes.len()as u64!=rel.size||update_winfile::sha256(&mut bytes.as_slice())?!=rel.digest{return Err("SHA-256 архивного релиза не совпал.".into())}
- let mut hashes=Hashes::new();for e in crate::update_data::entries(&bytes).ok_or("Не распознан архив прежней версии.")?{hashes.insert(e.name,update_winfile::sha256(&mut &e.bytes[..])?);}
+ let rel=crate::update_http::exact(version)?;
+ // Historical ownership can be established directly from the signed manifest;
+ // downloading (and buffering) the entire historical archive is unnecessary.
+ let hashes=crate::update_http::signed(&rel,&std::sync::atomic::AtomicBool::new(false))?.check(&rel)?.files;
  Ownership{version,hashes}
  }};
  let mut foreign=Vec::new();for name in FILES{let path=root.join(name);match fs::symlink_metadata(&path){Err(e)if allow_missing&&e.kind()==std::io::ErrorKind::NotFound=>{},Ok(m)if good(&m)=>{let mut f=open(&path)?;if update_winfile::sha256(&mut f)?!=receipt.hashes[name]{foreign.push(name)}},_=>foreign.push(name)}}

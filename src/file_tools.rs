@@ -14,21 +14,49 @@ struct Repeat{scope:(String,i64),chat:i64,topic:i32,cancel:Arc<AtomicBool>,rx:mp
 impl Drop for Repeat{fn drop(&mut self){self.cancel.store(true,Ordering::Relaxed)}}
 /// Hold the file and every ancestor without delete sharing; file itself has
 /// no write sharing. The same ordinary path remains stable through Book ack.
-pub struct LockedFile{path:String,file:fs::File,_dirs:Vec<fs::File>,digest:std::sync::OnceLock<[u8;32]>,failed:AtomicBool,size:u64,_temp_lease:Option<Arc<crate::paste::Temporary>>}
+pub struct LockedFile{path:String,file:fs::File,_dirs:Vec<fs::File>,digest:DigestFlight,failed:AtomicBool,size:u64,_temp_lease:Option<Arc<crate::paste::Temporary>>}
+/// A completed digest is readable without a lock on the GUI thread. Only one
+/// worker is allowed to perform a byte pass; a cancelled attempt publishes
+/// nothing and a surviving consumer may retry. Waiters poll cancellation
+/// without blocking the GUI or holding the file's positional-read state.
+#[derive(Default)]
+struct DigestFlight {
+ value:std::sync::OnceLock<[u8;32]>,
+ compute:std::sync::Mutex<()>,
+}
+impl DigestFlight {
+ fn get_or_compute(&self,cancel:impl Fn()->bool,hash:impl FnOnce(&dyn Fn()->bool)->Result<[u8;32],String>)->Result<[u8;32],String>{
+  loop {
+   if cancel(){return Err("Digest cancelled".into())}
+   if let Some(d)=self.value.get(){return Ok(*d)}
+   match self.compute.try_lock(){
+    Ok(_guard)=>{
+     if cancel(){return Err("Digest cancelled".into())}
+     if let Some(d)=self.value.get(){return Ok(*d)}
+     let d=hash(&cancel)?;
+     let _=self.value.set(d);
+     return Ok(d)
+    },
+    Err(std::sync::TryLockError::WouldBlock)=>std::thread::sleep(std::time::Duration::from_millis(10)),
+    Err(std::sync::TryLockError::Poisoned(_))=>return Err("Digest worker failed".into()),
+   }
+  }
+ }
+}
 impl LockedFile{
  fn identity(file:&fs::File)->Option<(u32,u32,u32)>{let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};if unsafe{GetFileInformationByHandle(file.as_raw_handle().cast(),&mut info)}==0{return None}Some((info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow))}
  pub fn matches_path(&self,path:&str)->bool{if self.path!=path{return false}let Some(id)=Self::identity(&self.file)else{return false};Self::open(path).and_then(|other|Self::identity(&other.file))==Some(id)}
  pub fn open(path:&str)->Option<Self>{if !local(path){return None}let p=Path::new(path);let dirs=update_winfile::lock_dirs(p.parent()?).ok()?;
   let file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p).ok()?;
   let m=file.metadata().ok()?;if !m.is_file()||m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT!=0||m.len()==0{return None}
-  Some(Self{path:path.into(),file,_dirs:dirs,digest:std::sync::OnceLock::new(),failed:AtomicBool::new(false),size:m.len(),_temp_lease:None})}
+  Some(Self{path:path.into(),file,_dirs:dirs,digest:DigestFlight::default(),failed:AtomicBool::new(false),size:m.len(),_temp_lease:None})}
  pub fn capture_temp(path:&str,temp:Arc<crate::paste::Temporary>)->Result<Arc<Self>,String>{if Path::new(path)!=temp.0{return Err("Путь временного вложения изменился.".into())}let mut lock=Self::open(path).ok_or("Временное вложение недоступно.")?;lock._temp_lease=Some(temp);Ok(Arc::new(lock))}
- pub fn digest(&self)->Option<[u8;32]>{self.digest.get().copied()}
+ pub fn digest(&self)->Option<[u8;32]>{self.digest.value.get().copied()}
  pub fn failed(&self)->bool{self.failed.load(Ordering::Acquire)}
  pub fn len(&self)->u64{self.size}
  pub fn hash(&self,cancel:&AtomicBool)->Result<[u8;32],String>{self.hash_impl(||cancel.load(Ordering::Relaxed))}
  fn hash_impl(&self,cancel:impl Fn()->bool)->Result<[u8;32],String>{
-  if let Some(d)=self.digest(){return Ok(d)}
+  self.digest.get_or_compute(cancel,|cancel|{
   // Use positional reads: recent and ordinary draft hashing may share the
   // same locked handle. Never race their file cursor.
   struct Reader<'a,F>{file:&'a fs::File,cancel:F,at:u64}
@@ -37,8 +65,8 @@ impl LockedFile{
    if (self.cancel)(){return Err(std::io::Error::other("Отменено"))}
    let n=self.file.seek_read(buf,self.at)?;self.at+=n as u64;Ok(n)
   }}
-  let d=update_winfile::sha256(&mut Reader{file:&self.file,cancel,at:0})?;
-  let _=self.digest.set(d);Ok(d)
+  update_winfile::sha256(&mut Reader{file:&self.file,cancel,at:0})
+  })
  }
  /// One bounded worker for selected ordinary files. A weak job never keeps a
  /// discarded draft alive, and checks ownership between every read.
@@ -135,7 +163,7 @@ impl App{
   let (tx,rx)=mpsc::sync_channel(24);let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();
   if std::thread::Builder::new().name("hadal-recent-sha256".into()).spawn(move||{
    for (mut r,lock,temp) in selected{if stop.load(Ordering::Relaxed){break}
-    let digest=lock.hash(&stop);drop(lock);if let Ok(digest)=digest{r.digest=Some(digest);if tx.send((r,temp)).is_err(){break}}
+    let digest=lock.hash_impl(||stop.load(Ordering::Relaxed)&&Arc::strong_count(&lock)==1);drop(lock);if let Ok(digest)=digest{r.digest=Some(digest);if tx.send((r,temp)).is_err(){break}}
    }
   }).is_err(){return}
   self.resume.borrow_mut().file_tools.captures.push(Capture{scope,cancel,rx});
@@ -336,6 +364,26 @@ impl App{
 #[cfg(test)]
 mod identity_tests{
  use super::*;
+ #[test]fn concurrent_digest_consumers_perform_only_one_pass(){
+  use std::sync::{Barrier,atomic::AtomicUsize};
+  let flight=Arc::new(DigestFlight::default());let calls=Arc::new(AtomicUsize::new(0));
+  let start=Arc::new(Barrier::new(3));
+  let mut threads=Vec::new();
+  for _ in 0..2 {
+   let f=flight.clone();let c=calls.clone();let b=start.clone();
+   threads.push(std::thread::spawn(move||{b.wait();f.get_or_compute(||false,|_|{
+    c.fetch_add(1,Ordering::SeqCst);std::thread::sleep(std::time::Duration::from_millis(80));Ok([7;32])
+   }).unwrap()}));
+  }
+  start.wait();for t in threads{assert_eq!(t.join().unwrap(),[7;32]);}
+  assert_eq!(calls.load(Ordering::SeqCst),1);
+ }
+ #[test]fn cancelled_digest_does_not_poison_surviving_consumer(){
+  let flight=DigestFlight::default();
+  assert!(flight.get_or_compute(||false,|_|Err("interrupted read".into())).is_err());
+  assert!(flight.value.get().is_none());
+  assert_eq!(flight.get_or_compute(||false,|_|Ok([9;32])).unwrap(),[9;32]);
+ }
  #[test]fn repeat_hash_detects_identical_size_and_timestamp_changes_and_holds_file(){
   let root=std::env::temp_dir().join(format!("hadal-repeat-hash-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
   fs::create_dir(&root).unwrap();let path=root.join("file.bin");let name=path.to_str().unwrap();

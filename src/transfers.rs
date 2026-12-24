@@ -82,6 +82,11 @@ pub struct Files {
     pub tgs: crate::tgs::Cache,
     file_targets:Vec<(i64,RECT)>,
     current: HashMap<i64, File>,
+    // Recency is touched on updates and visible painting, independently of
+    // download interests. Evicted completed entries retain IDs only, never paths.
+    current_seen: HashMap<i64,Instant>,
+    evicted_complete: HashMap<i64,Instant>,
+    refresh_file: HashMap<i64,Instant>,
     secret_ids:std::collections::BTreeSet<i64>,
     queued: HashMap<i64,Instant>,
     visible: HashMap<i64,(Instant,Instant,i64)>,
@@ -119,6 +124,7 @@ impl Files {
         let mut had_path=false;
         for id in ids{
             if let Some(mut f)=self.current.remove(id){had_path|=!f.path.is_empty();crate::config::wipe(&mut f.path);}
+            self.current_seen.remove(id);self.evicted_complete.remove(id);self.refresh_file.remove(id);
             self.queued.remove(id);self.visible.remove(id);self.retry.remove(id);self.autos.remove(id);
             self.manual.remove(id);self.manual_ack.remove(id);self.paused.remove(id);self.cancel_pending.remove(id);
             if self.clipboard.as_ref().is_some_and(|c|c.file==*id){self.clipboard.take();}
@@ -136,26 +142,48 @@ impl Files {
         if !f.path.is_empty()&&file_tools::fingerprint(&f.path).is_none(){f.path.clear();f.active=false;}
         self.remember(f);
     }
+    fn touch_file(&mut self,id:i64){
+        if let Some(at)=self.current_seen.get_mut(&id){*at=Instant::now();}
+    }
+    fn note_evicted(&mut self,id:i64){
+        if self.evicted_complete.len()>=1024&&!self.evicted_complete.contains_key(&id){
+            if let Some(old)=self.evicted_complete.iter().min_by_key(|(_,at)|**at).map(|(&id,_)|id){
+                self.evicted_complete.remove(&old);self.refresh_file.remove(&old);
+            }
+        }
+        self.evicted_complete.insert(id,Instant::now());
+    }
+    fn reserve_current(&mut self,id:i64)->bool{
+        if self.current.len()<1024||self.current.contains_key(&id){return true}
+        let victim=self.current.iter().filter(|(k,f)|!f.active&&!f.uploading&&!self.manual.contains_key(*k)&&!self.queued.contains_key(*k))
+            .min_by_key(|(k,_)|(self.file_targets.iter().any(|(target,_)|target==*k),self.current_seen.get(*k).copied())).map(|(&id,_)|id);
+        let Some(victim)=victim else{return false};
+        if let Some(mut f)=self.current.remove(&victim){
+            if !f.path.is_empty(){self.note_evicted(victim);crate::config::wipe(&mut f.path);}
+        }
+        self.current_seen.remove(&victim);true
+    }
     fn remember(&mut self, mut f: File) {
         if self.secret_excluded(f.id){crate::config::wipe(&mut f.path);return}
-        if self.current.len() >= 1024 && !self.current.contains_key(&f.id) {
-            self.current
-                .retain(|k, f| f.active || f.uploading || self.manual.contains_key(k));
-            self.queued.retain(|id,_| self.current.contains_key(id));
-        }
+        self.evicted_complete.remove(&f.id);
+        self.refresh_file.remove(&f.id);
+        let room=self.reserve_current(f.id);
         if f.active||!f.path.is_empty() {
             self.queued.remove(&f.id);
             if !f.path.is_empty(){self.retry.remove(&f.id);self.visible.remove(&f.id);self.autos.remove(&f.id);}
         }
         if let Some((_,progress,bytes))=self.visible.get_mut(&f.id){if f.downloaded>*bytes{*bytes=f.downloaded;*progress=Instant::now();}}
-        self.current.insert(f.id, f);
+        if room{
+            self.current_seen.insert(f.id,Instant::now());self.current.insert(f.id,f);
+        }else if !f.path.is_empty(){self.note_evicted(f.id);crate::config::wipe(&mut f.path);}
+
     }
 }
 impl Files {
     pub fn begin_paint(&mut self,area:RECT){let a=[area.left,area.top,area.right,area.bottom];self.file_targets.retain(|(_,r)|!crate::tgs_data::intersects([r.left,r.top,r.right,r.bottom],a));self.pictures.begin_paint(area);self.tgs.begin_paint(area);}
     pub fn end_paint(&mut self){self.pictures.end_paint();}
     pub fn hide_targets(&mut self){self.file_targets.clear();self.pictures.pause_decodes();}
-    pub fn track_file(&mut self,id:i64,r:RECT){if id>0&&self.pictures.tracking()&&!self.secret_excluded(id)&&self.file_targets.len()<512&&!self.file_targets.iter().any(|(k,o)|*k==id&&o.left==r.left&&o.top==r.top&&o.right==r.right&&o.bottom==r.bottom){self.file_targets.push((id,r));}}
+    pub fn track_file(&mut self,id:i64,r:RECT){self.touch_file(id);if id>0&&self.pictures.tracking()&&!self.secret_excluded(id)&&self.file_targets.len()<512&&!self.file_targets.iter().any(|(k,o)|*k==id&&o.left==r.left&&o.top==r.top&&o.right==r.right&&o.bottom==r.bottom){self.file_targets.push((id,r));}}
     pub unsafe fn invalidate_file(&self,hwnd:HWND,id:i64){for (_,r) in self.file_targets.iter().filter(|(k,_)|*k==id){InvalidateRect(hwnd,r,0);}}
     // Interests are touched only by visible, clipped painting. The timer
     // invalidates to refresh the set; stale/off-screen entries age out.
@@ -193,6 +221,21 @@ impl App {
         let unknown_ok=f.size==0&&limit>0&&(explicit||matches!(kind,AutoKind::Avatar|AutoKind::Preview|AutoKind::Sticker));
         if (!autoload_data::eligible(f.size,limit)&&!unknown_ok)||f.downloaded.max(0)as u64>=limit{return}
         if files.paused.contains(&f.id){return}
+        files.touch_file(f.id);
+        // Message objects may predate updateFile. Rehydrate a known evicted
+        // completion once before starting another download. Only the already
+        // authorized auto-start route can request this metadata.
+        if files.evicted_complete.contains_key(&f.id){
+            let now=Instant::now();
+            files.refresh_file.retain(|_,at|now.duration_since(*at)<Duration::from_secs(30));
+            if files.refresh_file.len()<64&&!files.refresh_file.contains_key(&f.id){
+                if self.send(json!({"@type":"getFile","file_id":f.id,"@extra":{"op":"cached_file_refresh","file":f.id}})){
+                    files.refresh_file.insert(f.id,now);
+                }
+            }
+            files.watch(f);unsafe{SetTimer(self.hwnd,RETRY_TIMER,2000,None);}
+            return
+        }
         // An active transfer we didn't request is not ours to limit/cancel.
         // Explicit preview can promote our own bounded request, but must not
         // downgrade another manual/full TDLib transfer.
@@ -840,6 +883,16 @@ impl App {
             }
             return true;
         }
+        if op=="cached_file_refresh"{
+            let id=live::number(&v["@extra"]["file"]);
+            let mut files=self.files.borrow_mut();
+            if files.secret_excluded(id)||!files.refresh_file.contains_key(&id){return true}
+            if let Some(file)=File::parse(v).filter(|f|f.id==id){
+                files.remember(file);files.invalidate_file(self.hwnd,id);
+            }
+            // On error retain the ID and throttle the next metadata request.
+            return true
+        }
         let update = v["@type"] == "updateFile";
         if !update && !matches!(op, "download" | "cancel_download"|"autoload"|"autoload_cancel") {
             return false;
@@ -1001,5 +1054,38 @@ mod save_tests{
   assert!(save_copy(src,dst,Some(fp)).is_err());assert_eq!(std::fs::read(&dest).unwrap(),b"different bytes");
   let fp=crate::file_tools::fingerprint(dst).unwrap();assert!(save_copy(src,dst,Some(fp)).is_ok());assert_eq!(std::fs::read(&dest).unwrap(),b"payload");
   std::fs::remove_dir_all(root).unwrap();
+ }
+}
+
+
+#[cfg(test)]
+mod current_cache_tests {
+ use super::*;
+ fn file(id:i64,path:bool,active:bool)->File{File{id,path:if path{format!("C:/synthetic/{id}")}else{String::new()},active,..Default::default()}}
+ #[test]
+ fn completed_cache_evicts_only_one_and_preserves_visible_and_recent(){
+  let mut files=Files::default();
+  for id in 1..=1024 {files.remember(file(id,true,false));}
+  files.file_targets.push((1,RECT{left:0,top:0,right:10,bottom:10}));
+  files.touch_file(1023);
+  files.current_seen.insert(2,Instant::now()-Duration::from_secs(20));
+  files.remember(file(1025,true,false));
+  assert_eq!(files.current.len(),1024);
+  assert_eq!(files.evicted_complete.len(),1);
+  assert!(files.evicted_complete.contains_key(&2));
+  assert!(files.current.contains_key(&1)&&files.current.contains_key(&1023));
+  assert!(!files.latest(&file(1024,false,false)).path.is_empty());
+  files.exclude_secret_ids(&[2,1023].into_iter().collect());
+  assert!(!files.evicted_complete.contains_key(&2)&&!files.current.contains_key(&1023));
+ }
+ #[test]
+ fn active_saturation_never_grows_metadata_map(){
+  let mut files=Files::default();
+  for id in 1..=1025 {files.remember(file(id,false,true));}
+  assert_eq!(files.current.len(),1024);
+  assert_eq!(files.current_seen.len(),1024);
+  files.remember(file(1200,true,false));
+  assert_eq!(files.current.len(),1024);
+  assert!(files.evicted_complete.contains_key(&1200));
  }
 }

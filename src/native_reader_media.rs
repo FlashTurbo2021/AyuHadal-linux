@@ -21,6 +21,14 @@ impl App{
         let old=self.reader_media_state.borrow_mut().active.take();
         if let Some(t)=old{if !t.window.is_null(){unsafe{SendMessageW(t.window,WM_CLOSE,0,0);}}self.reader_media_cleanup(&t);}
     }
+    /// WM_ENDSESSION is not a normal window close: avoid synchronous MF/GDI
+    /// teardown but register the owned protected transfer before retiring TDLib.
+    pub fn reader_media_session_end(&self){
+        let Some(state)=self.reader_media_state.try_borrow().ok()else{return};
+        if let Some(t)=state.active.as_ref().filter(|t|t.protected&&t.own_download){
+            if let Ok(slot)=self.session.try_borrow(){if let Some(session)=slot.as_ref().filter(|s|s.profile.id==t.profile){session.keep_reader_cleanup(t.token,t.item.file.id);}}
+        }
+    }
     pub fn reader_media_disconnect(&self){
         self.reader_media_reset();
         // A previous TDLib session cannot own future file IDs.

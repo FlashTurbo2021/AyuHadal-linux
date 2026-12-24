@@ -185,13 +185,18 @@ fn wait_exit(parent:&Parent,stage:&Path,require_commit:bool)->Result<()>{
 }
 fn extract(stage:&Path,rel:&Release)->Result<crate::runtime_ownership::Ownership>{
     let signature=crate::release_signature::Signed{manifest:read_bounded(&stage.join("manifest"),8192)?,signature:read_bounded(&stage.join("signature"),384)?}.check(rel)?;
-    let f=verify_zip(stage,rel)?;
-    let mut bytes=Vec::new();f.take(rel.size+1).read_to_end(&mut bytes).map_err(|e|ioerr("Не удалось прочитать пакет",e))?;
-    if bytes.len()as u64!=rel.size{return Err("Неполный пакет обновления".into())}
-    let entries=update_data::entries(&bytes).ok_or("Пакет обновления повреждён или содержит неподдерживаемые файлы")?;
+    let mut f=verify_zip(stage,rel)?;
+    let entries=update_data::stored_entries(&mut f).ok_or("Недопустимый формат ZIP обновления")?;
     let dest=stage.join("new");fs::create_dir(&dest).map_err(|e|ioerr("Не удалось создать папку извлечения",e))?;
     let _dest=crate::update_winfile::lock_dirs(&dest)?;
-    let mut hashes=crate::runtime_ownership::Hashes::new();for entry in entries{if signature.sizes[entry.name]!=entry.bytes.len()as u64{return Err("Размер файла не совпал с подписью.".into())}write_new(&dest.join(entry.name),entry.bytes)?;hashes.insert(entry.name,crate::update_winfile::sha256(&mut &entry.bytes[..])?);}
+    let mut hashes=crate::runtime_ownership::Hashes::new();
+    for entry in entries{
+        if signature.sizes[entry.name]!=entry.size{return Err("Размер файла не совпал с подписью.".into())}
+        let path=dest.join(entry.name);let mut out=create_file(&path)?;
+        entry.copy_to(&mut f,&mut out,||false).map_err(|e|ioerr("Не удалось извлечь ZIP",e))?;
+        out.sync_all().map_err(|e|ioerr("Не удалось сохранить файл обновления",e))?;drop(out);
+        hashes.insert(entry.name,file_hash(&path)?);
+    }
     if hashes!=signature.files{return Err("Хэши файлов не совпали с подписью.".into())}
     if crate::update_winfile::file_version(&dest.join("Hadal.exe"))?!=rel.version||crate::update_winfile::file_product(&dest.join("Hadal.exe"))?!="Hadal"{return Err("Версия или имя Hadal.exe не совпали с релизом GitHub".into())}
     crate::update_winfile::probe_runtime(&dest)?;

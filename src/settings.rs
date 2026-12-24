@@ -267,6 +267,7 @@ impl App {
                     concat!("Сборка ", env!("HADAL_BUILD"), "  ·  Windows x64"),
                 ));
                 rows.push(row(507,"\u{e8c8}","Скопировать версию",env!("HADAL_BUILD")));
+                rows.push(row(509,"\u{e8c8}","Лицензии и исходники","Скопировать полный комплект уведомлений этой сборки"));
                 let (label,detail)=self.update_setting();
                 rows.push(row(506,"\u{e896}",&label,&detail));
                 rows.push(row(
@@ -419,6 +420,7 @@ impl App {
             9 => self.close_settings(),
             119=>{self.close_settings();self.own_bot_info();},
             506=> self.update_action(),
+            509=>match file_ui::clipboard(self.hwnd,include_str!(concat!(env!("OUT_DIR"),"/hadal-notices.txt"))){Ok(())=>self.alert("Уведомления и ссылки этой сборки скопированы."),Err(e)=>self.alert(&e)},
             507=>if let Err(e)=file_ui::clipboard(self.hwnd,env!("HADAL_BUILD")){self.alert(&e);},
             455=>self.shortcut_settings(),
             456=>self.prefs_export(),

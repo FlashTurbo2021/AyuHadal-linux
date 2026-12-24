@@ -95,6 +95,30 @@ fn directory(buf: &mut Vec<u8>, parent: Option<usize>, ids: &[usize]) -> usize {
 }
 
 // Windows VS_VERSION_INFO. The product version stays separate from the build.
+fn source_commit() -> String {
+    use std::process::Command;
+    let run=|args:&[&str]| Command::new("git").args(args).current_dir(env!("CARGO_MANIFEST_DIR")).output().ok().filter(|o|o.status.success()).and_then(|o|String::from_utf8(o.stdout).ok());
+    if !run(&["status","--porcelain","--untracked-files=all"]).is_some_and(|s|s.trim().is_empty()){return "uncommitted".into()}
+    run(&["rev-parse","HEAD"]).map(|s|s.trim().to_owned()).filter(|s|s.len()==40 && s.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).unwrap_or_else(||"uncommitted".into())
+}
+fn notices() {
+    use std::fmt::Write as _;
+    let commit=source_commit();
+    let mut text=format!("Hadal {VERSION}.build.{BUILD} — third-party notices\nSource commit: {commit}\n");
+    if commit!="uncommitted"{
+        writeln!(text,"Exact source: https://github.com/kpaakeh/Hadal/tree/{commit}\nRelease (includes matching source archives): https://github.com/kpaakeh/Hadal/releases/tag/v{VERSION}-build.{BUILD}").unwrap();
+    }else{
+        text.push_str("Development snapshot — no verified public corresponding-source URL.\n");
+    }
+    let mut files=fs::read_dir("licenses").expect("licenses").map(|e|e.expect("license entry").path()).filter(|p|p.is_file()).collect::<Vec<_>>();
+    files.extend(["README.md","LICENSE","vendor/native-codec-source/SHA256SUMS","vendor/libwebp-anim/SHA256SUMS","vendor/ntgcalls/NOTICE.md","vendor/ntgcalls/tdlib-e2e-adapter/NOTICE.md","vendor/qrcodegen/HADAL-NOTICE.md"].map(PathBuf::from));
+    files.sort();
+    for file in files{
+        let body=fs::read_to_string(&file).expect("notice must be UTF-8");
+        writeln!(text,"\n===== {} =====\n{}",file.display(),body).unwrap();
+    }
+    fs::write(PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("hadal-notices.txt"),text).unwrap();
+}
 fn version_info() -> Vec<u8> {
     fn wide(s: &str) -> Vec<u8> {
         s.encode_utf16()
@@ -141,6 +165,7 @@ fn version_info() -> Vec<u8> {
     .flat_map(u32::to_le_bytes)
     .collect::<Vec<_>>();
     let build = format!("{VERSION}.build.{BUILD}");
+    let commit=source_commit();
     let strings = [
         ("FileDescription", "Hadal"),
         ("ProductName", "Hadal"),
@@ -148,6 +173,7 @@ fn version_info() -> Vec<u8> {
         ("InternalName", "Hadal"),
         ("ProductVersion", VERSION),
         ("FileVersion", &build),
+        ("SourceCommit", commit.as_str()),
     ]
     .map(|(k, v)| block(k, true, &wide(v), &[]));
     let string_file = block(
@@ -202,6 +228,9 @@ fn resources() -> (Vec<u8>, Vec<usize>) {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    for path in ["src","native","assets","licenses","tools","vendor","README.md","LICENSE","Cargo.toml","Cargo.lock",".git/HEAD",".git/index"]{if std::path::Path::new(path).exists(){println!("cargo:rerun-if-changed={path}");}}
+    if let Ok(o)=std::process::Command::new("git").args(["rev-parse","--git-path","HEAD"]).output(){if o.status.success(){println!("cargo:rerun-if-changed={}",String::from_utf8_lossy(&o.stdout).trim())}}
+    if let Ok(o)=std::process::Command::new("git").args(["symbolic-ref","-q","HEAD"]).output(){if o.status.success(){println!("cargo:rerun-if-changed=.git/{}",String::from_utf8_lossy(&o.stdout).trim())}}
     println!("cargo:rerun-if-env-changed=HADAL_RELEASE_PUBLIC_MODULUS");
     println!("cargo:rerun-if-env-changed=HADAL_RELEASE_RSA3072_MODULUS");
     println!("cargo:rustc-env=HADAL_BUILD={VERSION}.build.{BUILD}");
@@ -211,6 +240,7 @@ fn main() {
     {
         return;
     }
+    notices();
     let (data, reloc) = resources();
     // IMAGE_FILE_HEADER, a single read-only section and its ADDR32NB relocations.
     let mut obj = vec![0; 60];

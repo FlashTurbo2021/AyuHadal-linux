@@ -225,6 +225,7 @@ struct App {
     stickers: RefCell<stickers::State>,
     session: RefCell<Option<network::Session>>,
     retiring: RefCell<Option<std::thread::JoinHandle<()>>>,
+    session_ending: Cell<bool>,
     endpoint: RefCell<Option<std::sync::mpsc::Receiver<bridge::Pending>>>,
     login: Cell<&'static str>,
     busy: Cell<bool>,
@@ -838,6 +839,17 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     let a = &*raw;
+    // Handle OS session end before tray/locked routing. Query is reversible
+    // and only accepts after the local snapshot has been acknowledged.
+    if msg==WM_QUERYENDSESSION{return a.checkpoint_session_end().is_ok() as LRESULT}
+    if msg==WM_ENDSESSION{
+        if wp!=0&&!a.session_ending.replace(true){
+            let _=a.checkpoint_session_end();
+            a.finish_session_end();
+        }
+        return 0
+    }
+    if a.session_ending.get(){return DefWindowProcW(hwnd,msg,wp,lp)}
     if msg==WM_GETOBJECT{if let Some(result)=accessibility::object(a,wp,lp){return result}}
     let g = a.geo.get();
     if a.tray_taskbar_message(msg){return 0}
@@ -1229,6 +1241,7 @@ unsafe fn create() -> Result<Box<App>, u32> {
         stickers: RefCell::default(),
         session: RefCell::default(),
         retiring: RefCell::default(),
+        session_ending: Cell::new(false),
         endpoint: RefCell::default(),
         login: Cell::new(""),
         account_ui: Default::default(),

@@ -9,8 +9,8 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{sync_channel, Receiver, SyncSender},
-        Arc,
+        mpsc::{sync_channel, Receiver},
+        Arc, Mutex, Condvar,
     },
     thread,
     time::{Duration, Instant},
@@ -459,6 +459,7 @@ struct Key {
     target: Target,
     memory:Option<Arc<str>>,
     attachment:Option<std::sync::Weak<crate::file_tools::LockedFile>>,
+    tracked:bool,
 }
 struct Entry {
     key: Arc<Key>,
@@ -472,24 +473,49 @@ impl Entry {
             + self.key.memory.as_ref().map_or(0,|s|s.len())
     }
 }
+#[derive(Default)]
+struct DecodeQueue {
+    jobs:VecDeque<(isize,Arc<Key>)>,
+}
+impl DecodeQueue {
+    fn prune(&mut self,interested:impl Fn(&Arc<Key>)->bool)->Vec<Arc<Key>>{
+        let mut removed=Vec::new();
+        self.jobs.retain(|(_,key)|{
+            let keep=!key.tracked||interested(key);
+            if !keep{removed.push(key.clone());}keep
+        });removed
+    }
+    fn enqueue(&mut self,window:isize,key:Arc<Key>)->bool{
+        if self.jobs.len()>=MAX_QUEUE{return false}
+        // New viewport work takes priority over still queued older work.
+        self.jobs.push_front((window,key));true
+    }
+}
 struct Worker {
-    requests: SyncSender<(isize, Arc<Key>)>,
+    requests: Arc<(Mutex<DecodeQueue>,Condvar)>,
     output: Receiver<(Arc<Key>, Option<Pixels>)>,
     active: Arc<AtomicBool>,
 }
 impl Worker {
     fn new() -> Option<Self> {
-        let (requests, jobs) = sync_channel::<(isize, Arc<Key>)>(MAX_QUEUE);
+        let requests=Arc::new((Mutex::new(DecodeQueue::default()),Condvar::new()));
+        let jobs=requests.clone();
         let (tx, output) = sync_channel(1);
         let active = Arc::new(AtomicBool::new(true));
         let live = active.clone();
         thread::Builder::new()
             .name("Hadal pictures".into())
             .spawn(move || {
-                while let Ok((window, key)) = jobs.recv() {
-                    if !live.load(Ordering::Acquire) {
-                        break;
-                    }
+                loop {
+                    let (window,key)={
+                        let (lock,cv)=&*jobs;
+                        let Ok(mut q)=lock.lock()else{break};
+                        while q.jobs.is_empty()&&live.load(Ordering::Acquire){
+                            q=match cv.wait(q){Ok(q)=>q,Err(_)=>return};
+                        }
+                        if !live.load(Ordering::Acquire){break}
+                        let Some(job)=q.jobs.pop_front()else{break};job
+                    };
                     let lease=key.attachment.as_ref().and_then(|g|g.upgrade());
                     let mut pixels=if key.attachment.is_none()||lease.as_ref().is_some_and(|g|g.matches_path(&key.path)){
                         bounded_decode_source(key.path.clone(),Some(key.target),key.memory.clone())
@@ -523,7 +549,10 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.active.store(false, Ordering::Release);
-        // Dropping both channel ends wakes recv/send; no join on the GUI thread.
+        let (lock,cv)=&*self.requests;
+        if let Ok(mut q)=lock.lock(){q.jobs.clear();}
+        cv.notify_one();
+        // Dropping the output receiver wakes a blocked send; no GUI join.
     }
 }
 
@@ -534,12 +563,25 @@ pub struct Cache {
     items: VecDeque<Entry>,
     used: usize,
     targets:Vec<(String,RECT)>,blocked:Vec<RECT>,tracking:bool,
+    interests:Vec<(Arc<Key>,RECT)>,
 }
 impl Cache {
-    pub fn begin_paint(&mut self,area:RECT){let a=[area.left,area.top,area.right,area.bottom];self.targets.retain(|(_,r)|!crate::tgs_data::intersects([r.left,r.top,r.right,r.bottom],a));self.blocked.retain(|r|!crate::tgs_data::intersects([r.left,r.top,r.right,r.bottom],a));self.tracking=true;}
-    pub fn end_paint(&mut self){self.tracking=false;}
+    pub fn begin_paint(&mut self,area:RECT){let a=[area.left,area.top,area.right,area.bottom];self.targets.retain(|(_,r)|!crate::tgs_data::intersects([r.left,r.top,r.right,r.bottom],a));self.interests.retain(|(_,r)|!crate::tgs_data::intersects([r.left,r.top,r.right,r.bottom],a));self.blocked.retain(|r|!crate::tgs_data::intersects([r.left,r.top,r.right,r.bottom],a));self.tracking=true;}
+    pub fn end_paint(&mut self){self.prune_stale();self.tracking=false;}
+    fn interest(&mut self,key:Arc<Key>,rect:RECT){
+        if self.tracking&&self.interests.len()<512&&!self.interests.iter().any(|(k,r)|Arc::ptr_eq(k,&key)&&r.left==rect.left&&r.top==rect.top&&r.right==rect.right&&r.bottom==rect.bottom){
+            self.interests.push((key,rect));
+        }
+    }
+    fn prune_stale(&mut self){
+        let Some(worker)=&self.worker else{return};
+        let removed=if let Ok(mut q)=worker.requests.0.lock(){q.prune(|key|self.interests.iter().any(|(k,_)|Arc::ptr_eq(k,key)))}else{return};
+        // An in-flight decode cannot be interrupted. Keep its slot and bytes
+        // charged until drain, at which point its stale result is discarded.
+        self.pending.retain(|k|!removed.iter().any(|old|Arc::ptr_eq(k,old)));
+    }
     pub fn tracking(&self)->bool{self.tracking}
-    pub fn clear_targets(&mut self){self.targets.clear();self.blocked.clear();}
+    pub fn clear_targets(&mut self){self.targets.clear();self.interests.clear();self.blocked.clear();}
     pub fn pause_decodes(&mut self){self.worker.take();self.pending.clear();self.clear_targets();}
     pub unsafe fn paint(
         &mut self,
@@ -586,9 +628,12 @@ impl Cache {
         let scale = 1f64
             .min(2048.0 / f64::from(w.max(h)))
             .min(1024.0 / f64::from(w * h).sqrt());
+        // Quantize down (never exceed the former pixel budget) so adjacent
+        // widths at the same DPI reuse decoded surfaces. Small emoji remain exact.
+        let bucket=|n:u32|if n<48{n.max(1)}else{(n/8)*8};
         let size = (
-            ((w as f64 * scale) as u32).max(1),
-            ((h as f64 * scale) as u32).max(1),
+            bucket((w as f64 * scale) as u32),
+            bucket((h as f64 * scale) as u32),
         );
         let target = Target {
             size,
@@ -615,8 +660,10 @@ impl Cache {
             }
             self.used=self.used.saturating_sub(row.bytes());
         }
+        if let Some(key)=self.pending.iter().find(|k|same(k)).cloned(){self.interest(key,rect);return false}
+        if self.tracking&&self.pending.len()>=MAX_QUEUE{self.prune_stale();}
         if self.pending.len()>=MAX_QUEUE&&self.tracking&&self.blocked.len()<512{self.blocked.push(rect);}
-        if self.pending.len() >= MAX_QUEUE || self.pending.iter().any(|k| same(k)) || memory.is_some_and(|s|self.pending.iter().map(|k|k.memory.as_ref().map_or(0,|m|m.len())).sum::<usize>().saturating_add(s.len())>ARCHIVE_CACHE_BYTES) {
+        if self.pending.len() >= MAX_QUEUE || memory.is_some_and(|s|self.pending.iter().map(|k|k.memory.as_ref().map_or(0,|m|m.len())).sum::<usize>().saturating_add(s.len())>ARCHIVE_CACHE_BYTES) {
             return false;
         }
         if self.worker.is_none() {
@@ -628,13 +675,12 @@ impl Cache {
                 target,
                 memory:memory.cloned(),
                 attachment:attachment.map(Arc::downgrade),
+                tracked:self.tracking,
             });
-            if worker
-                .requests
-                .try_send((hwnd as isize, key.clone()))
-                .is_ok()
-            {
-                self.pending.push(key);
+            let added=if let Ok(mut q)=worker.requests.0.lock(){q.enqueue(hwnd as isize,key.clone())}else{false};
+            if added{
+                worker.requests.1.notify_one();
+                self.interest(key.clone(),rect);self.pending.push(key);
             }
         }
         false
@@ -647,6 +693,11 @@ impl Cache {
         while let Ok((key, decoded)) = worker.output.try_recv() {
             if !self.pending.iter().any(|other|Arc::ptr_eq(&key,other)){continue}
             self.pending.retain(|other| !Arc::ptr_eq(&key, other));
+            let stale=key.tracked&&!self.interests.iter().any(|(k,_)|Arc::ptr_eq(&key,k));
+            self.interests.retain(|(k,_)|!Arc::ptr_eq(&key,k));
+            if stale{dirty.append(&mut self.blocked);continue}
+            // A draft lease may have expired while WIC was running.
+            if key.attachment.as_ref().is_some_and(|g|g.upgrade().is_none()){continue}
             dirty.extend(self.targets.iter().filter(|(p,_)|p==&key.path).map(|(_,r)|*r));dirty.append(&mut self.blocked);
             let bitmap = decoded.and_then(|p| unsafe { Bitmap::make(p) });
             let row = Entry {
@@ -675,7 +726,7 @@ impl Cache {
     pub fn clear_archive(&mut self){
         // Dropping worker channels discards queued encoded pixels as well as
         // active hit targets. One bounded OS decode may finish but cannot publish.
-        self.worker.take();self.pending.clear();self.items.retain(|e|e.key.memory.is_none());self.used=self.items.iter().map(Entry::bytes).sum();
+        self.worker.take();self.pending.clear();self.interests.clear();self.items.retain(|e|e.key.memory.is_none());self.used=self.items.iter().map(Entry::bytes).sum();
     }
     pub fn clear(&mut self) {
         // A new profile gets separate channels. A stale READY cannot revive old pixels.
@@ -931,4 +982,30 @@ pub(crate) fn secret_photo(mut path:String)->Option<Receiver<Option<SecretFrame>
 pub(crate) fn secret_photo_bytes(mut bytes:Vec<u8>)->Option<Receiver<Option<SecretFrame>>>{
     if bytes.len() as u64>10*1024*1024||SECRET_PHOTO_ACTIVE.swap(true,Ordering::AcqRel){wipe_secret_bytes(&mut bytes);return None}
     let (tx,rx)=sync_channel(1);thread::spawn(move||{let frame=decode_secret_photo(bytes);let _=tx.send(frame);SECRET_PHOTO_ACTIVE.store(false,Ordering::Release);});Some(rx)
+}
+
+
+#[cfg(test)]
+mod viewport_queue_tests {
+ use super::*;
+ fn key(id:usize,tracked:bool)->Arc<Key>{Arc::new(Key{
+  path:format!("C:/synthetic/{id}"),target:Target{size:(128,128),shape:Shape::Avatar},
+  attachment:None,memory:None,tracked,
+ })}
+ #[test]
+ fn full_stale_queue_makes_room_for_visible_job(){
+  let mut q=DecodeQueue::default();
+  for id in 0..MAX_QUEUE{assert!(q.enqueue(0,key(id,true)));}
+  assert!(!q.enqueue(0,key(100,true)));
+  assert_eq!(q.prune(|_|false).len(),MAX_QUEUE);
+  let live=key(101,true);assert!(q.enqueue(0,live.clone()));
+  assert!(Arc::ptr_eq(&q.jobs.pop_front().unwrap().1,&live));assert!(q.jobs.is_empty());
+ }
+ #[test]
+ fn partial_repaint_does_not_cancel_other_visible_or_untracked_job(){
+  let mut q=DecodeQueue::default();
+  let keep=key(1,true);let other=key(2,false);
+  q.enqueue(0,keep.clone());q.enqueue(0,other.clone());q.enqueue(0,key(3,true));
+  assert_eq!(q.prune(|k|Arc::ptr_eq(k,&keep)).len(),1);assert_eq!(q.jobs.len(),2);
+ }
 }

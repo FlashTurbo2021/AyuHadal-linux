@@ -1,7 +1,7 @@
 //! Explicit per-user uninstall, neither a shell script nor a recursive folder
 //! deletion. Only exact runtime hashes and managed links can be removed.
 use crate::{installer_fs, runtime_ownership::{self,Ownership},update_data::{self,FILES,Version},update_http,update_winfile,shortcuts};
-use std::{fs::{self,File,OpenOptions},io::Read,path::{Path,PathBuf},os::windows::{ffi::OsStringExt,io::AsRawHandle,fs::{MetadataExt,OpenOptionsExt}},sync::atomic::{AtomicU64,AtomicBool},time::{Duration,Instant},thread};
+use std::{fs::{self,File,OpenOptions},io::Read,path::{Path,PathBuf},os::windows::{ffi::OsStringExt,io::AsRawHandle,fs::{MetadataExt,OpenOptionsExt}},sync::atomic::AtomicBool,time::{Duration,Instant},thread};
 use windows_sys::Win32::{Foundation::{HANDLE,CloseHandle,GENERIC_READ},System::Threading::{OpenProcess,QueryFullProcessImageNameW,PROCESS_QUERY_LIMITED_INFORMATION},Storage::FileSystem::{DELETE,FILE_FLAG_OPEN_REPARSE_POINT,FILE_ATTRIBUTE_REPARSE_POINT,FILE_DISPOSITION_INFO,FileDispositionInfo,SetFileInformationByHandle}};
 type Result<T>=std::result::Result<T,String>;
 #[link(name="psapi")]extern "system"{fn EnumProcesses(ids:*mut u32,size:u32,used:*mut u32)->i32;}
@@ -34,11 +34,7 @@ fn guard_journal(root:&Path)->Result<()>{
 }
 fn verify_official(version:Version)->Result<Ownership>{
  let rel=update_http::exact(version)?;
- let mut raw=Vec::new();
- update_http::download(&rel,&mut raw,&AtomicU64::new(0),&AtomicBool::new(false))?;
- if raw.len()as u64!=rel.size||update_winfile::sha256(&mut raw.as_slice())?!=rel.digest{return Err("SHA-256 архивного релиза не совпал.".into())}
- let entries=update_data::entries(&raw).ok_or("Архив не является точным пакетом Hadal.")?;
- let mut hashes=runtime_ownership::Hashes::new();for entry in entries{hashes.insert(entry.name,update_winfile::sha256(&mut &entry.bytes[..])?);}
+ let hashes=update_http::signed(&rel,&AtomicBool::new(false))?.check(&rel)?.files;
  Ok(Ownership{version,hashes})
 }
 fn lock_delete(path:&Path)->Result<File>{

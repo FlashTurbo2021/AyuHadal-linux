@@ -19,7 +19,7 @@ use update_data::{Release,Version};
 use std::{path::PathBuf,ptr::{null,null_mut},sync::{Arc,mpsc,atomic::{AtomicU8,AtomicU64,AtomicBool,Ordering}}};
 use windows_sys::{core::w,Win32::{Foundation::*,Graphics::Gdi::*,System::LibraryLoader::GetModuleHandleW,UI::{Controls::*,HiDpi::{GetDpiForWindow,AdjustWindowRectExForDpi},Input::KeyboardAndMouse::EnableWindow,WindowsAndMessaging::*}}};
 use windows::{core::PCWSTR,Win32::{Foundation::HWND as ComHwnd,System::Com::{CoCreateInstance,CoInitializeEx,CoTaskMemFree,CoUninitialize,CLSCTX_INPROC_SERVER,COINIT_APARTMENTTHREADED},UI::Shell::{IFileOpenDialog,FileOpenDialog,FOLDERID_LocalAppData,SHGetKnownFolderPath,KNOWN_FOLDER_FLAG,FOS_PICKFOLDERS,FOS_FORCEFILESYSTEM,FOS_PATHMUSTEXIST,FOS_NOCHANGEDIR,SIGDN_FILESYSPATH}}};
-const BROWSE:usize=101;const INSTALL:usize=102;const CHECK:usize=103;const CANCEL:usize=104;const RECOVER:usize=105;const SHORTCUT:usize=106;const LAUNCH:usize=107;const DESKTOP:usize=108;const UNINSTALL:usize=109;const PURGE:usize=110;const OFFLINE:usize=111;
+const BROWSE:usize=101;const INSTALL:usize=102;const CHECK:usize=103;const CANCEL:usize=104;const RECOVER:usize=105;const SHORTCUT:usize=106;const LAUNCH:usize=107;const DESKTOP:usize=108;const UNINSTALL:usize=109;const PURGE:usize=110;const OFFLINE:usize=111;const NOTICES:usize=112;
 const CLIENT_W:i32=632;const CLIENT_H:i32=507;
 const TIMER:usize=1;
 fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain([0]).collect()}
@@ -40,7 +40,7 @@ unsafe fn choose(owner:HWND)->Result<Option<PathBuf>,String>{
     let p=dialog.GetResult().and_then(|v|v.GetDisplayName(SIGDN_FILESYSPATH)).map_err(|e|e.to_string())?;
     let path=p.to_string().map(PathBuf::from).map_err(|_|"Некорректный путь папки".to_owned());CoTaskMemFree(Some(p.0.cast()));path.map(Some)
 }
-#[derive(Default)]struct Controls{title:HWND,sub:HWND,version:HWND,path_label:HWND,path:HWND,browse:HWND,shortcut:HWND,desktop:HWND,launch:HWND,progress:HWND,status:HWND,check:HWND,recover:HWND,install:HWND,cancel:HWND,uninstall:HWND,purge:HWND,offline:HWND}
+#[derive(Default)]struct Controls{title:HWND,sub:HWND,version:HWND,path_label:HWND,path:HWND,browse:HWND,shortcut:HWND,desktop:HWND,launch:HWND,progress:HWND,status:HWND,check:HWND,recover:HWND,install:HWND,cancel:HWND,uninstall:HWND,purge:HWND,offline:HWND,notices:HWND}
 struct Work{rx:mpsc::Receiver<Result<Installed,String>>,phase:Arc<AtomicU8>,cancel:Arc<AtomicBool>,progress:Arc<AtomicU64>,size:u64,make_shortcut:bool,make_desktop:bool,launch:bool}
 struct State{controls:Controls,profile:PathBuf,default_path:PathBuf,release:Option<Release>,offline:Option<PathBuf>,lookup:Option<mpsc::Receiver<Result<Option<Release>,String>>>,work:Option<Work>,recovery:Option<mpsc::Receiver<Result<(),String>>>,removal:Option<mpsc::Receiver<Result<String,String>>>,close_after:bool,font:HFONT,title_font:HFONT}
 impl State{
@@ -51,6 +51,7 @@ impl State{
         let c=&mut self.controls;
         c.title=Self::control(h,w!("STATIC"),"Установка Hadal",0,0,0);
         c.sub=Self::control(h,w!("STATIC"),"Нативный клиент Telegram · Windows x64",0,0,0);
+        c.notices=Self::control(h,w!("BUTTON"),"Лицензии",WS_TABSTOP|BS_PUSHBUTTON as u32,NOTICES,0);
         c.version=Self::control(h,w!("STATIC"),"Проверяю стабильный релиз GitHub…",0,0,0);
         c.path_label=Self::control(h,w!("STATIC"),"Папка установки:",0,0,0);
         c.path=Self::control(h,w!("EDIT"),&self.default_path.to_string_lossy(),WS_TABSTOP|ES_AUTOHSCROLL as u32,0,WS_EX_CLIENTEDGE);
@@ -71,7 +72,7 @@ impl State{
         c.uninstall=Self::control(h,w!("BUTTON"),"Удалить Hadal (сохранить профили)",WS_TABSTOP|BS_PUSHBUTTON as u32,UNINSTALL,0);
         c.offline=Self::control(h,w!("BUTTON"),"Из пакета…",WS_TABSTOP|BS_PUSHBUTTON as u32,OFFLINE,0);
         c.purge=Self::control(h,w!("BUTTON"),"Отдельно удалить локальные профили…",WS_TABSTOP|BS_PUSHBUTTON as u32,PURGE,0);
-        if [c.title,c.sub,c.version,c.path_label,c.path,c.browse,c.shortcut,c.desktop,c.launch,c.progress,c.status,c.check,c.recover,c.install,c.cancel,c.uninstall,c.purge,c.offline].iter().any(|v|v.is_null()){return false}
+        if [c.title,c.sub,c.version,c.path_label,c.path,c.browse,c.shortcut,c.desktop,c.launch,c.progress,c.status,c.check,c.recover,c.install,c.cancel,c.uninstall,c.purge,c.offline,c.notices].iter().any(|v|v.is_null()){return false}
         self.layout(h);SetTimer(h,TIMER,100,None);self.check();self.refresh();true
     }
     unsafe fn layout(&mut self,h:HWND){
@@ -82,7 +83,7 @@ impl State{
         self.font=CreateFontW(-scale(15),0,0,0,FW_NORMAL as i32,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,DEFAULT_PITCH as u32,w!("Segoe UI"));
         self.title_font=CreateFontW(-scale(28),0,0,0,FW_SEMIBOLD as i32,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,DEFAULT_PITCH as u32,w!("Segoe UI"));
         let c=&self.controls;let place=|win:HWND,x:i32,y:i32,wid:i32,hei:i32|{MoveWindow(win,scale(x),scale(y),scale(wid),scale(hei),1);let font=if win==c.title{self.title_font}else{self.font};SendMessageW(win,WM_SETFONT,font as usize,1);};
-        place(c.title,22,17,580,40);place(c.sub,24,57,580,22);place(c.version,24,89,440,25);place(c.offline,472,87,136,30);
+        place(c.title,22,17,580,40);place(c.sub,24,57,442,22);place(c.notices,472,51,136,30);place(c.version,24,89,440,25);place(c.offline,472,87,136,30);
         place(c.path_label,24,125,580,22);place(c.path,24,151,470,30);place(c.browse,502,150,106,32);
         place(c.shortcut,24,194,570,25);place(c.desktop,24,224,570,25);place(c.launch,24,254,570,25);
         place(c.progress,24,294,584,19);place(c.status,24,324,584,85);
@@ -178,7 +179,10 @@ unsafe extern "system" fn wndproc(h:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
  if d.entered.replace(true){return match msg{WM_DPICHANGED=>{d.dpi.set(Some(*(lp as *const RECT)));0},WM_SIZE=>{d.resize.set(true);0},WM_DESTROY=>{KillTimer(h,TIMER);d.destroyed.set(true);PostQuitMessage(0);0},WM_TIMER|WM_COMMAND|WM_CLOSE=>0,_=>DefWindowProcW(h,msg,wp,lp)}}
  let result={let s=&mut *d.state.get();match msg{
  WM_CREATE=>if s.init(h){0}else{-1},WM_DPICHANGED=>{fit_window(h,Some(&*(lp as *const RECT)));d.resize.set(true);0},WM_TIMER if wp==TIMER=>{s.tick(h);0},WM_SIZE=>{if wp!=SIZE_MINIMIZED as usize&&!s.controls.path.is_null(){s.layout(h);}0},
- WM_COMMAND=>{match wp&0xffff{BROWSE=>if !s.busy(){match choose(h){Ok(Some(path))=>text(s.controls.path,&path.to_string_lossy()),Ok(None)=>{},Err(e)=>alert(h,&e)}},INSTALL=>s.install(h),CHECK=>s.check(),CANCEL=>s.cancel(h,false),RECOVER=>s.recover(h),UNINSTALL=>s.uninstall(h),PURGE=>s.purge(h),OFFLINE=>s.offline(h),_=>{}}0},
+ WM_COMMAND=>{match wp&0xffff{BROWSE=>if !s.busy(){match choose(h){Ok(Some(path))=>text(s.controls.path,&path.to_string_lossy()),Ok(None)=>{},Err(e)=>alert(h,&e)}},INSTALL=>s.install(h),CHECK=>s.check(),CANCEL=>s.cancel(h,false),RECOVER=>s.recover(h),UNINSTALL=>s.uninstall(h),PURGE=>s.purge(h),OFFLINE=>s.offline(h),NOTICES=>if !s.busy(){match choose(h){
+     Ok(Some(dir))=>{use std::io::Write;let path=dir.join(concat!("Hadal-",env!("HADAL_BUILD"),"-notices.txt"));let result=(||->std::io::Result<()>{let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;f.write_all(include_bytes!(concat!(env!("OUT_DIR"),"/hadal-notices.txt")))?;f.sync_all()})();match result{Ok(())=>alert(h,&format!("Уведомления сохранены: {}",path.display())),Err(e)=>alert(h,&format!("Не удалось сохранить уведомления (существующий файл не заменяется): {e}"))}},
+     Ok(None)=>{},Err(e)=>alert(h,&e)
+ }},_=>{}}0},
  WM_CLOSE=>{s.cancel(h,true);0},WM_DESTROY=>{KillTimer(h,TIMER);d.destroyed.set(true);PostQuitMessage(0);0},_=>DefWindowProcW(h,msg,wp,lp)}};
  if d.destroyed.get(){let s=&mut *d.state.get();if !s.font.is_null(){DeleteObject(s.font);s.font=null_mut();}if !s.title_font.is_null(){DeleteObject(s.title_font);s.title_font=null_mut();}}
  else{if let Some(r)=d.dpi.take(){fit_window(h,Some(&r));d.resize.set(true);}if d.resize.replace(false){let s=&mut *d.state.get();if !s.controls.path.is_null(){s.layout(h);}}}d.entered.set(false);result
