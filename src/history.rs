@@ -501,7 +501,7 @@ pub struct Cache {
     anchors:std::rc::Rc<Vec<crate::nav_data::AnchorRow>>,total:i32,last_day:Option<Day>,first_unread:Option<i64>,
     previous:Option<(bool,i64)>,pending_anchor:Option<(i64,i32)>,dirty:bool,
 }
-#[derive(PartialEq,Eq)]struct PlanKey{archive_revision:u64,archive_blocked:bool,version:u64,profile:String,chat:usize,topic:i32,scope:String,width:i32,dpi:i32,side:i32,channel:i32,stream:bool,filter:bool,private:bool,locked:bool,first:i64,last:i64,len:usize,divider:Option<i64>,outbox:i64,older:bool,newer:bool}
+#[derive(PartialEq,Eq)]struct PlanKey{compact_density:bool,archive_revision:u64,archive_blocked:bool,version:u64,profile:String,chat:usize,topic:i32,scope:String,width:i32,dpi:i32,side:i32,channel:i32,stream:bool,filter:bool,private:bool,locked:bool,first:i64,last:i64,len:usize,divider:Option<i64>,outbox:i64,older:bool,newer:bool}
 #[derive(Clone,Copy)]enum LineIndex{Live(usize),Ghost(usize),Ad}
 struct VisualIndex{main:LineIndex,time:LineIndex,members:Vec<LineIndex>}
 impl LineIndex{fn line<'a>(self,chat:&'a Chat,ghosts:&'a crate::dev_archive::GhostSlice)->Option<&'a Line>{match self{Self::Live(i)=>chat.recent.get(i),Self::Ghost(i)=>ghosts.lines.get(i),Self::Ad=>None}}}
@@ -716,7 +716,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
     let mut anchor=chat.anchor.take();
     let deferred=a.nav.scroll.borrow().deferred_for(m);if deferred{anchor=None;cache.pending_anchor=None;}
     let (archive_revision,archive_blocked)={let r=a.resume.borrow();(r.dev_archive.revision(),r.aux_blocked)};
-    let key=PlanKey{archive_revision,archive_blocked,version:m.history_version,profile:m.profile.clone(),chat:m.active,topic:chat.forum.active,scope:format!("{:?}",chat.forum.scope),width:g.w,dpi:g.dpi,side:g.side,channel:g.channel_width,stream:m.stream,filter,private:chat.private,locked:a.locked.get(),first:chat.recent.first().map_or(0,|r|r.data.id),last:chat.recent.last().map_or(0,|r|r.data.id),len:chat.recent.len(),divider:chat.divider,outbox:chat.outbox,older:chat.has_more,newer:chat.newer};
+    let key=PlanKey{compact_density:crate::visual_system::compact_density(),archive_revision,archive_blocked,version:m.history_version,profile:m.profile.clone(),chat:m.active,topic:chat.forum.active,scope:format!("{:?}",chat.forum.scope),width:g.w,dpi:g.dpi,side:g.side,channel:g.channel_width,stream:m.stream,filter,private:chat.private,locked:a.locked.get(),first:chat.recent.first().map_or(0,|r|r.data.id),last:chat.recent.last().map_or(0,|r|r.data.id),len:chat.recent.len(),divider:chat.divider,outbox:chat.outbox,older:chat.has_more,newer:chat.newer};
     if !deferred&&anchor.is_none()&&offset>0&&!archive_blocked&&cache.plan.as_ref().is_some_and(|old|old.profile==key.profile&&old.chat==key.chat&&old.topic==key.topic&&old.scope==key.scope&&old.archive_revision!=key.archive_revision){
         let base=origin+offset;anchor=cache.visuals.iter().zip(cache.sums.iter()).find_map(|(v,pos)|{let ghost=match v.main{LineIndex::Ghost(i)=>cache.ghosts.lines.get(i),_=>None}?;let h=cache.rows.get(&ghost.data.id)?.h;let y=base-pos.top;(y<bottom&&y.saturating_add(h)>viewport_top).then_some((ghost.data.id,y))});
     }
@@ -953,7 +953,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         if date.is_some() {
             total += 44;
         } else if let Some(last) = previous {
-            total += if last == (msg.out, msg.sender) { 6 } else { 13 };
+            total += crate::visual_system::history_gap(last == (msg.out, msg.sender));
         }
         let top = total + row.h;
         total = top + if first_unread == Some(msg.id)||album.iter().any(|m|Some(m.id)==first_unread){42}else{0};

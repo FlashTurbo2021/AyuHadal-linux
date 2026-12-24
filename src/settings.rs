@@ -172,6 +172,7 @@ impl App {
                 enter.checked = Some(s.ctrl_enter);
                 rows.extend([avatars, previews, enter]);
                 let mut emoji_sound=row(448,"","Звуки анимированных эмодзи","Только после нажатия на эмодзи, если включена анимация");emoji_sound.checked=Some(s.emoji_sound);rows.push(emoji_sound);
+                let mut density=row(460,"\u{e8fd}","Компактная плотность","Меньше пространства между чатами и сообщениями; размер текста не меняется.");density.checked=Some(s.compact_density);rows.push(density);
                 rows.push(row(455,"","Горячие клавиши","Поиск, переназначение и конфликты сочетаний"));
                 rows.push(row(456,"","Экспорт интерфейса","JSON: вид, ресурсы, клавиатура — без личных данных"));
                 rows.push(row(457,"","Импорт интерфейса","Предпросмотр и выбор применяемых настроек"));
@@ -202,6 +203,7 @@ impl App {
                         );
                         banners.checked = Some(r.notices.enabled);
                         rows.push(banners);
+                        let mut signal=row(459,"\u{e767}","Звук новых уведомлений","Системный сигнал Windows; только разрешённые баннеры, не в тихие часы и не чаще одного раза в 3 секунды.");signal.checked=Some(r.notices.signal);rows.push(signal);
                         let mut content=row(418,"\u{e8bd}","Содержание уведомлений","Имена, чаты и текст только если Telegram разрешает превью; без защищённых данных");content.checked=Some(r.notices.content);rows.push(content);
                         let quiet=r.notices.quiet.map(|q|format!("{} · время Windows",q.display())).unwrap_or_else(||"Выключены · ежедневное расписание".into());rows.push(row(419,"\u{e823}","Тихие часы",&quiet));
                         let mut selected=row(420,"\u{e8b5}","Только выбранные чаты","Фильтр баннеров и групп событий; пустой список отключает их");selected.checked=Some(r.notices.only_selected);rows.push(selected);
@@ -388,11 +390,11 @@ impl App {
     }
     unsafe fn sidebar_title_tip(&self,x:i32,y:i32){
         if self.panel.open()||self.locked.get()||self.busy.get()||self.nav.open.get()||self.picker_open(){self.settings_tip_hide();return}
-        let g=self.geo.get();if !(75..g.side-65).contains(&x)||y<TOP||((y-TOP)%ROW)>35{self.settings_tip_hide();return}
+        let g=self.geo.get();if !(75..g.side-65).contains(&x)||y<TOP||((y-TOP)%crate::model::chat_row_height())>35{self.settings_tip_hide();return}
         let m=self.model.borrow();if m.stream||m.find.active{drop(m);self.settings_tip_hide();return}
-        let Some(i)=m.filtered().skip(m.first).nth(((y-TOP)/ROW)as usize)else{drop(m);self.settings_tip_hide();return};let title=m.chats[i].name.clone();drop(m);
+        let Some(i)=m.filtered().skip(m.first).nth(((y-TOP)/crate::model::chat_row_height())as usize)else{drop(m);self.settings_tip_hide();return};let title=m.chats[i].name.clone();drop(m);
         let dc=GetDC(self.hwnd);if dc.is_null(){return}let saved=SaveDC(dc);SelectObject(dc,self.fonts.borrow().0[NAME]);let wide:Vec<u16>=title.encode_utf16().collect();let mut extent:SIZE=zeroed();let truncated=wide.len()>96||GetTextExtentPoint32W(dc,wide.as_ptr(),wide.len()as i32,&mut extent)!=0&&extent.cx>g.s(g.side-145);RestoreDC(dc,saved);ReleaseDC(self.hwnd,dc);
-        if truncated{let row=TOP+(y-TOP)/ROW*ROW;let mut point=POINT{x:g.s(75),y:g.s(row+34)};ClientToScreen(self.hwnd,&mut point);self.panel.detail_tip.borrow_mut().show(self.hwnd,&title,point,g.dpi);let mut event:TRACKMOUSEEVENT=zeroed();event.cbSize=size_of::<TRACKMOUSEEVENT>()as u32;event.dwFlags=TME_LEAVE;event.hwndTrack=self.hwnd;TrackMouseEvent(&mut event);}
+        if truncated{let row=TOP+(y-TOP)/crate::model::chat_row_height()*crate::model::chat_row_height();let mut point=POINT{x:g.s(75),y:g.s(row+34)};ClientToScreen(self.hwnd,&mut point);self.panel.detail_tip.borrow_mut().show(self.hwnd,&title,point,g.dpi);let mut event:TRACKMOUSEEVENT=zeroed();event.cbSize=size_of::<TRACKMOUSEEVENT>()as u32;event.dwFlags=TME_LEAVE;event.hwndTrack=self.hwnd;TrackMouseEvent(&mut event);}
     }
     pub unsafe fn pointer(&self, x: i32, y: i32) {
         let g = self.geo.get();
@@ -451,11 +453,12 @@ impl App {
                     } else { self.open_own_profile(); }
                 }
             }
-            300..=303 | 430 | 431 | 432..=435 | 448 | 401 | 402 | 405 | 416 | 417 => {
+            300..=303 | 430 | 431 | 432..=435 | 448 | 460 | 401 | 402 | 405 | 416 | 417 => {
                 let mut s = self.preferences.get();
                 match id {
                     303 => s.motion = !s.motion,
                     448=>s.emoji_sound=!s.emoji_sound,
+                    460=>s.compact_density=!s.compact_density,
                     430=>s.theme=(s.theme+1)%3,
                     431=>s.wide_channel=!s.wide_channel,
                     432=>s.text_scale=crate::visual_data::next_scale(s.text_scale),433=>s.sidebar_width=0,434=>s.resource_profile=(s.resource_profile+1)%4,435=>s.build_quiet=!s.build_quiet,
@@ -476,7 +479,7 @@ impl App {
                 let enabled = !self.resume.borrow().ghost;
                 self.configure_read(None, Some(enabled));
             }
-            406 | 407 | 418 | 419 | 420 | 421 | 422 => self.notice_pref(id, None),
+            406 | 407 | 418 | 419 | 420 | 421 | 422 | 459 => self.notice_pref(id, None),
             423=>self.reading_safe_scene_toggle(),
             424=>self.chat_tabs_menu(),
             425=>self.reading_filter_menu(),
@@ -502,6 +505,13 @@ impl App {
     }
     pub unsafe fn apply_settings(&self, s: Settings) {
         let previous=self.preferences.replace(s);
+        if previous.compact_density!=s.compact_density{
+            if self.scroll.get()>0{
+                let anchor=self.nav_scroll_anchor().or_else(||self.model.borrow().selected().and_then(|c|c.visible.get()));
+                if let Some(c)=self.model.borrow().selected(){if anchor.is_some(){c.anchor.set(anchor);}}
+            }
+        }
+        crate::visual_system::set_compact_density(s.compact_density);
         crate::visual_system::set_text_scale(s.text_scale);
         if previous.text_scale!=s.text_scale{self.update_fonts();crate::rich_layout::release_text_rasters();}
         self.audio_reconcile();

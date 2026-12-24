@@ -43,6 +43,7 @@ pub struct Settings {
     pub thumbnails: bool,
     pub motion: bool,
     pub emoji_sound:bool,
+    pub compact_density:bool,
     pub theme:u8,
     pub text_scale:u16,pub sidebar_width:u16,pub resource_profile:u8,pub build_quiet:bool,
     pub wide_channel:bool,
@@ -59,7 +60,7 @@ impl Default for Settings {
             hotkeys:Default::default(),
             avatars: true,
             thumbnails: true,
-            motion: true,emoji_sound:false,
+            motion: true,emoji_sound:false,compact_density:false,
             theme:0,text_scale:100,sidebar_width:0,resource_profile:0,build_quiet:false,wide_channel:false,
             minimize_to_tray:false,close_to_tray:true,
         }
@@ -230,7 +231,7 @@ fn decode_settings(bytes: &[u8]) -> Option<Settings> {
         hotkeys:if value.get("hotkeys").is_none(){Default::default()}else{crate::hotkey_data::Bindings::parse(&value["hotkeys"],value["ctrl_enter"].as_bool().unwrap_or(false)).ok()?},
         avatars: value["avatars"].as_bool()?,
         thumbnails: value["thumbnails"].as_bool()?,
-        motion: value["motion"].as_bool()?,emoji_sound:value["emoji_sound"]==true,
+        motion: value["motion"].as_bool()?,emoji_sound:value["emoji_sound"]==true,compact_density:value["compact_density"]==true,
         theme:value["theme"].as_u64().filter(|n|*n<=2).unwrap_or(1) as u8,
         text_scale:value["text_scale"].as_u64().filter(|v|crate::visual_data::TEXT_SCALES.contains(&(*v as u16))&&*v<=125).unwrap_or(100)as u16,sidebar_width:value["sidebar_width"].as_u64().filter(|v|*v==0||(180..=600).contains(v)).unwrap_or(0)as u16,resource_profile:value["resource_profile"].as_u64().filter(|v|*v<=3).unwrap_or(0)as u8,build_quiet:value["build_quiet"]==true,
         wide_channel:value["wide_channel"]==true,
@@ -250,7 +251,7 @@ fn encode_settings(s: Settings) -> Result<String> {
         "wallpaper": s.wallpaper,
         "ctrl_enter":s.ctrl_enter,"hotkeys":s.hotkeys.json(),"avatars": s.avatars,
         "thumbnails": s.thumbnails,
-        "motion": s.motion,"emoji_sound":s.emoji_sound,"theme":s.theme,"text_scale":s.text_scale,"sidebar_width":s.sidebar_width,"resource_profile":s.resource_profile,"build_quiet":s.build_quiet,"wide_channel":s.wide_channel,"minimize_to_tray":s.minimize_to_tray,"close_to_tray":s.close_to_tray,
+        "motion": s.motion,"emoji_sound":s.emoji_sound,"compact_density":s.compact_density,"theme":s.theme,"text_scale":s.text_scale,"sidebar_width":s.sidebar_width,"resource_profile":s.resource_profile,"build_quiet":s.build_quiet,"wide_channel":s.wide_channel,"minimize_to_tray":s.minimize_to_tray,"close_to_tray":s.close_to_tray,
     })
     .to_string())
 }
@@ -671,7 +672,7 @@ mod tests {
                 hotkeys:Default::default(),
                 avatars: false,
                 thumbnails: true,
-                motion: false,emoji_sound:true,theme:2,text_scale:125,sidebar_width:420,resource_profile:3,build_quiet:true,wide_channel:true,minimize_to_tray:true,close_to_tray:false,
+                motion: false,emoji_sound:true,compact_density:true,theme:2,text_scale:125,sidebar_width:420,resource_profile:3,build_quiet:true,wide_channel:true,minimize_to_tray:true,close_to_tray:false,
             };
             assert_eq!(
                 decode_settings(encode_settings(s).unwrap().as_bytes()),

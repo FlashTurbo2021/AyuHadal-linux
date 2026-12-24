@@ -2,7 +2,44 @@ use super::*;
 use crate::live::number;
 use serde_json::{json, Value};
 impl App {
-    pub unsafe fn connection_mode_menu(&self){if self.locked.get(){return}let chat=self.model.borrow().current_id();let profile=self.profile();let hidden=chat.is_some_and(|id|self.invisible(id));let stream=self.resume.borrow().notices.stream;let mut items=vec![(300,format!("Telegram: {}",self.account_ui.connection())),(301,if hidden{"Помечать прочитанным в этом чате".into()}else{"Не помечать прочитанным в этом чате".into()}),(302,if stream{"Отключить стрим-маску".into()}else{"Включить стрим-маску".into()})];if chat.is_none(){items.remove(1);}let g=self.geo.get();let choice=popup::show(self.hwnd,&items,g.s(g.w-118),g.s(HEAD));if self.locked.get()||self.profile()!=profile||self.model.borrow().current_id()!=chat{return}match choice{301=>if let Some(id)=chat{self.configure_read(Some(id),Some(!hidden));},302=>self.notice_pref(407,None),300=>self.alert(self.account_ui.connection()),_=>{}}}
+    pub unsafe fn connection_mode_menu(&self){
+        if self.locked.get()||self.busy.get(){return}
+        let (chat,stream)={
+            let m=self.model.borrow();
+            if !m.ready||m.demo{return}
+            (m.current_id(),m.stream)
+        };
+        let profile=self.profile();
+        let hidden=chat.is_some_and(|id|self.invisible(id));
+        let list=if stream{Vec::new()}else{match profiles::list(){Ok(p)=>p,Err(e)=>{self.alert(&e);return}}};
+        let mut items=vec![(300,format!("Telegram: {}",self.account_ui.connection()))];
+        if chat.is_some(){items.push((301,if hidden{"Обычное прочтение в этом чате".into()}else{"Не отмечать прочтение в этом чате".into()}));}
+        items.push((302,if stream{"Отключить стрим-режим".into()}else{"Включить стрим-режим".into()}));
+        if !list.is_empty(){
+            items.push((0,String::new()));
+            for (i,p) in list.iter().enumerate(){
+                let active=profile.as_ref()==Some(p);
+                items.push((10000+i,format!("{}{} · {} · {}",if active{"✓ "}else{""},p.name,if p.bot{"бот"}else{"личный"},if active{self.account_ui.connection()}else{"не активен"})));
+            }
+        }
+        let g=self.geo.get();self.busy.set(true);
+        let choice=popup::show(self.hwnd,&items,g.s(g.w-118),g.s(HEAD));
+        self.busy.set(self.locked.get());
+        if self.locked.get()||self.profile()!=profile||self.model.borrow().current_id()!=chat||self.model.borrow().stream!=stream{return}
+        match choice{
+            301=>if let Some(id)=chat{self.configure_read(Some(id),Some(!hidden));},
+            302=>self.notice_pref(407,None),
+            300=>self.alert(self.account_ui.connection()),
+            10000.. if !stream=>{
+                let Some(target)=list.get(choice-10000) else{return};
+                if profile.as_ref()==Some(target){return}
+                // Re-read the selected identity; never silently reuse a menu index.
+                if profiles::list().is_ok_and(|ps|ps.contains(target)){self.connect(target.clone());}
+                else{self.alert("Профиль изменился. Открой список ещё раз.");}
+            }
+            _=>{}
+        }
+    }
     pub fn invisible(&self, id: i64) -> bool {
         let r = self.resume.borrow();
         !r.loaded || r.overrides.get(&id).copied().unwrap_or(r.ghost)

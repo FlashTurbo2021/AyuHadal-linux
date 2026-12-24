@@ -30,6 +30,13 @@ pub fn prompt(parent: HWND, title: &str, hint: &str, secret: bool, max: usize) -
 pub fn confirm(parent: HWND, title: &str, description: &str, approve: &str) -> bool {
     run(parent, title, description, approve, None).is_some()
 }
+pub fn confirm_danger(parent:HWND,title:&str,description:&str,approve:&str)->bool{
+    run_inner_options(parent,title,description,approve,None,false,None,None,Intent::Danger).is_some()
+}
+pub fn guarded_confirm_danger(parent:HWND,title:&str,text:&str,approve:&str,guard:&dyn Fn()->bool)->bool{
+    run_inner_options(parent,title,text,approve,None,false,Some((&serde_json::Value::Null,guard,None,None)),None,Intent::Danger).is_some()
+}
+
 pub fn select_text(parent:HWND,title:&str,text:&str,approve:&str)->Option<(u32,u32)>{
     run_inner(parent,title,text,approve,None,true)?.1
 }
@@ -39,12 +46,14 @@ pub fn select_text(parent:HWND,title:&str,text:&str,approve:&str)->Option<(u32,u
 pub fn rich_preview(parent:HWND,title:&str,text:&str,fmt:&serde_json::Value,preview:Option<&str>,fallback:Option<&str>,guard:&dyn Fn()->bool){let _=run_inner_opts(parent,title,text,"Закрыть",None,false,Some((fmt,guard,preview,fallback)));}
 
 pub fn guarded_multiline(parent: HWND,title:&str,hint:&str,initial:&str,max:usize,guard:&dyn Fn()->bool)->Option<String>{
-    run_inner_options(parent,title,hint,"Сохранить",Some((false,max)),false,Some((&serde_json::Value::Null,guard,None,None)),Some(initial)).map(|p|p.0)
+    run_inner_options(parent,title,hint,"Сохранить",Some((false,max)),false,Some((&serde_json::Value::Null,guard,None,None)),Some(initial),Intent::Ordinary).map(|p|p.0)
 }
 pub fn guarded_confirm(parent:HWND,title:&str,text:&str,button:&str,guard:&dyn Fn()->bool)->bool{
     run_inner_opts(parent,title,text,button,None,false,Some((&serde_json::Value::Null,guard,None,None))).is_some()
 }
+#[derive(Clone,Copy,PartialEq,Eq)]enum Intent{Ordinary,Danger}
 struct Dialog<'a> {
+    intent:Intent,
     title: &'a str,
     text: &'a str,
     approve: &'a str,
@@ -77,12 +86,12 @@ fn run(
 }
 fn run_inner(parent:HWND,title:&str,text:&str,approve:&str,input:Option<(bool,usize)>,capture:bool)->Option<(String,Option<(u32,u32)>)>{run_inner_opts(parent,title,text,approve,input,capture,None)}
 fn run_inner_opts(parent:HWND,title:&str,text:&str,approve:&str,input:Option<(bool,usize)>,capture:bool,rich:Option<(&serde_json::Value,&dyn Fn()->bool,Option<&str>,Option<&str>)>)->Option<(String,Option<(u32,u32)>)>{
-    run_inner_options(parent,title,text,approve,input,capture,rich,None)
+    run_inner_options(parent,title,text,approve,input,capture,rich,None,Intent::Ordinary)
 }
-fn run_inner_options(parent:HWND,title:&str,text:&str,approve:&str,input:Option<(bool,usize)>,capture:bool,rich:Option<(&serde_json::Value,&dyn Fn()->bool,Option<&str>,Option<&str>)>,initial:Option<&str>)->Option<(String,Option<(u32,u32)>)>{
+fn run_inner_options(parent:HWND,title:&str,text:&str,approve:&str,input:Option<(bool,usize)>,capture:bool,rich:Option<(&serde_json::Value,&dyn Fn()->bool,Option<&str>,Option<&str>)>,initial:Option<&str>,intent:Intent)->Option<(String,Option<(u32,u32)>)>{
     unsafe {
         let dialog = Dialog {
-            title,
+            intent,title,
             text,
             approve,
             input,initial,
@@ -119,9 +128,8 @@ fn run_inner_options(parent:HWND,title:&str,text:&str,approve:&str,input:Option<
     }
 }
 
-fn destructive(title:&str,approve:&str)->bool{
-    let title=title.to_lowercase();let approve=approve.to_lowercase();
-    ["удал","очист","отозва","отключ","замен","выйти","сброс","прекрати","заверш","отменить подготовку"].iter().any(|stem|title.starts_with(stem)||approve.starts_with(stem))
+fn compact_confirm_body(measured:i32,measured_width:i32,inner:i32,max_body:i32,available:i32,overhead:i32)->Option<i32>{
+    (measured<=max_body&&measured+overhead<=available&&measured_width<=inner).then_some(measured)
 }
 
 impl Dialog<'_> {
@@ -200,7 +208,6 @@ impl Dialog<'_> {
             SendMessageW(field,windows_sys::Win32::UI::Controls::EM_SETSEL,0,0);
         }}
         if self.confirmation(){
-            SendMessageW(hwnd,DM_SETDEFID,IDCANCEL as usize,0);
             SetFocus(GetDlgItem(hwnd,IDCANCEL));
         }else{SetFocus(field);}
         true
@@ -284,7 +291,7 @@ impl Dialog<'_> {
             DrawTextW(dc,wide(self.text).as_ptr(),-1,&mut r,DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX);
             SelectObject(dc,previous);ReleaseDC(hwnd,dc);
             let measured=(r.bottom+s(4)).max(s(20));
-            if measured<=s(180)&&top+measured+pad+s(57)<=available&&r.right<=inner{short_body=Some(measured);}
+            short_body=compact_confirm_body(measured,r.right,inner,s(180),available,top+pad+s(57));
         }
         let height=short_body.map_or_else(||(top+s(if self.initial.is_some(){390}else if self.input.is_some(){105}else if image{165}else{390})).min(available),|h|top+h+pad+s(57));
         let mut bounds = suggested.unwrap_or_else(|| zeroed());
@@ -363,7 +370,7 @@ impl Dialog<'_> {
         FillRect(dc, &r, self.bg.get());
         SelectObject(dc, GetStockObject(NULL_PEN));
         SelectObject(dc, GetStockObject(DC_BRUSH));
-        let danger=ok&&self.confirmation()&&destructive(self.title,self.approve);
+        let danger=ok&&self.intent==Intent::Danger;
         SetDCBrushColor(
             dc,
             if danger&&!crate::visual_system::high_contrast(){
@@ -431,7 +438,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
         WM_COMMAND if (wp & 0xffff) == IDOK as usize => {
             if dialog.rich.is_some_and(|(_,guard,_,_)|!guard()){EndDialog(hwnd,IDCANCEL as isize);return 1}
             // With BS_OWNERDRAW the dialog manager sends IDOK even on Enter over Cancel.
-            if GetFocus() == GetDlgItem(hwnd, IDCANCEL) {
+            if GetFocus() == GetDlgItem(hwnd, IDCANCEL) || (dialog.confirmation() && GetFocus()!=GetDlgItem(hwnd,IDOK) && lp!=GetDlgItem(hwnd,IDOK) as isize) {
                 EndDialog(hwnd, IDCANCEL as isize);
                 return 1;
             }
@@ -484,9 +491,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: usize, lp: isize) 
     1
 }
 
-#[test]fn destructive_confirmation_labels(){
-    assert!(destructive("Действие","Удалить сообщение"));
-    assert!(destructive("Удалить локальный сниппет?","Подтвердить"));
-    assert!(destructive("Заменить существующий файл?","Заменить"));
-    assert!(!destructive("Обновление","Продолжить"));
+
+#[test]fn short_confirmation_body_fits_without_scroll(){
+    assert_eq!(compact_confirm_body(54,300,430,180,600,97),Some(54));
+    assert_eq!(compact_confirm_body(181,300,430,180,600,97),None);
+    assert_eq!(compact_confirm_body(54,431,430,180,600,97),None);
+    assert_eq!(compact_confirm_body(54,300,430,180,150,97),None);
 }

@@ -390,7 +390,7 @@ impl App {
             if !m.ready || m.bot {
                 return;
             }
-            let Some(i) = m.filtered().nth(m.first + ((y - TOP) / ROW) as usize) else {
+            let Some(i) = m.filtered().nth(m.first + ((y - TOP) / crate::model::chat_row_height()) as usize) else {
                 return;
             };
             let c = &m.chats[i];

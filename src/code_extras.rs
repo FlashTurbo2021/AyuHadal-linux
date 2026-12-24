@@ -81,7 +81,7 @@ impl App {
         if let Some(i)=index{
             let action=popup::show(self.hwnd,&[(1,"Вставить в черновик".into()),(2,"Редактировать…".into()),(3,"Удалить…".into())],r.left,r.top);
             if action==1 {self.busy.set(self.locked.get());self.extra_insert(&d,&list[i].body,false);return}
-            if action==3{if modal::guarded_confirm(self.hwnd,"Удалить локальный сниппет?",&list[i].name,"Удалить",&||self.extra_current(&d)){list.remove(i);}else{self.busy.set(self.locked.get());return}}
+            if action==3{if modal::guarded_confirm_danger(self.hwnd,"Удалить локальный сниппет?",&list[i].name,"Удалить",&||self.extra_current(&d)){list.remove(i);}else{self.busy.set(self.locked.get());return}}
             else if action==2{
                 let Some(name)=modal::guarded_multiline(self.hwnd,"Название","Название сниппета",&list[i].name,64,&||self.extra_current(&d))else{self.busy.set(self.locked.get());return};
                 let Some(body)=modal::guarded_multiline(self.hwnd,"Сниппет","Текст. {{имя}} — заполнитель, выделяемый в черновике.",&list[i].body,16384,&||self.extra_current(&d))else{self.busy.set(self.locked.get());return};

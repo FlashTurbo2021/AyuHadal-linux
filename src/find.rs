@@ -104,7 +104,7 @@ impl App {
         if q.is_empty(){if let Some(id)=current{if let Some(i)=f.rows.iter().position(|r|r.chat==id){f.selected=i;}}}
     }
     pub unsafe fn find_move(&self,delta:i32){
-        let mut m=self.model.borrow_mut();let f=&mut m.find;if f.rows.is_empty(){return}f.selected=f.selected.saturating_add_signed(delta as isize).min(f.rows.len()-1);let cap=((self.geo.get().h-TOP)/ROW).max(1)as usize;if f.selected<f.first{f.first=f.selected}else if f.selected>=f.first+cap{f.first=f.selected+1-cap}drop(m);self.left_redraw();
+        let mut m=self.model.borrow_mut();let f=&mut m.find;if f.rows.is_empty(){return}f.selected=f.selected.saturating_add_signed(delta as isize).min(f.rows.len()-1);let cap=((self.geo.get().h-TOP)/crate::model::chat_row_height()).max(1)as usize;if f.selected<f.first{f.first=f.selected}else if f.selected>=f.first+cap{f.first=f.selected+1-cap}drop(m);self.left_redraw();
     }
     pub unsafe fn find_enter(&self){
         let (tab,pending,empty,selected,first,failed)={let m=self.model.borrow();let f=&m.find;(f.tab_mode,f.pending(),f.rows.is_empty(),f.selected,f.first,f.failed())};

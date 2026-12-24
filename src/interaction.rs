@@ -728,6 +728,12 @@ impl App {
         self.busy.set(self.locked.get());
         approved&&!self.locked.get()
     }
+    pub(crate) unsafe fn approve_danger(&self,title:&str,text:&str,button:&str)->bool{
+        self.busy.set(true);
+        let approved=modal::confirm_danger(self.hwnd,title,text,button);
+        self.busy.set(self.locked.get());
+        approved&&!self.locked.get()
+    }
     pub unsafe fn copy_messages(&self, ids: &[i64]) {
         if !self.model.borrow().demo {self.request_batch(ids,crate::selection::Purpose::Copy);return;}
         let text = {
@@ -789,7 +795,7 @@ impl App {
         } else {
             "только у меня"
         };
-        if !self.approve(
+        if !self.approve_danger(
             "Удалить сообщения",
             &format!(
                 "Удалить {scope} выбранные сообщения ({})?\n\nОтменить удаление будет нельзя.",

@@ -446,6 +446,7 @@ impl App {
     }
     unsafe fn update_fonts(&self) {
         crate::visual_system::set_text_scale(self.preferences.get().text_scale);
+        crate::visual_system::set_compact_density(self.preferences.get().compact_density);
         let new = Fonts::new(GetDpiForWindow(self.hwnd).max(96) as i32);
         SendMessageW(self.editor, WM_SETFONT, new.0[BODY] as usize, 1);
         SendMessageW(self.search, WM_SETFONT, new.0[BODY] as usize, 1);
@@ -572,7 +573,7 @@ impl App {
         self.discard_context();
         if x < g.side && self.model.borrow().find.active && !self.nav.open.get() && y >= 99 {
             if y >= TOP {
-                self.result_click(((y - TOP) / ROW) as usize);
+                self.result_click(((y - TOP) / crate::model::chat_row_height()) as usize);
             } else {
                 self.find_more();
             }
@@ -627,7 +628,7 @@ impl App {
         if x < g.side {
             if y >= TOP {
                 let m = self.model.borrow();
-                let idx = m.filtered().nth(m.first + ((y - TOP) / ROW) as usize);
+                let idx = m.filtered().nth(m.first + ((y - TOP) / crate::model::chat_row_height()) as usize);
                 drop(m);
                 if let Some(i) = idx {
                     let forwarding=!self.ui.borrow().forward.is_empty();
@@ -683,8 +684,8 @@ impl App {
                 let limit = f
                     .rows
                     .len()
-                    .saturating_sub(((g.h - TOP) / ROW).max(1) as usize);
-                f.first = ((f.first as i32 - delta.signum()).max(0) as usize).min(limit);let cap=((g.h-TOP)/ROW).max(1)as usize;f.selected=f.selected.max(f.first).min(f.first+cap-1).min(f.rows.len().saturating_sub(1));
+                    .saturating_sub(((g.h - TOP) / crate::model::chat_row_height()).max(1) as usize);
+                f.first = ((f.first as i32 - delta.signum()).max(0) as usize).min(limit);let cap=((g.h-TOP)/crate::model::chat_row_height()).max(1)as usize;f.selected=f.selected.max(f.first).min(f.first+cap-1).min(f.rows.len().saturating_sub(1));
                 let more = delta < 0 && f.first == limit;
                 drop(m);
                 if more {
@@ -701,7 +702,7 @@ impl App {
                 && m.ready
                 && !m.bot
                 && delta < 0
-                && m.first + ((g.h - TOP) / ROW).max(1) as usize >= m.filtered().count();
+                && m.first + ((g.h - TOP) / crate::model::chat_row_height()).max(1) as usize >= m.filtered().count();
             if old != m.first {
                 self.left_redraw();
             }
@@ -1093,7 +1094,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             !a.model.borrow().query.is_empty()
                         }))
                     || (y >= TOP
-                        && ((y - TOP) / ROW)
+                        && ((y - TOP) / crate::model::chat_row_height())
                             < a.model
                                 .borrow()
                                 .filtered()

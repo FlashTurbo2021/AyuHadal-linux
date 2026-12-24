@@ -95,7 +95,7 @@ fn valid_chat(id:i64)->bool{id!=0&&!crate::secret_data::is_secret(id)}
 /// Profile-local settings, serialized only inside the existing encrypted
 /// Resume. No chat names/text or event content are persisted here.
 #[derive(Default,Clone,Debug,PartialEq,Eq)]pub struct Prefs{
-    pub enabled:bool,pub stream:bool,pub content:bool,pub quiet:Option<QuietHours>,pub only_selected:bool,pub grouped_tray:bool,
+    pub enabled:bool,pub stream:bool,pub content:bool,pub quiet:Option<QuietHours>,pub only_selected:bool,pub grouped_tray:bool,pub signal:bool,
     modes:BTreeMap<i64,u8>,selected:BTreeSet<i64>,
 }
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]pub struct LocalDelivery{pub popup:Option<bool>,pub tray:bool}
@@ -104,9 +104,10 @@ impl Prefs{
         let modes=v["modes"].as_object().into_iter().flatten().filter_map(|(id,n)|{let id=id.parse::<i64>().ok()?;let mode=u8::try_from(n.as_u64()?).ok()?;(valid_chat(id)&&mode<=2).then_some((id,mode))}).take(FILTER_LIMIT).collect();
         let selected=v["selected"].as_array().into_iter().flatten().map(n).filter(|id|valid_chat(*id)).take(FILTER_LIMIT).collect();
         let quiet=v["quiet"]["start"].as_u64().zip(v["quiet"]["end"].as_u64()).and_then(|(a,b)|QuietHours::new(u16::try_from(a).ok()?,u16::try_from(b).ok()?));
-        Self{enabled:v["enabled"]==true&&(v["quiet"].is_null()||quiet.is_some()),stream:v["stream"]==true,content:v["content"]==true,quiet,only_selected:v["only_selected"]==true,grouped_tray:v["grouped_tray"]==true,modes,selected}
+        Self{enabled:v["enabled"]==true&&(v["quiet"].is_null()||quiet.is_some()),stream:v["stream"]==true,content:v["content"]==true,quiet,only_selected:v["only_selected"]==true,grouped_tray:v["grouped_tray"]==true,signal:v["signal"]==true,modes,selected}
     }
-    pub fn value(&self)->Value{json!({"enabled":self.enabled,"stream":self.stream,"content":self.content,"modes":self.modes,"quiet":self.quiet.map(|q|json!({"start":q.start,"end":q.end})),"only_selected":self.only_selected,"selected":self.selected,"grouped_tray":self.grouped_tray})}
+    pub fn value(&self)->Value{json!({"enabled":self.enabled,"stream":self.stream,"content":self.content,"modes":self.modes,"quiet":self.quiet.map(|q|json!({"start":q.start,"end":q.end})),"only_selected":self.only_selected,"selected":self.selected,"grouped_tray":self.grouped_tray,"signal":self.signal})}
+    pub fn signal_for(&self,chat:i64,server_silent:bool,minute:u16,foreground:bool)->bool{self.signal&&self.delivery(chat,server_silent,minute,foreground).popup==Some(false)}
     pub fn mode(&self,chat:i64)->u8{self.modes.get(&chat).copied().unwrap_or_default()}
     pub fn set_mode(&mut self,chat:i64,mode:u8)->bool{if !valid_chat(chat)||mode>2{return false}if mode==0{self.modes.remove(&chat);return true}if !self.modes.contains_key(&chat)&&self.modes.len()>=FILTER_LIMIT{return false}self.modes.insert(chat,mode);true}
     pub fn chosen(&self,chat:i64)->bool{self.selected.contains(&chat)}
@@ -157,3 +158,18 @@ pub fn clamp_banner(work:[i32;4],x:i32,y:i32,w:i32,h:i32,margin:i32)->Option<[i3
 }
 pub fn banner_overlap(a:[i32;4],b:[i32;4])->bool{a[0]<b[2]&&b[0]<a[2]&&a[1]<b[3]&&b[1]<a[3]}
 #[cfg(test)]mod geometry_tests{use super::*;#[test]fn negative_monitor_and_dpi_scaled_dimensions(){let area=[-1920,0,0,1040];let r=clamp_banner(area,-100,1000,522,165,20).unwrap();assert_eq!(r,[-542,855,-20,1020]);assert!(!banner_overlap(r,[-542,690,-20,855]));assert!(banner_overlap(r,[-542,800,-20,900]));assert_eq!(clamp_banner([0,0,200,100],0,0,500,130,10),None);}}
+
+#[test]fn notification_signal_is_opt_in_and_respects_silence(){
+    let mut p=Prefs{enabled:true,..Default::default()};
+    assert!(!p.signal_for(1,false,800,true));
+    p.signal=true;
+    assert!(p.signal_for(1,false,800,true));
+    assert!(Prefs::parse(&p.value()).signal);
+    assert!(!p.signal_for(1,true,800,true));
+    p.set_mode(1,1);
+    assert!(!p.signal_for(1,false,800,true));
+    p.set_mode(1,0);p.quiet=QuietHours::parse("12:00-14:00");
+    assert!(!p.signal_for(1,false,800,true));
+    p.quiet=None;p.stream=true;
+    assert!(!p.signal_for(1,false,800,true));
+}

@@ -155,9 +155,9 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
     }else if m.find.active{
         if !m.find.pending()&&(m.find.more||m.find.failed()||m.find.tab_mode&&!m.find.tab_searched&&!m.find.tab_query.trim().is_empty()){add(&mut out,"find-more",if m.find.failed(){"Повторить поиск"}else if m.find.tab_mode&&!m.find.tab_searched&&!m.find.tab_query.trim().is_empty(){"Поиск Telegram"}else{"Ещё результаты"},[g.side-86,99,76,38],BUTTON,false);}
         for (n,r) in m.find.rows.iter().skip(m.find.first).enumerate(){
-            let y=TOP+n as i32*ROW;if y>=g.h{break}
+            let y=TOP+n as i32*crate::model::chat_row_height();if y>=g.h{break}
             let name=if m.stream{"Результат поиска".into()}else{format!("{} — {}",r.title,r.detail)};
-            add(&mut out,format!("result:{}:{}:{}:{}",r.chat,r.id,r.contact,r.topic),name,[0,y,g.side,ROW],ITEM,m.find.first+n==m.find.selected);
+            add(&mut out,format!("result:{}:{}:{}:{}",r.chat,r.id,r.contact,r.topic),name,[0,y,g.side,crate::model::chat_row_height()],ITEM,m.find.first+n==m.find.selected);
         }
     }else{
         add(&mut out,"all","Все чаты",[12,99,47,38],ITEM,!m.only_unread);
@@ -166,10 +166,10 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
             add(&mut out,"archive",if m.folders.active==-1{"Назад из архива"}else{"Архив"},[g.side-71,105,60,27],BUTTON,m.folders.active==-1);
         }
         for (n,i) in m.filtered().skip(m.first).enumerate(){
-            let y=TOP+n as i32*ROW;if y>=g.h{break}
+            let y=TOP+n as i32*crate::model::chat_row_height();if y>=g.h{break}
             let c=&m.chats[i];
             let name=if m.stream{"Чат".into()}else{format!("{} — {} непрочитанных",c.name,c.unread)};
-            add(&mut out,format!("chat:{}:{:?}:{i}",m.profile,c.real.as_ref().map(|d|d.id)),name,[0,y,g.side,ROW],ITEM,m.active==i);
+            add(&mut out,format!("chat:{}:{:?}:{i}",m.profile,c.real.as_ref().map(|d|d.id)),name,[0,y,g.side,crate::model::chat_row_height()],ITEM,m.active==i);
         }
         if m.ready&&!m.bot&&(m.only_unread||!m.query.is_empty())&&m.more_y(g.h)<g.h{
             add(&mut out,"chats-more","Загрузить ещё чаты",[0,m.more_y(g.h),g.side/2,40],BUTTON,false);
@@ -179,7 +179,7 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
     if a.call_control_visible(){add(&mut out,"call","Управление звонком",[g.w-144,9,138,HEAD-16],BUTTON,false);}
     if let Some(c)=m.selected(){
         if a.accessible_chat_profile(){add(&mut out,"profile","Профиль чата",[g.side+8,8,(g.w-g.side-184).max(20),HEAD-16],BUTTON,false);}
-        if m.ready&&!a.call_control_visible()&&!a.forum_active()&&m.selected().is_none_or(|c|c.forum.scope.is_none()){let hidden=m.current_id().is_some_and(|id|a.invisible(id));add(&mut out,"connection-mode",format!("Telegram: {}; {}; {}",a.account_ui.connection(),if m.stream{"Стрим-маска включена"}else{"Обычный режим"},if hidden{"Не помечать прочитанным"}else{"Обычное чтение"}),[g.w-118,8,108,HEAD-16],BUTTON,false);}
+        if m.ready&&!a.call_control_visible()&&!a.forum_active()&&m.selected().is_none_or(|c|c.forum.scope.is_none()){let hidden=m.current_id().is_some_and(|id|a.invisible(id));add(&mut out,"connection-mode",format!("{}Telegram: {}; {}; {}",if m.stream{String::new()}else{format!("Профиль {} · переключить профиль; ",m.profile)},a.account_ui.connection(),if m.stream{"Стрим-маска включена"}else{"Обычный режим"},if hidden{"Не помечать прочитанным"}else{"Обычное чтение"}),[g.w-118,8,108,HEAD-16],BUTTON,false);}
         if !a.call_control_visible(){
             add(&mut out,"group-menu","Действия чата",[g.w-151,16,30,40],BUTTON,false);
             if c.forum.scope.is_some(){add(&mut out,"scope-back","Назад",[g.w-115,18,96,38],BUTTON,false);}
@@ -335,7 +335,7 @@ pub unsafe fn key(a:&App,key:u16,focus:HWND)->bool{
                 let neighbor=if back{i.checked_sub(1)}else{Some(i+1)};
                 if page||!neighbor.and_then(|j|list.get(j)).is_some_and(|x|x.key.starts_with(group)){
                     let step=if back{120}else{-120};
-                    for _ in 0..if page{((g.h-TOP)/ROW).max(1)}else{1}{a.wheel(g.side/2,step);}
+                    for _ in 0..if page{((g.h-TOP)/crate::model::chat_row_height()).max(1)}else{1}{a.wheel(g.side/2,step);}
                     let new=nodes(a);let candidates=new.iter().filter(|n|n.key.starts_with(group)).collect::<Vec<_>>();
                     let target=if back{candidates.first()}else{candidates.last()}.copied();
                     if let Some(target)=target{if target.key!=n.key{focus_node(a,target);return true}}

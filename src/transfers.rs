@@ -725,7 +725,7 @@ impl App {
                 }
                 let existing=match std::fs::symlink_metadata(&dest){
                     Ok(_)=>{let fp=crate::file_tools::fingerprint(&dest).ok_or("Файл назначения недоступен или является ссылкой.")?;
-                        if !modal::confirm(self.hwnd,"Заменить существующий файл?",&format!("{dest}\nСуществующий файл будет заменён только после полного копирования."),"Заменить"){return Ok(())}Some(fp)},
+                        if !modal::confirm_danger(self.hwnd,"Заменить существующий файл?",&format!("{dest}\nСуществующий файл будет заменён только после полного копирования."),"Заменить"){return Ok(())}Some(fp)},
                     Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
                     Err(e)=>return Err(e.to_string())
                 };

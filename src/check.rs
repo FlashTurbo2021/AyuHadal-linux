@@ -455,7 +455,7 @@ fn preauth_profiles() {
                 hotkeys:Default::default(),
                 avatars: false,
                 thumbnails: false,
-                motion: false,emoji_sound:false,theme:0,text_scale:100,sidebar_width:0,resource_profile:0,build_quiet:false,wide_channel:false,minimize_to_tray:false,close_to_tray:true
+                motion: false,emoji_sound:false,compact_density:false,theme:0,text_scale:100,sidebar_width:0,resource_profile:0,build_quiet:false,wide_channel:false,minimize_to_tray:false,close_to_tray:true
             }
         );
         a.show_settings(settings::ACCOUNTS);
@@ -544,6 +544,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
         model.sort_live();
         assert!(model.may_send(model.ids[&222]));
         let app = App {
+            session_ending:Cell::new(false),
             resize_pending:Cell::new(false),
             sidebar_drag:Cell::new(None),
             reading: RefCell::default(),

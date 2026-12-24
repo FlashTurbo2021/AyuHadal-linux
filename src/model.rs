@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 
 pub const MAX_LOCAL: usize = 100;
 pub const TOP: i32 = 144;
-pub const ROW: i32 = 70;
+pub fn chat_row_height()->i32{crate::visual_system::chat_row_height()}
 pub const HEAD: i32 = 74;
 pub const BOTTOM: i32 = crate::composer_geometry::HEIGHT;
 
@@ -344,7 +344,7 @@ impl Model {
     }
 
     pub fn more_y(&self, height: i32) -> i32 {
-        let visible = ((height - TOP - 40) / ROW).max(1) as usize;
+        let visible = ((height - TOP - 40) / chat_row_height()).max(1) as usize;
         if self.filtered().count() <= self.first + visible {
             height - 40
         } else {
@@ -359,7 +359,7 @@ impl Model {
             } else {
                 0
             })
-            / ROW)
+            / chat_row_height())
             .max(1) as usize;
         let end = self.filtered().count().saturating_sub(visible);
         self.first = self.first.min(end);

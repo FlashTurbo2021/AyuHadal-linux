@@ -122,11 +122,12 @@ pub unsafe fn sidebar(p: &Pen, m: &Model, t: &Theme, app: &App) {
             );
         }
         for (n, r) in f.rows.iter().skip(f.first).enumerate() {
-            let y = TOP + n as i32 * ROW;
+            let y = TOP + n as i32 * crate::model::chat_row_height();
             if y >= g.h {
                 break;
             }
-            if f.first+n==f.selected {p.pill(8,y+3,s-16,ROW-6,8,t.picked,t.base);}
+            if f.first+n==f.selected {p.pill(8,y+3,s-16,crate::model::chat_row_height()-6,8,t.picked,t.base);}
+            let y=y-(70-crate::model::chat_row_height())/2;
             p.text(
                 19,
                 y + 8,
@@ -202,19 +203,20 @@ pub unsafe fn sidebar(p: &Pen, m: &Model, t: &Theme, app: &App) {
     p.pill(x, 136, width, 3, 1, t.accent, t.base);
     let mut found = false;
     for (n, i) in m.filtered().skip(m.first).enumerate() {
-        let y = TOP + ROW * n as i32;
+        let y = TOP + crate::model::chat_row_height() * n as i32;
         if y >= g.h {
             break;
         }
         found = true;
-        let r = g.rect(0, y, s, ROW);
+        let r = g.rect(0, y, s, crate::model::chat_row_height());
         if RectVisible(p.dc, &r) == 0 {
             continue;
         }
         let active = m.active == i;
         if active {
-            p.pill(8, y + 2, s - 16, ROW - 4, 12, t.picked, t.base);
+            p.pill(8, y + 2, s - 16, crate::model::chat_row_height() - 4, 12, t.picked, t.base);
         }
+        let y=y-(70-crate::model::chat_row_height())/2;
         avatar(
             p,
             app,
@@ -439,7 +441,13 @@ unsafe fn header(p: &Pen, m: &Model, t: &Theme, app: &App) {
     if m.demo || m.ready {
         let status=if m.demo{"Деморежим"}else{app.account_ui.connection()};
         let hidden=m.current_id().is_some_and(|id|app.invisible(id));let detail=if m.stream&&hidden{"Стрим · тихо"}else if m.stream{"Стрим"}else if hidden{"Невидимка"}else if m.selected().is_some_and(|c|c.read_error){"Сбой чтения"}else if app.book.borrow().pending()>0{if m.connected{"Отправка"}else{"Ожидает сеть"}}else{""};
-        let left=g.w-118;let width=108;if detail.is_empty(){p.text(left,0,width,HEAD,status,SUB,t.soft,DT_RIGHT);}else{p.text(left,13,width,23,status,SUB,t.soft,DT_RIGHT);p.text(left,36,width,22,detail,SMALL,t.secondary,DT_RIGHT);}
+        let left=g.w-118;let width=108;
+        if m.ready&&!m.demo&&!m.stream&&!m.profile.is_empty(){
+            p.text(left,8,width-13,25,&m.profile,SUB,t.ink,DT_RIGHT);
+            p.text(g.w-23,8,13,25,"\u{e70d}",TINY_ICON,t.soft,DT_CENTER);
+            let line=if detail.is_empty(){status.to_owned()}else{format!("{status} · {detail}")};
+            p.text(left,36,width,22,&line,SMALL,t.secondary,DT_RIGHT);
+        }else if detail.is_empty(){p.text(left,0,width,HEAD,status,SUB,t.soft,DT_RIGHT);}else{p.text(left,13,width,23,status,SUB,t.soft,DT_RIGHT);p.text(left,36,width,22,detail,SMALL,t.secondary,DT_RIGHT);}
     }
 }
 
