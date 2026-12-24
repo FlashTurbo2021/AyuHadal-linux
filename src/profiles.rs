@@ -53,7 +53,7 @@ impl Default for Settings {
             avatars: true,
             thumbnails: true,
             motion: true,
-            minimize_to_tray:false,close_to_tray:false,
+            minimize_to_tray:false,close_to_tray:true,
         }
     }
 }
@@ -206,16 +206,18 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
 fn decode_settings(bytes: &[u8]) -> Option<Settings> {
     let value: Value = serde_json::from_slice(bytes).ok()?;
     let wallpaper = u8::try_from(value["wallpaper"].as_u64()?).ok()?;
-    if value["version"].as_u64()? != 1 || wallpaper > MAX_WALLPAPER {
-        return None;
-    }
+    let version=value["version"].as_u64()?;
+    if !matches!(version,1|2)||wallpaper>MAX_WALLPAPER{return None}
+    // Build16 wrote false even without an intentional opt-out. The requested
+    // build17 default migrates that ambiguous legacy setting to true. A
+    // choice saved under version 2 is explicit and must never be overwritten.
     Some(Settings {
         wallpaper,
         ctrl_enter: value["ctrl_enter"].as_bool().unwrap_or(false),
         avatars: value["avatars"].as_bool()?,
         thumbnails: value["thumbnails"].as_bool()?,
         motion: value["motion"].as_bool()?,
-        minimize_to_tray:value["minimize_to_tray"]==true,close_to_tray:value["close_to_tray"]==true,
+        minimize_to_tray:value["minimize_to_tray"]==true,close_to_tray:crate::tray_policy::close_preference(version,value["close_to_tray"].as_bool()),
     })
 }
 
@@ -224,7 +226,7 @@ fn encode_settings(s: Settings) -> Result<String> {
         return Err("Неизвестный вариант обоев.".into());
     }
     Ok(json!({
-        "version": 1,
+        "version": 2,
         "wallpaper": s.wallpaper,
         "ctrl_enter":s.ctrl_enter,"avatars": s.avatars,
         "thumbnails": s.thumbnails,
@@ -235,11 +237,14 @@ fn encode_settings(s: Settings) -> Result<String> {
 
 /// One local preference file shared by all profiles, including demo mode.
 pub fn settings() -> Settings {
-    root(false)
-        .ok()
-        .and_then(|base| read_small(&base.join(SETTINGS), 4096).ok())
-        .and_then(|bytes| decode_settings(&bytes))
-        .unwrap_or_default()
+    let bytes=root(false).ok().and_then(|base|read_small(&base.join(SETTINGS),4096).ok());
+    let Some(bytes)=bytes else{return Settings::default()};
+    let Some(settings)=decode_settings(&bytes)else{return Settings::default()};
+    // Rewrite only a valid old record using the existing atomic safe-path
+    // publisher. On failure the in-memory default still works; never replace
+    // invalid settings or a substituted file on read.
+    if serde_json::from_slice::<Value>(&bytes).ok().is_some_and(|v|v["version"]==1){let _=save_settings(settings);}
+    settings
 }
 
 pub fn save_settings(s: Settings) -> Result<()> {
@@ -629,6 +634,7 @@ mod tests {
         let defaults = Settings::default();
         assert_eq!(defaults.wallpaper, 1);
         assert!(defaults.avatars && defaults.thumbnails && defaults.motion);
+        assert!(defaults.close_to_tray&&!defaults.minimize_to_tray);
         for wallpaper in 0..=MAX_WALLPAPER {
             let s = Settings {
                 wallpaper,
@@ -645,6 +651,13 @@ mod tests {
     }
 
     #[test]
+    fn build16_defaults_migrate_and_new_explicit_opt_out_survives(){
+        let legacy=br#"{"version":1,"wallpaper":2,"avatars":false,"thumbnails":true,"motion":false,"ctrl_enter":true,"minimize_to_tray":true,"close_to_tray":false}"#;
+        let migrated=decode_settings(legacy).unwrap();assert!(migrated.close_to_tray&&migrated.minimize_to_tray&&migrated.ctrl_enter);assert_eq!(migrated.wallpaper,2);assert!(!migrated.avatars&&!migrated.motion);
+        let earlier=br#"{"version":1,"wallpaper":1,"avatars":true,"thumbnails":true,"motion":true}"#;assert!(decode_settings(earlier).unwrap().close_to_tray);
+        let explicit=Settings{close_to_tray:false,..migrated};let bytes=encode_settings(explicit).unwrap();assert_eq!(serde_json::from_str::<Value>(&bytes).unwrap()["version"],2);assert_eq!(decode_settings(bytes.as_bytes()),Some(explicit));
+    }
+    #[test]
     fn invalid_settings_fall_back_to_defaults() {
         let defaults = Settings::default();
         assert!(encode_settings(Settings {
@@ -658,7 +671,7 @@ mod tests {
             "null",
             r#"{"version":1,"wallpaper":256,"avatars":true,"thumbnails":false,"motion":false}"#,
             r#"{"version":1,"wallpaper":0,"avatars":1,"thumbnails":false,"motion":false}"#,
-            r#"{"version":2,"wallpaper":2,"avatars":true,"thumbnails":false,"motion":false}"#,
+            r#"{"version":99,"wallpaper":2,"avatars":true,"thumbnails":false,"motion":false}"#,
         ] {
             assert_eq!(
                 decode_settings(raw.as_bytes()).unwrap_or_default(),

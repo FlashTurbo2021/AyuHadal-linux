@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 serde_json = "1"
 unicode-segmentation = "=1.12.0"
-windows = { version = "0.58.0", features = ["Foundation", "Networking_Connectivity", "Devices_Geolocation", "Media_Capture", "Media_MediaProperties", "Storage", "Win32_System_WinRT", "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell_PropertiesSystem", "Foundation_Numerics", "Win32_Foundation", "Win32_Graphics_DirectWrite", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_UI_Controls_RichEdit"] }
+windows = { version = "0.58.0", features = ["Foundation", "Networking_Connectivity", "Devices_Geolocation", "Media_Capture", "Media_MediaProperties", "Storage", "Win32_System_WinRT", "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell_PropertiesSystem", "Win32_Storage_FileSystem", "Foundation_Numerics", "Win32_Foundation", "Win32_Graphics_DirectWrite", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_UI_Controls_RichEdit"] }
 windows-sys = { version = "0.59.0", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",

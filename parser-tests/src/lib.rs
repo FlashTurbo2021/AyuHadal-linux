@@ -64,6 +64,8 @@ mod account_data;
 mod archive_data;
 #[path="../../src/notice_data.rs"]
 mod notice_data;
+#[path="../../src/tray_policy.rs"]
+mod tray_policy;
 
 #[path="../../src/calls_data.rs"]
 mod calls_data;

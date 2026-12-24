@@ -295,6 +295,12 @@ pub fn post_start(name:&std::ffi::OsStr)->Result<()>{
     if !has(&stage,"commit")||!has(&stage,"backup-complete")||has(&stage,"done"){return Err("Нет активной операции обновления".into())}
     marker(&stage,"started")
 }
+/// Repair current-user Start Menu integration only after successful update
+/// startup. A Shell failure is non-fatal and never rolls back client files.
+pub fn repair_start_menu()->Result<()> {
+    let root=install_root()?;
+    crate::shortcuts::ensure_start_menu(&root).map(|_| ())
+}
 fn stages(root:&Path)->Vec<PathBuf>{
     fs::read_dir(root).into_iter().flatten().filter_map(|e|e.ok()).filter(|e|e.file_name().to_str().is_some_and(stage_name)&&e.file_type().is_ok_and(|t|t.is_dir())).take(64).map(|e|e.path()).filter(|p|validate_stage(root,p).is_ok()).collect()
 }

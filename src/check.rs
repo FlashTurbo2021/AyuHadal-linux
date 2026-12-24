@@ -230,7 +230,7 @@ fn win32_scenario() {
         let after = gdi_count();
         println!("GDI objects across 300 redraws: {before} -> {after}");
         assert!(before > 0 && after <= before + 2);
-        assert_ne!(DestroyWindow(a.hwnd), 0);
+        if std::env::var_os("HADAL_TEST_TRAY").as_deref()==Some(std::ffi::OsStr::new("1")){a.test_tray_roundtrip();}else{assert_ne!(DestroyWindow(a.hwnd), 0);}
     }
 }
 
@@ -379,7 +379,7 @@ fn preauth_profiles() {
                 ctrl_enter: false,
                 avatars: false,
                 thumbnails: false,
-                motion: false,minimize_to_tray:false,close_to_tray:false
+                motion: false,minimize_to_tray:false,close_to_tray:true
             }
         );
         a.show_settings(settings::ACCOUNTS);
@@ -518,6 +518,13 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
                 app.ipc();
             })
         };
+        // The authenticated shortcut control only restores the local window;
+        // it is intentionally accepted while locked without unlocking/sending.
+        app.locked.set(true);
+        assert_eq!(call(&json!({"op":"activate_existing_window","version":1})),json!({"activated":true}));
+        assert!(app.locked.get());assert_eq!(commands.try_recv(),Err(TryRecvError::Empty));
+        app.locked.set(false);
+        assert_ne!(call(&json!({"op":"activate_existing_window","version":1,"extra":"unexpected"}))["activated"],true);
         let notify = json!({"name":"hadal_notify","arguments":{
             "target":"Телефон","key":"synthetic-1","text":"Сборка готова"
         }});

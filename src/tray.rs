@@ -1,14 +1,15 @@
 //! Native Explorer notification-area integration. The hidden main HWND keeps
 //! the normal TDLib event loop alive; exiting is always a distinct action.
 use super::*;
-use std::cell::Cell;
+use std::{cell::Cell,time::{Duration,Instant}};
+use crate::tray_policy::{self,Close,Event};
 use windows_sys::Win32::UI::Shell::*;
 pub const CALLBACK:u32=WM_APP+193;
 pub const TIMER:usize=crate::timer_ids::TRAY;
 const ICON_ID:u32=1;
 #[derive(Default)]pub struct State{
     pub(crate) unread:Cell<Option<u32>>,registered:Cell<bool>,version4:Cell<bool>,taskbar_created:Cell<u32>,hidden:Cell<bool>,exit_once:Cell<bool>,
-    badge_icon:Cell<isize>,badge:Cell<bool>,last_count:Cell<Option<u32>>,
+    badge_icon:Cell<isize>,badge:Cell<bool>,last_count:Cell<Option<u32>>,menu_open:Cell<bool>,last_menu:Cell<Option<Instant>>,fallback_notified:Cell<bool>,
 }
 fn wide_into(dst:&mut [u16],s:&str){dst.fill(0);let cap=dst.len().saturating_sub(1);let mut len=0;for c in s.chars(){let mut b=[0;2];let v=c.encode_utf16(&mut b);if len+v.len()>cap{break}dst[len..len+v.len()].copy_from_slice(v);len+=v.len();}}
 unsafe fn default_icon()->HICON{let instance=GetModuleHandleW(null());let icon=LoadImageW(instance,1usize as _,IMAGE_ICON,0,0,LR_SHARED|LR_DEFAULTSIZE)as HICON;if icon.is_null(){LoadIconW(null_mut(),IDI_APPLICATION)}else{icon}}
@@ -37,9 +38,17 @@ impl App{
     }
     unsafe fn tray_register(&self)->bool{
         let state=&self.banner.tray;if state.taskbar_created.get()==0{state.taskbar_created.set(RegisterWindowMessageW(w!("TaskbarCreated")));}
-        let mut data=self.tray_icon_data(true);if data.hIcon.is_null()||Shell_NotifyIconW(NIM_ADD,&data)==0{return false}
-        data.Anonymous.uVersion=NOTIFYICON_VERSION_4;let v4=Shell_NotifyIconW(NIM_SETVERSION,&data)!=0;state.version4.set(v4);state.registered.set(true);let count=self.tray_unread();state.last_count.set(count);state.badge.set(count.is_some_and(|n|n>0));true
+        let mut data=self.tray_icon_data(true);if data.hIcon.is_null(){return false}
+        // NIM_ADD can fail if a previous TaskbarCreated/retry raced an icon
+        // that is already registered for our exact HWND+ID. Confirm it with
+        // NIM_MODIFY rather than assuming a failed ADD means no shell icon.
+        if Shell_NotifyIconW(NIM_ADD,&data)==0&&Shell_NotifyIconW(NIM_MODIFY,&data)==0{return false}
+        data.Anonymous.uVersion=NOTIFYICON_VERSION_4;let v4=Shell_NotifyIconW(NIM_SETVERSION,&data)!=0;state.version4.set(v4);state.registered.set(true);state.fallback_notified.set(false);let count=self.tray_unread();state.last_count.set(count);state.badge.set(count.is_some_and(|n|n>0));true
     }
+    /// Verify the shell icon immediately before hiding. Explorer can restart
+    /// between the last timer tick and the user's WM_CLOSE; a cached boolean
+    /// must never be the sole reason to make the HWND inaccessible.
+    unsafe fn tray_ensure(&self)->bool{let state=&self.banner.tray;if state.registered.get(){let data=self.tray_icon_data(true);if !data.hIcon.is_null()&&Shell_NotifyIconW(NIM_MODIFY,&data)!=0{state.last_count.set(self.tray_unread());return true}state.registered.set(false);}self.tray_register()}
     unsafe fn tray_unregister(&self){let state=&self.banner.tray;if state.registered.replace(false){let _=Shell_NotifyIconW(NIM_DELETE,&self.tray_icon_data(false));}let icon=state.badge_icon.replace(0);if icon!=0{DestroyIcon(icon as HICON);}state.last_count.set(None);state.badge.set(false);}
     pub unsafe fn tray_sync(&self){
         if !self.tray_enabled(){if self.banner.tray.hidden.get(){self.tray_restore();}self.tray_unregister();KillTimer(self.hwnd,TIMER);return}
@@ -53,34 +62,71 @@ impl App{
     pub unsafe fn tray_tick(&self){if self.tray_enabled(){if !self.banner.tray.registered.get(){if !self.tray_register()&&self.banner.tray.hidden.get(){self.tray_restore();}}else{self.tray_refresh(true);}}}
     pub unsafe fn tray_taskbar_message(&self,msg:u32)->bool{let taskbar=self.banner.tray.taskbar_created.get();if taskbar==0||taskbar!=msg{return false}self.banner.tray.registered.set(false);if self.tray_enabled()&&!self.tray_register()&&self.banner.tray.hidden.get(){self.tray_restore();}true}
     pub unsafe fn tray_restore(&self){
-        self.banner.tray.hidden.set(false);if IsIconic(self.hwnd)!=0{ShowWindow(self.hwnd,SW_RESTORE);}else if IsWindowVisible(self.hwnd)==0{ShowWindow(self.hwnd,SW_SHOW);}
-        ShowOwnedPopups(self.hwnd,1);SetForegroundWindow(self.hwnd);self.sync_motion();self.redraw();
+        let was_hidden=self.banner.tray.hidden.replace(false);
+        if IsIconic(self.hwnd)!=0{ShowWindow(self.hwnd,SW_RESTORE);}else if IsWindowVisible(self.hwnd)==0{ShowWindow(self.hwnd,SW_SHOW);}
+        if IsWindowVisible(self.hwnd)==0{ShowWindow(self.hwnd,SW_RESTORE);}
+        if was_hidden{ShowOwnedPopups(self.hwnd,1);}
+        if SetForegroundWindow(self.hwnd)==0{let flash=FLASHWINFO{cbSize:std::mem::size_of::<FLASHWINFO>()as u32,hwnd:self.hwnd,dwFlags:FLASHW_TRAY,uCount:2,dwTimeout:0};FlashWindowEx(&flash);}
+        self.sync_motion();self.redraw();
     }
     unsafe fn tray_hide(&self)->bool{
-        if !self.tray_enabled(){return false}if !self.banner.tray.registered.get()&&!self.tray_register(){return false}
-        self.hide_gallery();self.secret_lock_close();self.picker_close();self.notice_hide_quiet();self.banner.tray.hidden.set(true);self.active.set(false);ShowOwnedPopups(self.hwnd,0);ShowWindow(self.hwnd,SW_HIDE);self.sync_motion();true
+        if !self.tray_enabled()||!self.tray_ensure(){return false}
+        if self.banner.tray.hidden.get()&&IsWindowVisible(self.hwnd)==0{return true}
+        self.hide_gallery();self.secret_lock_close();self.picker_close();self.notice_hide_quiet();self.banner.tray.hidden.set(true);self.active.set(false);ShowOwnedPopups(self.hwnd,0);ShowWindow(self.hwnd,SW_HIDE);self.sync_motion();
+        if IsWindowVisible(self.hwnd)!=0{self.banner.tray.hidden.set(false);ShowOwnedPopups(self.hwnd,1);return false}true
     }
-    /// If Explorer is unavailable, normal minimize/close is retained instead
-    /// of making an inaccessible hidden process.
-    pub unsafe fn tray_close(&self)->bool{!self.banner.tray.exit_once.get()&&self.preferences.get().close_to_tray&&self.tray_hide()}
+    /// A configured X is a hide request, never an implicit process exit.
+    /// If Explorer cannot confirm its real icon, preserve a normal visible
+    /// taskbar entry instead. Exit remains available through the opt-out or
+    /// the explicit tray menu after Explorer recovers.
+    pub unsafe fn tray_close(&self)->bool{
+        let enabled=self.preferences.get().close_to_tray;let explicit=self.banner.tray.exit_once.get();
+        if tray_policy::close_action(enabled,explicit,false)==Close::Exit{return false}
+        let hidden=self.tray_hide();match tray_policy::close_action(enabled,explicit,hidden){Close::Hide=>true,Close::Minimize=>{
+            if !self.banner.tray.fallback_notified.replace(true)&&!self.locked.get(){self.alert("Область уведомлений Windows сейчас недоступна. Hadal не закрыт и останется на панели задач. Для полного выхода отключи «Закрывать в трей» в настройках или дождись появления значка.");}
+            self.banner.tray.hidden.set(false);if IsWindowVisible(self.hwnd)==0{ShowWindow(self.hwnd,SW_SHOW);}ShowWindow(self.hwnd,SW_MINIMIZE);true
+        },Close::Exit=>false}
+    }
     pub unsafe fn tray_minimize(&self)->bool{self.preferences.get().minimize_to_tray&&self.tray_hide()}
-    pub unsafe fn tray_exit(&self){self.tray_restore();if self.busy.get(){return}self.banner.tray.exit_once.set(true);SendMessageW(self.hwnd,WM_CLOSE,0,0);self.banner.tray.exit_once.set(false);}
+    pub unsafe fn tray_exit(&self){
+        self.tray_restore();
+        // A locked app's busy flag is intentional, not an outstanding modal.
+        // Its ordinary locked WM_CLOSE checkpoint branch must remain usable.
+        if self.busy.get()&&!self.locked.get(){let popup=GetLastActivePopup(self.hwnd);if !popup.is_null()&&popup!=self.hwnd{SetForegroundWindow(popup);}self.tray_balloon("Hadal · Выход","Заверши текущую операцию и выбери «Выход» ещё раз.");return}
+        self.banner.tray.exit_once.set(true);SendMessageW(self.hwnd,WM_CLOSE,0,0);self.banner.tray.exit_once.set(false);
+    }
     pub unsafe fn tray_stop(&self){KillTimer(self.hwnd,TIMER);self.tray_unregister();}
-    pub unsafe fn tray_update_notice(&self,text:&str){if !self.banner.tray.registered.get()||self.banner.session_locked.get()||self.locked.get(){return}let mut data=self.tray_icon_data(false);data.uFlags=NIF_INFO;wide_into(&mut data.szInfoTitle,"Hadal · обновление");wide_into(&mut data.szInfo,&crate::notice_data::safe_text(text,200));data.dwInfoFlags=NIIF_INFO|NIIF_NOSOUND|NIIF_RESPECT_QUIET_TIME;let _=Shell_NotifyIconW(NIM_MODIFY,&data);}
+    unsafe fn tray_balloon(&self,title:&str,text:&str){if !self.banner.tray.registered.get()||self.banner.session_locked.get()||self.locked.get(){return}let mut data=self.tray_icon_data(false);data.uFlags=NIF_INFO;wide_into(&mut data.szInfoTitle,title);wide_into(&mut data.szInfo,&crate::notice_data::safe_text(text,200));data.dwInfoFlags=NIIF_INFO|NIIF_NOSOUND|NIIF_RESPECT_QUIET_TIME;let _=Shell_NotifyIconW(NIM_MODIFY,&data);}
+    pub unsafe fn tray_update_notice(&self,text:&str){self.tray_balloon("Hadal · обновление",text);}
     pub unsafe fn tray_callback(&self,w:usize,l:isize){
-        let version4=self.banner.tray.version4.get();let event=if version4{(l as u32)&0xffff}else{l as u32};let icon=if version4{(l as u32)>>16}else{w as u32};if icon!=ICON_ID{return}
+        let state=&self.banner.tray;let negotiated=state.version4.get();let expected=tray_policy::callback(negotiated,w,l,ICON_ID);
+        // SETVERSION may race an Explorer restart. Try the other documented
+        // callback shape only if the negotiated shape did not match our icon.
+        let (version4,event)=if expected==Event::Ignore{(!negotiated,tray_policy::callback(!negotiated,w,l,ICON_ID))}else{(negotiated,expected)};
         match event{
-            NIN_SELECT|NIN_BALLOONUSERCLICK|WM_LBUTTONDBLCLK=>self.tray_restore(),
-            WM_LBUTTONUP if !version4=>self.tray_restore(),
-            WM_CONTEXTMENU|WM_RBUTTONUP=>{
-                // v4 sends WM_CONTEXTMENU (including keyboard activation).
-                if version4&&event==WM_RBUTTONUP{return}
+            Event::Ignore=>{},Event::Restore=>self.tray_restore(),Event::Menu=>{
+                // Some Explorer versions deliver both RMBUP and WM_CONTEXTMENU.
+                // Accept either (including keyboard), but keep just one menu
+                // even if both messages arrive during its native modal loop.
+                if state.menu_open.get()||state.last_menu.get().is_some_and(|t|t.elapsed()<Duration::from_millis(250)){return}
                 let mut pt:POINT=zeroed();if version4{pt.x=w as i16 as i32;pt.y=(w>>16)as i16 as i32;}if !version4||pt.x==-1&&pt.y==-1{GetCursorPos(&mut pt);}
-                let menu=CreatePopupMenu();if menu.is_null(){return}AppendMenuW(menu,MF_STRING,1,w!("Открыть Hadal"));AppendMenuW(menu,MF_SEPARATOR,0,null());AppendMenuW(menu,MF_STRING,2,w!("Выход"));SetMenuDefaultItem(menu,1,0);SetForegroundWindow(self.hwnd);
-                let choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,self.hwnd,null());DestroyMenu(menu);PostMessageW(self.hwnd,WM_NULL,0,0);match choice{1=>self.tray_restore(),2=>self.tray_exit(),_=>{}}
-            },
-            // NIN_KEYSELECT (NIN_SELECT + 1): keyboard accessibility.
-            1025=>self.tray_restore(),_=>{}
+                let menu=CreatePopupMenu();if menu.is_null(){return}state.menu_open.set(true);AppendMenuW(menu,MF_STRING,1,w!("Открыть Hadal"));AppendMenuW(menu,MF_SEPARATOR,0,null());AppendMenuW(menu,MF_STRING,2,w!("Выход"));SetMenuDefaultItem(menu,1,0);SetForegroundWindow(self.hwnd);
+                let choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,self.hwnd,null());DestroyMenu(menu);PostMessageW(self.hwnd,WM_NULL,0,0);state.menu_open.set(false);state.last_menu.set(Some(Instant::now()));let _=Shell_NotifyIconW(NIM_SETFOCUS,&self.tray_icon_data(false));match choice{1=>self.tray_restore(),2=>self.tray_exit(),_=>{}}
+            }
         }
+    }
+    /// Optional real-shell regression, called through the production HWND
+    /// procedure by the existing Win32 smoke test on an interactive desktop.
+    #[cfg(test)] pub unsafe fn test_tray_roundtrip(&self){
+        self.preferences.set(profiles::Settings{close_to_tray:true,minimize_to_tray:false,..self.preferences.get()});
+        self.tray_sync();assert!(self.banner.tray.registered.get(),"HADAL_TEST_TRAY requires a running Windows Explorer notification area");
+        ShowWindow(self.hwnd,SW_SHOWNORMAL);assert_ne!(IsWindowVisible(self.hwnd),0);
+        SendMessageW(self.hwnd,WM_CLOSE,0,0);assert_ne!(IsWindow(self.hwnd),0);assert_eq!(IsWindowVisible(self.hwnd),0);assert!(self.banner.tray.hidden.get());
+        let (w,l)=if self.banner.tray.version4.get(){(0,((ICON_ID<<16)|WM_LBUTTONUP)as isize)}else{(ICON_ID as usize,WM_LBUTTONUP as isize)};
+        SendMessageW(self.hwnd,CALLBACK,w,l);assert_ne!(IsWindowVisible(self.hwnd),0);assert!(!self.banner.tray.hidden.get());
+        SendMessageW(self.hwnd,WM_CLOSE,0,0);assert_ne!(IsWindow(self.hwnd),0);assert_eq!(IsWindowVisible(self.hwnd),0);
+        // Same action as the native menu's Exit choice. It must not hide a
+        // third time and the real WM_DESTROY removes the icon.
+        self.tray_exit();assert_eq!(IsWindow(self.hwnd),0);assert!(!self.banner.tray.registered.get());
     }
 }

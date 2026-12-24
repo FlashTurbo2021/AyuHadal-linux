@@ -6,6 +6,7 @@ mod update_http;
 mod update_install;
 mod update_winfile;
 mod updater;
+mod shortcuts;
 mod account_data;
 mod calls;
 mod calls_worker;
@@ -85,6 +86,7 @@ mod network;
 mod notice;
 mod notice_data;
 mod tray;
+mod tray_policy;
 mod options;
 mod paste;
 mod pictures;
@@ -1277,6 +1279,10 @@ unsafe fn offscreen(a: &App, inspect: impl FnOnce(HDC, i32, i32)) {
     ReleaseDC(a.hwnd, dc);
 }
 
+/// A shortcut launched while Hadal is hidden should focus that exact local
+/// instance instead of creating another account session. The existing pipe
+/// checks logon SID, terminal session and canonical executable path both ways.
+fn activate_existing_window()->bool{bridge::request(&serde_json::json!({"op":"activate_existing_window","version":1})).is_ok_and(|v|v["activated"]==true)}
 fn main() {
     unsafe {
         let arg = std::env::args_os().nth(1).unwrap_or_default();
@@ -1302,6 +1308,7 @@ fn main() {
         let hidden = arg == "--bench" || arg == "--motion-bench" || arg == "--ipc-check";
         let updating_from = if arg == "--update-post" {std::env::args_os().nth(2)} else {None};
         if arg == "--update-post" && updating_from.is_none() {std::process::exit(2);}
+        if !hidden&&updating_from.is_none()&&activate_existing_window(){return}
         if !hidden && updating_from.is_none() && !update_install::preflight(){return;}
         let a = create().unwrap_or_else(|_| {
             if !hidden {
@@ -1326,6 +1333,9 @@ fn main() {
             SetTimer(a.hwnd, timer_ids::HEARTBEAT, 90_000, None);
         } else {
             if let Err(e) = a.startup() {
+                // Cover a simultaneous first launch: its listener may have
+                // appeared between the preflight activation and create().
+                if updating_from.is_none()&&activate_existing_window(){DestroyWindow(a.hwnd);return}
                 let msg: Vec<u16> = e.encode_utf16().chain([0]).collect();
                 MessageBoxW(a.hwnd, msg.as_ptr(), w!("Hadal"), MB_ICONWARNING);
                 DestroyWindow(a.hwnd);
@@ -1337,7 +1347,7 @@ fn main() {
             ShowWindow(a.hwnd, SW_SHOWNORMAL);
             a.sync_motion();
             UpdateWindow(a.hwnd);
-            if let Some(stage)=updating_from.as_deref(){if update_install::post_start(stage).is_err(){DestroyWindow(a.hwnd);return;}}
+            if let Some(stage)=updating_from.as_deref(){if update_install::post_start(stage).is_err(){DestroyWindow(a.hwnd);return;}if let Err(e)=update_install::repair_start_menu(){a.alert(&format!("Hadal обновлён, но ярлык в меню «Пуск» не создан: {e}"));}}
             a.update_start();
         }
         let mut msg: MSG = zeroed();

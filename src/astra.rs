@@ -168,6 +168,11 @@ impl App {
         if msg.expired() {
             return;
         }
+        // This exact command is accepted only through the pre-existing named
+        // pipe's same-logon, same-session and same-executable authentication.
+        // It restores the main window, including its PIN screen; it never
+        // unlocks or exposes messages, and is not a public MCP tool.
+        if msg.value==serde_json::json!({"op":"activate_existing_window","version":1}){self.tray_restore();msg.respond(serde_json::json!({"activated":true}));return}
         let result = self.mcp_request(&msg);
         msg.respond(result);
     }

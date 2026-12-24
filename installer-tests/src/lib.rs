@@ -17,3 +17,4 @@ fn actual_latest_contract_if_provided() {
         assert_eq!(update_data::entries(&bytes).expect("release archive parses").len(), update_data::FILES.len());
     }
 }
+#[path="../../src/shortcut_data.rs"] mod shortcut_data;
