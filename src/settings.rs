@@ -91,16 +91,9 @@ impl App {
                         "Личный аккаунт"
                     };
                     let detail = if current {
-                        format!(
-                            "{tag}  ·  {}",
-                            if m.ready {
-                                "Выбран"
-                            } else {
-                                "Продолжить вход"
-                            }
-                        )
+                        format!("{tag} · {}",if m.ready&&m.connected{"Активен"}else if m.ready{"Активный профиль, без сети"}else{"Подключение"})
                     } else {
-                        tag.into()
+                        format!("{tag} · Не подключён")
                     };
                     rows.push(row(
                         1000 + i,

@@ -37,6 +37,23 @@ fn reader_cleanup_close(cleanup:&ReaderCleanup,p:&Profile,client:&td::Client){
     }
     if !cleanup.lock().unwrap_or_else(|e|e.into_inner()).is_empty(){let _=profiles::reader_cleanup_notice(p,Some(true));}
 }
+/// Retain the predecessor even when OS thread creation fails. Moving its
+/// JoinHandle directly into a rejected spawn closure would detach it and let
+/// the next login start a second concurrent TDLib instance.
+fn spawn_serialized(
+ previous:&std::cell::RefCell<Option<JoinHandle<()>>>,
+ work:impl FnOnce()+Send+'static,
+ spawn:impl FnOnce(Box<dyn FnOnce()+Send>)->std::io::Result<JoinHandle<()>>,
+)->std::io::Result<JoinHandle<()>>{
+ let pending=std::sync::Arc::new(std::sync::Mutex::new(previous.take()));let own=pending.clone();
+ let result=spawn(Box::new(move||{
+  let old=own.lock().unwrap_or_else(|e|e.into_inner()).take();
+  if let Some(old)=old{let _=old.join();}
+  work();
+ }));
+ if result.is_err(){previous.replace(pending.lock().unwrap_or_else(|e|e.into_inner()).take());}
+ result
+}
 pub struct Session {
     pub profile: Profile,
     sender: SyncSender<Value>,
@@ -52,7 +69,7 @@ impl Session {
     pub fn spawn(
         hwnd: isize,
         p: Profile,
-        previous: Option<JoinHandle<()>>,
+        previous: &std::cell::RefCell<Option<JoinHandle<()>>>,
     ) -> Result<Self, String> {
         let (sender, commands) = mpsc::sync_channel::<Value>(128);
         let (events, receiver) = mpsc::sync_channel::<Value>(512);
@@ -62,13 +79,7 @@ impl Session {
         let retirement=std::sync::Arc::new(std::sync::Mutex::new(None));
         let keep=retirement.clone();
         let reader_cleanup=ReaderCleanup::default();let reader_worker=reader_cleanup.clone();
-        let thread = thread::Builder::new()
-            .name("hadal-td".into())
-            .spawn(move || {
-                // Serialize TDLib shutdown and startup off the window thread.
-                if let Some(thread) = previous {
-                    let _ = thread.join();
-                }
+        let thread = spawn_serialized(previous,move || {
                 let report = |value: Value| -> bool {
                     if let Err(e)=events.send(value){let mut unsent=e.0;config::clear_value(&mut unsent);return false;}
                     if producer_wake.arm(){unsafe{if PostMessageW(hwnd as _,NEW,0,0)==0{producer_wake.disarm();return false;}}}true
@@ -79,7 +90,7 @@ impl Session {
                 if !reader_worker.lock().unwrap_or_else(|e|e.into_inner()).is_empty(){let _=profiles::reader_cleanup_notice(&p,Some(true));}
                 // Last worker-owned Arc outlives all TDLib input reads.
                 drop(keep);
-            })
+            },|work|thread::Builder::new().name("hadal-td".into()).spawn(work))
             .map_err(|_| "Не удалось запустить поток Telegram.")?;
         Ok(Self {
             profile,
@@ -451,6 +462,23 @@ pub(crate) fn memory_session() -> (Session, Receiver<Value>, SyncSender<Value>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]fn failed_worker_spawn_does_not_detach_previous_session(){
+        let(release,wait)=mpsc::sync_channel::<()>(1);
+        let previous=std::cell::RefCell::new(Some(thread::spawn(move||{let _=wait.recv();})));
+        let failure=spawn_serialized(&previous,||panic!("rejected worker ran"),|_|Err(std::io::Error::other("injected spawn failure")));
+        assert!(failure.is_err());assert!(previous.borrow().is_some());
+        let(started,observed)=mpsc::sync_channel(1);
+        let next=spawn_serialized(&previous,move||{let _=started.send(());},|work|thread::Builder::new().spawn(work)).unwrap();
+        let early=observed.recv_timeout(Duration::from_millis(50));
+        release.send(()).unwrap();
+        assert!(early.is_err());observed.recv_timeout(Duration::from_secs(2)).unwrap();next.join().unwrap();
+    }
+    #[test]fn reader_cleanup_ack_is_session_local_even_when_file_ids_match(){
+        let old=ReaderCleanup::default();let new=ReaderCleanup::default();
+        old.lock().unwrap().insert(10,45);new.lock().unwrap().insert(10,45);
+        reader_confirm(&old,&json!({"@type":"ok","@extra":{"op":"reader_media_delete","token":10}}));
+        assert!(old.lock().unwrap().is_empty());assert_eq!(new.lock().unwrap().get(&10),Some(&45));
+    }
     #[test]fn protected_reader_cleanup_survives_retirement_until_exact_ack(){
         let pending=ReaderCleanup::default();pending.lock().unwrap().insert(10,45);pending.lock().unwrap().insert(11,46);
         let worker=pending.clone();drop(pending);

@@ -215,6 +215,10 @@ impl App {
         drop(r);let mut m=self.model.borrow_mut();if let Some(idx)=m.ids.get(&k.0).copied(){let c=&mut m.chats[idx];let text=new["text"].as_str().unwrap_or_default().to_owned();if c.forum.active==k.1{c.draft=text;}else if let Some(d)=c.topic_drafts.get_mut(&k.1){d.text=text;}}
         true
     }
+    pub fn has_saved_attachment_drafts(&self)->bool{
+        let r=self.resume.borrow();
+        !r.temp_holds.is_empty()||r.drafts.values().any(|v|v["files"].as_array().is_some_and(|a|!a.is_empty()))||r.recover.iter().any(|v|!v["file"].is_null())
+    }
     pub unsafe fn checkpoint(&self)->Result<(),String>{self.checkpoint_impl(true,None)}
     pub unsafe fn checkpoint_later(&self)->Result<(),String>{self.checkpoint_impl(false,None)}
     /// No modal draft-sync overflow or unbounded disk acknowledgement during
@@ -440,12 +444,22 @@ impl App {
         // A reference to the actual saved draft, not a duplicated message/body.
         let Some(task)=modal::prompt(self.hwnd,"Точка возврата к работе","Название локальной задачи. Точка запоминает чат, тему, позицию и ссылку на актуальный черновик; не копирует сообщения.",false,80)else{return};let task=task.trim().to_owned();if task.is_empty()||task.chars().count()>80||task.chars().any(char::is_control){return}
         if !self.work_point_allowed(view.key.chat)||scope!=(self.profile().map(|p|p.id),self.model.borrow().me,crate::nav_data::Key{chat:self.model.borrow().current_id().unwrap_or(0),topic:self.current_topic()},self.current_topic_target())||self.nav_current_view()!=Some(view){self.alert("Контекст изменился. Сохрани точку заново.");return}
-        if let Err(e)=self.stash(){self.alert(&e);return}
+        if let Err(e)=self.persist_work_point(view,task){self.alert(&e);}
+    }
+    unsafe fn persist_work_point(&self,view:crate::nav_data::View,task:String)->Result<(),String>{
+        if !self.work_point_allowed(view.key.chat)||self.nav_current_view()!=Some(view)||task.is_empty()||task.chars().count()>80||task.chars().any(char::is_control){return Err("Контекст рабочей точки изменился.".into())}
+        self.stash()?;
         let old=self.resume.borrow().work_points.clone();let draft=self.resume.borrow().drafts.contains_key(&(view.key.chat,view.key.topic));
         {let mut r=self.resume.borrow_mut();r.work_points.retain(|p|p.view.key!=view.key||p.task!=task);r.work_points.insert(0,crate::resume_data::WorkPoint{view,task,at:date_ui::now(),draft});r.work_points.truncate(32);}
-        if let Err(e)=self.checkpoint(){self.resume.borrow_mut().work_points=old;self.alert(&e);}
+        if let Err(e)=self.checkpoint(){self.resume.borrow_mut().work_points=old;return Err(e)}
+        Ok(())
     }
-    pub unsafe fn open_work_point(&self,point:crate::resume_data::WorkPoint){if !self.work_point_allowed(point.view.key.chat)||!self.resume.borrow().work_points.contains(&point){return}self.nav_leave_current(true);if !self.nav_restore_view(point.view){self.alert("Чат или тема точки недоступны.");}}
+    pub unsafe fn open_work_point(&self,point:crate::resume_data::WorkPoint){if let Err(e)=self.restore_work_point(point){self.alert(&e);}}
+    unsafe fn restore_work_point(&self,point:crate::resume_data::WorkPoint)->Result<(),String>{
+        if !self.work_point_allowed(point.view.key.chat)||!self.resume.borrow().work_points.contains(&point){return Ok(())}
+        self.nav_leave_current(true);
+        if self.nav_restore_view(point.view){Ok(())}else{Err("Чат или тема рабочей точки недоступны.".into())}
+    }
     pub unsafe fn remove_work_points(&self){let old=self.resume.borrow().work_points.clone();let scope=(self.profile().map(|p|p.id),self.model.borrow().me);if old.is_empty()||!self.approve("Удалить точки возврата?","Черновики и сообщения не затрагиваются.","Удалить")||scope!=(self.profile().map(|p|p.id),self.model.borrow().me)||self.resume.borrow().work_points!=old{return}self.resume.borrow_mut().work_points.clear();if let Err(e)=self.checkpoint(){self.resume.borrow_mut().work_points=old;self.alert(&e);}}
     pub unsafe fn leave_ready(&self) -> bool {
         if !self.attachment_wait(){return false}
@@ -474,4 +488,75 @@ impl App {
         }
         true
     }
+}
+
+
+#[cfg(test)]
+mod work_point_native_tests{
+ use super::*;
+ const CHILD_ENV:&str="HADAL_TEST_WORK_POINT_ROOT";
+ #[test]
+ fn work_point_native_isolated_process(){
+  let root=std::env::temp_dir().join(format!("Hadal-workpoint-test-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+  std::fs::create_dir(&root).unwrap();
+  struct Fixture(std::path::PathBuf);
+  impl Drop for Fixture{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+  let root=Fixture(root);
+  use std::os::windows::process::CommandExt;
+  let mut child=std::process::Command::new(std::env::current_exe().unwrap())
+   .args(["--exact","resume::work_point_native_tests::work_point_native_child","--nocapture"])
+   .env("LOCALAPPDATA",&root.0).env(CHILD_ENV,&root.0).creation_flags(0x08000000).spawn().unwrap();
+  let deadline=std::time::Instant::now()+std::time::Duration::from_secs(45);
+  let status=loop{if let Some(s)=child.try_wait().unwrap(){break s}if std::time::Instant::now()>=deadline{let _=child.kill();let _=child.wait();panic!("isolated work point test timed out")}std::thread::sleep(std::time::Duration::from_millis(50));};
+  assert!(status.success());
+  assert!(root.0.join("Hadal").exists(),"isolated native child must actually run");
+ }
+ #[test]
+ fn work_point_native_child(){
+  let Some(root)=std::env::var_os(CHILD_ENV)else{return};
+  assert_eq!(std::env::var_os("LOCALAPPDATA"),Some(root.clone()));
+  assert!(std::path::Path::new(&root).file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("Hadal-workpoint-test-")));
+  unsafe{
+   let p=profiles::create("Synthetic work point",false).unwrap();
+   let a=crate::create().unwrap();
+   let (mut session,commands,_events)=network::memory_session();
+   session.profile=p.clone();a.session.replace(Some(session));
+   a.model.replace(Model::login(&p.name,false,0));
+   {let mut m=a.model.borrow_mut();m.ready=true;m.connected=true;m.me=111;}
+   for (id,name) in [(31,"First"),(32,"Second")]{
+    let chat=json!({"@type":"updateNewChat","chat":{"id":id,"title":name,"type":{"@type":"chatTypePrivate","user_id":id},"has_protected_content":false,"message_auto_delete_time":0,"permissions":{"can_send_basic_messages":true},"positions":[{"list":{"@type":"chatListMain"},"order":id.to_string()}]}});
+    a.dev_archive_event(&chat);a.model.borrow_mut().handle(&chat);
+   }
+   a.model.borrow_mut().sort_live();
+   let first=a.model.borrow().ids[&31];let second=a.model.borrow().ids[&32];
+   a.resume.borrow_mut().loaded=true;
+   a.select(first);commands.try_iter().for_each(drop);
+   assert_eq!(a.model.borrow().current_id(),Some(31));
+   let data=dialogs::message(&json!({"@type":"message","id":310,"chat_id":31,"date":1700000000,"can_be_saved":true,"content":{"@type":"messageText","text":{"text":"Synthetic anchor"}}})).unwrap();
+   {let mut m=a.model.borrow_mut();let c=&mut m.chats[first];c.recent=vec![model::Line{data,time:"12:00".into(),body:"Synthetic anchor".into()}];c.loading=false;c.retry=None;c.anchor.set(Some((310,100)));c.newer=false;}
+   a.scroll.set(40);a.update_input(&accounts::wide("Synthetic local draft"));
+   let view=a.nav_current_view().unwrap();assert_eq!(view.key.chat,31);assert!(!view.latest);
+   a.persist_work_point(view,"Synthetic task".into()).unwrap();
+   let point=a.resume.borrow().work_points[0].clone();assert!(point.draft);
+   let stored=profiles::resume(&p,111,None).unwrap();assert_eq!(stored["work_points"][0]["chat"],31);assert_eq!(stored["work_points"][0]["text"],Value::Null);
+   a.select(second);commands.try_iter().for_each(drop);
+   a.update_input(&accounts::wide("Other draft"));
+   a.restore_work_point(point.clone()).unwrap();
+   assert_eq!(a.profile(),Some(p.clone()));
+   assert_eq!(a.model.borrow().current_id(),Some(31));assert_eq!(a.current_topic(),view.key.topic);
+   assert_eq!(get_text(a.editor),"Synthetic local draft");
+   assert!(commands.try_iter().all(|q|q["@type"]!="sendMessage"));
+   // Exercise actual Win32 callback while hidden and then cancel. No user
+   // session shutdown or externally delivered commands occur in this fixture.
+   a.update_input(&accounts::wide("Changed just before session end"));
+   assert_eq!(SendMessageW(a.hwnd,WM_QUERYENDSESSION,0,0),1);
+   SendMessageW(a.hwnd,WM_ENDSESSION,0,0);
+   assert!(!a.session_ending.get()&&a.session.borrow().is_some());
+   let stored=profiles::resume(&p,111,None).unwrap();
+   assert!(stored["drafts"].as_array().unwrap().iter().any(|d|d["chat"]==31&&d["text"]=="Changed just before session end"));
+   SendMessageW(a.hwnd,WM_ENDSESSION,1,0);
+   assert!(a.session_ending.get()&&a.session.borrow().is_none());
+   DestroyWindow(a.hwnd);
+  }
+ }
 }

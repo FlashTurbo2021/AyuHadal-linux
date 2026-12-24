@@ -197,7 +197,7 @@ impl App {
         self.disconnect();
         self.reset_model(&p.name, p.bot, false);
         if !p.bot{match profiles::qr_proxy_backup(&p,None){Ok(mut backup)=>{if let Some(rows)=backup.as_array_mut(){self.account_ui.qr_restore.replace(std::mem::take(rows));self.account_ui.qr_restore_boot.set(!self.account_ui.qr_restore.borrow().is_empty());}config::clear_value(&mut backup);},Err(e)=>self.alert(&format!("Не удалось прочитать защищённую резервную копию прокси. {e}"))}}
-        match Session::spawn(self.hwnd as isize, p, self.retiring.take()) {
+        match Session::spawn(self.hwnd as isize, p, &self.retiring) {
             Ok(session) => {
                 self.session.replace(Some(session));
             }
@@ -726,7 +726,7 @@ impl App {
         let Some(p)=self.profile()else{return};let rows=self.account_ui.qr_restore.take();
         self.disconnect();self.reset_model(&p.name,p.bot,false);
         self.account_ui.qr_restore.replace(rows);self.account_ui.qr_restoring.set(true);self.account_ui.qr_restore_login.set(true);self.account_ui.force_phone.set(true);
-        match Session::spawn(self.hwnd as isize,p,self.retiring.take()){
+        match Session::spawn(self.hwnd as isize,p,&self.retiring){
             Ok(s)=>{self.session.replace(Some(s));},Err(e)=>{self.account_ui.clear();self.alert(&e);}
         }
     }

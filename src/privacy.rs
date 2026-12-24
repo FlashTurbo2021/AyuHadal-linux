@@ -46,13 +46,29 @@ fn read()->Result<Option<Record>,String>{
         result
     }
 }
-fn read_attempt()->Result<crate::resume_data::PinAttempt,String>{
- let mut raw=std::ptr::null_mut();unsafe{if CredReadW(BACKOFF,CRED_TYPE_GENERIC,0,&mut raw)==0{if GetLastError()==ERROR_NOT_FOUND{return Ok(Default::default())}return Err("Не удалось прочитать ограничитель PIN.".into())}let item=&*raw;let result=if item.CredentialBlobSize==18&&!item.CredentialBlob.is_null(){let b=std::slice::from_raw_parts(item.CredentialBlob,18);let v=crate::resume_data::PinAttempt{failures:b[1],at:i64::from_le_bytes(b[2..10].try_into().unwrap()),until:i64::from_le_bytes(b[10..18].try_into().unwrap())};if b[0]==1&&v.at>=0&&v.until>=v.at&&v.until-v.at<=30{Ok(v)}else{Err("Запись ограничителя PIN повреждена.".into())}}else{Err("Запись ограничителя PIN повреждена.".into())};CredFree(raw.cast());result}
+fn read_attempt_at(target:*const u16)->Result<crate::resume_data::PinAttempt,String>{
+ let mut raw=std::ptr::null_mut();unsafe{if CredReadW(target,CRED_TYPE_GENERIC,0,&mut raw)==0{if GetLastError()==ERROR_NOT_FOUND{return Ok(Default::default())}return Err("Не удалось прочитать ограничитель PIN.".into())}let item=&*raw;let result=if item.CredentialBlobSize==18&&!item.CredentialBlob.is_null(){let b=std::slice::from_raw_parts(item.CredentialBlob,18);let v=crate::resume_data::PinAttempt{failures:b[1],at:i64::from_le_bytes(b[2..10].try_into().unwrap()),until:i64::from_le_bytes(b[10..18].try_into().unwrap())};if b[0]==1&&v.at>=0&&v.until>=v.at&&v.until-v.at<=30{Ok(v)}else{Err("Запись ограничителя PIN повреждена.".into())}}else{Err("Запись ограничителя PIN повреждена.".into())};CredFree(raw.cast());result}
 }
-fn save_attempt(v:crate::resume_data::PinAttempt)->Result<(),String>{
+fn save_attempt(v:crate::resume_data::PinAttempt)->Result<(),String>{save_attempt_at(BACKOFF,v)}
+fn save_attempt_at(target:*const u16,v:crate::resume_data::PinAttempt)->Result<(),String>{
  let mut b=[0u8;18];b[0]=1;b[1]=v.failures;b[2..10].copy_from_slice(&v.at.to_le_bytes());b[10..18].copy_from_slice(&v.until.to_le_bytes());
- let cred=CREDENTIALW{Type:CRED_TYPE_GENERIC,TargetName:BACKOFF.cast_mut(),UserName:w!("Hadal").cast_mut(),CredentialBlobSize:18,CredentialBlob:b.as_mut_ptr(),Persist:CRED_PERSIST_LOCAL_MACHINE,..unsafe{std::mem::zeroed()}};
+ let cred=CREDENTIALW{Type:CRED_TYPE_GENERIC,TargetName:target.cast_mut(),UserName:w!("Hadal").cast_mut(),CredentialBlobSize:18,CredentialBlob:b.as_mut_ptr(),Persist:CRED_PERSIST_LOCAL_MACHINE,..unsafe{std::mem::zeroed()}};
  if unsafe{CredWriteW(&cred,0)}==0{Err("Не удалось сохранить ограничитель PIN.".into())}else{Ok(())}
+}
+fn normalized_attempt_at(target:*const u16,now:i64)->Result<crate::resume_data::PinAttempt,String>{
+ let mut attempt=read_attempt_at(target)?;
+ if now<attempt.at{let delay=attempt.delay();attempt.at=now;attempt.until=now.saturating_add(delay);save_attempt_at(target,attempt)?;}
+ Ok(attempt)
+}
+fn charge_pin_at(target:*const u16,now:i64,pin:&str,record:&Record)->Result<(bool,crate::resume_data::PinAttempt),String>{
+ let prior=normalized_attempt_at(target,now)?;
+ if prior.wait(now)>0{return Err("Слишком много попыток. Подождите немного.".into())}
+ let next=prior.charged(now);
+ // Persist the attempt before doing any password verification.
+ save_attempt_at(target,next)?;
+ let result=verify(pin,record)?;
+ if result{save_attempt_at(target,Default::default())?;}
+ Ok((result,next))
 }
 fn derived(pin:&str,salt:&[u8])->Result<[u8;32],String>{
     let mut algorithm=std::ptr::null_mut();
@@ -109,15 +125,14 @@ impl App {
         modal::prompt(self.hwnd,title,hint,true,12)
     }
     fn pin_wait(&self)->Result<(),String>{
-        let now=crate::date_ui::now();let mut attempt=read_attempt()?;
-        if now<attempt.at{let delay=attempt.delay();attempt.at=now;attempt.until=now.saturating_add(delay);save_attempt(attempt)?;}
+        let now=crate::date_ui::now();let attempt=normalized_attempt_at(BACKOFF,now)?;
         let wait=attempt.wait(now);if wait>0||self.privacy.until.get().is_some_and(|t|t>Instant::now()){if wait>0{self.privacy.until.set(Some(Instant::now()+Duration::from_secs(wait as u64)));}return Err("Слишком много попыток. Подожди немного.".into())}
         Ok(())
     }
     fn charged_verify(&self,pin:&str,record:&Record)->Result<bool,String>{
-        self.pin_wait()?;let next=read_attempt()?.charged(crate::date_ui::now());save_attempt(next)?;
-        self.privacy.until.set(Some(Instant::now()+Duration::from_secs(next.delay() as u64)));
-        let result=verify(pin,record)?;if result{save_attempt(Default::default())?;self.privacy.until.set(None);self.privacy.failures.set(0);}Ok(result)
+        self.pin_wait()?;let (result,next)=charge_pin_at(BACKOFF,crate::date_ui::now(),pin,record)?;
+        if result{self.privacy.until.set(None);self.privacy.failures.set(0);}else{self.privacy.until.set(Some(Instant::now()+Duration::from_secs(next.delay() as u64)));}
+        Ok(result)
     }
     pub unsafe fn lock_configure(&self){
         if self.locked.get(){return}
@@ -226,4 +241,49 @@ mod tests{
         assert!(super::valid("012345"));
         for bad in ["","12345","1234567890123","12345a","１２３４５６","12 3456"]{assert!(!super::valid(bad));}
     }
+}
+
+
+#[cfg(test)]
+mod credential_gate_tests {
+ use super::*;
+ const TEST_ENV:&str="HADAL_TEST_PIN_GATE_TARGET";
+ fn fixture()->Record{
+  let mut r=Record([0;49]);r.0[0]=1;r.0[1..17].copy_from_slice(&[42;16]);
+  r.0[17..].copy_from_slice(&derived("012345",&[42;16]).unwrap());r
+ }
+ fn synthetic_target(name:&str)->Vec<u16>{
+  let tail=name.strip_prefix("Hadal/Test/PinGate/").expect("synthetic target only");
+  assert!(tail.len()<80&&tail.bytes().all(|c|c.is_ascii_digit()||c==b'-'));
+  crate::accounts::wide(name)
+ }
+ struct Cleanup(Vec<u16>);
+ impl Drop for Cleanup{fn drop(&mut self){unsafe{CredDeleteW(self.0.as_ptr(),CRED_TYPE_GENERIC,0);}}}
+ #[test]
+ fn persistent_pin_gate_reopens_in_child_process(){
+  let name=format!("Hadal/Test/PinGate/{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+  let target=Cleanup(synthetic_target(&name));
+  let now=crate::date_ui::now();let r=fixture();
+  // Same actual CNG verifier and Credential Manager storage as the UI,
+  // with only the clock injected to avoid sleeping for each test attempt.
+  for i in 0..5{assert!(!charge_pin_at(target.0.as_ptr(),now+i,"654321",&r).unwrap().0);}
+  let a=read_attempt_at(target.0.as_ptr()).unwrap();assert_eq!(a.failures,5);assert_eq!(a.wait(a.at),30);
+  use std::os::windows::process::CommandExt;
+  let mut child=std::process::Command::new(std::env::current_exe().unwrap())
+   .args(["--exact","privacy::credential_gate_tests::persistent_pin_gate_child","--nocapture"])
+   .env(TEST_ENV,&name).creation_flags(0x08000000).spawn().unwrap();
+  let deadline=Instant::now()+Duration::from_secs(30);
+  let status=loop{if let Some(s)=child.try_wait().unwrap(){break s}if Instant::now()>=deadline{let _=child.kill();let _=child.wait();panic!("isolated PIN test timed out")}std::thread::sleep(Duration::from_millis(50));};
+  assert!(status.success());
+  assert_eq!(read_attempt_at(target.0.as_ptr()).unwrap(),crate::resume_data::PinAttempt::default());
+ }
+ #[test]
+ fn persistent_pin_gate_child(){
+  let Ok(name)=std::env::var(TEST_ENV)else{return};
+  let target=synthetic_target(&name);let p=target.as_ptr();let a=read_attempt_at(p).unwrap();
+  assert_eq!(a.failures,5);let r=fixture();
+  assert!(charge_pin_at(p,a.at+1,"012345",&r).is_err());
+  assert_eq!(read_attempt_at(p).unwrap(),a);
+  assert!(charge_pin_at(p,a.until,"012345",&r).unwrap().0);
+ }
 }

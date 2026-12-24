@@ -5,7 +5,7 @@ use crate::file_tools_data::{self as data,Recent,Row};
 use std::{path::Path,os::windows::{fs::{MetadataExt,OpenOptionsExt},io::AsRawHandle},fs,io::Read,sync::{Arc,mpsc,atomic::{AtomicBool,Ordering}}};
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW,FILE_FLAG_OPEN_REPARSE_POINT,FILE_ATTRIBUTE_REPARSE_POINT,FILE_SHARE_READ,GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
 #[derive(Default)]
-pub struct State {pub data:data::State,pub snapshots:Vec<(Recent,interaction::Upload)>,stats_request:Option<StatsRequest>,captures:Vec<Capture>,repeat:Option<Repeat>,draft_check:Option<DraftCheck>}
+pub struct State {pub data:data::State,pub snapshots:Vec<(Recent,interaction::Upload)>,stats_request:Option<StatsRequest>,temp_scan:Option<TempScan>,captures:Vec<Capture>,repeat:Option<Repeat>,draft_check:Option<DraftCheck>}
 struct DraftCheck{scope:(String,i64,i32),cancel:Arc<AtomicBool>,rx:mpsc::Receiver<Result<Vec<(String,[u8;32],Arc<LockedFile>)>,String>>}
 impl Drop for DraftCheck{fn drop(&mut self){self.cancel.store(true,Ordering::Release);}}
 struct Capture{scope:(String,i64),cancel:Arc<AtomicBool>,rx:mpsc::Receiver<(Recent,Option<interaction::Upload>)>}
@@ -84,7 +84,43 @@ impl LockedFile{
  }
 }
 
-struct StatsRequest{nonce:u64,scope:(String,i64),started:std::time::Instant,body:String,result:Option<Option<data::Storage>>}
+struct StatsRequest{nonce:u64,scope:(String,i64),started:std::time::Instant,body:String,result:Option<Option<data::Storage>>,cleanup:bool}
+struct TempScan{scope:(String,i64),cancel:Arc<AtomicBool>,rx:mpsc::Receiver<String>}
+impl Drop for TempScan{fn drop(&mut self){self.cancel.store(true,Ordering::Release);}}
+fn temp_pid(name:&str)->Option<u32>{
+ let raw=name.strip_prefix("Hadal-")?;
+ let raw=raw.strip_prefix("WebView-").or_else(||raw.strip_prefix("record-")).unwrap_or(raw);
+ let (pid,stamp)=raw.split_once('-')?;
+ let pid=pid.parse::<u32>().ok()?;let stamp=stamp.parse::<u128>().ok()?;
+ (pid!=0&&stamp>0).then_some(pid)
+}
+fn old_empty_temps(cancel:&AtomicBool)->String{
+ use std::time::{Duration,SystemTime};
+ use windows_sys::Win32::{System::Threading::{OpenProcess,PROCESS_QUERY_LIMITED_INFORMATION},Foundation::{CloseHandle,GetLastError,ERROR_INVALID_PARAMETER}};
+ let root=std::env::temp_dir();
+ let Ok(_root_locks)=update_winfile::lock_dirs(&root)else{return "Temporary directory could not be checked.".into()};
+ let Ok(entries)=fs::read_dir(&root)else{return "Temporary directory could not be read.".into()};
+ let (mut empty,mut retained,mut skipped)=(0,0,0);
+ for entry in entries.take(4096){
+  if cancel.load(Ordering::Acquire){break}
+  let Ok(entry)=entry else{continue};
+  let Some(pid)=entry.file_name().to_str().and_then(temp_pid)else{continue};
+  if pid==std::process::id(){continue}
+  let Ok(meta)=fs::symlink_metadata(entry.path())else{continue};
+  if !meta.is_dir()||meta.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT!=0||!meta.modified().ok().and_then(|m|SystemTime::now().duration_since(m).ok()).is_some_and(|age|age>=Duration::from_secs(7*86400)){continue}
+  // An inaccessible process or reused PID is not evidence of an orphan.
+  let dead=unsafe{let h=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,0,pid);if h.is_null(){GetLastError()==ERROR_INVALID_PARAMETER}else{CloseHandle(h);false}};
+  if !dead{continue}
+  let path=entry.path();let Ok(locks)=update_winfile::lock_dirs(&path)else{skipped+=1;continue};
+  let known_empty=fs::read_dir(&path).ok().is_some_and(|mut d|d.next().is_none());
+  drop(locks);
+  if known_empty{
+   // RemoveDirectory never traverses a reparse point; no recursive operation.
+   if fs::remove_dir(&path).is_ok(){empty+=1}else{skipped+=1}
+  }else{retained+=1;}
+ }
+ format!("Пустые временные папки старше 7 дней удалены: {empty}.\nНепустые папки сохранены: {retained} (могут содержать единственную копию черновика или записи).\nНе удалось безопасно проверить/удалить: {skipped}.\nПроверено не более 4096 элементов TEMP. Непустые данные не удалялись.")
+}
 static STATS_NONCE:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
 pub fn local(path:&str)->bool{
  let p=if path.len()==3&&path.as_bytes()[0].is_ascii_alphabetic()&&path.as_bytes()[1]==b':'&&matches!(path.as_bytes()[2],b'\\'|b'/'){path.to_owned()}else{let Some(p)=pictures::local_name(path)else{return false};p};
@@ -319,7 +355,12 @@ impl App{
   if valid{self.jump(chat,id,true);}else{self.alert("Сообщение или локальный файл больше недоступны.");}true
  }
  pub unsafe fn local_file_stats(&self){
-  let Some(scope)=self.file_scope()else{self.alert("Локальная статистика доступна в авторизованном обычном профиле.");return};let stats=self.resume.borrow().file_tools.data.stats.clone();
+  let Some(scope)=self.file_scope()else{self.alert("Локальная статистика доступна в авторизованном обычном профиле.");return};if self.resume.borrow().file_tools.stats_request.is_some()||self.resume.borrow().file_tools.temp_scan.is_some(){self.alert("Операция с кэшем уже выполняется.");return}
+  let menu=vec![(1,"Статистика профиля".to_owned()),(2,"Ограничить кэш обычных чатов".to_owned()),(3,"Проверить осиротевшие временные папки".to_owned())];
+  self.busy.set(true);let choice=popup::show(self.hwnd,&menu,80,100);self.busy.set(self.locked.get());
+  if self.file_scope().as_ref()!=Some(&scope){return}
+  match choice{2=>{self.local_cache_cleanup(scope);return},3=>{self.local_temp_scan(scope);return},1=>{},_=>return}
+  let stats=self.resume.borrow().file_tools.data.stats.clone();
   let mut bytes=0u64;let mut seen=std::collections::HashSet::new();
   if let Some(root)=self.profile().and_then(|p|profiles::directories(&p).ok()).map(|x|x.1){
    let m=self.model.borrow();let r=self.resume.borrow();let f=self.files.borrow();
@@ -332,28 +373,81 @@ impl App{
   }
   let body=format!("Только собственная активность этого профиля (с начала учёта):\nПодтверждённые отправки: {}\nИз них вложения: {}\nЯвные завершённые загрузки: {}\nСохранено файлов: {}\nИзвестный доступный кэш: {} Б (до 512 локальных файлов из загруженных обычных сообщений).\nБез внешней телеметрии.",stats.sends,stats.uploads,stats.downloads,stats.exports,bytes);
   let nonce=STATS_NONCE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-  self.resume.borrow_mut().file_tools.stats_request=Some(StatsRequest{nonce,scope,started:std::time::Instant::now(),body,result:None});
+  self.resume.borrow_mut().file_tools.stats_request=Some(StatsRequest{nonce,scope,started:std::time::Instant::now(),body,result:None,cleanup:false});
   let ok=self.send(serde_json::json!({"@type":"getStorageStatisticsFast","@extra":{"op":"local_storage_stats","nonce":nonce}}));
   if !ok{if let Some(req)=self.resume.borrow_mut().file_tools.stats_request.as_mut(){req.result=Some(None);}}
   if SetTimer(self.hwnd,crate::timer_ids::LOCAL_STATS,200,None)==0{
    self.resume.borrow_mut().file_tools.stats_request=None;self.alert("Не удалось запустить получение локальной статистики.");return
   }
  }
+ fn cleanup_chats(&self)->Vec<i64>{
+  if self.file_scope().is_none()||self.book.borrow().pending()>0||!self.ui.borrow().uploads.is_empty()||self.has_saved_attachment_drafts()||self.gallery.file.get()!=0||!self.files.borrow().cleanup_idle(){return vec![]}
+  let m=self.model.borrow();let r=self.resume.borrow();
+  if m.chats.iter().any(|c|!c.failed_uploads.is_empty()||c.topic_drafts.values().any(|d|!d.failed_uploads.is_empty())){return vec![]}
+  // Never send an empty chat_ids array: TDLib treats it as every chat.
+  m.chats.iter().filter_map(|c|{
+   let d=c.real.as_ref()?;
+   (!c.private&&!c.blocked&&!crate::secret_data::is_secret(d.id)&&r.dev_archive.policy.allowed(d.id)&&!c.recent.iter().any(|row|row.data.protected||row.data.restricted)&&c.failed_uploads.is_empty()&&c.topic_drafts.values().all(|d|d.failed_uploads.is_empty())).then_some(d.id)
+  }).take(128).collect()
+ }
+ unsafe fn local_cache_cleanup(&self,scope:(String,i64)){
+  let chats=self.cleanup_chats();if chats.is_empty(){self.alert("Нет безопасно доступных обычных чатов или есть активная передача. Очистка не начата.");return}
+  let current=self.resume.borrow().file_tools.data.cache_target_mib;
+  let menu=[256,1024,4096].into_iter().enumerate().map(|(i,m)|(i+1,format!("{m} МиБ{}",if m==current{" (сохранённый предел)"}else{""}))).collect::<Vec<_>>();
+  self.busy.set(true);let n=popup::show(self.hwnd,&menu,90,120);self.busy.set(self.locked.get());
+  let Some(&target)=[256u32,1024,4096].get(n.wrapping_sub(1))else{return};
+  if self.file_scope().as_ref()!=Some(&scope)||self.cleanup_chats()!=chats{return}
+  if !self.approve("Очистить локальный кэш TDLib?",&format!("Отобрано обычных чатов: {}. Цель: {target} МиБ. Будут рассмотрены только старые фото, видео, анимации и миниатюры; недавно созданные файлы защищены семь дней. Повторная загрузка может быть недоступна офлайн или после удаления сообщения. Чаты, база авторизации, документы, голосовые и секретные файлы не удаляются. Начать?",chats.len()),"Очистить"){return}
+  if self.file_scope().as_ref()!=Some(&scope)||self.cleanup_chats()!=chats{return}
+  {let mut r=self.resume.borrow_mut();r.file_tools.data.cache_target_mib=target;r.aux_dirty=true;}
+  if let Err(e)=self.persist_aux_durable(){self.alert(&e);return}
+  if self.file_scope().as_ref()!=Some(&scope)||self.cleanup_chats()!=chats{return}
+  let nonce=STATS_NONCE.fetch_add(1,Ordering::Relaxed);
+  let Some(request)=data::cleanup_request(&chats,target,nonce)else{return};
+  if SetTimer(self.hwnd,crate::timer_ids::LOCAL_STATS,200,None)==0{self.alert("Не удалось запустить контроль очистки.");return}
+  self.resume.borrow_mut().file_tools.stats_request=Some(StatsRequest{nonce,scope,started:std::time::Instant::now(),body:format!("Цель: {target} МиБ в отобранных обычных чатах. Автоматическое удаление не включено."),result:None,cleanup:true});
+  if !self.send(request){if let Some(r)=self.resume.borrow_mut().file_tools.stats_request.as_mut(){r.result=Some(None);}}
+ }
+ unsafe fn local_temp_scan(&self,scope:(String,i64)){
+  if !self.approve("Проверить TEMP?","Будут удалены только пустые папки Hadal старше семи дней с подтверждённо отсутствующим процессом. Непустые папки сохраняются, поскольку могут содержать несохранённый черновик/запись. Проверить?","Проверить"){return}
+  if self.file_scope().as_ref()!=Some(&scope){return}
+  let(tx,rx)=mpsc::sync_channel(1);let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();
+  if SetTimer(self.hwnd,crate::timer_ids::LOCAL_STATS,200,None)==0{return}
+  if std::thread::Builder::new().name("hadal-temp-audit".into()).spawn(move||{let _=tx.send(old_empty_temps(&stop));}).is_err(){KillTimer(self.hwnd,crate::timer_ids::LOCAL_STATS);return}
+  self.resume.borrow_mut().file_tools.temp_scan=Some(TempScan{scope,cancel,rx});
+ }
  pub fn local_stats_event(&self,v:&Value)->bool{
-  if v["@extra"]["op"]!="local_storage_stats"{return false}
+  let cleanup=v["@extra"]["op"]=="local_cache_cleanup";
+  if !cleanup&&v["@extra"]["op"]!="local_storage_stats"{return false}
   let scope=self.file_scope();let mut r=self.resume.borrow_mut();
-  if let Some(q)=r.file_tools.stats_request.as_mut(){if scope.as_ref()==Some(&q.scope)&&v["@extra"]["nonce"].as_u64()==Some(q.nonce)&&q.started.elapsed()<std::time::Duration::from_secs(10){q.result=Some(data::storage(v));}}
+  if let Some(q)=r.file_tools.stats_request.as_mut(){if scope.as_ref()==Some(&q.scope)&&v["@extra"]["nonce"].as_u64()==Some(q.nonce)&&q.cleanup==cleanup&&q.started.elapsed()<std::time::Duration::from_secs(if cleanup{120}else{10}){q.result=Some(if cleanup{data::deleted_storage(v)}else{data::storage(v)});}}
   true
  }
  pub unsafe fn local_stats_tick(&self){
-  let scope=self.file_scope();let req={
+  let scope=self.file_scope();
+  if self.resume.borrow().file_tools.temp_scan.is_some(){
+   let result={
+    let mut r=self.resume.borrow_mut();let scan=&mut r.file_tools.temp_scan;
+    if !scan.as_ref().is_some_and(|s|scope.as_ref()==Some(&s.scope)){*scan=None;KillTimer(self.hwnd,crate::timer_ids::LOCAL_STATS);return}
+    if self.busy.get(){return}
+    let result=match scan.as_ref().unwrap().rx.try_recv(){Ok(body)=>Some(body),Err(mpsc::TryRecvError::Disconnected)=>Some("Проверка TEMP не завершилась.".into()),Err(mpsc::TryRecvError::Empty)=>None};
+    if result.is_some(){*scan=None;}result
+   };
+   if let Some(body)=result{KillTimer(self.hwnd,crate::timer_ids::LOCAL_STATS);self.alert(&body);}
+   return
+  }
+  let req={
    let mut r=self.resume.borrow_mut();let req=&mut r.file_tools.stats_request;
    if !req.as_ref().is_some_and(|q|scope.as_ref()==Some(&q.scope)){*req=None;KillTimer(self.hwnd,crate::timer_ids::LOCAL_STATS);return}
    if self.busy.get(){return}
-   if !req.as_ref().is_some_and(|q|q.result.is_some()||q.started.elapsed()>=std::time::Duration::from_secs(10)){return}
+   if !req.as_ref().is_some_and(|q|q.result.is_some()||q.started.elapsed()>=std::time::Duration::from_secs(if q.cleanup{120}else{10})){return}
    req.take().unwrap()
   };
   KillTimer(self.hwnd,crate::timer_ids::LOCAL_STATS);
+  if req.cleanup {
+   let total=if let Some(Some(t))=req.result{format!("TDLib подтвердил удаление: {} байт, {} файлов.",t.files_size,t.file_count)}else{"TDLib не подтвердил результат. Освобождённый размер неизвестен; автоматический повтор не выполнялся.".to_owned()};
+   self.alert(&format!("{}\n{total}",req.body));return
+  }
   let total=if let Some(Some(t))=req.result{format!("\nФайловый кэш TDLib профиля: ≈ {} Б · ≈ {} файлов (оценка TDLib, без неизвестных типов файлов).\nБаза TDLib: {} Б.",t.files_size,t.file_count,t.database_size)}else{"\nОбщий размер кэша TDLib: неизвестно — локальная статистика не получена.".into()};
   let body=format!("{}{total}",req.body);let guard=||self.file_scope().as_ref()==Some(&req.scope);
   self.busy.set(true);modal::rich_preview(self.hwnd,"Локальная статистика",&body,&Value::Null,None,None,&guard);self.busy.set(self.locked.get());
@@ -364,6 +458,14 @@ impl App{
 #[cfg(test)]
 mod identity_tests{
  use super::*;
+ #[test]fn known_temp_directory_names_only(){
+  assert_eq!(temp_pid("Hadal-42-123456"),Some(42));
+  assert_eq!(temp_pid("Hadal-record-42-123456"),Some(42));
+  assert_eq!(temp_pid("Hadal-WebView-42-123456"),Some(42));
+  assert_eq!(temp_pid("Hadal-42-123456-extra"),None);
+  assert_eq!(temp_pid("Hadal-0-123456"),None);
+  assert_eq!(temp_pid("unrelated-42-123456"),None);
+ }
  #[test]fn concurrent_digest_consumers_perform_only_one_pass(){
   use std::sync::{Barrier,atomic::AtomicUsize};
   let flight=Arc::new(DigestFlight::default());let calls=Arc::new(AtomicUsize::new(0));

@@ -481,7 +481,7 @@ fn preauth_profiles() {
         for p in [&personal, &bot, &personal] {
             a.reset_model(&p.name, p.bot, false);
             let session =
-                network::Session::spawn(a.hwnd as isize, p.clone(), a.retiring.take()).unwrap();
+                network::Session::spawn(a.hwnd as isize, p.clone(), &a.retiring).unwrap();
             let start = Instant::now();
             let mut arrived = false;
             while start.elapsed() < Duration::from_secs(14) {
@@ -571,6 +571,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
             stickers: RefCell::default(),
             session: RefCell::new(Some(session)),
             retiring: RefCell::default(),
+            session_ending: Cell::new(false),
             endpoint: RefCell::new(Some(endpoint)),
             login: Cell::new(""),
             busy: Cell::default(),

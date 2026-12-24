@@ -86,7 +86,7 @@ pub struct Files {
     // download interests. Evicted completed entries retain IDs only, never paths.
     current_seen: HashMap<i64,Instant>,
     evicted_complete: HashMap<i64,Instant>,
-    refresh_file: HashMap<i64,Instant>,
+    refresh_file: HashMap<i64,(Instant,String,i64)>,
     secret_ids:std::collections::BTreeSet<i64>,
     queued: HashMap<i64,Instant>,
     visible: HashMap<i64,(Instant,Instant,i64)>,
@@ -116,6 +116,7 @@ fn size(bytes: i64) -> String {
     }
 }
 impl Files {
+    pub fn cleanup_idle(&self)->bool{self.autos.is_empty()&&self.manual.is_empty()&&self.ready.is_empty()&&self.verifying.is_empty()&&self.queued.is_empty()&&self.copies.is_empty()&&self.clipboard.is_none()&&!self.current.values().any(|f|f.active||f.uploading)}
     pub fn secret_excluded(&self,id:i64)->bool{self.secret_ids.contains(&id)}
     /// Secret-window ownership is isolated. Purge early metadata from the
     /// ordinary transfer state; the secret window alone controls its transfers.
@@ -226,11 +227,12 @@ impl App {
         // completion once before starting another download. Only the already
         // authorized auto-start route can request this metadata.
         if files.evicted_complete.contains_key(&f.id){
+            if chat!=0&&!self.resume.try_borrow().is_ok_and(|r|!r.dev_archive.policy.view_denied(chat)){return}
             let now=Instant::now();
-            files.refresh_file.retain(|_,at|now.duration_since(*at)<Duration::from_secs(30));
+            files.refresh_file.retain(|_,(at,_,_)|now.duration_since(*at)<Duration::from_secs(30));
             if files.refresh_file.len()<64&&!files.refresh_file.contains_key(&f.id){
                 if self.send(json!({"@type":"getFile","file_id":f.id,"@extra":{"op":"cached_file_refresh","file":f.id}})){
-                    files.refresh_file.insert(f.id,now);
+                    files.refresh_file.insert(f.id,(now,profile.clone(),chat));
                 }
             }
             files.watch(f);unsafe{SetTimer(self.hwnd,RETRY_TIMER,2000,None);}
@@ -886,7 +888,8 @@ impl App {
         if op=="cached_file_refresh"{
             let id=live::number(&v["@extra"]["file"]);
             let mut files=self.files.borrow_mut();
-            if files.secret_excluded(id)||!files.refresh_file.contains_key(&id){return true}
+            let Some((_,profile,chat))=files.refresh_file.get(&id)else{return true};
+            if files.secret_excluded(id)||self.locked.get()||self.profile().as_ref().map(|p|&p.id)!=Some(profile)||*chat!=0&&!self.resume.try_borrow().is_ok_and(|r|!r.dev_archive.policy.view_denied(*chat)){files.refresh_file.remove(&id);return true}
             if let Some(file)=File::parse(v).filter(|f|f.id==id){
                 files.remember(file);files.invalidate_file(self.hwnd,id);
             }
