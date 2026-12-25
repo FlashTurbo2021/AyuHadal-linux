@@ -2,7 +2,7 @@
 //! The small COFF writer is for AMD64, the target of this prototype.
 use std::{env, fs, path::PathBuf};
 
-const BUILD: u16 = 1;
+const BUILD: u16 = 2;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">

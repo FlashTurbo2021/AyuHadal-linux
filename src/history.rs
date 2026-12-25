@@ -444,6 +444,15 @@ unsafe fn footer(
     }
 }
 
+// Archive pagination bounds the local ghost index only. The server's
+// currently loaded history is independent and must remain visible even
+// when a single ghost, or a truncated archive page, has a narrower range.
+fn merged_history_rows<'a>(chat:&'a Chat,ghosts:&'a crate::dev_archive::GhostSlice)->Vec<&'a Line>{
+    let mut merged=chat.recent.iter().chain(ghosts.lines.iter()).collect::<Vec<_>>();
+    merged.sort_by_key(|line|std::cmp::Reverse((line.data.date,line.data.id)));
+    merged
+}
+
 // One cache per open conversation, bounded by the current page window.
 #[derive(Default)]
 pub struct Cache {
@@ -699,8 +708,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         .sponsored.as_ref().filter(|_|!filter&&chat.forum.scope.is_none())
         .map(|(_, text)| (&ad, "", text.as_str()));
     let ghosts=if !filter&&!m.stream&&!a.locked.get()&&!m.bot&&!m.demo&&!archive_blocked{a.resume.borrow().dev_archive.deleted_slice(chat,m.me,anchor.map(|x|x.0))}else{crate::dev_archive::GhostSlice::default()};
-    let mut merged=chat.recent.iter().filter(|r|ghosts.range.is_none_or(|(lo,hi)|{let k=(r.data.date,r.data.id);k>=lo&&k<=hi})).chain(ghosts.lines.iter()).collect::<Vec<_>>();
-    merged.sort_by_key(|l|std::cmp::Reverse((l.data.date,l.data.id)));
+    let mut merged=merged_history_rows(chat,&ghosts);
     if filter{merged.retain(|l|a.reading_filter_matches(m,&l.data));}
     let rows=merged.iter().map(|l|(&l.data,l.time.as_str(),l.body.as_str()));
     let first_unread = chat.divider.filter(|_|!filter).and_then(|boundary| {
@@ -1266,6 +1274,21 @@ mod tests {
     fn author_series_never_crosses_date_sender_or_origin(){
         let a=Message{id:1,chat_id:8,sender:7,date:1700000000,..Default::default()};let mut b=a.clone();b.id=2;assert!(same_author_series(&a,&b));
         b.sender=9;assert!(!same_author_series(&a,&b));b.sender=7;b.date+=3*86400;assert!(!same_author_series(&a,&b));b.date=a.date;b.forwarded=crate::text_data::ForwardOrigin::User(11);assert!(!same_author_series(&a,&b));b.forwarded=a.forwarded.clone();b.local_deleted=true;assert!(!same_author_series(&a,&b));
+    }
+    #[test]
+    fn archive_page_bounds_never_filter_live_history(){
+        let line=|id,date,deleted|Line{data:Message{id,date,chat_id:100,local_deleted:deleted,..Default::default()},time:String::new(),body:String::new()};
+        let chat=Chat{recent:vec![line(10,100,false),line(30,200,false),line(50,300,false),line(70,400,false)],..Default::default()};
+        let order=|s:&crate::dev_archive::GhostSlice|merged_history_rows(&chat,s).iter().map(|l|(l.data.id,l.data.local_deleted)).collect::<Vec<_>>();
+        assert_eq!(order(&Default::default()),vec![(70,false),(50,false),(30,false),(10,false)]);
+        let page=crate::dev_archive::GhostSlice{lines:vec![line(20,100,true)],range:Some(((100,20),(100,20))),older:false,newer:false};
+        assert_eq!(order(&page),vec![(70,false),(50,false),(30,false),(20,true),(10,false)]);
+        for (older,newer) in [(true,false),(false,true),(true,true)]{
+            let page=crate::dev_archive::GhostSlice{lines:vec![line(20,100,true),line(60,300,true)],range:Some(((100,20),(300,60))),older,newer};
+            assert_eq!(order(&page),vec![(70,false),(60,true),(50,false),(30,false),(20,true),(10,false)]);
+        }
+        let empty=crate::dev_archive::GhostSlice{lines:vec![],range:Some(((100,20),(100,20))),older:true,newer:true};
+        assert_eq!(order(&empty),order(&Default::default()));
     }
     #[test]
     fn mixed_album_keeps_deleted_tile_order_and_independent_hit(){

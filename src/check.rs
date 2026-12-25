@@ -1476,3 +1476,44 @@ fn native_channel_owner_and_member_profile_cards(){
         DestroyWindow(a.hwnd);drop(a);HEADLESS_TEST.with(|v|v.set(false));
     }
 }
+
+
+// Real native history planner and paint, not merely archive extraction.
+#[test]
+fn native_history_archive_preserves_live_rows(){
+    HEADLESS_TEST.with(|v|v.set(true));
+    unsafe{
+        let _apartment=accessibility::Apartment::new();let _graphics=rich_layout::ThreadGraphics;
+        let a=create().unwrap();assert_eq!(IsWindowVisible(a.hwnd),0);
+        let dpi=GetDpiForWindow(a.hwnd).max(96)as i32;let mut r=RECT{left:0,top:0,right:scale(1100,dpi),bottom:scale(840,dpi)};
+        AdjustWindowRectExForDpi(&mut r,STYLE,0,0,dpi as u32);
+        SetWindowPos(a.hwnd,null_mut(),0,0,r.right-r.left,r.bottom-r.top,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+        a.reset_model("Archive history fixture",false,false);
+        let chat=serde_json::json!({"@type":"chat","id":100,"title":"Archive fixture","type":{"@type":"chatTypePrivate","user_id":100},"has_protected_content":false,"message_auto_delete_time":0,"positions":[{"list":folders::list(0),"order":"100"}]});
+        {let mut m=a.model.borrow_mut();m.ready=true;m.connected=true;m.me=22;m.handle(&chat);m.sort_live();let ix=m.ids[&100];m.choose(ix,String::new());}
+        {let mut r=a.resume.borrow_mut();r.loaded=true;r.dev_archive.deleted=true;}
+        a.dev_archive_event(&chat);
+        let feed=|id:i64|{let v=serde_json::json!({"@type":"updateNewMessage","message":{"id":id,"chat_id":100,"date":1700000000,"can_be_saved":true,"content":{"@type":"messageText","text":{"text":format!("message {id}")}}}});a.dev_archive_event(&v);a.model.borrow_mut().handle(&v);};
+        for id in [10,20,30,40,50]{feed(id);}
+        let delete=|ids:&[i64]|{let v=serde_json::json!({"@type":"updateDeleteMessages","chat_id":100,"message_ids":ids,"is_permanent":true,"from_cache":false});a.dev_archive_event(&v);a.model.borrow_mut().handle(&v);};
+        let settle=||{a.relayout();for _ in 0..50{offscreen(&a,|_,_,_|{});if !a.ui.borrow().history.pending(){break}}assert!(!a.ui.borrow().history.pending());};
+        settle();assert_eq!(a.ui.borrow().history.test_progress(),(5,5));
+        delete(&[30]);settle();
+        {let ui=a.ui.borrow();assert_eq!(ui.history.test_progress(),(5,5),"one archived deletion must never crop the live history");
+         assert!(ui.archive_hits.iter().any(|(_,id)|*id==30));assert!(!ui.hits.iter().any(|h|h.id==30));
+         for id in [10,20,40,50]{assert!(ui.hits.iter().any(|h|h.id==id),"missing live hit {id}");assert!(ui.history.test_anchor_top(id).is_some());}
+         let y=|id|if id==30{ui.archive_hits.iter().find(|(_,id)|*id==30).unwrap().0[1]}else{ui.hits.iter().find(|h|h.id==id).unwrap().rect[1]};
+         assert!(y(10)<y(20)&&y(20)<y(30)&&y(30)<y(40)&&y(40)<y(50));}
+        frame(&a,"archive-one-deletion");
+        delete(&[10,50]);settle();
+        {let ui=a.ui.borrow();assert_eq!(ui.history.test_progress(),(5,5));for id in [20,40]{assert!(ui.hits.iter().any(|h|h.id==id));}for id in [10,30,50]{assert!(ui.archive_hits.iter().any(|(_,x)|*x==id));assert!(!ui.hits.iter().any(|h|h.id==id));}}
+        frame(&a,"archive-three-deletions");
+        // Reload the exact persisted archive packet; history still includes both live rows.
+        {let mut r=a.resume.borrow_mut();let packet=r.dev_archive.packet();r.dev_archive=crate::dev_archive::State::load(&packet);r.dev_archive.policy.event(&chat);}
+        a.ui.borrow_mut().history.invalidate();settle();assert_eq!(a.ui.borrow().history.test_progress(),(5,5));
+        // Disabling archive access by policy must remove ghosts, not the live rows.
+        a.dev_archive_event(&serde_json::json!({"@type":"updateChatHasProtectedContent","chat_id":100,"has_protected_content":true}));
+        a.ui.borrow_mut().history.invalidate();settle();assert_eq!(a.ui.borrow().history.test_progress(),(2,2));assert!(a.ui.borrow().archive_hits.is_empty());
+        a.resume.replace(Default::default());DestroyWindow(a.hwnd);
+    }
+}
