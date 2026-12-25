@@ -1,18 +1,30 @@
 //! Account-local, bounded UI metadata. No media bytes, private chat or secret payloads.
 use serde_json::json;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap,sync::Arc,ops::{Deref,DerefMut}};
+/// Immutable-on-snapshot collections. A UI update copies only a changed
+/// collection; a chat map clone shares each chat's row vector independently.
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+pub struct Shared<T:Clone>(Arc<T>);
+impl<T:Clone> Deref for Shared<T>{type Target=T;fn deref(&self)->&T{&self.0}}
+impl<T:Clone> DerefMut for Shared<T>{fn deref_mut(&mut self)->&mut T{Arc::make_mut(&mut self.0)}}
+impl<T:Clone> From<T> for Shared<T>{fn from(v:T)->Self{Self(Arc::new(v))}}
+impl<A,T:Clone+FromIterator<A>> FromIterator<A> for Shared<T>{fn from_iter<I:IntoIterator<Item=A>>(i:I)->Self{T::from_iter(i).into()}}
+impl<T:Clone+IntoIterator> IntoIterator for Shared<T>{type Item=T::Item;type IntoIter=T::IntoIter;fn into_iter(self)->Self::IntoIter{Arc::try_unwrap(self.0).unwrap_or_else(|a|(*a).clone()).into_iter()}}
+impl<'a,T:Clone> IntoIterator for &'a Shared<T> where &'a T:IntoIterator{type Item=<&'a T as IntoIterator>::Item;type IntoIter=<&'a T as IntoIterator>::IntoIter;fn into_iter(self)->Self::IntoIter{(&*self.0).into_iter()}}
+impl<'a,T:Clone> IntoIterator for &'a mut Shared<T> where &'a mut T:IntoIterator{type Item=<&'a mut T as IntoIterator>::Item;type IntoIter=<&'a mut T as IntoIterator>::IntoIter;fn into_iter(self)->Self::IntoIter{Arc::make_mut(&mut self.0).into_iter()}}
+
 const WEEK:i64=7*86400;
 #[derive(Clone,Default,Debug,PartialEq,Eq)]
 pub struct Recent {pub path:String,pub name:String,pub size:u64,pub stamp:u64,pub at:i64,pub digest:Option<[u8;32]>}
 #[derive(Clone,Default,Debug,PartialEq,Eq)]
 pub struct Row {pub id:i64,pub date:i64,pub out:bool,pub text:String}
 #[derive(Clone,Default,Debug,PartialEq,Eq)]
-pub struct Chat {pub title:String,pub observed:i64,pub read:i64,pub rows:Vec<Row>,pub access_at:i64}
+pub struct Chat {pub title:String,pub observed:i64,pub read:i64,pub rows:Shared<Vec<Row>>,pub access_at:i64}
 #[derive(Clone,Default,Debug)]
 pub struct Stats {pub sends:u64,pub uploads:u64,pub downloads:u64,pub exports:u64}
-#[derive(Default,Debug)]
-pub struct State {pub recent:Vec<Recent>,pub chats:BTreeMap<i64,Chat>,pub rules:BTreeMap<String,String>,pub stats:Stats,pub last_download:Option<(i64,i64)>,pub last_sync:i64,pub transfer_history:Vec<crate::transfer_data::Row>,pub permissive_offline:bool,pub cache_target_mib:u32}
+#[derive(Clone,Default,Debug)]
+pub struct State {pub recent:Shared<Vec<Recent>>,pub chats:Shared<BTreeMap<i64,Chat>>,pub rules:Shared<BTreeMap<String,String>>,pub stats:Stats,pub last_download:Option<(i64,i64)>,pub last_sync:i64,pub transfer_history:Shared<Vec<crate::transfer_data::Row>>,pub permissive_offline:bool,pub cache_target_mib:u32}
 pub const ACCESS_TTL:i64=24*3600;
 pub fn fresh_access(at:i64,now:i64)->bool{at>0&&at<=now&&now-at<=ACCESS_TTL}
 pub fn short(s:&str,n:usize)->String{s.chars().take(n).collect()}
@@ -50,21 +62,31 @@ pub fn kind(name:&str)->&'static str {match name.rsplit('.').next().unwrap_or(""
 _=>"other"}}
 impl State{
  pub fn prune(&mut self,now:i64){
-  self.recent.retain(|r|r.at>=now-WEEK&&r.at<=now&&r.path.len()<=32768&&!r.path.is_empty());
-  self.recent.sort_by_key(|r|std::cmp::Reverse(r.at));self.recent.truncate(24);
-  self.chats.retain(|id,c|*id!=0&&!crate::secret_data::is_secret(*id)&&c.observed>=now-WEEK&&c.observed<=now);
-  for c in self.chats.values_mut(){c.title=short(&c.title,180);c.rows.retain(|r|r.id>0&&!r.text.is_empty());c.rows.sort_by_key(|r|r.id);c.rows.dedup_by_key(|r|r.id);if c.rows.len()>24{c.rows.drain(..c.rows.len()-24);} for r in &mut c.rows{r.text=short(&r.text,2000);}}
+  let recent_ok=|r:&Recent|r.at>=now-WEEK&&r.at<=now&&r.path.len()<=32768&&!r.path.is_empty();
+  if self.recent.len()>24||self.recent.iter().any(|r|!recent_ok(r))||self.recent.windows(2).any(|w|w[0].at<w[1].at){
+   self.recent.retain(recent_ok);self.recent.sort_by_key(|r|std::cmp::Reverse(r.at));self.recent.truncate(24);
+  }
+  let chat_ok=|id:i64,c:&Chat|id!=0&&!crate::secret_data::is_secret(id)&&c.observed>=now-WEEK&&c.observed<=now;
+  if self.chats.iter().any(|(&id,c)|!chat_ok(id,c)){self.chats.retain(|id,c|chat_ok(*id,c));}
+  let needs=|c:&Chat|c.title.chars().nth(180).is_some()||c.rows.len()>24||c.rows.iter().any(|r|r.id<=0||r.text.is_empty()||r.text.chars().nth(2000).is_some())||c.rows.windows(2).any(|w|w[0].id>=w[1].id);
+  if self.chats.values().any(needs){for c in self.chats.values_mut().filter(|c|needs(c)){
+   if c.title.chars().nth(180).is_some(){c.title=short(&c.title,180);}
+   c.rows.retain(|r|r.id>0&&!r.text.is_empty());c.rows.sort_by_key(|r|r.id);c.rows.dedup_by_key(|r|r.id);
+   let excess=c.rows.len().saturating_sub(24);if excess>0{c.rows.drain(..excess);}
+   for r in &mut c.rows{if r.text.chars().nth(2000).is_some(){r.text=short(&r.text,2000);}}
+  }}
   while self.chats.len()>48{let id=*self.chats.iter().min_by_key(|(_,c)|c.observed).unwrap().0;self.chats.remove(&id);}
-  self.rules.retain(|k,v|v.len()<=32768&&(KINDS.iter().any(|(x,_)|x==k)||k.strip_prefix("chat:").and_then(|x|x.parse::<i64>().ok()).is_some()));
+  let rule_ok=|k:&String,v:&String|v.len()<=32768&&(KINDS.iter().any(|(x,_)|x==k)||k.strip_prefix("chat:").and_then(|x|x.parse::<i64>().ok()).is_some());
+  if self.rules.iter().any(|(k,v)|!rule_ok(k,v)){self.rules.retain(|k,v|rule_ok(k,v));}
   while self.rules.len()>128{self.rules.pop_first();}
  }
- pub fn packet(&self)->Value{json!({"recent":self.recent.iter().map(|r|json!([r.path,r.name,r.size,r.stamp,r.at,r.digest])).collect::<Vec<_>>(),"cache":self.chats.iter().map(|(id,c)|json!([id,c.title,c.observed,c.read,c.rows.iter().map(|r|json!([r.id,r.date,r.out,r.text])).collect::<Vec<_>>(),c.access_at])).collect::<Vec<_>>(),"rules":self.rules,"stats":[self.stats.sends,self.stats.uploads,self.stats.downloads,self.stats.exports],"last_download":self.last_download,"last_sync":self.last_sync,"permissive_offline":self.permissive_offline,"cache_target_mib":self.cache_target_mib,"transfer_history":self.transfer_history.iter().map(crate::transfer_data::Row::packet).collect::<Vec<_>>()})}
+ pub fn packet(&self)->Value{json!({"recent":self.recent.iter().map(|r|json!([r.path,r.name,r.size,r.stamp,r.at,r.digest])).collect::<Vec<_>>(),"cache":self.chats.iter().map(|(id,c)|json!([id,c.title,c.observed,c.read,c.rows.iter().map(|r|json!([r.id,r.date,r.out,r.text])).collect::<Vec<_>>(),c.access_at])).collect::<Vec<_>>(),"rules":&*self.rules,"stats":[self.stats.sends,self.stats.uploads,self.stats.downloads,self.stats.exports],"last_download":self.last_download,"last_sync":self.last_sync,"permissive_offline":self.permissive_offline,"cache_target_mib":self.cache_target_mib,"transfer_history":self.transfer_history.iter().map(crate::transfer_data::Row::packet).collect::<Vec<_>>()})}
  pub fn load(v:&Value,now:i64)->Self{let mut s=Self::default();
   s.recent=v["recent"].as_array().into_iter().flatten().take(24).filter_map(|r|Some(Recent{path:r[0].as_str()?.into(),name:short(r[1].as_str()?,256),size:r[2].as_u64()?,stamp:r[3].as_u64()?,at:r[4].as_i64()?,digest:serde_json::from_value(r[5].clone()).ok()})).collect();
   s.chats=v["cache"].as_array().into_iter().flatten().take(48).filter_map(|c|Some((c[0].as_i64()?,Chat{title:short(c[1].as_str()?,180),observed:c[2].as_i64()?,read:c[3].as_i64()?,access_at:c[5].as_i64().filter(|at|*at>0&&*at<=now).unwrap_or(0),rows:c[4].as_array()?.iter().take(24).filter_map(|r|Some(Row{id:r[0].as_i64()?,date:r[1].as_i64()?,out:r[2].as_bool()?,text:short(r[3].as_str()?,2000)})).collect()}))).collect();
   s.rules=v["rules"].as_object().into_iter().flatten().take(128).filter_map(|(k,v)|Some((k.clone(),v.as_str()?.into()))).collect();
   let n=|i:usize|v["stats"][i].as_u64().unwrap_or(0);s.stats=Stats{sends:n(0),uploads:n(1),downloads:n(2),exports:n(3)};
-  s.last_download=v["last_download"][0].as_i64().zip(v["last_download"][1].as_i64());if s.last_download.is_some_and(|(id,msg)|id==0||msg<=0||crate::secret_data::is_secret(id)){s.last_download=None;}s.permissive_offline=v["permissive_offline"]==true;s.cache_target_mib=v["cache_target_mib"].as_u64().filter(|n|matches!(n,256|1024|4096)).unwrap_or(1024)as u32;s.last_sync=v["last_sync"].as_i64().unwrap_or(0).min(now);s.transfer_history=crate::transfer_data::load(&v["transfer_history"]);s.prune(now);s}
+  s.last_download=v["last_download"][0].as_i64().zip(v["last_download"][1].as_i64());if s.last_download.is_some_and(|(id,msg)|id==0||msg<=0||crate::secret_data::is_secret(id)){s.last_download=None;}s.permissive_offline=v["permissive_offline"]==true;s.cache_target_mib=v["cache_target_mib"].as_u64().filter(|n|matches!(n,256|1024|4096)).unwrap_or(1024)as u32;s.last_sync=v["last_sync"].as_i64().unwrap_or(0).min(now);s.transfer_history=crate::transfer_data::load(&v["transfer_history"]).into();s.prune(now);s}
  pub fn remember(&mut self,r:Recent){if self.recent.iter().any(|x|x.path.eq_ignore_ascii_case(&r.path)&&x.at>r.at){return}self.recent.retain(|x|!x.path.eq_ignore_ascii_case(&r.path));let now=r.at;self.recent.insert(0,r);self.prune(now);}
  pub fn observe(&mut self,id:i64,title:&str,read:i64,mut row:Row,now:i64){if id==0||crate::secret_data::is_secret(id)||row.id<=0||row.text.is_empty(){return}
   if !self.chats.contains_key(&id)&&self.chats.len()>=48{if let Some((&old,_))=self.chats.iter().min_by_key(|(_,c)|c.observed){self.chats.remove(&old);}}
@@ -72,10 +94,22 @@ impl State{
   match c.rows.binary_search_by_key(&row.id,|r|r.id){Ok(i)=>c.rows[i]=row,Err(i)=>{if c.rows.len()<24{c.rows.insert(i,row)}else if i>0{c.rows.remove(0);c.rows.insert(i-1,row)}}}
   self.last_sync=now;
  }
- pub fn verify_access(&mut self,id:i64,now:i64){if let Some(c)=self.chats.get_mut(&id){c.access_at=now;}}
- pub fn remove(&mut self,chat:i64,id:i64){if let Some(c)=self.chats.get_mut(&chat){c.rows.retain(|r|r.id!=id);}}
+ pub fn verify_access(&mut self,id:i64,now:i64){if self.chats.get(&id).is_some_and(|c|c.access_at!=now){if let Some(c)=self.chats.get_mut(&id){c.access_at=now;}}}
+ pub fn remove(&mut self,chat:i64,id:i64){if self.chats.get(&chat).is_some_and(|c|c.rows.iter().any(|r|r.id==id)){if let Some(c)=self.chats.get_mut(&chat){c.rows.retain(|r|r.id!=id);}}}
  pub fn propose(&self,chat:i64,name:&str)->Option<&str>{self.rules.get(&format!("chat:{chat}")).or_else(||self.rules.get(kind(name))).map(String::as_str)}
 }
+/// A generation carries only this immutable, profile-owned state. The writer
+/// retains the existing generation/ack/fence mechanism and builds the JSON
+/// after dequeue, so coalesced checkpoints never allocate JSON on the HWND.
+pub struct Snapshot{state:State,active:Vec<crate::transfer_data::Row>}
+impl Snapshot{
+ pub fn new(state:&State,active:Vec<crate::transfer_data::Row>)->Self{Self{state:state.clone(),active}}
+ pub fn packet(mut self)->Value{
+  for mut row in self.active{row.phase=crate::transfer_data::Phase::Unknown;row.path.clear();crate::transfer_data::insert(&mut self.state.transfer_history,row);}
+  self.state.packet()
+ }
+}
+
 #[cfg(test)]
 mod tests{
  use super::*;
@@ -94,6 +128,15 @@ mod tests{
  #[test]fn chat_rule_overrides_type(){let mut s=State::default();s.rules.insert("photo".into(),"a".into());s.rules.insert("chat:17".into(),"b".into());assert_eq!(s.propose(17,"x.PNG"),Some("b"));assert_eq!(s.propose(18,"x.PNG"),Some("a"));assert_eq!(kind("x.tar.gz"),"archive");}
  #[test]fn access_proof_is_independent_and_expires(){let mut s=State::default();s.observe(1,"x",0,Row{id:1,text:"old".into(),..Default::default()},1000);s.verify_access(1,2000);let t=State::load(&s.packet(),2001);let c=&t.chats[&1];assert_eq!(c.observed,1000);assert_eq!(c.access_at,2000);assert!(fresh_access(c.access_at,2001));assert!(!fresh_access(c.access_at,2000+ACCESS_TTL+1));assert!(!fresh_access(0,2000));assert!(!fresh_access(3000,2000));}
  #[test]fn observe_sorted_bounded_does_not_rebuild_other_chat(){let mut s=State::default();s.observe(1,"one",0,Row{id:1,text:"one".into(),..Default::default()},100);let ptr=s.chats[&1].rows.as_ptr();for i in (1..100).rev(){s.observe(2,"two",0,Row{id:i,text:"x".into(),..Default::default()},100);}assert_eq!(s.chats[&2].rows[0].id,76);assert_eq!(s.chats[&1].rows.as_ptr(),ptr);assert_eq!(s.chats[&2].rows.len(),24);}
+ #[test]fn snapshot_shares_all_untouched_allocations_and_has_exact_generation(){
+  let mut s=State::default();for id in 1..=48{for n in 1..=24{s.observe(id,"public",0,Row{id:n,text:"x".repeat(2000),..Default::default()},1000);}}
+  let snap=Snapshot::new(&s,vec![]);assert!(Arc::ptr_eq(&s.chats.0,&snap.state.chats.0));
+  let untouched=s.chats[&47].rows.as_ptr();s.prune(1000);assert!(Arc::ptr_eq(&s.chats.0,&snap.state.chats.0));
+  s.observe(1,"public",0,Row{id:25,text:"new".into(),..Default::default()},1001);
+  assert!(!Arc::ptr_eq(&s.chats.0,&snap.state.chats.0));assert_eq!(s.chats[&47].rows.as_ptr(),untouched);
+  s.remove(2,1);let packet=snap.packet();let stored=State::load(&packet,1001);assert_eq!(stored.chats[&1].rows.last().unwrap().id,24);assert_eq!(stored.chats[&2].rows.first().unwrap().id,1);assert_eq!(s.chats[&1].rows.last().unwrap().id,25);assert_eq!(s.chats[&2].rows.first().unwrap().id,2);
+ }
+
 }
 
 

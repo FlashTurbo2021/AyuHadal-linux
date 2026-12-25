@@ -107,6 +107,80 @@ fn verify_zip(stage:&Path,rel:&Release)->Result<File>{
     f.seek(SeekFrom::Start(0)).map_err(|e|ioerr("Не удалось перечитать пакет",e))?;
     Ok(f)
 }
+fn cancelled(cancel:&AtomicBool)->Result<()>{if cancel.load(std::sync::atomic::Ordering::Acquire){Err("Обновление отменено".into())}else{Ok(())}}
+fn validated_member(path:&Path,name:&str,m:&crate::release_signature::Manifest)->Result<File>{
+    let mut f=open_read(path)?;let size=f.metadata().map_err(|e|e.to_string())?.len();
+    if size!=*m.sizes.get(name).ok_or("Компонент вне манифеста")?||!m.matches_member(name,size,hash(&mut f)?){return Err(format!("Размер или SHA-256 компонента {name} не совпал с подписью."))}
+    Ok(f)
+}
+/// Copy only from a locked, exact matching file. No name-based trust:
+/// its size and SHA must match the new signed manifest before *and* after
+/// copying. Missing/changed local files are always downloaded instead.
+fn copy_reusable(source:&Path,dest:&Path,name:&str,m:&crate::release_signature::Manifest,cancel:&AtomicBool)->Result<bool>{
+    let Ok(mut f)=open_read(source)else{return Ok(false)};
+    let size=f.metadata().map_err(|e|e.to_string())?.len();
+    if size!=*m.sizes.get(name).ok_or("Компонент вне манифеста")?{return Ok(false)}
+    // SHA calculation on the locked handle; cancel between bounded reads.
+    struct ReadCancel<'a>{f:&'a mut File,stop:&'a AtomicBool}
+    impl Read for ReadCancel<'_>{fn read(&mut self,b:&mut [u8])->std::io::Result<usize>{if self.stop.load(std::sync::atomic::Ordering::Acquire){return Err(std::io::Error::other("cancelled"))}self.f.read(b)}}
+    let digest=crate::update_winfile::sha256(&mut ReadCancel{f:&mut f,stop:cancel})?;if !m.matches_member(name,size,digest){return Ok(false)}
+    f.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;let mut out=create_file(dest)?;
+    let len=std::io::copy(&mut ReadCancel{f:&mut f,stop:cancel},&mut out).map_err(|e|ioerr("Не удалось скопировать компонент",e))?;
+    if len!=size{return Err("Размер локальной копии изменился.".into())}
+    out.sync_all().map_err(|e|e.to_string())?;drop(out);validated_member(dest,name,m)?;Ok(true)
+}
+fn clear_new(dest:&Path)->Result<()>{
+    let locks=crate::update_winfile::lock_dirs(dest)?;
+    for item in fs::read_dir(dest).map_err(|e|e.to_string())?{
+        let item=item.map_err(|e|e.to_string())?;let path=item.path();
+        if item.file_name().to_str().is_none_or(|n|!FILES.contains(&n))||!regular(&path){return Err("Папка компонентов содержит неизвестный файл.".into())}
+        fs::remove_file(path).map_err(|e|e.to_string())?;
+    }
+    drop(locks);fs::remove_dir(dest).map_err(|e|e.to_string())
+}
+fn prepare_members(root:&Path,stage:&Path,m:&crate::release_signature::Manifest,progress:&AtomicU64,cancel:&AtomicBool)->Result<bool>{
+    let complete=prepare_members_with(root,stage,m,progress,cancel,|name,out,base|update_http::download_member(&m.release,m,name,out,progress,cancel,base))?;
+    if complete{verify_members(&stage.join("new"),m,false)?;progress.store(m.release.size,std::sync::atomic::Ordering::Release);}
+    Ok(complete)
+}
+fn prepare_members_with(root:&Path,stage:&Path,m:&crate::release_signature::Manifest,progress:&AtomicU64,cancel:&AtomicBool,mut fetch:impl FnMut(&'static str,&mut dyn Write,u64)->Result<bool>)->Result<bool>{
+    let _source_dirs=crate::update_winfile::lock_dirs(root)?;
+    let dest=stage.join("new");fs::create_dir(&dest).map_err(|e|e.to_string())?;
+    let locks=crate::update_winfile::lock_dirs(&dest)?;
+    let mut staged=0u64;
+    for name in FILES{
+        cancelled(cancel)?;let target=dest.join(name);
+        if !copy_reusable(&root.join(name),&target,name,m,cancel)?{
+            let mut out=create_file(&target)?;
+            if !fetch(name,&mut out,staged)?{
+                // Only 404 means an older signed release with no optional
+                // member transport. Discard only the owned staged names and
+                // fall back to the original, fully verified ZIP protocol.
+                drop(out);drop(locks);clear_new(&dest)?;progress.store(0,std::sync::atomic::Ordering::Release);return Ok(false)
+            }
+            out.sync_all().map_err(|e|e.to_string())?;drop(out);validated_member(&target,name,m)?;
+        }
+        staged=staged.checked_add(m.sizes[name]).ok_or("Размер обновления превышен.")?;
+        progress.store(staged,std::sync::atomic::Ordering::Release);
+    }
+    cancelled(cancel)?;verify_member_set(&dest,m)?;Ok(true)
+}
+fn verify_member_set(dest:&Path,m:&crate::release_signature::Manifest)->Result<Vec<File>>{
+    let _locks=crate::update_winfile::lock_dirs(dest)?;
+    let names=fs::read_dir(dest).map_err(|e|e.to_string())?.take(FILES.len()+1).collect::<std::result::Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+    if names.len()!=FILES.len()||names.iter().any(|e|e.file_name().to_str().is_none_or(|n|!FILES.contains(&n))){return Err("Неверный полный набор компонентов обновления.".into())}
+    FILES.into_iter().map(|name|validated_member(&dest.join(name),name,m)).collect()
+}
+fn verify_members(dest:&Path,m:&crate::release_signature::Manifest,probe:bool)->Result<crate::runtime_ownership::Ownership>{
+    let _locks=crate::update_winfile::lock_dirs(dest)?;
+    // Hold the exact executable AND every DLL with no write/delete share
+    // through the independent runtime probe. Neither can be replaced
+    // between verification and CreateProcess/module load.
+    let _files=verify_member_set(dest,m)?;
+    if crate::update_winfile::file_version(&dest.join("Hadal.exe"))?!=m.release.version||crate::update_winfile::file_product(&dest.join("Hadal.exe"))?!="Hadal"{return Err("Версия или имя Hadal.exe не совпали с подписанным релизом".into())}
+    if probe{crate::update_winfile::probe_runtime(dest)?;}
+    Ok(crate::runtime_ownership::Ownership{version:m.release.version,hashes:m.files.clone()})
+}
 pub fn prepare(rel:&Release,progress:&AtomicU64,cancel:&AtomicBool)->Result<PathBuf>{
     crate::prerequisites::ensure()?;
     let root=install_root()?;
@@ -123,11 +197,13 @@ pub fn prepare(rel:&Release,progress:&AtomicU64,cancel:&AtomicBool)->Result<Path
         marker(&stage,"owner")?;
         let _dirs=crate::update_winfile::lock_dirs(&stage)?;
         let _operation=lock(&stage)?;
-        let signed=update_http::signed(rel,cancel)?;write_new(&stage.join("manifest"),&signed.manifest)?;write_new(&stage.join("signature"),&signed.signature)?;
-        let mut f=create_file(&stage.join(PACKAGE))?;
-        update_http::download(rel,&mut f,progress,cancel)?;
-        f.sync_all().map_err(|e|ioerr("Не удалось завершить загрузку",e))?;drop(f);
-        verify_zip(&stage,rel)?;
+        let signed=update_http::signed(rel,cancel)?;let manifest=signed.check(rel)?;write_new(&stage.join("manifest"),&signed.manifest)?;write_new(&stage.join("signature"),&signed.signature)?;
+        if !prepare_members(&root,&stage,&manifest,progress,cancel)?{
+            let mut f=create_file(&stage.join(PACKAGE))?;
+            update_http::download(rel,&mut f,progress,cancel)?;
+            f.sync_all().map_err(|e|ioerr("Не удалось завершить загрузку",e))?;drop(f);
+            verify_zip(&stage,rel)?;
+        }
         if cancel.load(std::sync::atomic::Ordering::Acquire){return Err("Обновление отменено".into())}
         copy_locked(&root.join("Hadal.exe"),&stage.join(WORKER),update_data::MAX_PACKAGE)?;
         Ok(())
@@ -185,22 +261,22 @@ fn wait_exit(parent:&Parent,stage:&Path,require_commit:bool)->Result<()>{
 }
 fn extract(stage:&Path,rel:&Release)->Result<crate::runtime_ownership::Ownership>{
     let signature=crate::release_signature::Signed{manifest:read_bounded(&stage.join("manifest"),8192)?,signature:read_bounded(&stage.join("signature"),384)?}.check(rel)?;
+    // Independent helper re-verifies signature and every byte of the final
+    // staged exact runtime set before probing or touching the installation.
+    if !stage.join(PACKAGE).exists(){
+        let dest=stage.join("new");return verify_members(&dest,&signature,true)
+    }
     let mut f=verify_zip(stage,rel)?;
     let entries=update_data::stored_entries(&mut f).ok_or("Недопустимый формат ZIP обновления")?;
     let dest=stage.join("new");fs::create_dir(&dest).map_err(|e|ioerr("Не удалось создать папку извлечения",e))?;
     let _dest=crate::update_winfile::lock_dirs(&dest)?;
-    let mut hashes=crate::runtime_ownership::Hashes::new();
     for entry in entries{
         if signature.sizes[entry.name]!=entry.size{return Err("Размер файла не совпал с подписью.".into())}
         let path=dest.join(entry.name);let mut out=create_file(&path)?;
         entry.copy_to(&mut f,&mut out,||false).map_err(|e|ioerr("Не удалось извлечь ZIP",e))?;
         out.sync_all().map_err(|e|ioerr("Не удалось сохранить файл обновления",e))?;drop(out);
-        hashes.insert(entry.name,file_hash(&path)?);
     }
-    if hashes!=signature.files{return Err("Хэши файлов не совпали с подписью.".into())}
-    if crate::update_winfile::file_version(&dest.join("Hadal.exe"))?!=rel.version||crate::update_winfile::file_product(&dest.join("Hadal.exe"))?!="Hadal"{return Err("Версия или имя Hadal.exe не совпали с релизом GitHub".into())}
-    crate::update_winfile::probe_runtime(&dest)?;
-    Ok(crate::runtime_ownership::Ownership{version:rel.version,hashes})
+    verify_members(&dest,&signature,true)
 }
 fn backup(root:&Path,stage:&Path,receipt:&crate::runtime_ownership::Ownership)->Result<crate::installer_data::Journal>{
     let original=crate::runtime_ownership::verify_existing(root,current(),false)?;
@@ -279,10 +355,10 @@ fn restart_new(root:&Path,stage:&Path)->Result<()>{
 fn install(root:&Path,stage:&Path,receipt:crate::runtime_ownership::Ownership)->Result<()>{
     let _op=crate::runtime_ownership::Operation::acquire(root)?;
     let _new=crate::update_winfile::lock_dirs(&stage.join("new"))?;
-    if !crate::prerequisites::vc_ready()||!crate::prerequisites::media_ready(){return Err("Системные компоненты недоступны.".into())}
+    if !crate::prerequisites::vc_ready(){return Err("Системные компоненты недоступны.".into())}
     let journal=match backup(root,stage,&receipt){Ok(j)=>j,Err(e)=>{if marker(stage,"done").is_ok(){drop(_op);let _=restart_old(root);}return Err(format!("Обновление не начато. {e}"))}};
     let apply=(||->Result<()>{check_recovery(root,stage,&journal)?;
-    for name in update_data::install_order(){if current_hash(&root.join(name))?!=journal.before[name]{return Err(format!("Файл {name} изменился."))}let source=stage.join("new").join(name);if file_hash(&source)?!=receipt.hashes[name]{return Err("Проверенный файл изменился.".into())}move_replace(&source,&root.join(name))?;}
+    for name in update_data::install_order(){if current_hash(&root.join(name))?!=journal.before[name]{return Err(format!("Файл {name} изменился."))}let source=stage.join("new").join(name);if file_hash(&source)?!=receipt.hashes[name]{return Err("Проверенный файл изменился.".into())}if journal.before[name]!=Some(receipt.hashes[name]){move_replace(&source,&root.join(name))?;}}
     if crate::runtime_ownership::collect(root,receipt.version)?!=receipt{return Err("Установленные файлы изменились.".into())}Ok(())})();
     if let Err(e)=apply{if restore(root,stage,&journal).is_ok(){marker(stage,"done")?;drop(_op);let _=restart_old(root);return Err(format!("Восстановлена прежняя версия. {e}"))}return Err(format!("Резерв сохранён, восстановление требует проверки. {e}"))}
     match restart_new(root,stage){
@@ -419,5 +495,38 @@ pub fn recovery()->i32{match recover_inner(){Ok(())=>0,Err(e)=>{alert(&e);2}}}
  }
  #[test]fn stages_clean_orphan_and_done_but_preserve_unknown(){
  let root=temp();let orphan=root.join(".hadal-update-1-1");let done=root.join(".hadal-update-2-2");let unknown=root.join(".hadal-update-3-3");for p in [&orphan,&done,&unknown]{fs::create_dir(p).unwrap();}marker(&orphan,"owner").unwrap();fs::write(orphan.join(PACKAGE),b"partial").unwrap();marker(&done,"owner").unwrap();marker(&done,"backup-complete").unwrap();marker(&done,"done").unwrap();fs::write(unknown.join("personal.txt"),b"preserve").unwrap();maintenance(&root).unwrap();assert!(!orphan.exists()&&!done.exists());assert_eq!(fs::read(unknown.join("personal.txt")).unwrap(),b"preserve");fs::remove_file(unknown.join("personal.txt")).unwrap();fs::remove_dir(unknown).unwrap();fs::remove_dir(root).unwrap();
+ }
+}
+
+#[cfg(test)]
+mod member_transport_tests{
+ use super::*;
+ #[test]fn changed_member_bytes_only_legacy_fallback_and_tamper(){
+    use std::collections::BTreeMap;
+    let stamp=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();let root=std::env::temp_dir().join(format!("Hadal-update-transport-{}-{stamp}",process::id()));fs::create_dir(&root).unwrap();
+    let mut payloads=BTreeMap::new();let mut hashes=BTreeMap::new();let mut sizes=BTreeMap::new();
+    for (i,name) in FILES.iter().enumerate(){let n=if *name=="Hadal.exe"{8192}else{64*1024};let bytes=vec![(i+1)as u8;n];sizes.insert(*name,n as u64);hashes.insert(*name,crate::update_winfile::sha256(&mut &bytes[..]).unwrap());payloads.insert(*name,bytes);fs::write(root.join(name),&payloads[name]).unwrap();}
+    let full=sizes.values().sum::<u64>()+1024;let m=crate::release_signature::Manifest{release:Release{version:Version([0,0,2,1]),digest:[0;32],size:full},commit:"00".repeat(20),installer_size:1,installer_digest:[0;32],files:hashes,sizes};
+    let stop=AtomicBool::new(false);let progress=AtomicU64::new(0);let stage=root.join("staging");fs::create_dir(&stage).unwrap();
+    // Same-size changed executable; the remaining seven runtime files are
+    // exact digest matches. The transport receives actual body bytes only.
+    fs::write(root.join("Hadal.exe"),vec![0u8;8192]).unwrap();let mut fetched=vec![];let mut body_bytes=0usize;
+    assert!(prepare_members_with(&root,&stage,&m,&progress,&stop,|name,out,_|{fetched.push(name);out.write_all(&payloads[name]).unwrap();body_bytes+=payloads[name].len();Ok(true)}).unwrap());
+    assert_eq!(fetched,vec!["Hadal.exe"]);assert_eq!(body_bytes,8192);assert!((body_bytes as u64)<full/10);
+    // Actual staged set fails if any reused byte is altered.
+    fs::write(stage.join("new").join("tdjson.dll"),vec![0;64*1024]).unwrap();assert!(verify_member_set(&stage.join("new"),&m).is_err());clear_new(&stage.join("new")).unwrap();
+    fs::write(root.join("tdjson.dll"),vec![0;64*1024]).unwrap();let mut fetched=vec![];let mut body_bytes=0;
+    assert!(prepare_members_with(&root,&stage,&m,&progress,&stop,|name,out,_|{fetched.push(name);out.write_all(&payloads[name]).unwrap();body_bytes+=payloads[name].len();Ok(true)}).unwrap());
+    assert_eq!(fetched,vec!["Hadal.exe","tdjson.dll"]);assert_eq!(body_bytes,8192+64*1024);clear_new(&stage.join("new")).unwrap();
+    // A missing local component is also never assumed identical. The
+    // normal client still refuses an incomplete/unknown installation;
+    // this staging path cannot silently omit the missing member.
+    fs::remove_file(root.join("tdjson.dll")).unwrap();let mut fetched=vec![];
+    assert!(prepare_members_with(&root,&stage,&m,&progress,&stop,|name,out,_|{fetched.push(name);out.write_all(&payloads[name]).unwrap();Ok(true)}).unwrap());assert_eq!(fetched,vec!["Hadal.exe","tdjson.dll"]);clear_new(&stage.join("new")).unwrap();
+    fs::write(root.join("tdjson.dll"),&payloads["tdjson.dll"]).unwrap();
+    assert!(!prepare_members_with(&root,&stage,&m,&progress,&stop,|_,_,_|Ok(false)).unwrap());assert!(!stage.join("new").exists());assert_eq!(progress.load(std::sync::atomic::Ordering::Acquire),0);
+    // A corrupt served member is rejected, never treated as legacy.
+    assert!(prepare_members_with(&root,&stage,&m,&progress,&stop,|name,out,_|{out.write_all(&vec![0;payloads[name].len()]).unwrap();Ok(true)}).is_err());clear_new(&stage.join("new")).unwrap();
+    fs::remove_dir(stage).unwrap();for name in FILES{fs::remove_file(root.join(name)).unwrap();}fs::remove_dir(root).unwrap();
  }
 }

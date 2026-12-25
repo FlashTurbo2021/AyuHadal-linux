@@ -43,7 +43,7 @@ pub struct Settings {
     pub thumbnails: bool,
     pub motion: bool,
     pub emoji_sound:bool,
-    pub compact_density:bool,
+    pub compact_density:bool,pub quick_reply_mouse:bool,
     pub theme:u8,
     pub text_scale:u16,pub sidebar_width:u16,pub resource_profile:u8,pub build_quiet:bool,
     pub wide_channel:bool,
@@ -61,7 +61,7 @@ impl Default for Settings {
             hotkeys:Default::default(),
             avatars: true,
             thumbnails: true,
-            motion: true,emoji_sound:false,compact_density:false,
+            motion: true,emoji_sound:false,compact_density:false,quick_reply_mouse:false,
             theme:0,text_scale:100,sidebar_width:0,resource_profile:0,build_quiet:false,wide_channel:false,center_chats:false,
             minimize_to_tray:false,close_to_tray:true,
         }
@@ -198,6 +198,7 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
             || s.ends_with(".targets.dpapi")
             || s.ends_with(".resume.dpapi")
             || s.ends_with(".bot-history.dpapi")
+            || s.ends_with(".background-notice.dpapi")
             || s.ends_with(".live-cleanup.dpapi")
             || s.ends_with(".qr-proxy-restore.dpapi")
             || s.ends_with(".secret-media-cleanup.dpapi")
@@ -206,6 +207,8 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
             || s.ends_with(".snippets.dpapi")
             || s.ends_with(".aux.dpapi")
             || s.ends_with(".aux-fence.dpapi")
+            || s.ends_with(".notice-center.dpapi")
+            || s.ends_with(".unique-local.dpapi")
     }) {
         flags |= MOVEFILE_REPLACE_EXISTING;
     }
@@ -232,9 +235,9 @@ fn decode_settings(bytes: &[u8]) -> Option<Settings> {
         hotkeys:if value.get("hotkeys").is_none(){Default::default()}else{crate::hotkey_data::Bindings::parse(&value["hotkeys"],value["ctrl_enter"].as_bool().unwrap_or(false)).ok()?},
         avatars: value["avatars"].as_bool()?,
         thumbnails: value["thumbnails"].as_bool()?,
-        motion: value["motion"].as_bool()?,emoji_sound:value["emoji_sound"]==true,compact_density:value["compact_density"]==true,
+        motion: value["motion"].as_bool()?,emoji_sound:value["emoji_sound"]==true,compact_density:value["compact_density"]==true,quick_reply_mouse:value["quick_reply_mouse"]==true,
         theme:value["theme"].as_u64().filter(|n|*n<=2).unwrap_or(1) as u8,
-        text_scale:value["text_scale"].as_u64().filter(|v|crate::visual_data::TEXT_SCALES.contains(&(*v as u16))&&*v<=125).unwrap_or(100)as u16,sidebar_width:value["sidebar_width"].as_u64().filter(|v|*v==0||(180..=600).contains(v)).unwrap_or(0)as u16,resource_profile:value["resource_profile"].as_u64().filter(|v|*v<=3).unwrap_or(0)as u8,build_quiet:value["build_quiet"]==true,
+        text_scale:value["text_scale"].as_u64().filter(|v|crate::visual_data::TEXT_SCALES.contains(&(*v as u16))&&*v<=130).unwrap_or(100)as u16,sidebar_width:value["sidebar_width"].as_u64().filter(|v|*v==0||(180..=600).contains(v)).unwrap_or(0)as u16,resource_profile:value["resource_profile"].as_u64().filter(|v|*v<=3).unwrap_or(0)as u8,build_quiet:value["build_quiet"]==true,
         wide_channel:value["wide_channel"]==true,center_chats:value["center_chats"]==true,
         minimize_to_tray:value["minimize_to_tray"]==true,close_to_tray:crate::tray_policy::close_preference(version,value["close_to_tray"].as_bool()),
     })
@@ -252,7 +255,7 @@ fn encode_settings(s: Settings) -> Result<String> {
         "wallpaper": s.wallpaper,
         "ctrl_enter":s.ctrl_enter,"hotkeys":s.hotkeys.json(),"avatars": s.avatars,
         "thumbnails": s.thumbnails,
-        "motion": s.motion,"emoji_sound":s.emoji_sound,"compact_density":s.compact_density,"theme":s.theme,"text_scale":s.text_scale,"sidebar_width":s.sidebar_width,"resource_profile":s.resource_profile,"build_quiet":s.build_quiet,"wide_channel":s.wide_channel,"center_chats":s.center_chats,"minimize_to_tray":s.minimize_to_tray,"close_to_tray":s.close_to_tray,
+        "motion": s.motion,"emoji_sound":s.emoji_sound,"compact_density":s.compact_density,"quick_reply_mouse":s.quick_reply_mouse,"theme":s.theme,"text_scale":s.text_scale,"sidebar_width":s.sidebar_width,"resource_profile":s.resource_profile,"build_quiet":s.build_quiet,"wide_channel":s.wide_channel,"center_chats":s.center_chats,"minimize_to_tray":s.minimize_to_tray,"close_to_tray":s.close_to_tray,
     })
     .to_string())
 }
@@ -290,6 +293,16 @@ pub fn qr_proxy_backup(p:&Profile,data:Option<&Value>)->Result<Value>{
     if let Some(data)=data{let mut bytes=serde_json::to_vec(data).map_err(|_|IO_ERROR)?;if bytes.len()>4*1024*1024{wipe(&mut bytes);return Err(IO_ERROR.into())}let encrypted=dpapi(&bytes,&context,true);wipe(&mut bytes);publish(&path,encrypted?.bytes())?;return Ok(Value::Null)}
     match fs::symlink_metadata(&path){Err(e)if e.kind()==ErrorKind::NotFound=>return Ok(Value::Null),Err(_)=>return Err(PROFILE_ERROR.into()),Ok(_)=>{}}
     let bytes=read_small(&path,4*1024*1024+65536)?;let clear=dpapi(&bytes,&context,false)?;serde_json::from_slice(clear.bytes()).map_err(|_|PROFILE_ERROR.into())
+}
+
+/// Explicit, DPAPI-bound consent for an inactive authenticated profile.
+pub(crate) fn background_notice(p:&Profile,data:Option<&Value>)->Result<Value>{
+    if p.bot{return Err(PROFILE_ERROR.into())}
+    let base=verify(p)?;let path=base.join(format!("{}.background-notice.dpapi",p.id));
+    let context=format!("Hadal/background-notice/v1/{}",p.id);
+    if let Some(data)=data{let mut bytes=serde_json::to_vec(data).map_err(|_|IO_ERROR)?;if bytes.len()>256*1024{wipe(&mut bytes);return Err(IO_ERROR.into())}let sealed=dpapi(&bytes,&context,true);wipe(&mut bytes);publish(&path,sealed?.bytes())?;return Ok(Value::Null)}
+    match fs::symlink_metadata(&path){Err(e)if e.kind()==ErrorKind::NotFound=>return Ok(Value::Null),Err(_)=>return Err(PROFILE_ERROR.into()),Ok(_)=>{}}
+    let bytes=read_small(&path,320*1024)?;let clear=dpapi(&bytes,&context,false)?;serde_json::from_slice(clear.bytes()).map_err(|_|PROFILE_ERROR.into())
 }
 
 pub fn live_cleanup(p:&Profile,data:Option<&Value>)->Result<Value>{
@@ -673,7 +686,7 @@ mod tests {
                 hotkeys:Default::default(),
                 avatars: false,
                 thumbnails: true,
-                motion: false,emoji_sound:true,compact_density:true,theme:2,text_scale:125,sidebar_width:420,resource_profile:3,build_quiet:true,wide_channel:true,center_chats:true,minimize_to_tray:true,close_to_tray:false,
+                motion: false,emoji_sound:true,compact_density:true,quick_reply_mouse:true,theme:2,text_scale:125,sidebar_width:420,resource_profile:3,build_quiet:true,wide_channel:true,center_chats:true,minimize_to_tray:true,close_to_tray:false,
             };
             assert_eq!(
                 decode_settings(encode_settings(s).unwrap().as_bytes()),
@@ -912,13 +925,26 @@ pub fn local_extras(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{
 }
 
 /// Separate account-bound atomic DPAPI envelopes.
-fn resume_section(p:&Profile,me:i64,name:&str,max:usize,data:Option<&Value>)->Result<Value>{
+fn resume_section_location(p:&Profile,me:i64,name:&str)->Result<(PathBuf,String,bool)>{
  let (old,context)=target_location(p,me,true)?;let path=old.with_extension(format!("{name}.dpapi"));let context=format!("{context}/{name}/v1");
- match fs::symlink_metadata(&path){Ok(m)if m.is_file()&&m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT==0=>{},Err(e)if e.kind()==ErrorKind::NotFound=>{if data.is_none(){return Ok(Value::Null)}},_=>return Err(UNSAFE_PATH.into())}
+ let exists=match fs::symlink_metadata(&path){Ok(m)if m.is_file()&&m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT==0=>true,Err(e)if e.kind()==ErrorKind::NotFound=>false,_=>return Err(UNSAFE_PATH.into())};Ok((path,context,exists))
+}
+fn resume_section(p:&Profile,me:i64,name:&str,max:usize,data:Option<&Value>)->Result<Value>{
+ let (path,context,exists)=resume_section_location(p,me,name)?;
  if let Some(v)=data{let mut b=serde_json::to_vec(v).map_err(|_|IO_ERROR)?;if b.len()>max{wipe(&mut b);return Err(IO_ERROR.into())}let enc=dpapi(&b,&context,true);wipe(&mut b);publish(&path,enc?.bytes())?;return Ok(Value::Null)}
+ if !exists{return Ok(Value::Null)}
  let b=read_small(&path,max+65536)?;let d=dpapi(&b,&context,false)?;if d.bytes().len()>max{return Err(PROFILE_ERROR.into())}serde_json::from_slice(d.bytes()).map_err(|_|PROFILE_ERROR.into())
 }
-pub fn resume_aux(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{resume_section(p,me,"aux",112*1024*1024,data)}
+pub(crate) const AUX_MAX_BYTES:usize=112*1024*1024;
+/// The already serialized profile-owned envelope has exactly the same DPAPI
+/// binding, safe path check, atomic publication and size cap as resume_aux.
+/// Its owner wipes the plaintext on every exit path.
+pub(crate) fn resume_aux_bytes(p:&Profile,me:i64,data:&[u8])->Result<()> {
+ let (path,context,_)=resume_section_location(p,me,"aux")?;if data.len()>AUX_MAX_BYTES{return Err(IO_ERROR.into())}let enc=dpapi(data,&context,true)?;publish(&path,enc.bytes())
+}
+pub(crate) fn unique_store(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{resume_section(p,me,"unique-local",4*1024*1024,data)}
+pub(crate) fn notice_center(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{resume_section(p,me,"notice-center",128*1024,data)}
+pub fn resume_aux(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{resume_section(p,me,"aux",AUX_MAX_BYTES,data)}
 pub fn resume_fence(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{resume_section(p,me,"aux-fence",8192,data)}
 fn draft_blob_dir(p:&Profile,me:i64)->Result<(PathBuf,String)>{let (old,context)=target_location(p,me,true)?;Ok((folder(old.with_extension("draft-blobs"),true)?,format!("{context}/draft-blob/v1")))}
 pub fn draft_blob_put(p:&Profile,me:i64,bytes:&[u8])->Result<String>{

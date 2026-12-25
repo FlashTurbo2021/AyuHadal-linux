@@ -78,6 +78,7 @@ registry!(
     (Newline,"newline","Новая строка",c(0x0d,SHIFT),EDIT),
     (ReplyFocused,"reply_focused","Ответить на сообщение в фокусе",c(b'R',CTRL|ALT|SHIFT),CANVAS),
     (ShortcutHelp,"shortcut_help","Справочник горячих клавиш",c(0x70,0),ALL),
+    (NoticeActions,"notice_actions","Действия с уведомлениями",c(b'N',CTRL|ALT),ALL),
 );
 pub const N:usize=SPECS.len();
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -119,7 +120,7 @@ impl Bindings{
             out.0[s.action as usize]=raw;
         }
         if !map.contains_key("work_points")&&!out.conflicts(Action::WorkPoints,DEFAULT,ctrl_enter).is_empty(){out.0[Action::WorkPoints as usize]=DISABLED;}
-        for action in [Action::ReplyFocused,Action::ShortcutHelp]{if !map.contains_key(spec(action).id)&&!out.conflicts(action,DEFAULT,ctrl_enter).is_empty(){out.0[action as usize]=DISABLED;}}
+        for action in [Action::ReplyFocused,Action::ShortcutHelp,Action::NoticeActions]{if !map.contains_key(spec(action).id)&&!out.conflicts(action,DEFAULT,ctrl_enter).is_empty(){out.0[action as usize]=DISABLED;}}
         out.validate(ctrl_enter)?;Ok(out)
     }
 }

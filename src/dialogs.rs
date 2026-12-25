@@ -13,14 +13,18 @@ pub struct Dialog {
     pub can_send: bool,
 }
 
+// Text is by far the common case. Rare article/service/media/card/reply
+// payloads are individually allocated only when present, rather than taking
+// their maximum inline size in every retained text row. Clone/eq semantics
+// are identical; no media or rights metadata is dropped.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Message {
     pub forwarded:crate::text_data::ForwardOrigin,
     pub format: Value,
-    pub article: Option<crate::articles::Preview>,
-    pub special: Option<crate::service_messages::Special>,
+    pub article: Option<Box<crate::articles::Preview>>,
+    pub special: Option<Box<crate::service_messages::Special>>,
     pub album_id:i64,
-    pub card:Option<crate::media_card::Card>,
+    pub card:Option<Box<crate::media_card::Card>>,
     pub id: i64,
     pub chat_id: i64,
     pub out: bool,
@@ -38,8 +42,8 @@ pub struct Message {
     pub failed: bool,
     pub protected: bool,
     pub plain: bool,
-    pub attachment: Option<crate::media::Attachment>,
-    pub reply: Option<crate::actions::Reply>,
+    pub attachment: Option<Box<crate::media::Attachment>>,
+    pub reply: Option<Box<crate::actions::Reply>>,
     pub edited: bool,
     pub pinned: bool,
     pub reactions: Vec<(String, i64, bool)>,
@@ -267,19 +271,19 @@ pub fn message(v: &Value) -> Option<Message> {
             if v["content"]["@type"]=="messageGroupCall"&&v["content"]["is_active"]==true&&number(&v["content"]["unique_id"]).is_some_and(|n|n!=0){data["conference_invite"]=Value::Bool(true);}
             data
         },
-        article: if restricted { None } else { crate::articles::Preview::parse(&v["content"]) },
-        special: if restricted { None } else { crate::service_messages::describe(&v["content"]) },
+        article: if restricted { None } else { crate::articles::Preview::parse(&v["content"]).map(Box::new) },
+        special: if restricted { None } else { crate::service_messages::describe(&v["content"]).map(Box::new) },
         restricted,
         archive_safe: crate::archive_data::message_allowed(v),
         local_deleted:false,local_preview:Default::default(),local_fallback:Default::default(),local_article_preview:Default::default(),local_receipt:None,
         album_id:number(&v["media_album_id"]).unwrap_or_default(),
-        card:if restricted{None}else{crate::media_card::Card::parse(&v["content"])},
+        card:if restricted{None}else{crate::media_card::Card::parse(&v["content"]).map(Box::new)},
         attachment: if restricted {
             None
         } else {
-            crate::media::Attachment::parse(&v["content"])
+            crate::media::Attachment::parse(&v["content"]).map(Box::new)
         },
-        reply: crate::actions::Reply::parse(v),
+        reply: crate::actions::Reply::parse(v).map(Box::new),
         edited: number(&v["edit_date"]).unwrap_or(0) > 0,
         pinned: v["is_pinned"] == true,
         reactions: crate::social::counts(&v["interaction_info"]),
@@ -602,4 +606,12 @@ mod tests {
         assert!(message(&json!({"id":1,"chat_id":0})).is_none());
         assert!(message(&Value::Null).is_none());
     }
+}
+
+#[cfg(test)]mod packed_message_tests{
+ use super::*;
+ #[test]fn ordinary_history_slots_are_compact_and_payload_clone_is_independent(){
+  let slot=std::mem::size_of::<crate::model::Line>();eprintln!("Native message slot {} bytes; previous inline payload slot 1296 bytes",slot);assert!(slot<=648,"at least halve common row slot");
+  let mut a=Message{attachment:Some(Box::new(crate::media::Attachment{kind:"photo".into(),caption:"original".into(),..Default::default()})),reply:Some(Box::new(crate::actions::Reply{id:7,quote:"original quote".into(),..Default::default()})),..Default::default()};let b=a.clone();assert_eq!(a,b);a.attachment.as_mut().unwrap().caption="changed".into();a.reply.as_mut().unwrap().quote="changed quote".into();assert_eq!(b.attachment.as_ref().unwrap().caption,"original");assert_eq!(b.reply.as_ref().unwrap().quote,"original quote");assert_ne!(a,b);
+ }
 }

@@ -19,6 +19,19 @@ impl State{
     fn track_range(&self)->Range{Range::new(self.track[1],self.track[1]+self.track[3],self.range.max,self.range.offset,self.range.older,self.range.newer)}
     pub fn clear(&mut self){*self=Self::default();}
     pub fn clear_partial(&mut self){let deferred=self.deferred.take();self.clear();self.deferred=deferred;}
+    /// A geometry-compatible scrollbar is still stale if an anchored page
+    /// replacement has discarded every row it describes. Check identities,
+    /// not min/max: Telegram IDs can be noncontiguous and albums are grouped.
+    pub fn overlaps_live_rows(&self,chat:&Chat)->bool{
+        self.anchors.iter().any(|a|chat.recent.iter().any(|row|row.data.id==a.id&&!row.data.local_deleted))
+    }
+    pub fn retain_partial(&mut self,m:&Model,g:Geo,top:i32,bottom:i32,offset:i32,older:bool,newer:bool){
+        if !self.valid(m,g)||self.range.top!=top||self.range.bottom!=bottom{self.clear_partial();return}
+        // Previous full measurement can provide a track while incremental
+        // geometry builds, but never retain stale navigation flags or offset.
+        self.range.offset=offset.clamp(0,self.range.max);self.range.older=older;self.range.newer=newer;
+        self.jump=(newer||offset>12).then_some([g.w-70,bottom-53,JUMP_W,40]).filter(|r|r[1]>=top+4&&r[0]>g.side+10);
+    }
     pub fn cancel_deferred(&mut self){self.deferred=None;}
     pub fn deferred_for(&self,m:&Model)->bool{let scope=DeferredScope::new(m);self.deferred.as_ref().is_some_and(|d|Some(&d.scope)==scope.as_ref())}
     fn defer(&mut self,m:&Model,previous:i32,requested:i32,edge:bool){let Some(scope)=DeferredScope::new(m)else{return};let initial=self.deferred.as_ref().filter(|d|d.scope==scope).map_or(previous,|d|d.initial);self.deferred=Some(Deferred{scope,initial,previous,requested,edge,posted:false,notified:false});}
@@ -37,7 +50,7 @@ impl App{
     pub fn history_jump_visible(&self)->bool{self.nav.scroll.borrow().show_jump()}
     #[cfg(test)] pub fn history_test_track(&self)->Option<[i32;4]>{let s=self.nav.scroll.borrow();(s.range.max>0).then_some(s.track)}
     pub fn history_jump_rect(&self)->Option<[i32;4]>{let m=self.model.try_borrow().ok()?;let s=self.nav.scroll.borrow();if s.valid(&m,self.geo.get()){s.jump}else{None}}
-    pub unsafe fn history_scroll_draw(&self,p:&Pen,t:&view::Theme){let s=self.nav.scroll.borrow();let [x,y,w,h]=s.track;if h>0&&(s.range.max>0||s.range.older||s.range.newer){let track=s.track_range();let(min,th)=track.thumb(THUMB_MIN);let track_color=if s.hover||s.drag.is_some(){t.field}else{crate::spoiler_data::mix(t.wall,t.field,160)};p.pill(x+3,y,w-5,h,4,track_color,t.wall);let thumb=if s.drag.is_some(){t.accent}else if s.hover{t.secondary}else{crate::spoiler_data::mix(t.wall,t.secondary,135)};if th>0{p.pill(x+2,min,w-3,th,4,thumb,track_color);}if s.range.older{p.fill(x+1,y-3,w-1,2,t.secondary);}if s.range.newer{p.fill(x+1,y+h+1,w-1,2,t.secondary);}}
+    pub unsafe fn history_scroll_draw(&self,p:&Pen,t:&view::Theme){let s=self.nav.scroll.borrow();let [x,y,w,h]=s.track;if h>0&&(s.range.max>0||s.range.older||s.range.newer){let track=s.track_range();let(min,th)=track.thumb(THUMB_MIN);let track_color=if s.hover||s.drag.is_some(){t.field}else{crate::spoiler_data::mix(t.wall,t.field,160)};p.pill(x+3,y,w-5,h,4,track_color,t.wall);let thumb=if s.drag.is_some(){t.accent}else if s.hover{t.secondary}else{crate::spoiler_data::mix(t.wall,t.secondary,135)};if th>0&&s.range.max>0{p.pill(x+2,min,w-3,th,4,thumb,track_color);}if s.range.older{p.fill(x+1,y-3,w-1,2,t.secondary);}if s.range.newer{p.fill(x+1,y+h+1,w-1,2,t.secondary);}}
         if let Some([x,y,w,h])=s.jump{p.pill(x,y,w,h,19,t.field,t.wall);p.text(x,y,w,h-6,"↓",NAME,t.ink,DT_CENTER);if s.range.newer{p.fill(x+w/2-2,y+h-8,4,3,t.accent);} }
     }
     unsafe fn scroll_redraw(&self){let r=self.history_region(&self.model.borrow());InvalidateRect(self.hwnd,&r,0);}
@@ -80,7 +93,7 @@ impl App{
     #[cfg(test)] pub fn history_test_thumb(&self)->(i32,i32){self.nav.scroll.borrow().track_range().thumb(THUMB_MIN)}
     pub fn history_retry_rect(&self,m:&Model)->Option<[i32;4]>{let c=m.selected()?;if c.retry.is_none()||c.loading{return None}let g=self.geo.get();let top=HEAD+self.pinned_height(m)+self.chat_tabs_height(m)+self.reading_filter_height(m);Some(crate::composer_geometry::retry_rect(g.w,g.side,top))}
     pub fn history_header_available(&self,m:&Model)->bool{let Some(c)=m.selected()else{return false};let g=self.geo.get();g.w-g.side>=365&&(self.nav_seek_active()||self.nav_can_back()||self.nav_can_forward()||crate::navigation::unread_boundary(c).is_some_and(|(_,n)|n>0)||c.newer||self.scroll.get()>12||self.history_leave_position(m).is_some())}
-    pub fn history_header_rect(&self)->[i32;4]{let g=self.geo.get();[g.w-193,18,34,38]}
+    pub fn history_header_rect(&self)->[i32;4]{let m=self.model.borrow();[self.header_action_x(&m,75),18,34,38]}
     pub fn history_header_hit(&self,m:&Model,x:i32,y:i32)->bool{self.history_header_available(m)&&contains(self.history_header_rect(),x,y)}
     pub unsafe fn history_header_draw(&self,p:&Pen,m:&Model,t:&view::Theme){if !self.history_header_available(m){return}let [x,y,w,h]=self.history_header_rect();p.pill(x,y,w,h,10,t.field,t.base);p.text(x,y,w,h,if self.nav_seek_active(){"…"}else if self.nav_can_back(){"↶"}else if self.nav_can_forward(){"↷"}else{"↕"},BOLD,t.ink,DT_CENTER);}
 }

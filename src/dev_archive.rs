@@ -13,17 +13,34 @@ const MAX_OBSERVED:usize=16384;
 // of headroom for drafts/account data; an original bitmap may use up to 8 MiB.
 const MAX_BYTES:usize=48*1024*1024;
 #[derive(Default)]
-pub struct State{pub deleted:bool,pub edited:bool,rows:VecDeque<Arc<Value>>,rows_bytes:usize,row_base:u64,row_meta:VecDeque<(usize,u8)>,row_ranks:[BTreeSet<u64>;3],row_lookup:BTreeMap<Key,BTreeSet<u64>>,row_reply:BTreeMap<Key,BTreeSet<u64>>,candidate_reply:BTreeMap<Key,BTreeSet<Key>>,images:RefCell<BTreeMap<Key,(Arc<str>,Arc<str>,Arc<str>)>>,edits:archive_data::EditTracker,observed:BTreeMap<Key,(u64,Arc<Value>)>,clock:u64,bytes:usize,pub policy:Policy,pub dirty:bool,verify_at:BTreeMap<i64,std::time::Instant>,last_verify:Option<std::time::Instant>,deferred:VecDeque<(std::time::Instant,Value)>,revision:u64,ghost_index:RefCell<(u64,BTreeMap<(i64,i32),BTreeMap<(i64,i64),Arc<Value>>>,BTreeMap<Key,(i64,i64)>)>,ghost_cursor:RefCell<BTreeMap<(i64,i32),(i64,i64)>>,candidate_meta:BTreeMap<Key,(usize,u8)>,candidate_age:BTreeSet<(u64,Key)>,candidate_rank:[BTreeSet<(u64,Key)>;3],file_index:BTreeMap<i64,BTreeSet<Key>>,capture:Option<CaptureLane>,capture_backlog:BTreeMap<i64,CaptureRequest>,capture_pending:BTreeSet<i64>}
+pub struct State{pub deleted:bool,pub edited:bool,rows:VecDeque<Arc<Value>>,rows_bytes:usize,row_base:u64,row_meta:VecDeque<(usize,u8)>,row_ranks:[BTreeSet<u64>;3],row_lookup:BTreeMap<Key,BTreeSet<u64>>,row_reply:BTreeMap<Key,BTreeSet<u64>>,candidate_reply:BTreeMap<Key,BTreeSet<Key>>,images:RefCell<BTreeMap<Key,(Arc<str>,Arc<str>,Arc<str>)>>,edits:archive_data::EditTracker,observed:BTreeMap<Key,(u64,Arc<Value>)>,clock:u64,bytes:usize,pub policy:Policy,pub dirty:bool,verify_at:BTreeMap<i64,std::time::Instant>,last_verify:Option<std::time::Instant>,deferred:VecDeque<(std::time::Instant,Value)>,revision:u64,ghost_versions:BTreeMap<i64,u64>,ghost_counts:BTreeMap<i64,usize>,ghost_cross:BTreeMap<i64,BTreeMap<i64,usize>>,ghost_clock:u64,ghost_index:RefCell<(u64,BTreeMap<(i64,i32),BTreeMap<(i64,i64),Arc<Value>>>,BTreeMap<Key,(i64,i64)>)>,ghost_cursor:RefCell<BTreeMap<(i64,i32),(i64,i64)>>,candidate_meta:BTreeMap<Key,(usize,u8)>,candidate_age:BTreeSet<(u64,Key)>,candidate_rank:[BTreeSet<(u64,Key)>;3],file_index:BTreeMap<i64,BTreeSet<Key>>,capture:Option<CaptureLane>,capture_backlog:BTreeMap<i64,CaptureRequest>,capture_pending:BTreeSet<i64>}
+/// Exact active-chat projection: unrelated archives and unrelated policy
+/// metadata cannot discard an already measured active history. Cross-chat
+/// quote authorization remains explicit, not represented by a global epoch.
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+pub struct Projection{generation:u64,allowed:bool,cross:Vec<(i64,bool)>}
 #[derive(Default)]pub struct GhostSlice{pub lines:Vec<model::Line>,pub range:Option<((i64,i64),(i64,i64))>,pub older:bool,pub newer:bool}
-pub struct ArchiveSnapshot{deleted:bool,edited:bool,rows:Vec<Arc<Value>>,candidates:Vec<(Key,u64,Arc<Value>)>}
-impl ArchiveSnapshot{pub fn packet(&self)->Value{json!({"scope":"all_ordinary","deleted":self.deleted,"edited":self.edited,"rows":self.rows.iter().map(Arc::as_ref).collect::<Vec<_>>(),"candidates":self.candidates.iter().map(|(k,n,v)|json!({"chat":k.0,"id":k.1,"order":n,"data":v.as_ref()})).collect::<Vec<_>>()})}}
+pub struct ArchiveSnapshot{deleted:bool,edited:bool,rows:Vec<Arc<Value>>,candidates:Vec<(Key,u64,Arc<Value>)>,byte_hint:usize}
+impl ArchiveSnapshot{
+    pub(crate) fn byte_hint(&self)->usize{self.byte_hint}
+    #[cfg(test)] pub fn packet(&self)->Value{json!({"scope":"all_ordinary","deleted":self.deleted,"edited":self.edited,"rows":self.rows.iter().map(Arc::as_ref).collect::<Vec<_>>(),"candidates":self.candidates.iter().map(|(k,n,v)|json!({"chat":k.0,"id":k.1,"order":n,"data":v.as_ref()})).collect::<Vec<_>>()})}
+    /// Serialize the exact existing schema without cloning every immutable
+    /// row or its possibly large encoded image strings into an intermediate DOM.
+    pub(crate) fn write_packet(&self,out:&mut impl std::io::Write)->std::io::Result<()>{
+        write!(out,"{{\"scope\":\"all_ordinary\",\"deleted\":{},\"edited\":{},\"rows\":[",self.deleted,self.edited)?;
+        for (i,row) in self.rows.iter().enumerate(){if i!=0{out.write_all(b",")?;}serde_json::to_writer(&mut *out,row.as_ref()).map_err(std::io::Error::other)?;}
+        out.write_all(b"],\"candidates\":[")?;
+        for (i,(k,n,row)) in self.candidates.iter().enumerate(){if i!=0{out.write_all(b",")?;}write!(out,"{{\"chat\":{},\"id\":{},\"order\":{},\"data\":",k.0,k.1,n)?;serde_json::to_writer(&mut *out,row.as_ref()).map_err(std::io::Error::other)?;out.write_all(b"}")?;}
+        out.write_all(b"]}")
+    }
+}
 struct CaptureRequest{file:i64,path:String,keys:Vec<(Key,u64)>}
 struct CaptureResult{request:CaptureRequest,image:Option<String>}
 struct CaptureLane{tx:mpsc::SyncSender<CaptureRequest>,rx:mpsc::Receiver<CaptureResult>,stop:Arc<AtomicBool>}
 impl Drop for CaptureLane{fn drop(&mut self){self.stop.store(true,Ordering::Release);}}
 impl CaptureLane{fn new(hwnd:usize)->Option<Self>{let(tx,input)=mpsc::sync_channel::<CaptureRequest>(4);let(out,rx)=mpsc::sync_channel(2);let stop=Arc::new(AtomicBool::new(false));let cancel=stop.clone();
  if std::thread::Builder::new().name("Hadal archive image".into()).spawn(move||{while let Ok(request)=input.recv(){if cancel.load(Ordering::Acquire){break}let image=local_picture(&request.path);if cancel.load(Ordering::Acquire){break}if out.send(CaptureResult{request,image}).is_err(){break}unsafe{PostMessageW(hwnd as HWND,network::NEW,0,0);}}}).is_err(){return None}Some(Self{tx,rx,stop})}}
-fn size(v:&Value)->usize{
+pub(crate) fn size(v:&Value)->usize{
  fn str_size(s:&str)->usize{2+s.len()+s.bytes().map(|b|match b{92|34|10|13|9=>1,0..=31=>5,_=>0}).sum::<usize>()}
  match v{Value::Null=>4,Value::Bool(b)=>if *b{4}else{5},Value::Number(n)=>n.to_string().len(),Value::String(s)=>str_size(s),Value::Array(a)=>2+a.iter().map(size).sum::<usize>()+a.len().saturating_sub(1),Value::Object(o)=>2+o.iter().map(|(k,x)|str_size(k)+1+if matches!(k.as_str(),"preview"|"fallback")&&x.as_str().is_some_and(|s|s.len()>4096){x.as_str().unwrap().len()+2}else{size(x)}).sum::<usize>()+o.len().saturating_sub(1)}
 }
@@ -31,16 +48,22 @@ fn image_refs(row:&Value)->BTreeSet<i64>{let mut ids=BTreeSet::new();for field i
 fn reply_source(row:&Value,chat:i64)->Option<Key>{let id=live::number(&row["reply"]["id"]);if id<=0{return None}let src=live::number(&row["reply"]["chat"]);Some((if src==0{chat}else{src},id))}
 fn neutral_reply(v:&mut Value){if v["reply"].is_object(){v["reply"]["quote"]=json!("");v["reply"]["sender"]=json!(0);v["reply"]["name"]=json!("");v["reply"]["label"]=json!("Исходное сообщение недоступно");}}
 impl State{
-    pub fn snapshot_packet(&self)->ArchiveSnapshot{ArchiveSnapshot{deleted:self.deleted,edited:self.edited,rows:self.rows.iter().cloned().collect(),candidates:if self.deleted||self.edited{self.observed.iter().map(|(&k,(n,v))|(k,*n,v.clone())).collect()}else{vec![]}}}
-    pub fn packet(&self)->Value{self.snapshot_packet().packet()}
-    pub fn load(v:&Value)->Self{
+    pub fn snapshot_packet(&self)->ArchiveSnapshot{ArchiveSnapshot{deleted:self.deleted,edited:self.edited,byte_hint:self.rows_bytes.saturating_add(if self.deleted||self.edited{self.bytes}else{0}).saturating_add(self.observed.len().saturating_mul(100)).saturating_add(1024),rows:self.rows.iter().cloned().collect(),candidates:if self.deleted||self.edited{self.observed.iter().map(|(&k,(n,v))|(k,*n,v.clone())).collect()}else{vec![]}}}
+    #[cfg(test)] pub fn packet(&self)->Value{self.snapshot_packet().packet()}
+    #[cfg(test)] pub fn load(v:&Value)->Self{Self::load_owned(v.clone())}
+    pub fn load_owned(mut v:Value)->Self{
+        if !v.is_object(){config::clear_value(&mut v);return Self::default()}
         // A per-chat opt-in from build.12 must not silently enable account-wide recording.
         let global=v["scope"]=="all_ordinary";
         let mut s=Self{deleted:global&&v["deleted"]==true,edited:global&&v["edited"]==true,..Default::default()};
-        if let Some(rows)=v["rows"].as_array(){for row in rows.iter().skip(rows.len().saturating_sub(MAX_ROWS)){if row.is_object()&&live::number(&row["chat"])!=0&&!crate::secret_data::is_secret(live::number(&row["chat"])){s.push_row(Arc::new(row.clone()));}}}
+        let take_rows=|v:&mut Value|match std::mem::take(v){Value::Array(a)=>a,mut other=>{config::clear_value(&mut other);Vec::new()}};
+        let mut rows=take_rows(&mut v["rows"]);
+        let skip=rows.len().saturating_sub(MAX_ROWS);for mut row in rows.drain(..skip){config::clear_value(&mut row);}
+        for mut row in rows{if row.is_object()&&live::number(&row["chat"])!=0&&!crate::secret_data::is_secret(live::number(&row["chat"])){s.push_row(Arc::new(row));}else{config::clear_value(&mut row);}}
         s.trim_rows(MAX_BYTES);
-        if global&&(s.deleted||s.edited){let mut raw=v["candidates"].as_array().cloned().unwrap_or_default();raw.sort_by_key(|v|v["order"].as_u64().unwrap_or_default());for entry in raw.into_iter().rev().take(MAX_OBSERVED).collect::<Vec<_>>().into_iter().rev(){let k=(live::number(&entry["chat"]),live::number(&entry["id"]));let data=entry["data"].clone();if k.0!=0&&k.1>0&&(!data["previous"].as_str().unwrap_or_default().is_empty()||data["media"].is_object()||data["summary"].as_str().is_some_and(|t|!t.is_empty()))&&data["previous"].as_str().unwrap_or_default().len()<=32768&&!crate::secret_data::is_secret(k.0){s.observe(k,data);}}}
-        s.dirty=false;s.changed_rows();s
+        if global&&(s.deleted||s.edited){let mut raw=take_rows(&mut v["candidates"]);raw.sort_by_key(|v|v["order"].as_u64().unwrap_or_default());let skip=raw.len().saturating_sub(MAX_OBSERVED);for mut entry in raw.drain(..skip){config::clear_value(&mut entry);}
+            for mut entry in raw{if !entry.is_object(){config::clear_value(&mut entry);continue}let k=(live::number(&entry["chat"]),live::number(&entry["id"]));let mut data=std::mem::take(&mut entry["data"]);if k.0!=0&&k.1>0&&(!data["previous"].as_str().unwrap_or_default().is_empty()||data["media"].is_object()||data["summary"].as_str().is_some_and(|t|!t.is_empty()))&&data["previous"].as_str().unwrap_or_default().len()<=32768&&!crate::secret_data::is_secret(k.0){s.observe(k,data);}else{config::clear_value(&mut data);}config::clear_value(&mut entry);}}
+        config::clear_value(&mut v);s.dirty=false;s.changed_rows();s
     }
     // Reverse provenance indexes cover all saved nested quote references,
     // including references in a different chat. Restricted source text is
@@ -65,10 +88,17 @@ impl State{
     fn forget(&mut self,k:Key){if let Some((n,v))=self.observed.remove(&k){self.unlink_candidate(k,n,&v);}}
     fn remove_row_image_ref(&mut self,row:&Value){self.images.get_mut().remove(&(live::number(&row["chat"]),live::number(&row["id"])));}
     fn row_key(v:&Value)->Key{(live::number(&v["chat"]),live::number(&v["id"]))}
-    fn push_row(&mut self,row:Arc<Value>){let bytes=size(&row);let rank=archive_data::row_image_rank(&row).min(2);let seq=self.row_base+self.rows.len() as u64;self.row_meta.push_back((bytes,rank));self.row_ranks[rank as usize].insert(seq);let key=Self::row_key(&row);self.row_lookup.entry(key).or_default().insert(seq);if let Some(src)=reply_source(&row,key.0){self.row_reply.entry(src).or_default().insert(seq);}self.rows_bytes+=bytes;self.rows.push_back(row);}
-    fn rebuild_rows(&mut self){let rows=std::mem::take(&mut self.rows);self.rows_bytes=0;self.row_meta.clear();self.row_base=0;self.row_lookup.clear();self.row_reply.clear();for r in &mut self.row_ranks{r.clear();}for row in rows{self.push_row(row);}}
-    fn pop_row(&mut self)->bool{let Some(row)=self.rows.pop_front()else{return false};let (bytes,rank)=self.row_meta.pop_front().expect("archive row index");let seq=self.row_base;self.row_base+=1;self.rows_bytes=self.rows_bytes.saturating_sub(bytes);self.row_ranks[rank as usize].remove(&seq);let key=Self::row_key(&row);if let Some(src)=reply_source(&row,key.0){if let Some(ids)=self.row_reply.get_mut(&src){ids.remove(&seq);if ids.is_empty(){self.row_reply.remove(&src);}}}if let Some(ids)=self.row_lookup.get_mut(&key){ids.remove(&seq);if ids.is_empty(){self.row_lookup.remove(&key);}}self.remove_row_image_ref(&row);true}
-    fn row_changed(&mut self,at:usize){let (old,rank)=self.row_meta[at];let row=&self.rows[at];let bytes=size(row);let next=archive_data::row_image_rank(row).min(2);let seq=self.row_base+at as u64;self.row_meta[at]=(bytes,next);self.row_ranks[rank as usize].remove(&seq);self.row_ranks[next as usize].insert(seq);self.rows_bytes=self.rows_bytes.saturating_sub(old).saturating_add(bytes);self.images.get_mut().remove(&Self::row_key(row));}
+    fn mark_ghost(&mut self,chat:i64){self.ghost_clock=self.ghost_clock.wrapping_add(1).max(1);self.ghost_versions.insert(chat,self.ghost_clock);}
+    fn link_ghost(&mut self,row:&Value){if row["kind"]!="delete"{return}let chat=Self::row_key(row).0;*self.ghost_counts.entry(chat).or_default()+=1;if let Some((src,_))=reply_source(row,chat).filter(|(src,_)|*src!=chat){*self.ghost_cross.entry(chat).or_default().entry(src).or_default()+=1;}self.mark_ghost(chat);}
+    fn unlink_ghost(&mut self,row:&Value){if row["kind"]!="delete"{return}let chat=Self::row_key(row).0;if let Some(n)=self.ghost_counts.get_mut(&chat){*n=n.saturating_sub(1);if *n==0{self.ghost_counts.remove(&chat);self.ghost_versions.remove(&chat);self.ghost_cross.remove(&chat);return}}
+        if let Some((src,_))=reply_source(row,chat).filter(|(src,_)|*src!=chat){if let Some(cross)=self.ghost_cross.get_mut(&chat){if let Some(n)=cross.get_mut(&src){*n=n.saturating_sub(1);if *n==0{cross.remove(&src);}}if cross.is_empty(){self.ghost_cross.remove(&chat);}}}self.mark_ghost(chat);
+    }
+    pub fn projection(&self,chat:i64)->Projection{let Some(&generation)=self.ghost_versions.get(&chat)else{return Projection::default()};Projection{generation,allowed:self.policy.allowed(chat),cross:self.ghost_cross.get(&chat).into_iter().flat_map(|x|x.keys()).map(|id|(*id,self.policy.allowed(*id))).collect()}}
+
+    fn push_row(&mut self,row:Arc<Value>){let bytes=size(&row);let rank=archive_data::row_image_rank(&row).min(2);let seq=self.row_base+self.rows.len() as u64;self.row_meta.push_back((bytes,rank));self.row_ranks[rank as usize].insert(seq);let key=Self::row_key(&row);self.row_lookup.entry(key).or_default().insert(seq);if let Some(src)=reply_source(&row,key.0){self.row_reply.entry(src).or_default().insert(seq);}self.rows_bytes+=bytes;self.link_ghost(&row);self.rows.push_back(row);}
+    fn rebuild_rows(&mut self){let rows=std::mem::take(&mut self.rows);let old_versions=std::mem::take(&mut self.ghost_versions);let old_counts=std::mem::take(&mut self.ghost_counts);self.ghost_cross.clear();self.rows_bytes=0;self.row_meta.clear();self.row_base=0;self.row_lookup.clear();self.row_reply.clear();for r in &mut self.row_ranks{r.clear();}for row in rows{self.push_row(row);}for (&chat,&count) in &self.ghost_counts{if old_counts.get(&chat)==Some(&count){if let Some(&v)=old_versions.get(&chat){self.ghost_versions.insert(chat,v);}}}}
+    fn pop_row(&mut self)->bool{let Some(row)=self.rows.pop_front()else{return false};let (bytes,rank)=self.row_meta.pop_front().expect("archive row index");let seq=self.row_base;self.row_base+=1;self.rows_bytes=self.rows_bytes.saturating_sub(bytes);self.row_ranks[rank as usize].remove(&seq);let key=Self::row_key(&row);if let Some(src)=reply_source(&row,key.0){if let Some(ids)=self.row_reply.get_mut(&src){ids.remove(&seq);if ids.is_empty(){self.row_reply.remove(&src);}}}if let Some(ids)=self.row_lookup.get_mut(&key){ids.remove(&seq);if ids.is_empty(){self.row_lookup.remove(&key);}}self.remove_row_image_ref(&row);self.unlink_ghost(&row);true}
+    fn row_changed(&mut self,at:usize){let (old,rank)=self.row_meta[at];let row=&self.rows[at];let bytes=size(row);let next=archive_data::row_image_rank(row).min(2);let seq=self.row_base+at as u64;self.row_meta[at]=(bytes,next);self.row_ranks[rank as usize].remove(&seq);self.row_ranks[next as usize].insert(seq);self.rows_bytes=self.rows_bytes.saturating_sub(old).saturating_add(bytes);let key=Self::row_key(row);let ghost=row["kind"]=="delete";self.images.get_mut().remove(&key);if ghost{self.mark_ghost(key.0);}}
     fn trim_rows(&mut self,limit:usize){
       while self.rows.len()>MAX_ROWS{if !self.pop_row(){break}}
       while self.rows_bytes>limit{
@@ -174,7 +204,7 @@ fn restore_ghost(v:&Value,me:i64,refs:(Arc<str>,Arc<str>,Arc<str>))->Option<dial
     let stored_article=&v["article"];let article=stored_article.is_object().then(||crate::articles::Preview{site:stored_article["site"].as_str().unwrap_or_default().to_owned(),title:stored_article["title"].as_str().unwrap_or_default().to_owned(),description:stored_article["description"].as_str().unwrap_or_default().to_owned(),above:stored_article["above"]==true,instant:stored_article["instant"]==true,..Default::default()});
     let stored_special=&v["special"];let special=stored_special.is_object().then(||crate::service_messages::Special{label:stored_special["label"].as_str().unwrap_or_default().to_owned(),detail:stored_special["detail"].as_str().unwrap_or_default().to_owned(),actors:stored_special["actors"].as_array().into_iter().flatten().map(live::number).filter(|x|*x>0).take(8).collect(),service:stored_special["service"]==true,fallback:stored_special["fallback"]==true,target:0});
     let card=crate::media_card::Card::from_archive(&v["card"]);
-    Some(dialogs::Message{id,chat_id:chat,local_deleted:true,local_receipt:v["receipt"].as_bool(),album_id:live::number(&v["album"]),card,article,special,local_article_preview:refs.1,local_preview:refs.0,local_fallback:refs.2,date:live::number(&v["date"]),sender,out:v["out"].as_bool().unwrap_or(sender==me),sender_is_user:v["sender_is_user"].as_bool().unwrap_or(sender>0),sender_is_chat:v["sender_is_chat"]==true,channel:live::number(&v["channel"]),channel_post:v["channel_post"]==true,signature:v["signature"].as_str().unwrap_or_default().to_owned(),sender_tag:v["sender_tag"].as_str().unwrap_or_default().to_owned(),topic:v["topic"].clone(),text:text.to_owned(),format,plain:v["plain"].as_bool().unwrap_or(attachment.is_none()),attachment,reply,reactions,edited:v["edited"]==true,pinned:v["pinned"]==true,views:live::number(&v["views"]).max(0),forwarded:crate::text_data::ForwardOrigin::parse(&v["forwarded"]),..Default::default()})
+    Some(dialogs::Message{id,chat_id:chat,local_deleted:true,local_receipt:v["receipt"].as_bool(),album_id:live::number(&v["album"]),card:card.map(Box::new),article:article.map(Box::new),special:special.map(Box::new),local_article_preview:refs.1,local_preview:refs.0,local_fallback:refs.2,date:live::number(&v["date"]),sender,out:v["out"].as_bool().unwrap_or(sender==me),sender_is_user:v["sender_is_user"].as_bool().unwrap_or(sender>0),sender_is_chat:v["sender_is_chat"]==true,channel:live::number(&v["channel"]),channel_post:v["channel_post"]==true,signature:v["signature"].as_str().unwrap_or_default().to_owned(),sender_tag:v["sender_tag"].as_str().unwrap_or_default().to_owned(),topic:v["topic"].clone(),text:text.to_owned(),format,plain:v["plain"].as_bool().unwrap_or(attachment.is_none()),attachment:attachment.map(Box::new),reply:reply.map(Box::new),reactions,edited:v["edited"]==true,pinned:v["pinned"]==true,views:live::number(&v["views"]).max(0),forwarded:crate::text_data::ForwardOrigin::parse(&v["forwarded"]),..Default::default()})
 }
 fn local_picture(path:&str)->Option<String>{let data=crate::pictures::local_bytes_bounded(path,archive_data::MAX_IMAGE_BYTES as u64)?;if !archive_data::image_bytes_valid(&data){return None}Some(crate::calls_data::b64_encode(&data))}
 impl App{
@@ -191,7 +221,7 @@ impl App{
 
     /// Check only chat/group metadata for previously archived chats after
     /// restart, never request their histories just to recover removed content.
-    pub fn archive_capture_poll(&self){let m=self.model.borrow();let mut r=self.resume.borrow_mut();let s=&mut r.dev_archive;if self.locked.get()||m.stream||m.bot||!m.ready{ s.pause_capture();return }drop(m);let files=self.files.borrow();let before=s.revision();s.drain_capture(|file|files.secret_excluded(file));let redraw=s.revision()!=before;drop(files);drop(r);if redraw{unsafe{self.redraw();}}}
+    pub fn archive_capture_poll(&self){let m=self.model.borrow();let mut r=self.resume.borrow_mut();let s=&mut r.dev_archive;if self.locked.get()||m.stream||m.bot||!m.ready{ s.pause_capture();return }let chat=m.current_id().unwrap_or(0);drop(m);let files=self.files.borrow();let before=s.projection(chat);s.drain_capture(|file|files.secret_excluded(file));let redraw=s.projection(chat)!=before;drop(files);drop(r);if redraw{unsafe{let m=self.model.borrow();InvalidateRect(self.hwnd,&self.history_region(&m),0);}}}
     pub fn dev_archive_verify(&self){
         let m=self.model.borrow();if !m.ready||!m.connected||m.bot||m.stream{ return }drop(m);
         let now=std::time::Instant::now();let requests={let mut r=self.resume.borrow_mut();if !r.loaded{return}let s=&mut r.dev_archive;if s.last_verify.is_some_and(|t|t.elapsed()<std::time::Duration::from_secs(2)){return}s.last_verify=Some(now);
@@ -204,7 +234,7 @@ impl App{
     pub unsafe fn dev_archive_event(&self,v:&Value){
         let typ=v["@type"].as_str().unwrap_or_default();
         let mut scope=self.resume.borrow_mut();let r=&mut *scope;let loaded=r.loaded;let s=&mut r.dev_archive;
-        let prior_policy=s.policy.revision();s.policy.event(v);let meta=matches!(typ,"chat"|"updateNewChat"|"updateChatHasProtectedContent"|"updateChatMessageAutoDeleteTime"|"updateBasicGroup"|"updateSupergroup"|"basicGroup"|"supergroup");if meta{let changed_policy=prior_policy!=s.policy.revision();if changed_policy&&!s.rows.is_empty(){s.changed_rows();}if changed_policy&&s.purge_denied(){self.files.borrow_mut().pictures.clear_archive();r.aux_critical=true;}if v["@extra"]["op"]=="dev_archive_verify"{s.verify_at.remove(&live::number(&v["@extra"]["chat"]));}}
+        let prior_policy=s.policy.revision();s.policy.event(v);let meta=matches!(typ,"chat"|"updateNewChat"|"updateChatHasProtectedContent"|"updateChatMessageAutoDeleteTime"|"updateBasicGroup"|"updateSupergroup"|"basicGroup"|"supergroup");if meta{let changed_policy=prior_policy!=s.policy.revision();if changed_policy&&s.purge_denied(){self.files.borrow_mut().pictures.clear_archive();r.aux_critical=true;}if v["@extra"]["op"]=="dev_archive_verify"{s.verify_at.remove(&live::number(&v["@extra"]["chat"]));}}
         if meta&&!s.deferred.is_empty()&&!self.locked.get()&&!self.model.borrow().stream{let mut ready=Vec::new();let mut waiting=VecDeque::new();while let Some((at,event))=s.deferred.pop_front(){if at.elapsed()>=std::time::Duration::from_secs(60){continue}let chat=live::number(&event["chat_id"]);if s.policy.allowed(chat){ready.push(event);}else if !s.policy.denied(chat){waiting.push_back((at,event));}}s.deferred=waiting;
             if !ready.is_empty(){drop(scope);for event in ready{self.dev_archive_event(&event);}return}
         }
@@ -380,7 +410,7 @@ mod tests{
     #[test]
     fn card_face_is_restored_but_action_payload_not_persisted(){
         let msg=dialogs::message(&json!({"@type":"message","chat_id":10,"id":21,"date":1700000000,"can_be_saved":true,"content":{"@type":"messageContact","contact":{"first_name":"Пётр","last_name":"Тест","phone_number":"+1234567890","user_id":4444}}})).unwrap();
-        let v=row(&msg);assert_eq!(v["card"]["title"],"Пётр Тест");assert!(!v.to_string().contains("1234567890"));assert!(!v.to_string().contains("4444"));let ghost=restore_ghost(&v,0,preview_refs(&v)).unwrap();assert!(matches!(ghost.card,Some(crate::media_card::Card::Archived{..})));
+        let v=row(&msg);assert_eq!(v["card"]["title"],"Пётр Тест");assert!(!v.to_string().contains("1234567890"));assert!(!v.to_string().contains("4444"));let ghost=restore_ghost(&v,0,preview_refs(&v)).unwrap();assert!(matches!(ghost.card.as_deref(),Some(crate::media_card::Card::Archived{..})));
     }
     #[test]
     fn quota_demotes_images_before_discarding_text_or_album_metadata(){
@@ -400,3 +430,5 @@ mod tests{
         s.add(value.clone());s.observe((20,5),value);assert_eq!(s.file_index.get(&123).unwrap().len(),1);assert!(s.file_index.get(&555).is_none());s.policy.event(&json!({"@type":"updateChatHasProtectedContent","chat_id":10,"has_protected_content":true}));assert!(s.purge_denied());assert_eq!(s.deleted_entry(20,5).unwrap()["reply"]["quote"],"");assert_eq!(s.observed[&(20,5)].1["reply"]["name"],"");assert!(s.purge_message((20,5)));assert!(s.file_index.get(&123).is_none());
     }
 }
+
+#[cfg(test)]mod scope_projection_tests{use super::*;#[test]fn archive_projection_changes_only_affected_chat_or_quote_source(){let mut s=State::default();for id in [1,2,3]{s.policy.event(&json!({"@type":"chat","id":id,"type":{"@type":"chatTypePrivate"},"has_protected_content":false,"message_auto_delete_time":0}));}s.add(json!({"chat":1,"id":10,"kind":"delete","date":1,"reply":{"id":12,"chat":3}}));let p=s.projection(1);s.add(json!({"chat":2,"id":20,"kind":"delete","date":2}));assert_eq!(s.projection(1),p);s.policy.event(&json!({"@type":"updateChatHasProtectedContent","chat_id":2,"has_protected_content":true}));s.purge_denied();assert_eq!(s.projection(1),p);s.policy.event(&json!({"@type":"updateChatHasProtectedContent","chat_id":3,"has_protected_content":true}));assert_ne!(s.projection(1),p);s.purge_denied();assert_ne!(s.projection(1),p);let after=s.projection(1);s.add(json!({"chat":1,"id":11,"kind":"edit","date":3}));assert_eq!(s.projection(1),after);assert!(s.purge_message((1,10)));assert_eq!(s.projection(1),Projection::default());}}

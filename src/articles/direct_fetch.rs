@@ -137,6 +137,11 @@ fn download(source:Source,progress:&Progress,cancel:&AtomicBool)->Result<Complet
     // failed validation or cancelled transfer removes the partial download.
     let temp=Arc::new(Temporary(folder.join(format!("media.{}",format.ext()))));
     let mut out=OpenOptions::new().create_new(true).write(true).open(&temp.0).map_err(|_|"Не удалось сохранить временный файл медиа.")?;
+    // This download is exclusively owned by the native viewer, not a
+    // persistent upload/draft. A failed proof simply leaves conservative
+    // crash cleanup disabled; normal view lifetime still owns the file.
+    let _=crate::paste::owned::mark(&temp.0,&out);
+
     let mut buf=vec![0u8;64*1024];let mut guard=BodyGuard::new(format,total);
     loop{
         active(cancel,start)?;

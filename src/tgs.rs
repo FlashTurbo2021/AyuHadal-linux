@@ -10,17 +10,19 @@ use std::{
     io::{Read,Write},
     os::windows::{io::AsRawHandle,process::CommandExt},
     process::{Child,ChildStdin,ChildStdout,Command,Stdio},
-    sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering},mpsc::{sync_channel,Receiver,SyncSender}},
+    sync::{Arc,Mutex,Condvar,atomic::{AtomicBool,AtomicU64,Ordering},mpsc::{sync_channel,Receiver,SyncSender}},
     thread,time::{Duration,Instant},
 };
 use windows_sys::Win32::System::JobObjects::*;
 pub const READY:u32=WM_APP+156;
 pub const TIMER:usize=crate::timer_ids::TGS;
-const FRAME_MS:u32=33;
-const WEBM_FRAME_MS:u32=67;
+const TGS_FPS:u32=30;
+const WEBM_FPS:u32=15;
 const WEBM_CACHE_BYTES:usize=16*1024*1024;
 const QUEUE:usize=6;
-const MAX_ROWS:usize=32;
+// Dense expanded pickers contain more than 32 small visible tiles. The
+// byte budget remains the hard cap, independent of the slot count.
+const MAX_ROWS:usize=96;
 const MAX_BYTES:usize=6*1024*1024;
 static SERIAL:AtomicU64=AtomicU64::new(1);
 
@@ -47,7 +49,7 @@ struct Client{
     child:Arc<Mutex<Child>>,
     _job:JobObject,
     input:ChildStdin,output:ChildStdout,
-    alive:Arc<AtomicBool>,deadline:Arc<AtomicU64>,start:Instant
+    alive:Arc<AtomicBool>,deadline:Arc<AtomicU64>,cancel_slot:Arc<Mutex<Option<Arc<AtomicBool>>>>,start:Instant
 }
 impl Client{
     fn spawn()->Option<Self>{
@@ -59,19 +61,20 @@ impl Client{
         let input=child.stdin.take()?;let output=child.stdout.take()?;
         let child=Arc::new(Mutex::new(child));let process=child.clone();
         let alive=Arc::new(AtomicBool::new(true));let live=alive.clone();
-        let deadline=Arc::new(AtomicU64::new(0));let limit=deadline.clone();
+        let deadline=Arc::new(AtomicU64::new(0));let limit=deadline.clone();let cancel_slot=Arc::new(Mutex::new(None::<Arc<AtomicBool>>));let interrupt=cancel_slot.clone();
         let start=Instant::now();
         thread::Builder::new().name("Hadal TGS timeout".into()).spawn(move||{
             while live.load(Ordering::Acquire){
                 thread::sleep(Duration::from_millis(80));
                 let at=limit.load(Ordering::Acquire);
-                if at!=0 && start.elapsed().as_millis()as u64>=at {
+                let cancelled=interrupt.lock().ok().and_then(|v|v.as_ref().map(|t|t.load(Ordering::Acquire))).unwrap_or(false);
+                if cancelled||at!=0 && start.elapsed().as_millis()as u64>=at {
                     if let Ok(mut c)=process.lock(){let _=c.kill();}
                     break;
                 }
             }
         }).ok()?;
-        let mut client=Self{child,_job:job,input,output,alive,deadline,start};
+        let mut client=Self{child,_job:job,input,output,alive,deadline,cancel_slot,start};
         client.deadline(3_000);
         let mut hello=[0u8;4];
         let valid=client.output.read_exact(&mut hello).is_ok() && &hello==b"TGS1";
@@ -79,8 +82,9 @@ impl Client{
         valid.then_some(client)
     }
     fn deadline(&self,ms:u64){self.deadline.store(self.start.elapsed().as_millis()as u64+ms,Ordering::Release);}
-    fn render(&mut self,data:&[u8],size:u16,mode:Mode,time:u32)->Option<Option<Vec<u8>>>{
-        self.deadline(2_000);
+    fn render(&mut self,data:&[u8],size:u16,mode:Mode,time:u32)->Option<Option<Vec<u8>>>{self.render_cancellable(data,size,mode,time,None)}
+    fn render_cancellable(&mut self,data:&[u8],size:u16,mode:Mode,time:u32,cancel:Option<Arc<AtomicBool>>)->Option<Option<Vec<u8>>>{
+        *self.cancel_slot.lock().ok()?=cancel;self.deadline(2_000);
         let result=(||{
             let mut h=[0u8;11];h[..2].copy_from_slice(&size.to_le_bytes());h[2]=mode.code();
             h[3..7].copy_from_slice(&time.to_le_bytes());h[7..11].copy_from_slice(&(data.len()as u32).to_le_bytes());
@@ -92,7 +96,7 @@ impl Client{
             self.output.read_exact(&mut bgra).ok()?;
             Some(Some(bgra))
         })();
-        self.deadline.store(0,Ordering::Release);
+        self.deadline.store(0,Ordering::Release);if let Ok(mut slot)=self.cancel_slot.lock(){slot.take();}
         result
     }
 }
@@ -103,63 +107,87 @@ impl Drop for Client{
     }
 }
 #[derive(Clone)]
-struct Job{serial:u64,path:String,size:u16,mode:Mode,time:u32,queued:Instant,animate:bool,webm:bool}
-enum ResultFrame{Pixels(Vec<u8>),Failed,Skipped}
+struct Job{serial:u64,path:String,size:u16,mode:Mode,time:u32,key:u32,queued:Instant,animate:bool,webm:bool,priority:u8,cancel:Arc<AtomicBool>}
+impl Job{fn cancelled(&self)->bool{self.cancel.load(Ordering::Acquire)}}
+enum ResultFrame{Pixels(Vec<u8>,Option<(usize,usize,bool)>),Failed,Skipped}
+#[derive(Default)]
+struct JobQueue{jobs:VecDeque<(isize,Job)>}
+impl JobQueue{
+    fn prune(&mut self){self.jobs.retain(|(_,j)|!j.cancelled());}
+    fn promote(&mut self,serial:u64){if let Some(i)=self.jobs.iter().position(|(_,j)|j.serial==serial){if let Some((window,mut job))=self.jobs.remove(i){job.priority=3;let _=self.enqueue(window,job);}}}
+    fn enqueue(&mut self,window:isize,job:Job)->bool{
+        self.prune();if self.jobs.len()>=QUEUE{return false}
+        // Explicit preview first, then visible first frames, then animation.
+        // FIFO within a priority avoids starving a still visible tile.
+        let i=self.jobs.iter().position(|(_,j)|j.priority<job.priority).unwrap_or(self.jobs.len());
+        self.jobs.insert(i,(window,job));true
+    }
+}
 struct Worker{
-    send:SyncSender<(isize,Job)>,recv:Receiver<(Job,ResultFrame)>,alive:Arc<AtomicBool>,motion:Arc<AtomicBool>,
+    requests:Arc<(Mutex<JobQueue>,Condvar)>,recv:Receiver<(Job,ResultFrame)>,alive:Arc<AtomicBool>,motion:Arc<AtomicBool>,
 }
 impl Worker{
     fn new(motion:Arc<AtomicBool>)->Option<Self>{
-        let (send,jobs)=sync_channel::<(isize,Job)>(QUEUE);
+        let requests=Arc::new((Mutex::new(JobQueue::default()),Condvar::new()));let jobs=requests.clone();
         let (output,recv)=sync_channel(QUEUE);
         let alive=Arc::new(AtomicBool::new(true));let live=alive.clone();let play=motion.clone();
         thread::Builder::new().name("Hadal TGS renderer".into()).spawn(move||{
             let mut client:Option<Client>=None;
             let mut bytes:VecDeque<(String,Vec<u8>)>=VecDeque::new();
             let mut webm:VecDeque<(String,u16,bool,codec::WebmClip)>=VecDeque::new();
-            while let Ok((window,job))=jobs.recv(){
-                if !live.load(Ordering::Acquire){break}
-                let result=if job.queued.elapsed()>Duration::from_millis(900)
-                    || job.animate&&!play.load(Ordering::Acquire){
+            loop{
+                let (window,job)={
+                    let(lock,cv)=&*jobs;let Ok(mut q)=lock.lock()else{break};
+                    while q.jobs.is_empty()&&live.load(Ordering::Acquire){q=match cv.wait(q){Ok(v)=>v,Err(_)=>return};}
+                    if !live.load(Ordering::Acquire){break}
+                    let Some(v)=q.jobs.pop_front()else{continue};v
+                };
+                let cancelled=||!live.load(Ordering::Acquire)||job.cancelled()||job.animate&&!play.load(Ordering::Acquire);
+                // A visible first frame may have legitimately waited behind a
+                // decoder. Never expire valid previews merely by queue age.
+                let result=if cancelled() || job.animate&&job.queued.elapsed()>Duration::from_millis(900){
                     ResultFrame::Skipped
                 }else if job.webm{
-                    let moving=play.load(Ordering::Acquire)&&matches!(job.mode,Mode::Loop|Mode::Once);
-                    let full=moving||job.mode==Mode::Result;
+                    let full=matches!(job.mode,Mode::Loop|Mode::Once|Mode::Result);
                     let cached=webm.iter().position(|(path,size,whole,_)|path==&job.path&&*size==job.size&&(*whole||!full)).and_then(|i|webm.remove(i));
                     let clip=cached.or_else(||pictures::local_bytes_bounded(&job.path,codec::WEBM_LIMIT as u64)
-                        .and_then(|data|codec::decode_webm(data,job.size,full,&||!live.load(Ordering::Acquire)||(moving&&!play.load(Ordering::Acquire)))).map(|clip|(job.path.clone(),job.size,full,clip)));
+                        .and_then(|data|if cancelled(){None}else{codec::decode_webm(data,job.size,full,&cancelled)}).map(|clip|(job.path.clone(),job.size,full,clip)));
                     if let Some(clip)=clip{
-                        let frame=clip.3.frame(job.mode,job.time).map_or(ResultFrame::Failed,ResultFrame::Pixels);
+                        if clip.2{webm.retain(|(path,size,whole,_)|*whole||path!=&job.path||*size!=job.size);}
+                        let frame=clip.3.index(job.mode,job.time).zip(clip.3.frame(job.mode,job.time))
+                            .map_or(ResultFrame::Failed,|(i,p)|ResultFrame::Pixels(p,Some((i,clip.3.frame_count(),clip.2))));
                         webm.push_front(clip);
-                        while webm.len()>4||webm.iter().map(|(_,_,_,c)|c.bytes()).sum::<usize>()>WEBM_CACHE_BYTES{webm.pop_back();}
+                        while webm.len()>MAX_ROWS||webm.iter().map(|(_,_,_,c)|c.bytes()).sum::<usize>()>WEBM_CACHE_BYTES{webm.pop_back();}
                         frame
-                    }else if moving&&!play.load(Ordering::Acquire){ResultFrame::Skipped}else{ResultFrame::Failed}
+                    }else if cancelled(){ResultFrame::Skipped}else{ResultFrame::Failed}
                 }else{
                     let data=if let Some(i)=bytes.iter().position(|(p,_)|p==&job.path){bytes.remove(i)}
-                    else{pictures::local_bytes_bounded(&job.path,tgs_data::MAX_COMPRESSED as u64)
-                        .map(|b|(job.path.clone(),b))};
+                    else{pictures::local_bytes_bounded(&job.path,tgs_data::MAX_COMPRESSED as u64).map(|b|(job.path.clone(),b))};
                     if let Some(data)=data{
-                        let valid=tgs_data::gzip(&data.1).is_some();
-                        let result=if valid {
+                        let result=if cancelled(){ResultFrame::Skipped}else if tgs_data::gzip(&data.1).is_some(){
                             if client.is_none(){client=Client::spawn();}
-                            match client.as_mut().and_then(|c|c.render(&data.1,job.size,job.mode,job.time)){
-                                Some(Some(p))=>ResultFrame::Pixels(p),
+                            match client.as_mut().and_then(|c|c.render_cancellable(&data.1,job.size,job.mode,job.time,Some(job.cancel.clone()))){
+                                Some(Some(p))=>ResultFrame::Pixels(p,None),
                                 Some(None)=>ResultFrame::Failed,
                                 None=>{client=None;ResultFrame::Failed}
                             }
                         }else{ResultFrame::Failed};
-                        bytes.push_front(data);while bytes.len()>8{bytes.pop_back();}
+                        bytes.push_front(data);while bytes.len()>16{bytes.pop_back();}
                         result
                     }else{ResultFrame::Failed}
                 };
+                let result=if cancelled(){ResultFrame::Skipped}else{result};
                 if !live.load(Ordering::Acquire)||output.send((job,result)).is_err(){break}
                 if live.load(Ordering::Acquire){unsafe{PostMessageW(window as HWND,READY,0,0);}}
             }
         }).ok()?;
-        Some(Self{send,recv,alive,motion})
+        Some(Self{requests,recv,alive,motion})
     }
+    fn enqueue(&self,window:isize,job:Job)->bool{let(lock,cv)=&*self.requests;let Ok(mut q)=lock.lock()else{return false};if !q.enqueue(window,job){return false}cv.notify_one();true}
+    fn prune(&self){if let Ok(mut q)=self.requests.0.lock(){q.prune();}}
+    fn promote(&self,serial:u64){if let Ok(mut q)=self.requests.0.lock(){q.promote(serial);}}
 }
-impl Drop for Worker{fn drop(&mut self){self.alive.store(false,Ordering::Release);self.motion.store(false,Ordering::Release);}}
+impl Drop for Worker{fn drop(&mut self){self.alive.store(false,Ordering::Release);self.motion.store(false,Ordering::Release);if let Ok(mut q)=self.requests.0.lock(){q.jobs.clear();}self.requests.1.notify_one();}}
 
 struct Bitmap(HBITMAP,u16);
 impl Drop for Bitmap{fn drop(&mut self){unsafe{DeleteObject(self.0);}}}
@@ -189,94 +217,163 @@ impl Bitmap{
         SelectObject(mem,old);DeleteDC(mem);ok
     }
 }
+struct Pending{serial:u64,cancel:Arc<AtomicBool>,explicit:bool,animate:bool}
+impl Drop for Pending{fn drop(&mut self){self.cancel.store(true,Ordering::Release);}}
 struct Row{
-    path:String,size:u16,mode:Mode,instance:u64,webm:bool,bitmap:Option<Bitmap>,pending:Option<u64>,
-    last_frame:Option<u32>,bad:Option<Instant>,seen:Instant,elapsed:u32,
-    animated:bool,targets:Vec<RECT>,
+    path:String,size:u16,mode:Mode,instance:u64,webm:bool,bitmap:Option<Bitmap>,pending:Option<Pending>,
+    last_frame:Option<u32>,displayed:Option<usize>,webm_count:Option<usize>,bad:Option<Instant>,
+    clock:tgs_data::FrameClock,external:u32,animated:bool,targets:Vec<RECT>,
 }
 impl Row{
     fn bytes(&self)->usize{self.bitmap.as_ref().map_or(0,|b|usize::from(b.1).pow(2)*4)}
+    fn fps(&self)->u32{if self.webm{WEBM_FPS}else{TGS_FPS}}
+    fn desired(&self,now:Instant,motion:bool)->(Mode,u32,u32){
+        let mode=if !motion&&self.mode==Mode::Loop{Mode::First}else if !motion&&self.mode==Mode::Once{Mode::Result}else{self.mode};
+        if mode==Mode::Result{return(mode,u32::MAX,0)}
+        // Visible first frame is cheap even for a complex WebM; only then
+        // schedule full animation decoding at the true resampled cadence.
+        if self.bitmap.is_none()&&self.last_frame.is_none()&&mode==Mode::Loop{return(Mode::First,0,0)}
+        let elapsed=if mode==Mode::Once{self.external as u64}else{self.clock.elapsed(now)};
+        let mut key=if mode==Mode::First{0}else{tgs_data::frame_key(elapsed,self.fps())};
+        if let Some(n)=self.webm_count.filter(|n|*n>0){key=if mode==Mode::Loop{key%n as u32}else{key.min(n as u32-1)};}
+        (mode,key,tgs_data::frame_time(key,self.fps()))
+    }
 }
 #[derive(Default)]
 pub struct Cache{
-    rows:VecDeque<Row>,worker:Option<Worker>,motion:Arc<AtomicBool>,timer:bool,
+    rows:VecDeque<Row>,worker:Option<Worker>,motion:Arc<AtomicBool>,timer:Option<u32>,owner:isize,
 }
 impl Cache{
+    pub(crate) fn bench_counts(&self)->[usize;4]{[self.rows.iter().filter(|r|r.pending.is_some()).count(),self.rows.len(),self.rows.iter().filter(|r|r.bitmap.is_some()).count(),self.rows.iter().map(Row::bytes).sum()]}
     pub unsafe fn set_motion(&mut self,hwnd:HWND,active:bool){
-        self.motion.store(active,Ordering::Release);
-        if !active && self.timer{KillTimer(hwnd,TIMER);self.timer=false;}
+        let prior=self.motion.swap(active,Ordering::AcqRel);if prior!=active{
+            let now=Instant::now();
+            for row in &mut self.rows{
+                row.clock.set_running(active&&row.animated&&!row.targets.is_empty()&&row.bitmap.is_some(),now);
+                if !active&&row.pending.as_ref().is_some_and(|p|p.animate&&!p.explicit){row.pending.take();}
+            }
+            if let Some(w)=&self.worker{w.prune();}
+        }
+        if !active&&self.timer.take().is_some(){KillTimer(hwnd,TIMER);}
     }
-    pub fn begin_paint(&mut self,area:RECT){for row in &mut self.rows{row.targets.retain(|r|!tgs_data::intersects([r.left,r.top,r.right,r.bottom],[area.left,area.top,area.right,area.bottom]));}}
-    pub unsafe fn hide(&mut self,hwnd:HWND){self.worker.take();for row in &mut self.rows{row.targets.clear();row.pending=None;}self.set_motion(hwnd,false);}
+    pub fn begin_paint(&mut self,area:RECT,dc:HDC){for row in &mut self.rows{row.targets.retain(|r|!crate::gdi::dirty_intersects(dc,area,*r));}}
+    /// Reconcile after all clipped paints, not during begin_paint: a visible
+    /// row can be drawn again in the very same WM_PAINT.
+    pub fn end_paint(&mut self){
+        let now=Instant::now();let active=self.motion.load(Ordering::Acquire);
+        for row in &mut self.rows{
+            row.clock.set_running(active&&row.animated&&!row.targets.is_empty()&&row.bitmap.is_some(),now);
+            if row.targets.is_empty()&&row.pending.as_ref().is_some_and(|p|!p.explicit){row.pending.take();}
+        }
+        if let Some(w)=&self.worker{w.prune();}
+        if self.owner!=0{unsafe{self.schedule(self.owner as HWND);}}
+    }
+    pub unsafe fn hide(&mut self,hwnd:HWND){self.worker.take();let now=Instant::now();for row in &mut self.rows{row.targets.clear();row.pending.take();row.clock.set_running(false,now);row.bitmap.take();}self.set_motion(hwnd,false);}
     pub unsafe fn tick(&mut self,hwnd:HWND,active:bool){
-        self.set_motion(hwnd,active);if !active{return}let mut visible=false;
-        for row in &mut self.rows{if row.animated&&row.bad.is_none(){for rect in &row.targets{InvalidateRect(hwnd,rect,0);visible=true;}}}
-        if !visible&&self.timer{KillTimer(hwnd,TIMER);self.timer=false;}
+        self.set_motion(hwnd,active);
+        // No invalidation while waiting for a decode, and no repaint simply
+        // because a timer fired. The worker result is the paint source.
+        if active{self.schedule(hwnd);}
     }
-    pub unsafe fn paint(&mut self,hwnd:HWND,dc:HDC,path:&str,rect:RECT,bg:Option<u32>,mode:Mode,instance:u64,external:u32,motion:bool,webm:bool,register:bool)->bool{
+    fn request(&mut self,hwnd:HWND,i:usize,explicit:bool,now:Instant)->bool{
+        let active=self.motion.load(Ordering::Acquire);let row=&self.rows[i];
+        if row.pending.is_some()||row.bad.is_some(){return false}
+        let (mode,key,time)=row.desired(now,active);
+        if row.bitmap.is_some()&&row.last_frame==Some(key){return false}
+        if self.worker.is_none(){self.worker=Worker::new(self.motion.clone());}
+        let Some(worker)=&self.worker else{return false};
+        let serial=SERIAL.fetch_add(1,Ordering::Relaxed);let cancel=Arc::new(AtomicBool::new(false));
+        let animate=active&&matches!(mode,Mode::Loop|Mode::Once)&&row.bitmap.is_some();
+        let priority=if explicit{3}else if row.bitmap.is_none(){2}else if !animate{1}else{0};
+        let job=Job{serial,path:row.path.clone(),size:row.size,mode,time,key,queued:now,animate,webm:row.webm,priority,cancel:cancel.clone()};
+        if !worker.enqueue(hwnd as isize,job){return false}
+        self.rows[i].pending=Some(Pending{serial,cancel,explicit,animate});true
+    }
+    unsafe fn schedule(&mut self,hwnd:HWND){
+        let now=Instant::now();let active=self.motion.load(Ordering::Acquire);
+        let mut pending=self.rows.iter().filter(|r|r.pending.is_some()).count();
+        // LRU order favors most recently touched viewport. First frames do
+        // not wait behind more than two queued animation jobs.
+        for initial in [true,false]{for i in 0..self.rows.len(){
+            let row=&self.rows[i];if (row.bitmap.is_none())!=initial||row.targets.is_empty()||row.pending.is_some()||row.bad.is_some(){continue}
+            // Once animations use their owner-supplied timestamp; only the
+            // owner's paint updates it. No fabricated time on this timer.
+            let (mode,key,_)=row.desired(now,active);if row.bitmap.is_some()&&row.last_frame==Some(key){continue}
+            let is_animation=matches!(mode,Mode::Loop|Mode::Once)&&!initial;
+            if pending>=QUEUE||is_animation&&pending>=2{continue}
+            if self.request(hwnd,i,false,now){pending+=1;}
+        }}
+        let mut next=None::<u32>;
+        if active&&pending<2{for row in &self.rows{
+            if !row.animated||row.mode!=Mode::Loop||row.targets.is_empty()||row.pending.is_some()||row.bad.is_some()||row.webm_count==Some(1){continue}
+            let delay=if row.last_frame!=Some(row.desired(now,active).1){15}else{tgs_data::next_frame_ms(row.clock.elapsed(now),row.fps())};
+            next=Some(next.map_or(delay,|n|n.min(delay)));
+        }}
+        let next=next.map(|d|d.max(10));
+        if next!=self.timer{
+            if self.timer.take().is_some(){KillTimer(hwnd,TIMER);}
+            if let Some(delay)=next{let delay=delay.max(10);if SetTimer(hwnd,TIMER,delay,None)!=0{self.timer=Some(delay);}}
+        }
+    }
+    pub unsafe fn paint(&mut self,hwnd:HWND,dc:HDC,path:&str,rect:RECT,bg:Option<u32>,mode:Mode,instance:u64,external:u32,motion:bool,webm:bool,register:bool,explicit:bool)->bool{
         let w=rect.right-rect.left;let h=rect.bottom-rect.top;
         if w<=0||h<=0||RectVisible(dc,&rect)==0||path.is_empty(){return false}
-        let size=w.min(h).clamp(1,tgs_data::MAX_SIDE as i32)as u16;
-        // The same square decode can be reused by cells with equal physical size.
-        let now=Instant::now();
+        self.owner=hwnd as isize;
+        let size=w.min(h).clamp(1,tgs_data::MAX_SIDE as i32)as u16;let now=Instant::now();
         let existing=self.rows.iter().position(|r|r.path==path&&r.size==size&&r.mode==mode&&r.instance==instance&&r.webm==webm);
         let mut row=existing.and_then(|i|self.rows.remove(i)).unwrap_or_else(||Row{path:path.into(),size,mode,instance,webm,bitmap:None,
-            pending:None,last_frame:None,bad:None,seen:now,elapsed:0,animated:false,targets:Vec::new()});
-        let since=now.duration_since(row.seen);
-        let animate=motion&&matches!(mode,Mode::Loop|Mode::Once);
-        if mode==Mode::Once{row.elapsed=external;}else if animate{row.elapsed=row.elapsed.wrapping_add(since.as_millis().min(250)as u32);}
-        row.seen=now;row.animated=animate;if row.bad.is_some_and(|t|t.elapsed()>Duration::from_secs(30)){row.bad=None;}
+            pending:None,last_frame:None,displayed:None,webm_count:None,bad:None,clock:Default::default(),external:0,animated:false,targets:Vec::new()});
+        row.external=external;row.animated=motion&&matches!(mode,Mode::Loop|Mode::Once);if row.bad.is_some_and(|t|t.elapsed()>Duration::from_secs(30)){row.bad=None;}
         let same=|r:&RECT|r.left==rect.left&&r.top==rect.top&&r.right==rect.right&&r.bottom==rect.bottom;
         if register&&!row.targets.iter().any(same)&&row.targets.len()<32{row.targets.push(rect);}
-        let effective=if !motion&&mode==Mode::Loop{Mode::First}
-            else if !motion&&mode==Mode::Once{Mode::Result}else{mode};
-        let step=if webm{WEBM_FRAME_MS}else{FRAME_MS};
-        let time=if matches!(effective,Mode::First|Mode::Result){0}else{row.elapsed/step*step};
-        let frame_key=if effective==Mode::Result{u32::MAX}else{time};
-        let pending_count=self.rows.iter().filter(|r|r.pending.is_some()).count();
-        let static_needed=row.bitmap.is_none();
-        if row.pending.is_none()&&row.bad.is_none()&&row.last_frame!=Some(frame_key)
-            && pending_count<QUEUE && (static_needed||!animate||pending_count<2){
-            if self.worker.is_none(){self.worker=Worker::new(self.motion.clone());}
-            if let Some(worker)=&self.worker{
-                let serial=SERIAL.fetch_add(1,Ordering::Relaxed);
-                let job=Job{serial,path:path.into(),size,mode:effective,time,queued:now,animate:animate&&!static_needed,webm};
-                if worker.send.try_send((hwnd as isize,job)).is_ok(){row.pending=Some(serial);}
-            }
-        }
+        // Non-main-window explicit previews are not governed by the main
+        // viewport's end_paint. They request an image on demand.
         let drawn=row.bitmap.as_ref().is_some_and(|bmp|bmp.draw(dc,rect,bg));
-        if animate && row.bad.is_none() && !self.timer{
-            if SetTimer(hwnd,TIMER,FRAME_MS,None)!=0{self.timer=true;}
-        }
         self.rows.push_front(row);
+        if explicit||!register{
+            if let Some(pending)=self.rows[0].pending.as_mut(){pending.explicit=true;if let Some(w)=&self.worker{w.promote(pending.serial);}}
+            else{self.request(hwnd,0,true,now);}
+        }
         self.trim();drawn
     }
     fn trim(&mut self){
-        let mut used=self.rows.iter().map(Row::bytes).sum::<usize>();
+        let mut used=self.rows.iter().map(Row::bytes).sum::<usize>();let mut removed=false;
         while self.rows.len()>MAX_ROWS||used>MAX_BYTES{
-            if let Some(row)=self.rows.pop_back(){used-=row.bytes();}else{break}
+            // Prefer an untracked LRU row. Removing a pending row cancels
+            // its work via RAII; a stale result cannot attach to a new row.
+            let i=self.rows.iter().rposition(|r|r.targets.is_empty()&&r.pending.as_ref().is_none_or(|p|!p.explicit)).or_else(||self.rows.iter().rposition(|r|r.pending.as_ref().is_none_or(|p|!p.explicit))).unwrap_or(self.rows.len()-1);
+            if let Some(row)=self.rows.remove(i){used-=row.bytes();removed=true;}else{break}
         }
+        if removed{if let Some(w)=&self.worker{w.prune();}}
     }
+    pub fn failed_path(&self,path:&str)->bool{!path.is_empty()&&self.rows.iter().any(|r|r.path==path&&r.bad.is_some())}
+    pub fn retry_path(&mut self,path:&str){if !path.is_empty(){for r in &mut self.rows{if r.path==path{r.bad=None;}}}}
     pub fn retry_pending(&self)->bool{self.rows.iter().any(|r|r.bad.is_some())}
     pub fn retry_due(&mut self)->bool{let mut due=false;for row in &mut self.rows{if row.bad.is_some_and(|at|at.elapsed()>=Duration::from_secs(30)){row.bad=None;due=true;}}due}
     pub unsafe fn drain(&mut self,hwnd:HWND){
-        let Some(worker)=&self.worker else{return};
+        let Some(worker)=&self.worker else{return};let mut changed=Vec::<RECT>::new();
         while let Ok((job,result))=worker.recv.try_recv(){
-            let Some(row)=self.rows.iter_mut().find(|r|r.pending==Some(job.serial))else{continue};
-            row.pending=None;
+            let Some(row)=self.rows.iter_mut().find(|r|r.pending.as_ref().is_some_and(|p|p.serial==job.serial))else{continue};
+            row.pending.take();
+            let mut repaint=false;
             match result{
-                ResultFrame::Pixels(p)=>{
+                ResultFrame::Pixels(p,webm)=>{
+                    if let Some((index,count,full))=webm{if full{row.webm_count=Some(count);}if row.displayed==Some(index)&&row.bitmap.is_some(){row.last_frame=Some(if job.mode==Mode::Result{u32::MAX}else{index as u32});continue}}
                     if let Some(b)=Bitmap::make(p,job.size){
-                        row.bitmap=Some(b);row.last_frame=Some(if job.mode==Mode::Result{u32::MAX}else{job.time});row.bad=None;
-                    }else{row.bad=Some(Instant::now());}
+                        row.bitmap=Some(b);row.displayed=webm.map(|(i,_,_)|i);row.last_frame=Some(if job.mode==Mode::Result{u32::MAX}else{webm.map_or(job.key,|(i,_,_)|i as u32)});row.bad=None;repaint=true;
+                        row.clock.set_running(self.motion.load(Ordering::Acquire)&&row.animated&&!row.targets.is_empty(),Instant::now());
+                    }else{row.bad=Some(Instant::now());repaint=true;}
                 }
-                ResultFrame::Failed=>row.bad=Some(Instant::now()),
+                ResultFrame::Failed=>{row.bad=Some(Instant::now());repaint=true;}
                 ResultFrame::Skipped=>{}
             }
-            for r in &row.targets{InvalidateRect(hwnd,r,0);}
+            if repaint{changed.extend_from_slice(&row.targets);}
         }
-        for row in self.rows.iter().filter(|r|r.bitmap.is_none()&&r.pending.is_none()&&r.bad.is_none()){for r in &row.targets{InvalidateRect(hwnd,r,0);}}
-        self.trim();
+        // Merge overlapping visible rectangles. A result cannot cause a
+        // second stale all-animated repaint while its frame is pending.
+        let merged=tgs_data::coalesce(changed.into_iter().map(|r|[r.left,r.top,r.right,r.bottom]).collect());
+        for [left,top,right,bottom] in merged{InvalidateRect(hwnd,&RECT{left,top,right,bottom},0);}
+        self.trim();self.schedule(hwnd);
     }
 }
 
@@ -333,7 +430,7 @@ impl App{
         }
         let path=f.path.clone();
         files.tgs.set_motion(self.hwnd,active);
-        let register=files.pictures.tracking();files.tgs.paint(self.hwnd,p.dc,&path,r,background,mode,instance,time,active,webm,register)
+        let register=files.pictures.tracking();files.tgs.paint(self.hwnd,p.dc,&path,r,background,mode,instance,time,active,webm,register,explicit)
     }
 }
 
@@ -371,4 +468,35 @@ impl SecretTgs{
         std::ptr::copy_nonoverlapping(frame.0.as_ptr(),ptr.cast(),frame.0.len());let mem=CreateCompatibleDC(dc);if !mem.is_null(){let old=SelectObject(mem,bmp);let side=(r.right-r.left).min(r.bottom-r.top).max(1);let blend=BLENDFUNCTION{BlendOp:AC_SRC_OVER as u8,BlendFlags:0,SourceConstantAlpha:255,AlphaFormat:AC_SRC_ALPHA as u8};GdiAlphaBlend(dc,r.left+(r.right-r.left-side)/2,r.top+(r.bottom-r.top-side)/2,side,side,mem,0,0,size,size,blend);SelectObject(mem,old);DeleteDC(mem);}
         for b in std::slice::from_raw_parts_mut(ptr.cast::<u8>(),frame.0.len()){std::ptr::write_volatile(b,0);}DeleteObject(bmp);
     }
+}
+
+#[cfg(test)]
+mod scheduler_tests{
+ use super::*;
+ fn job(serial:u64,priority:u8)->Job{Job{serial,path:format!("synthetic-{serial}"),size:64,mode:Mode::First,time:0,key:0,queued:Instant::now(),animate:priority==0,webm:true,priority,cancel:Arc::new(AtomicBool::new(false))}}
+ #[test]fn fifteen_seconds_viewport_churn_prunes_stale_and_preserves_manual_preview(){
+    let mut q=JobQueue::default();let explicit=job(1,3);assert!(q.enqueue(0,explicit.clone()));let mut prior=vec![];let mut enqueued=0;let mut decoded=0;
+    for step in 0..150{
+        // Five tiles enter the viewport every 100 ms. Simulate a slow
+        // decoder that can consume only one queued request each step.
+        for j in prior.drain(..){let j:Job=j;j.cancel.store(true,Ordering::Release);}q.prune();
+        for n in 0..5{let j=job(10+step*5+n,2);assert!(q.enqueue(0,j.clone()));prior.push(j);enqueued+=1;}
+        assert!(q.jobs.len()<=QUEUE);
+        if step==0{assert_eq!(q.jobs.pop_front().unwrap().1.serial,explicit.serial);}
+        else{let (_,j)=q.jobs.pop_front().unwrap();assert!(!j.cancelled());decoded+=1;}
+    }
+    assert_eq!(enqueued,750);assert_eq!(decoded,149);
+    for j in prior{j.cancel.store(true,Ordering::Release);}q.prune();assert!(q.jobs.is_empty());
+    let a=job(800,0);let b=job(801,2);let c=job(802,2);
+    assert!(q.enqueue(0,a));assert!(q.enqueue(0,b));assert!(q.enqueue(0,c));q.promote(802);
+    assert_eq!(q.jobs.pop_front().unwrap().1.serial,802);assert_eq!(q.jobs.pop_front().unwrap().1.serial,801);assert_eq!(q.jobs.pop_front().unwrap().1.serial,800);
+ }
+}
+
+#[cfg(test)]mod hidden_pixel_tests{
+ use super::*;
+ #[test]fn hidden_releases_native_frame_but_keeps_logical_animation(){unsafe{
+   let mut cache=Cache::default();let now=Instant::now();let mut clock=tgs_data::FrameClock::default();clock.set_running(true,now-std::time::Duration::from_millis(250));
+   let r=Row{path:"synthetic".into(),size:32,mode:Mode::Loop,instance:1,webm:false,bitmap:Bitmap::make(vec![255;32*32*4],32),pending:None,last_frame:Some(6),displayed:None,webm_count:None,bad:None,clock,external:0,animated:true,targets:vec![]};assert_eq!(r.bytes(),4096);cache.rows.push_back(r);cache.hide(std::ptr::null_mut());let r=&cache.rows[0];assert_eq!(r.bytes(),0);assert_eq!(r.last_frame,Some(6));assert!(r.clock.elapsed(Instant::now())>=250);let (mode,key,_)=r.desired(Instant::now(),true);assert!(mode==Mode::Loop);assert!(key>0);assert!(cache.worker.is_none());
+ }}
 }

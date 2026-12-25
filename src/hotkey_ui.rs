@@ -51,18 +51,18 @@ impl App{
         };
         if self.locked.get()||self.busy.get()||editor_art::is_composing(){return Some(false)}
         if self.picker_open()&&!matches!(action,Action::Emoji|Action::Lock|Action::Stream){return Some(false)}
-        if self.panel.open()&&!matches!(action,Action::Settings|Action::Accounts|Action::Appearance|Action::Astra|Action::Lock|Action::Stream){return Some(false)}
-        if self.contact_is_open()&&!matches!(action,Action::Settings|Action::Lock|Action::Stream){return Some(false)}
+        if self.panel.open()&&!matches!(action,Action::Settings|Action::Accounts|Action::Appearance|Action::Astra|Action::Lock|Action::Stream|Action::NoticeActions){return Some(false)}
+        if self.contact_is_open()&&!matches!(action,Action::Settings|Action::Lock|Action::Stream|Action::NoticeActions){return Some(false)}
         if self.ui.borrow().zoom.is_some()&&!matches!(action,Action::Lock|Action::Stream){return Some(false)}
         if context==Context::Editor&&matches!(action,Action::Send|Action::Newline|Action::PasteCode|Action::Snippets|Action::Bold|Action::Italic|Action::Underline|Action::Spoiler|Action::Strike|Action::Mono|Action::Code|Action::Quote|Action::Link|Action::Date|Action::ClearStyle|Action::FormatMenu|Action::Social|Action::Inline|Action::Preview)&&!self.show_editor(){return Some(false)}
         match action {
-            Action::Settings=>{if self.contact_is_open(){self.contact_close();}if self.panel.open(){self.close_settings()}else{self.show_settings(settings::LOOK)}},
+            Action::Settings=>{if self.contact_is_open(){self.contact_close();}if self.panel.open(){self.close_settings()}else{self.show_settings(self.panel.last_tab())}},
             Action::Accounts=>self.accounts(),
             Action::Appearance=>self.show_settings(settings::LOOK),
             Action::Astra=>self.show_settings(settings::ASTRA),
             Action::Palette=>self.command_palette(""),
             Action::WorkPoints=>self.command_palette("Точки работы"),
-            Action::SearchChats=>{SetFocus(self.search);SendMessageW(self.search,EM_SETSEL,0,-1);},
+            Action::SearchChats=>{if !self.search_control_available(){return Some(false)}SetFocus(self.search);SendMessageW(self.search,EM_SETSEL,0,-1);},
             Action::SearchMessages=>self.search_messages(false),
             Action::SearchGlobal=>self.search_messages(true),
             Action::Folders=>self.folder_menu(),
@@ -109,6 +109,7 @@ impl App{
             Action::Snippets=>self.snippet_menu(false),
             Action::ReplyFocused=>{if let Some(id)=crate::accessibility::focused_message(self){self.quick_reply_begin(id);}},
             Action::ShortcutHelp=>self.shortcut_settings(),
+            Action::NoticeActions=>self.notice_action_menu(),
             Action::Send=>self.local_send(),
             Action::Newline=>{
                 // Native multiline control handles its conventional Enter

@@ -12,23 +12,22 @@ impl Drop for Installation{
 }
 #[derive(Default)]
 pub struct State{
-    next:Option<Instant>,checking:Option<mpsc::Receiver<Result<Option<Release>,String>>>,
+    next:Option<Instant>,checking:Option<mpsc::Receiver<Result<Option<(Release,String)>,String>>>,
     release:Option<Release>,notified:Option<Version>,download:Option<Download>,install:Option<Installation>,
-    status:String,last_cleanup:Option<Instant>,
+    status:String,notes:String,last_cleanup:Option<Instant>,
 }
 impl State {
     fn active(&self)->bool{self.download.is_some()||self.install.is_some()}
     fn caption(&self)->Option<String>{
-        if self.install.is_some(){Some("Установка…".into())}
-        else if let Some(d)=&self.download{Some(format!("Скачивание {}%",(d.progress.load(Ordering::Acquire)*100/d.rel.size.max(1)).min(100)))}
-        else if self.release.is_some(){Some("Обновить".into())}else{None}
+        if self.install.is_some(){Some("Подготовка…".into())}
+        else if let Some(d)=&self.download{let n=d.progress.load(Ordering::Acquire);if n>=d.rel.size{Some("Проверка…".into())}else{Some(format!("Подготовка {}%",(n*100/d.rel.size.max(1)).min(100)))}}
+        else if self.release.is_some(){Some(if !self.status.is_empty()&&!self.status.starts_with("Новая версия:"){"Повторить"}else{"Обновить"}.into())}else{None}
     }
 }
 impl App{
     unsafe fn update_error_notice(&self,text:&str){
         if self.locked.get()||self.busy.get(){return}
-        if IsWindowVisible(self.hwnd)!=0&&IsIconic(self.hwnd)==0{self.alert(text);}
-        else{self.tray_update_notice(text);}
+        if IsWindowVisible(self.hwnd)==0||IsIconic(self.hwnd)!=0{self.tray_update_notice(text);}
     }
     pub unsafe fn update_start(&self){
         self.updater.borrow_mut().next=Some(Instant::now());
@@ -40,24 +39,25 @@ impl App{
         let (tx,rx)=mpsc::channel();
         s.status="Проверяю GitHub…".into();
         s.next=Some(Instant::now()+CHECK_INTERVAL);
-        match std::thread::Builder::new().name("Hadal Release Check".into()).spawn(move||{let _=tx.send(update_http::latest(update_install::current()));}){
+        match std::thread::Builder::new().name("Hadal Release Check".into()).spawn(move||{let checked=update_http::latest_info(update_install::current()).and_then(|candidate|{if let Some((rel,_))=candidate.as_ref(){update_http::signed(rel,&AtomicBool::new(false))?;}Ok(candidate)});let _=tx.send(checked);}){
             Ok(_)=>s.checking=Some(rx),Err(_)=>s.status="Не удалось запустить проверку".into()
         }
     }
     pub fn update_setting(&self)->(String,String){
         let s=self.updater.borrow();
         if let Some(caption)=s.caption(){
-            let detail=if let Some(rel)=&s.release{format!("Официальный GitHub · {}",rel.version.tag())}else{"Не закрывай Hadal во время установки".into()};
+            let detail=if let Some(rel)=&s.release{
+                let progress=if let Some(d)=&s.download{format!("Подготовлено {} из {} МБ · нажми для отмены",d.progress.load(Ordering::Acquire).min(d.rel.size).div_ceil(1024*1024),d.rel.size.div_ceil(1024*1024))}
+                    else if s.install.is_some(){"Проверка и подготовка замены".into()}else{s.status.clone()+" · Что нового"};
+                format!("{} · до {} МБ · {}",rel.version.tag(),rel.size.div_ceil(1024*1024),progress)
+            }else{"Не закрывай Hadal во время установки".into()};
             return (caption,detail)
         }
         let status=if s.status.is_empty(){"Проверка обновлений при запуске и каждые 10 минут".into()}else{s.status.clone()};
         ("Проверить обновления".into(),status)
     }
     pub fn update_button_visible(&self)->bool{self.updater.borrow().caption().is_some()}
-    fn update_rect(&self,g:Geo)->[i32;4]{
-        let x=if self.nav.open.get(){54}else{15};
-        [x,9,(g.side-x-104).clamp(100,145),34]
-    }
+    pub(crate) fn update_rect(&self,g:Geo)->[i32;4]{crate::sidebar_layout::update(g)}
     pub fn update_button_hit(&self,x:i32,y:i32)->bool{
         if self.panel.open()||!self.update_button_visible(){return false}
         let [l,t,w,h]=self.update_rect(self.geo.get());
@@ -66,8 +66,9 @@ impl App{
     pub unsafe fn draw_update_button(&self,p:&Pen,t:&view::Theme){
         if let Some(caption)=self.updater.borrow().caption(){
             let [x,y,w,h]=self.update_rect(p.g);
-            p.pill(x,y,w,h,10,t.accent,t.base);
-            p.text(x+3,y,w-6,h,&caption,SMALL,crate::visual_system::on_accent(t.accent),DT_CENTER);
+            p.pill(x,y,w,h,10,t.accent,0x171717);
+            let caption=caption.split_whitespace().last().filter(|v|v.ends_with('%')).unwrap_or(if caption=="Повторить"{"Повтор"}else if caption=="Обновить"{"Обнов."}else{"Ждите"});
+            p.text(x+3,y,w-6,h,caption,SMALL,crate::visual_system::on_accent(t.accent),DT_CENTER);
         }
     }
     fn download_update(&self,rel:Release){
@@ -79,7 +80,7 @@ impl App{
             let result=update_install::prepare(&r,&p,&c);
             if let Err(mpsc::SendError(Ok(stage)))=tx.send(result){update_install::clean(&stage);}
         }){
-            Ok(_)=>{s.download=Some(Download{rel,rx,progress,cancel});s.status="Загрузка проверенного пакета".into();},
+            Ok(_)=>{s.download=Some(Download{rel,rx,progress,cancel});s.status="Подготовка проверенного пакета".into();},
             Err(_)=>s.status="Не удалось начать загрузку обновления".into()
         }
     }
@@ -88,16 +89,29 @@ impl App{
         let (active,install,release)={
             let s=self.updater.borrow();(s.download.is_some(),s.install.is_some(),s.release.clone())
         };
-        if install{return}
+        if install{
+            let version=release.as_ref().map(|r|r.version.tag()).unwrap_or_default();
+            if self.approve("Подготовка обновления",&format!("{version}\nПроверенный архив готовится к замене приложения. Можно отменить до переключения; текущая версия и данные сохранятся."),"Отменить подготовку"){
+                let mut s=self.updater.borrow_mut();if s.release==release&&s.install.as_ref().is_some_and(|i|!i.committed){let install=s.install.take();s.status="Установка отменена".into();drop(s);drop(install);self.redraw();}}
+            return
+        }
         if active{
-            if self.approve("Отменить загрузку?","Загрузка обновления будет отменена. Текущая версия не изменится.","Отменить загрузку"){
-                self.updater.borrow_mut().download.take();self.updater.borrow_mut().status="Загрузка отменена".into();self.redraw();
+            let detail={let state=self.updater.borrow();state.download.as_ref().map(|d|{let done=d.progress.load(Ordering::Acquire).min(d.rel.size);format!("{} · подготовлено {} из {} МБ\n{}",d.rel.version.tag(),done.div_ceil(1024*1024),d.rel.size.div_ceil(1024*1024),if done>=d.rel.size{"Проверка подписи, хэша и содержимого"}else{"Проверка локальных компонентов и загрузка недостающих"})}).unwrap_or_default()};
+            if self.approve("Обновление Hadal",&format!("{detail}\n\nОтмена не изменит текущую версию."),"Отменить загрузку"){
+                // The download may finish during this modal and start a
+                // helper, but update_tick cannot commit while the modal owns
+                // busy. Cancel either phase of this exact release.
+                let mut s=self.updater.borrow_mut();
+                if s.release==release&&s.install.as_ref().is_none_or(|i|!i.committed){
+                    let download=s.download.take();let install=s.install.take();s.status="Загрузка отменена".into();drop(s);drop(download);drop(install);self.redraw();
+                }
             }
             return;
         }
         if let Some(rel)=release{
-            let text=format!("Доступна версия {}. Скачать проверенный пакет с официального GitHub ({} МБ) и установить его? Hadal сохранит данные и перезапустится после выхода.",rel.version.tag(),rel.size.div_ceil(1024*1024));
-            if self.approve("Обновление Hadal",&text,"Обновиться"){self.download_update(rel);self.redraw();}
+            let notes=self.updater.borrow().notes.clone();let notes=if notes.trim().is_empty(){"Автор релиза не добавил описание.".into()}else{notes};
+            let text=format!("Текущая версия: {}\nДоступна: {} · до {} МБ (совпавшие подписанные компоненты используются повторно)\nИсточник: официальный GitHub · подпись проверена\n\nЧто нового (текст автора релиза):\n{notes}\n\nСкачивание и установка только после подтверждения.",update_install::current().tag(),rel.version.tag(),rel.size.div_ceil(1024*1024));
+            if self.approve("Обновление Hadal",&text,"Скачать и установить")&&self.updater.borrow().release.as_ref()==Some(&rel){self.download_update(rel);self.redraw();}
         }else{self.update_check();self.redraw();}
     }
     pub unsafe fn update_tick(&self){
@@ -114,9 +128,9 @@ impl App{
         if let Some(result)=checked{
             let mut s=self.updater.borrow_mut();s.checking.take();
             match result{
-                Ok(Some(r))=>{s.status=format!("Новая версия: {}",r.version.tag());s.release=Some(r);},
-                Ok(None)=>{s.status="Новая стабильная версия не найдена".into();s.release=None;},
-                Err(e)=>s.status=format!("Не удалось проверить обновления: {e}"),
+                Ok(Some((r,notes)))=>{s.status=format!("Новая версия: {}",r.version.tag());s.release=Some(r);s.notes=notes;},
+                Ok(None)=>{s.status="Новая стабильная версия не найдена".into();s.release=None;s.notes.clear();},
+                Err(e)=>{s.release=None;s.notes.clear();s.status=format!("Не удалось проверить обновления: {e}");},
             }
             drop(s);self.redraw();
         }
@@ -131,12 +145,10 @@ impl App{
             }else{None}
         }else{None};
         if let Some(r)=announcement{
-            let mut flash=FLASHWINFO{cbSize:std::mem::size_of::<FLASHWINFO>()as u32,hwnd:self.hwnd,dwFlags:FLASHW_ALL,uCount:3,dwTimeout:0};
-            FlashWindowEx(&mut flash);
-            if IsWindowVisible(self.hwnd)!=0&&IsIconic(self.hwnd)==0{
-                let text=format!("Вышла версия {}. Скачать проверенное обновление с официального GitHub ({} МБ)? Можно обновиться позже кнопкой в клиенте.",r.version.tag(),r.size.div_ceil(1024*1024));
-                if self.approve("Доступно обновление Hadal",&text,"Обновиться"){self.download_update(r);}
-            }else{
+            // A release discovery never opens a modal or starts downloading.
+            // The header/About card is available immediately and the tray
+            // message is shown only when the main window is out of sight.
+            if IsWindowVisible(self.hwnd)==0||IsIconic(self.hwnd)!=0{
                 self.tray_update_notice(&format!("Доступна версия {}. Открой Hadal и нажми «Обновить».",r.version.tag()));
             }
             self.redraw();

@@ -68,16 +68,44 @@ impl Frame {
         for &(b,_,_) in self.shapes.get_mut().iter(){ExcludeClipRect(dc,b.left,b.top,b.right,b.bottom);}self.blit(dc);RestoreDC(dc,saved);
         let saved=SaveDC(dc);if saved==0{return true}IntersectClipRect(dc,a.left,a.top,a.right,a.bottom);
         let shapes=self.shapes.borrow();
-        for &(b,r,c) in shapes.iter(){if r==0{continue}for j in 0..r{for i in 0..r{
-            let dx=2*(r-i)-1;let dy=2*(r-j)-1;let dd=dx*dx+dy*dy;if dd<(2*r-1).pow(2){continue}
-            let coverage=if dd>(2*r+1).pow(2){0.0}else{((2*r+1)as f32-(dd as f32).sqrt())*0.5};
-            for y in [b.top+j,b.bottom-1-j]{for x in [b.left+i,b.right-1-i]{
-                if x<a.left||x>=a.right||y<a.top||y>=a.bottom{continue}
-                if shapes.iter().any(|(other,_,_)|(other.left!=b.left||other.top!=b.top||other.right!=b.right||other.bottom!=b.bottom)&&x>=other.left&&x<other.right&&y>=other.top&&y<other.bottom){continue}
-                let bg=self.color(x,y);let mix=|shift:u32|{let lo=((bg>>shift)&255)as f32;let hi=((c>>shift)&255)as f32;((lo+(hi-lo)*coverage+0.5)as u32)<<shift};
-                SetPixelV(dc,x,y,crate::gdi::rgb(mix(16)|mix(8)|mix(0)));
-            }}
-        }}}
+        // A corner row is at most 96 device pixels (Pen::pill's bound).
+        // Batch contiguous spans into one native DIB call, avoiding thousands
+        // of SetPixelV calls per frame while retaining exact clipping/mixing.
+        let mut tile=[0u32;96];
+        let mut info:BITMAPINFO=std::mem::zeroed();info.bmiHeader.biSize=40;info.bmiHeader.biHeight=-1;info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
+        for &(b,r,c) in shapes.iter(){
+            if r==0{continue}
+            debug_assert!(r<=96);
+            for j in 0..r{
+                let dy=2*(r-j)-1;
+                for y in [b.top+j,b.bottom-1-j]{
+                    if y<a.top||y>=a.bottom{continue}
+                    for right in [false,true]{
+                        let x0=if right{b.right-r}else{b.left};
+                        let mut run=0usize;let mut start=0i32;
+                        let mut flush=|start:i32,run:usize,tile:&[u32;96]|{
+                            if run==0{return}
+                            info.bmiHeader.biWidth=run as i32;
+                            if StretchDIBits(dc,start,y,run as i32,1,0,0,run as i32,1,tile.as_ptr().cast(),&info,DIB_RGB_COLORS,SRCCOPY)<=0{
+                                for (i,pixel) in tile[..run].iter().enumerate(){SetPixelV(dc,start+i as i32,y,pixel.swap_bytes()>>8);}
+                            }
+                        };
+                        for col in 0..r{
+                            let x=x0+col;
+                            let i=if right{r-1-col}else{col};
+                            let dx=2*(r-i)-1;let dd=dx*dx+dy*dy;
+                            if dd<(2*r-1).pow(2)||x<a.left||x>=a.right||shapes.iter().any(|(other,_,_)|(other.left!=b.left||other.top!=b.top||other.right!=b.right||other.bottom!=b.bottom)&&x>=other.left&&x<other.right&&y>=other.top&&y<other.bottom){
+                                flush(start,run,&tile);run=0;continue
+                            }
+                            let coverage=if dd>(2*r+1).pow(2){0.0}else{((2*r+1)as f32-(dd as f32).sqrt())*0.5};
+                            let bg=self.color(x,y);let mix=|shift:u32|{let lo=((bg>>shift)&255)as f32;let hi=((c>>shift)&255)as f32;((lo+(hi-lo)*coverage+0.5)as u32)<<shift};
+                            if run==0{start=x;}tile[run]=crate::visual_system::resolve(mix(16)|mix(8)|mix(0));run+=1;
+                        }
+                        flush(start,run,&tile);
+                    }
+                }
+            }
+        }
         RestoreDC(dc,saved);true
     }
     unsafe fn blit(&self, dc: HDC) {

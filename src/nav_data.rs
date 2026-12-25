@@ -45,13 +45,25 @@ impl Trail{
     pub fn step(&mut self,current:View,forward:bool)->Option<View>{let (from,to)=if forward{(&mut self.forward,&mut self.back)}else{(&mut self.back,&mut self.forward)};while let Some(dest)=from.pop_back(){if !dest.equivalent(current){bounded_push(to,current);return Some(dest)}}None}
     pub fn failed_step(&mut self,current:View,forward:bool){let q=if forward{&mut self.back}else{&mut self.forward};if q.back().is_some_and(|v|v.equivalent(current)){q.pop_back();}}
     pub fn remove_chat(&mut self,chat:i64){self.positions.retain(|k,_|k.chat!=chat);self.order.retain(|k|k.chat!=chat);self.back.retain(|v|v.key.chat!=chat);self.forward.retain(|v|v.key.chat!=chat);self.recent.retain(|v|v.key.chat!=chat);}
+    pub(crate) fn scope_keys(&self,out:&mut std::collections::BTreeSet<i32>){
+        out.extend(self.positions.keys().map(|k|k.topic).chain(self.back.iter().chain(self.forward.iter()).chain(self.recent.iter()).map(|v|v.key.topic)).filter(|n|*n<0));
+    }
     /// Persist positions, not cached messages or a stale cross-session stack.
     pub fn packet(&self)->Value{json!({"version":1,"views":self.order.iter().filter_map(|k|self.positions.get(k)).map(|v|json!({"chat":v.key.chat,"topic":v.key.topic,"row":v.row,"y":v.y,"offset":v.offset,"latest":v.latest})).collect::<Vec<_>>()})}
     pub fn load(v:&Value)->Self{let mut out=Self::default();if v["version"]!=1{return out}for r in v["views"].as_array().into_iter().flatten().take(POSITIONS){let Some(chat)=r["chat"].as_i64().filter(|n|*n!=0&&!crate::secret_data::is_secret(*n))else{continue};let Some(topic)=r["topic"].as_i64().and_then(|n|i32::try_from(n).ok())else{continue};let latest=r["latest"]==true;let row=r["row"].as_i64().unwrap_or(0).max(0);let y=r["y"].as_i64().unwrap_or(0).clamp(-100_000,100_000)as i32;let offset=r["offset"].as_i64().unwrap_or(0).clamp(0,2_000_000)as i32;out.visit(if latest{View::latest(Key{chat,topic})}else{View{key:Key{chat,topic},row,y,offset,latest:false}});}out}
 }
 /// Ranking for the local command palette. All words must match a visible title
 /// or detail; starts-with and exact prefix are preferred. No query is sent.
-pub fn score(title:&str,detail:&str,query:&str)->Option<i32>{let q=query.trim().to_lowercase();if q.is_empty(){return Some(0)}let title=title.to_lowercase();let detail=detail.to_lowercase();let mut score=0;for word in q.split_whitespace(){if title==word{score+=100}else if title.starts_with(word){score+=50}else if title.contains(word){score+=24}else if detail.contains(word){score+=8}else{return None}}Some(score)}
+#[derive(Default)]pub struct PreparedQuery{words:Vec<String>}
+impl PreparedQuery{
+ pub fn new(raw:&str)->Self{Self{words:raw.trim().to_lowercase().split_whitespace().map(str::to_owned).collect()}}
+ pub fn empty(&self)->bool{self.words.is_empty()}
+ pub fn score_folded(&self,title:&str,detail:&str)->Option<i32>{score_words(title,detail,self.words.iter().map(String::as_str))}
+}
+fn score_words<'a>(title:&str,detail:&str,words:impl Iterator<Item=&'a str>)->Option<i32>{let mut score=0i32;for word in words{if title==word{score=score.saturating_add(100)}else if title.starts_with(word){score=score.saturating_add(50)}else if title.contains(word){score=score.saturating_add(24)}else if detail.contains(word){score=score.saturating_add(8)}else{return None}}Some(score)}
+// Compatibility for callers without a prepared query. Do not introduce a
+// per-row word allocation in other existing search surfaces.
+pub fn score(title:&str,detail:&str,query:&str)->Option<i32>{let q=query.trim().to_lowercase();if q.is_empty(){return Some(0)}score_words(&title.to_lowercase(),&detail.to_lowercase(),q.split_whitespace())}
 #[cfg(test)]mod tests{use super::*;
  #[test]fn proportional_thumb_and_inverse_drag(){let a=Range::new(100,500,1200,0,true,false);assert_eq!(a.thumb(24),(400,100));let b=Range::new(100,500,1200,1200,true,true);assert_eq!(b.thumb(24),(100,100));assert_eq!(a.drag(110,10,24),1200);assert_eq!(a.drag(410,10,24),0);assert_eq!(a.drag(260,10,24),600);assert_eq!(a.track(110,24),340);assert_eq!(b.track(480,24),860);assert_eq!(Range::new(100,500,0,13,true,true).thumb(24),(100,400));}
  #[test]fn long_row_and_page_trim_preserve_visible_anchor(){let rows=[AnchorRow{id:3,top:80,size:70},AnchorRow{id:2,top:2000,size:1900},AnchorRow{id:1,top:2070,size:60}];assert_eq!(anchor_at(&rows,500,100,520,800),Some((2,-700)));assert_eq!(keep_window(180,135,false,Some(160)),(26,161));assert_eq!(keep_window(180,135,true,Some(5)),(5,140));}

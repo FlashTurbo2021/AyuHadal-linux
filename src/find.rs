@@ -1,6 +1,10 @@
 use super::*;
 use crate::live::number;
 use serde_json::{json, Value};
+use crate::notice_data::Topic;
+const SEARCH_CAP:usize=10_000;
+#[path="find_form.rs"] mod form;
+#[path="tab_search_data.rs"] mod tab_data;
 #[derive(Default)]
 pub struct Search {
     pub active: bool,
@@ -12,7 +16,12 @@ pub struct Search {
     pub tab_mode:bool,
     pub tab_searched:bool,
     pub tab_query:String,
+    tab_cache:tab_data::Cache,
+    tab_prepared:crate::nav_data::PreparedQuery,
     pub rows: Vec<ResultRow>,
+    index:std::collections::BTreeMap<(i64,i64,i32),usize>,
+    message_topics:std::collections::BTreeMap<(i64,i64),Topic>,
+    capped:bool,
     pub first: usize,
     pub label: String,
     request: Value,
@@ -52,15 +61,17 @@ impl Search {
         self.label = label.into();
     }
     pub fn pending(&self)->bool{!self.pending.is_empty()}
+    pub(crate) fn tab_remote_available(&self)->bool{self.tab_mode&&!self.tab_searched&&!self.tab_query.trim().is_empty()}
     pub fn failed(&self)->bool{!self.failures.is_empty()}
-    pub fn status(&self)->&'static str{match (self.pending(),self.failed(),self.rows.is_empty()){(true,_,true)=>"Ищу…",(true,_,false)=>"Ищу ещё…",(false,true,true)=>"Ошибка поиска",(false,true,false)=>"Частичные результаты",(false,false,true)=>"Нет результатов",_=>""}}
+    pub fn status(&self)->&'static str{if self.capped{return "Достигнут лимит · уточни запрос"}match (self.pending(),self.failed(),self.rows.is_empty()){(true,_,true)=>"Ищу…",(true,_,false)=>"Ищу ещё…",(false,true,true)=>"Ошибка поиска",(false,true,false)=>"Частичные результаты",(false,false,true)=>"Нет результатов",_=>""}}
     fn push(&mut self, r: ResultRow) {
         if r.chat==0{return}
-        if let Some(old)=self.rows.iter_mut().find(|a|a.chat==r.chat&&a.id==r.id&&a.topic==r.topic){
+        let key=(r.chat,r.id,r.topic);
+        if let Some(old)=self.index.get(&key).and_then(|i|self.rows.get_mut(*i)){
             old.contact|=r.contact;
             if old.title.starts_with("Telegram · ")&&!r.title.starts_with("Telegram · "){old.title=r.title;}
             if old.detail.is_empty(){old.detail=r.detail;}
-        }else{self.rows.push(r)}
+        }else if self.rows.len()<SEARCH_CAP{self.index.insert(key,self.rows.len());self.rows.push(r)}else{self.capped=true;self.more=false;}
     }
 }
 fn date(s: &str) -> Option<((u16, u16, u16), i64, i64)> {
@@ -93,6 +104,31 @@ fn date(s: &str) -> Option<((u16, u16, u16), i64, i64)> {
     local.wSecond = 59;
     Some(((y, m, d), from, timestamp(&local)?))
 }
+struct SearchPlan{request:Value,day:Option<(u16,u16,u16)>,author:Option<String>}
+fn message_search_plan(q:&str,global:bool,chat:i64,me:i64,target:&Value)->Result<SearchPlan,&'static str>{
+    let mut words=vec![];let mut filter=Value::Null;let mut sender=Value::Null;let mut author=None;let mut day=None;let mut author_seen=false;
+    for part in q.split_whitespace(){
+        if let Some(kind)=part.strip_prefix("тип:"){
+            if !filter.is_null(){return Err("Укажи только один тип сообщения.")}
+            let name=match kind{"фото"=>"Photo","видео"=>"Video","файл"=>"Document","ссылка"=>"Url","аудио"=>"Audio","голос"=>"VoiceNote","опрос"=>"Poll","закреп"=>"Pinned",_=>return Err("Неизвестный тип сообщения.")};
+            filter=json!({"@type":format!("searchMessagesFilter{name}")});
+        }else if let Some(value)=part.strip_prefix("дата:"){
+            if day.is_some(){return Err("Укажи только одну дату.")}
+            day=Some(date(value).ok_or("Укажи корректную дату в формате ГГГГ-ММ-ДД.")?);
+        }else if let Some(value)=part.strip_prefix("от:"){
+            if global{return Err("Фильтр автора доступен внутри чата.")}
+            if author_seen{return Err("Укажи только одного автора.")}author_seen=true;
+            if let Some(u)=value.strip_prefix('@'){if u.is_empty(){return Err("Укажи имя автора после @.")}author=Some(u.to_owned());}
+            else{let id=if value=="я"{me}else{value.parse().unwrap_or(0)};if id==0{return Err("Укажи от:я, от:@имя или от:ID.")}
+                sender=if id>0{json!({"@type":"messageSenderUser","user_id":id})}else{json!({"@type":"messageSenderChat","chat_id":id})};
+            }
+        }else{words.push(part);}
+    }
+    let query=words.join(" ");
+    let request=if global{json!({"@type":"searchMessages","query":query,"offset":"","limit":50,"filter":filter,"min_date":day.map_or(0,|x|x.1),"max_date":day.map_or(0,|x|x.2)})}
+    else{json!({"@type":"searchChatMessages","chat_id":chat,"topic_id":target,"sender_id":sender,"query":query,"from_message_id":0,"offset":0,"limit":50,"filter":filter})};
+    Ok(SearchPlan{request,day:day.map(|x|x.0),author})
+}
 impl App {
     fn ask_find(&self, mut req: Value, kind: &str) -> bool {
         let (g,id)={let mut m=self.model.borrow_mut();let f=&mut m.find;f.serial=f.serial.wrapping_add(1);(f.generation,f.serial)};
@@ -105,17 +141,30 @@ impl App {
         self.show_topics(false);SetWindowTextW(self.search,w!(""));self.tab_search_changed("");SetFocus(self.search);self.left_redraw();
     }
     pub unsafe fn tab_search_changed(&self,q:&str){
-        let mut m=self.model.borrow_mut();let current=m.current_id();let opened=self.resume.borrow().tabs.rows.clone();
-        let mut rows=vec![];
-        for c in m.chats.iter().filter(|c|!c.private){let Some(d)=c.real.as_ref()else{continue};if crate::secret_data::is_secret(d.id){continue}
-            let detail=if opened.iter().any(|k|k.chat==d.id&&k.topic==0){"Уже во вкладках · все темы"}else{"Диалог"};
-            if let Some(score)=crate::nav_data::score(&c.name,detail,q){rows.push((score,d.date,ResultRow{chat:d.id,id:0,topic:0,title:c.name.clone(),detail:detail.into(),contact:false}));}
-            for t in &c.forum.topics{let title=format!("{} · {}",c.name,t.name);let detail=if opened.iter().any(|k|k.chat==d.id&&k.topic==t.id){"Тема · уже во вкладках"}else{"Тема"};if let Some(score)=crate::nav_data::score(&title,detail,q){rows.push((score,d.date,ResultRow{chat:d.id,id:0,topic:t.id,title,detail:detail.into(),contact:false}));}}
-        }rows.sort_by_key(|(score,date,_)|(std::cmp::Reverse(*score),std::cmp::Reverse(*date)));
-        let f=&mut m.find;f.start("Открыть во вкладке");f.tab_mode=true;f.tab_query=q.into();f.rows=rows.into_iter().map(|(_,_,x)|x).collect();
-        if q.is_empty(){if let Some(id)=current{if let Some(i)=f.rows.iter().position(|r|r.chat==id){f.selected=i;}}}
+        {let mut m=self.model.borrow_mut();let cache=std::mem::take(&mut m.find.tab_cache);let f=&mut m.find;f.start("Открыть во вкладке");f.tab_mode=true;f.tab_query=q.trim().into();f.tab_prepared=crate::nav_data::PreparedQuery::new(q);f.tab_cache=cache;}
+        self.tab_search_page();
+    }
+    fn tab_search_page(&self){
+        let mut m=self.model.borrow_mut();if !m.find.tab_mode||!m.find.active{return}
+        let current=m.current_id();let topic=m.selected().map_or(0,|c|c.forum.active);let resume=self.resume.borrow();let opened=resume.tabs.rows.iter().map(|k|(k.chat,k.topic)).collect::<std::collections::HashSet<_>>();
+        let excluded=m.find.rows.iter().map(|r|(r.chat,r.topic)).collect::<std::collections::HashSet<_>>();
+        let cap=tab_data::PAGE.min(SEARCH_CAP.saturating_sub(m.find.rows.len()));let mut cache=std::mem::take(&mut m.find.tab_cache);let query=&m.find.tab_prepared;
+        let candidates=m.chats.iter().enumerate().filter_map(|(chat_idx,c)|{
+            let d=c.real.as_ref()?;if c.private||crate::secret_data::is_secret(d.id)||resume.dev_archive.policy.access_revoked(d.id){return None}
+            let main=tab_data::Candidate{key:(d.id,0),chat:&c.name,topic:None,date:d.date,opened:opened.contains(&(d.id,0)),current:current==Some(d.id)&&topic==0,chat_idx,topic_idx:None};
+            let opened=&opened;let topics=c.forum.topics.iter().enumerate().map(move |(topic_idx,t)|tab_data::Candidate{key:(d.id,t.id),chat:&c.name,topic:Some(&t.name),date:d.date,opened:opened.contains(&(d.id,t.id)),current:current==Some(d.id)&&topic==t.id,chat_idx,topic_idx:Some(topic_idx)});
+            Some(std::iter::once(main).chain(topics))
+        }).flatten();
+        let(hits,more)=tab_data::page(&mut cache,query,candidates,&excluded,cap);
+        let mut rows=Vec::with_capacity(hits.len());for h in hits{
+            let Some(c)=m.chats.get(h.chat_idx)else{continue};let name=if let Some(i)=h.topic_idx{let Some(t)=c.forum.topics.get(i).filter(|t|t.id==h.key.1)else{continue};format!("{} · {}",c.name,t.name)}else{c.name.clone()};
+            rows.push(ResultRow{chat:h.key.0,id:0,topic:h.key.1,title:name,detail:tab_data::detail(h.topic_idx.is_some(),opened.contains(&h.key)).into(),contact:false});
+        }
+        drop(resume);let f=&mut m.find;f.tab_cache=cache;for row in rows{f.push(row);}f.more=more&&f.rows.len()<SEARCH_CAP;if more&&!f.more{f.capped=true;}
     }
     pub unsafe fn find_move(&self,delta:i32){
+        let page={let m=self.model.borrow();let f=&m.find;delta>0&&f.tab_mode&&f.more&&!f.pending()&&f.selected.saturating_add(delta as usize)>=f.rows.len()};
+        if page{self.tab_search_page();}
         let mut m=self.model.borrow_mut();let f=&mut m.find;if f.rows.is_empty(){return}f.selected=f.selected.saturating_add_signed(delta as isize).min(f.rows.len()-1);let cap=((self.geo.get().h-TOP)/crate::model::chat_row_height()).max(1)as usize;if f.selected<f.first{f.first=f.selected}else if f.selected>=f.first+cap{f.first=f.selected+1-cap}drop(m);self.left_redraw();
     }
     pub unsafe fn find_enter(&self){
@@ -123,7 +172,7 @@ impl App {
         if tab&&!pending&&empty&&!failed&&!self.model.borrow().find.tab_searched&&!get_text(self.search).trim().is_empty(){self.search_chats();return}if empty{if failed{self.find_more();}return}self.result_click(selected.saturating_sub(first));
     }
     pub unsafe fn find_tick(&self){
-        self.chat_tabs_metadata_tick();
+        self.chat_tabs_metadata_tick();self.folder_load_tick();self.picker_cache_tick();
         let changed={let mut m=self.model.borrow_mut();let f=&mut m.find;let stale=f.pending.iter().filter_map(|(&id,(_,_,at))|(at.elapsed().as_secs()>=30).then_some(id)).collect::<Vec<_>>();for id in &stale{if let Some((q,k,_))=f.pending.remove(id){if !k.starts_with("metadata-"){f.failures.push((q,k));}}}!stale.is_empty()};if changed{self.left_redraw();}
     }
     pub unsafe fn search_chats(&self) {
@@ -197,88 +246,22 @@ impl App {
             return;
         }
         self.show_topics(false);
-        self.busy.set(true);
-        let answer = modal::prompt(
-            self.hwnd,
-            if global {
-                "Поиск во всех чатах"
-            } else {
-                "Поиск в переписке"
-            },
-            if global {
-                "Текст, дата:2026-12-24, тип:фото / видео / файл / ссылка"
-            } else {
-                "Текст, от:я / @имя / ID, дата:2026-12-24, тип:фото / видео / файл / ссылка"
-            },
-            false,
-            512,
-        );
-        self.busy.set(false);
-        let Some(q) = answer.filter(|q| !q.trim().is_empty()) else {
-            return;
-        };
         let topic=self.current_topic();let target=self.current_topic_target();
-        let mut words = Vec::new();
-        let mut filter = Value::Null;
-        let mut sender = Value::Null;
-        let mut author = None;
-        let mut day = None;
-        for part in q.split_whitespace() {
-            if let Some(kind) = part.strip_prefix("тип:") {
-                let name = match kind {
-                    "фото" => "Photo",
-                    "видео" => "Video",
-                    "файл" => "Document",
-                    "ссылка" => "Url",
-                    "аудио" => "Audio",
-                    "голос" => "VoiceNote",
-                    "опрос" => "Poll",
-                    "закреп" => "Pinned",
-                    _ => {
-                        self.alert("Неизвестный тип сообщения.");
-                        return;
-                    }
-                };
-                filter = json!({"@type":format!("searchMessagesFilter{name}")});
-            } else if let Some(s) = part.strip_prefix("дата:") {
-                day = date(s);
-                if day.is_none() {
-                    self.alert("Укажи дату в формате ГГГГ-ММ-ДД.");
-                    return;
-                }
-            } else if let Some(s) = part.strip_prefix("от:") {
-                if global {
-                    self.alert("Фильтр автора доступен внутри чата.");
-                    return;
-                }
-                if let Some(u) = s.strip_prefix('@') {
-                    author = Some(u);
-                } else {
-                    let id = if s == "я" {
-                        me
-                    } else {
-                        s.parse().unwrap_or(0)
-                    };
-                    if id == 0 {
-                        self.alert("Укажи от:я, от:@имя или от:ID.");
-                        return;
-                    }
-                    sender = if id > 0 {
-                        json!({"@type":"messageSenderUser","user_id":id})
-                    } else {
-                        json!({"@type":"messageSenderChat","chat_id":id})
-                    };
-                }
-            } else {
-                words.push(part)
-            }
+        self.busy.set(true);
+        let answer=form::choose(self,global);
+        self.busy.set(self.locked.get());
+        let Some(answer)=answer else{return};
+        if self.locked.get()||!global&&(self.model.borrow().current_id()!=Some(chat)||self.current_topic_target()!=target){return}
+        let mut q=answer.text;
+        if !answer.media.is_empty(){if q.split_whitespace().any(|x|x.starts_with("тип:")){self.alert("Выбери тип сообщения в списке или оператором тип:, но не обоими способами.");return}q.push_str(&format!(" тип:{}",answer.media));}
+        if let Some((y,m,d))=answer.day{if q.split_whitespace().any(|x|x.starts_with("дата:")){self.alert("Выбери дату в календаре или оператором дата:, но не обоими способами.");return}q.push_str(&format!(" дата:{y:04}-{m:02}-{d:02}"));}
+        let mut member_query=None;
+        match answer.author{
+            form::Author::Any=>{},
+            form::Author::Identity(id)=>{if q.split_whitespace().any(|x|x.starts_with("от:")){self.alert("Выбери автора в списке или оператором от:, но не обоими способами.");return}q.push_str(&format!(" от:{id}"));},
+            form::Author::Remote(name)=>{if q.split_whitespace().any(|x|x.starts_with("от:")){self.alert("Выбери автора в списке или оператором от:, но не обоими способами.");return}if name=="я"||name.starts_with('@')||name.parse::<i64>().is_ok(){q.push_str(&format!(" от:{name}"));}else{member_query=Some(name);}},
         }
-        let query = words.join(" ");
-        let req = if global {
-            json!({"@type":"searchMessages","query":query,"offset":"","limit":50,"filter":filter,"min_date":day.map_or(0,|x|x.1),"max_date":day.map_or(0,|x|x.2)})
-        } else {
-            json!({"@type":"searchChatMessages","chat_id":chat,"topic_id":self.current_topic_target(),"sender_id":sender,"query":query,"from_message_id":0,"offset":0,"limit":50,"filter":filter})
-        };
+        let SearchPlan{request:req,day,author}=match message_search_plan(&q,global,chat,me,&target){Ok(v)=>v,Err(e)=>{self.alert(e);return}};
         SetWindowTextW(self.search, accounts::wide(&q).as_ptr());
         {
             let mut m = self.model.borrow_mut();
@@ -290,9 +273,11 @@ impl App {
             });
             f.local_scope=(!global).then_some((chat,topic,target));
             f.request = req;
-            f.date = day.map(|x| x.0);
+            f.date = day;
         }
-        if let Some(u) = author {
+        if let Some(query)=member_query{
+            self.ask_find(json!({"@type":"searchChatMembers","chat_id":chat,"query":query,"limit":100,"filter":{"@type":"chatMembersFilterMembers"}}),"author-members");
+        } else if let Some(u) = author {
             self.ask_find(json!({"@type":"searchPublicChat","username":u}), "author");
         } else {
             self.find_date();
@@ -307,6 +292,7 @@ impl App {
     pub fn find_more(&self) {
         let retry={let mut m=self.model.borrow_mut();let f=&mut m.find;if f.pending(){return}std::mem::take(&mut f.failures)};
         if !retry.is_empty(){for (q,k) in retry{self.ask_find(q,&k);}unsafe{self.left_redraw();}return}
+        if {let m=self.model.borrow();m.find.tab_mode&&m.find.more}{self.tab_search_page();unsafe{self.left_redraw();}return}
         if {let m=self.model.borrow();m.find.tab_mode&&!m.find.tab_searched&&!m.find.tab_query.trim().is_empty()}{unsafe{self.search_chats();}return}
         let req={let mut m=self.model.borrow_mut();let f=&mut m.find;if !f.more{return}f.more=false;f.request.clone()};self.ask_find(req,"messages");unsafe{self.left_redraw();}
     }
@@ -320,8 +306,24 @@ impl App {
         let Some((req,expected,_))=ex["request"].as_u64().and_then(|id|m.find.pending.remove(&id))else{return};
         if expected!=kind{return}
         let response=v["@type"].as_str().unwrap_or_default();
-        let valid=match kind{"list"=>matches!(response,"chats"|"users"),"messages"=>matches!(response,"messages"|"foundChatMessages"|"foundMessages"),"date"=>response=="message","open"|"author"=>response=="chat","link"=>response=="messageLinkInfo","metadata-chat"=>response=="chat","metadata-user"=>response=="user",k if k.starts_with("resolve:")=>response=="chat",_=>false};
+        let valid=match kind{"scope_message"=>response=="message","scope_thread"=>response=="messageThreadInfo","list"=>matches!(response,"chats"|"users"),"messages"=>matches!(response,"messages"|"foundChatMessages"|"foundMessages"),"date"=>response=="message","open"|"author"=>response=="chat","author-members"=>response=="chatMembers","link"=>response=="messageLinkInfo","metadata-chat"=>response=="chat","metadata-user"=>response=="user",k if k.starts_with("resolve:")=>response=="chat",_=>false};
         if !valid {if !kind.starts_with("metadata-"){m.find.failures.push((req,expected));}return}
+        if kind=="scope_message"{
+            let chat=number(&req["chat_id"]);let id=number(&req["message_id"]);
+            let expected=m.find.message_topics.get(&(chat,id)).copied();let actual=Topic::parse(&v["topic_id"]);
+            if number(&v["chat_id"])!=chat||number(&v["id"])!=id||expected!=actual{m.find.label="Контекст сообщения изменился".into();return}
+            match actual{
+                Some(Topic::Thread(_))=>{drop(m);self.ask_find(json!({"@type":"getMessageThread","chat_id":chat,"message_id":id}),"scope_thread");}
+                Some(Topic::Saved(scope)) if chat==m.me=>{m.find.reset();drop(m);self.open_scope_at(crate::group_data::Scope{chat,id:scope,saved:true,title:"Источник Избранного".into(),origin_chat:0,origin_message:0},id);}
+                _=>{m.find.label="Область недоступна".into();}
+            }return
+        }
+        if kind=="scope_thread"{
+            let chat=number(&req["chat_id"]);let id=number(&req["message_id"]);
+            let Some(Topic::Thread(scope))=m.find.message_topics.get(&(chat,id)).copied()else{return};
+            if number(&v["chat_id"])!=chat||number(&v["message_thread_id"])!=scope{m.find.label="Обсуждение изменилось".into();return}
+            m.find.reset();drop(m);self.open_scope_at(crate::group_data::Scope{chat,id:scope,saved:false,title:"Обсуждение".into(),origin_chat:0,origin_message:0},id);return
+        }
         if kind=="metadata-chat"||kind=="metadata-user"{
             let id=number(&v["id"]);
             if id==number(&req[if kind=="metadata-chat"{"chat_id"}else{"user_id"}])&&m.find.rows.iter().any(|r|r.id==0&&r.chat==id){
@@ -354,6 +356,25 @@ impl App {
                 let chat = number(&v["id"]);
                 let tab=m.find.tab_mode;m.chat_update(v);drop(m);
                 if tab&&!crate::secret_data::is_secret(chat){self.model.borrow_mut().find.reset();self.chat_tab_open(chat,0);}else{self.jump(chat,0,true);}
+            }
+            "author-members"=>{
+                let chat=number(&req["chat_id"]);let Some((scope,topic,target))=m.find.local_scope.clone()else{return};
+                if scope!=chat||m.current_id()!=Some(chat)||m.stream||self.locked.get(){return}
+                let serial=m.find.generation;
+                let mut options=vec![];let mut identities=vec![];
+                for item in v["members"].as_array().into_iter().flatten().take(100){let Some((is_chat,id))=crate::group_data::sender(&item["member_id"])else{continue};let name=if is_chat{m.ids.get(&id).and_then(|i|m.chats.get(*i)).map(|c|c.name.clone())}else{m.users.get(&id).cloned()};
+                    if identities.iter().any(|(c,i)|*c==is_chat&&*i==id){continue}
+                    identities.push((is_chat,id));options.push((identities.len(),format!("{} · {}",name.unwrap_or_else(||"Участник Telegram".into()),id)));
+                }
+                drop(m);if options.is_empty(){self.model.borrow_mut().find.label="Участники не найдены · уточни имя".into();self.left_redraw();return}
+                if self.current_topic()!=topic||self.current_topic_target()!=target{return}if self.busy.get(){self.model.borrow_mut().find.failures.push((req.clone(),"author-members".into()));return}
+                let profile=self.profile().map(|p|p.id);self.busy.set(true);
+                let pick=popup::show(self.hwnd,&options,self.geo.get().side/2,80);
+                self.busy.set(self.locked.get());
+                if self.locked.get()||self.profile().map(|p|p.id)!=profile||self.model.borrow().current_id()!=Some(chat)||self.current_topic_target()!=target||self.model.borrow().find.generation!=serial||self.model.borrow().stream{return}
+                let Some((is_chat,id))=pick.checked_sub(1).and_then(|i|identities.get(i)).copied()else{self.model.borrow_mut().find.label="Выбор автора отменён".into();self.left_redraw();return};
+                self.model.borrow_mut().find.request["sender_id"]=if is_chat{json!({"@type":"messageSenderChat","chat_id":id})}else{json!({"@type":"messageSenderUser","user_id":id})};
+                self.find_date();
             }
             "author" => {
                 let chat = number(&v["id"]);
@@ -419,6 +440,9 @@ impl App {
                         }
                     }
                     let chat = msg.chat_id;
+                    let Some(topic)=Topic::parse(&msg.topic)else{continue};
+                    if m.find.rows.len()>=SEARCH_CAP&&!m.find.index.contains_key(&(chat,msg.id,if msg.topic["@type"]=="messageTopicForum"{i32::try_from(number(&msg.topic["forum_topic_id"])).unwrap_or(0)}else{0})){m.find.capped=true;break}
+                    m.find.message_topics.insert((chat,msg.id),topic);
                     let name = m
                         .ids
                         .get(&chat)
@@ -440,13 +464,13 @@ impl App {
                 let f = &mut m.find;
                 if f.request["@type"] == "searchMessages" {
                     let next = &v["next_offset"];
-                    f.more = !past
+                    f.more = !f.capped&&!past
                         && next.as_str().is_some_and(|s| !s.is_empty())
                         && next != &f.request["offset"];
                     f.request["offset"] = next.clone();
                 } else {
                     let next = &v["next_from_message_id"];
-                    f.more = !past && number(next) != 0 && next != &f.request["from_message_id"];
+                    f.more = !f.capped&&!past && number(next) != 0 && next != &f.request["from_message_id"];
                     f.request["from_message_id"] = next.clone();
                 }
             }
@@ -469,6 +493,9 @@ impl App {
                 if self.model.borrow().current_id()==Some(chat)&&self.current_topic()==topic&&self.current_topic_target()==target&&r.chat==chat{self.jump_same_topic(chat,r.id,topic)}else{self.alert("Вернись в исходную область поиска.");}
             } else if let Some((me,topic,_))=saved_scope{
                 if self.model.borrow().current_id()==Some(me)&&self.current_topic()==topic&&r.chat==me{self.jump_same_topic(me,r.id,topic)}else{self.alert("Открой исходный источник Избранного для результата поиска.");}
+            } else if r.id>0&&self.model.borrow().find.message_topics.get(&(r.chat,r.id)).is_some_and(|t|matches!(t,Topic::Saved(_)|Topic::Thread(_))){
+                {let mut m=self.model.borrow_mut();m.find.generation=m.find.generation.wrapping_add(1);m.find.pending.clear();m.find.failures.clear();}
+                self.ask_find(json!({"@type":"getMessage","chat_id":r.chat,"message_id":r.id}),"scope_message");
             } else if r.id>0&&r.topic>0{
                 self.jump_forum_result(r.chat,r.id,r.topic);
             } else {
@@ -512,3 +539,7 @@ impl App {
  f.push(ResultRow{title:"Уточнённое имя".into(),contact:false,..row});
  assert_eq!(f.rows.len(),1);assert!(f.rows[0].contact);assert_eq!(f.rows[0].title,"Уточнённое имя");
 }
+
+#[test]fn result_index_bounds_and_updates_duplicate(){let mut f=Search::default();for id in 1..=10_010{f.push(ResultRow{chat:1,id,title:"a".into(),detail:String::new(),contact:false,topic:0});}assert_eq!(f.rows.len(),SEARCH_CAP);assert!(f.capped);f.push(ResultRow{chat:1,id:1,title:"a".into(),detail:"updated".into(),contact:false,topic:0});assert_eq!(f.rows[0].detail,"updated");assert_eq!(f.index.len(),SEARCH_CAP);}
+
+#[test]fn structured_message_filters_keep_sender_topic_and_date(){let topic=json!({"@type":"messageTopicForum","forum_topic_id":17});let plan=message_search_plan("важный документ тип:файл от:я дата:2026-12-24",false,-100,55,&topic).unwrap();assert_eq!(plan.request["@type"],"searchChatMessages");assert_eq!(plan.request["topic_id"],topic);assert_eq!(plan.request["query"],"важный документ");assert_eq!(plan.request["sender_id"]["user_id"],55);assert_eq!(plan.request["filter"]["@type"],"searchMessagesFilterDocument");assert_eq!(plan.day,Some((2026,12,24)));let g=message_search_plan("тип:фото дата:2026-12-24",true,0,55,&Value::Null).unwrap();assert_eq!(g.request["query"],"");assert!(number(&g.request["max_date"])>number(&g.request["min_date"]));assert!(message_search_plan("от:я",true,0,55,&Value::Null).is_err());assert!(message_search_plan("тип:фото тип:файл",false,-100,55,&topic).is_err());assert!(message_search_plan("от:1 от:2",false,-100,55,&topic).is_err());assert!(message_search_plan("дата:2026-02-31",false,-100,55,&topic).is_err());}

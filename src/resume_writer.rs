@@ -6,13 +6,51 @@ use std::{collections::{BTreeMap,BTreeSet},sync::{Arc,Mutex,Condvar,mpsc},thread
 type Result<T=()> = std::result::Result<T,String>;
 type Ack=mpsc::SyncSender<Result>;
 pub struct Main{pub packet:Value,pub holds:BTreeMap<String,Upload>}
-pub struct Aux{pub archive:crate::dev_archive::ArchiveSnapshot,pub file_tools:Value}
-impl Aux{fn packet(self)->Value{json!({"dev_archive":self.archive.packet(),"file_tools":self.file_tools})}}
+pub struct Aux{pub archive:crate::dev_archive::ArchiveSnapshot,pub file_tools:crate::file_tools_data::Snapshot}
+// Only one bounded plaintext buffer is materialized; reserve in small chunks
+// to avoid doubling a large archive's capacity. On error and after DPAPI,
+// wipe all initialized plaintext before freeing it.
+#[derive(Default)]struct EncodedAux(Vec<u8>);
+impl Drop for EncodedAux{fn drop(&mut self){for b in &mut self.0{unsafe{std::ptr::write_volatile(b,0)}}}}
+impl std::io::Write for EncodedAux{
+ fn write(&mut self,bytes:&[u8])->std::io::Result<usize>{
+    let next=self.0.len().checked_add(bytes.len()).filter(|n|*n<=profiles::AUX_MAX_BYTES).ok_or_else(||std::io::Error::other("Auxiliary data exceeds its size limit"))?;
+    if next>self.0.capacity(){let step=if next<1024*1024{64*1024}else{1024*1024};let target=next.div_ceil(step).saturating_mul(step).min(profiles::AUX_MAX_BYTES);self.0.try_reserve_exact(target-self.0.len()).map_err(std::io::Error::other)?;}
+    self.0.extend_from_slice(bytes);Ok(bytes.len())
+ }
+ fn flush(&mut self)->std::io::Result<()>{Ok(())}
+}
+impl Aux{
+ fn encode(self)->Result<EncodedAux>{
+    use std::io::Write;let mut out=EncodedAux::default();let mut file_tools=self.file_tools.packet();
+    // Existing serialized row metadata gives a close upper estimate; reserve
+    // once to keep large archive plaintext from repeatedly moving and copying.
+    let hint=self.archive.byte_hint().saturating_add(crate::dev_archive::size(&file_tools)).saturating_add(128).min(profiles::AUX_MAX_BYTES);
+    let result=(||->std::io::Result<()>{out.0.try_reserve_exact(hint).map_err(std::io::Error::other)?;out.write_all(b"{\"dev_archive\":")?;self.archive.write_packet(&mut out)?;out.write_all(b",\"file_tools\":")?;serde_json::to_writer(&mut out,&file_tools).map_err(std::io::Error::other)?;out.write_all(b"}")})();
+    config::clear_value(&mut file_tools);result.map_err(|e|e.to_string())?;Ok(out)
+ }
+}
 #[derive(Default)]struct Job{main:Option<Main>,aux:Option<(u64,Aux)>,bot:Option<(u64,Value)>,generation:u64,acks:Vec<Ack>,#[cfg(test)] pause:Option<(mpsc::SyncSender<()>,mpsc::Receiver<()>)>}
 #[derive(Default)]struct Queue{job:Option<Job>,stop:bool,error:Option<String>,generation:u64}
 enum Fence{Stop,Mark{generation:u64,aux:bool,bot:bool,ack:Ack},Complete{generation:u64,aux:Option<u64>,bot:Option<u64>,ack:Ack}}
 pub struct Writer{shared:Arc<(Mutex<Queue>,Condvar)>,thread:Option<thread::JoinHandle<()>>,fence:Option<mpsc::Sender<Fence>>,fence_thread:Option<thread::JoinHandle<()>>}
 #[derive(Clone)]pub struct Handle{shared:Arc<(Mutex<Queue>,Condvar)>,fence:mpsc::Sender<Fence>}
+/// Pollable acknowledgement. Fence durability and bulk durability are two
+/// independent milestones; a background critical mutation only needs the
+/// former before exposing its sanitized in-memory state.
+pub struct Ticket{fence:Option<mpsc::Receiver<Result>>,bulk:Option<mpsc::Receiver<Result>>}
+impl Ticket{
+ pub fn poll(&mut self)->Option<Result>{
+  for slot in [&mut self.fence,&mut self.bulk]{if let Some(rx)=slot.as_ref(){match rx.try_recv(){Ok(r)=>{*slot=None;if r.is_err(){return Some(r)}},Err(mpsc::TryRecvError::Empty)=>return None,Err(mpsc::TryRecvError::Disconnected)=>return Some(Err("Поток сохранения завершился без подтверждения.".into()))}}}Some(Ok(()))
+ }
+ fn wait(mut self,deadline:Option<std::time::Instant>)->Result{
+  for rx in [self.fence.take(),self.bulk.take()].into_iter().flatten(){let r=if let Some(end)=deadline{rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())).map_err(|e|format!("Checkpoint acknowledgement: {e}"))?}else{rx.recv().map_err(|e|format!("Checkpoint acknowledgement: {e}"))?};r?}Ok(())
+ }
+}
+/// Actual profile departure runs these joins outside the HWND thread. The
+/// next TDLib session is serialized after this exact retired writer.
+pub struct Retired{bulk:Option<thread::JoinHandle<()>>,fence:Option<mpsc::Sender<Fence>>,fence_thread:Option<thread::JoinHandle<()>>}
+impl Retired{pub fn finish(mut self){if let Some(t)=self.bulk.take(){let _=t.join();}if let Some(f)=self.fence.take(){let _=f.send(Fence::Stop);}if let Some(t)=self.fence_thread.take(){let _=t.join();}}}
 impl Writer{
  pub fn new(p:profiles::Profile,me:i64)->Result<Self>{
   let shared=Arc::new((Mutex::new(Queue::default()),Condvar::new()));
@@ -22,6 +60,8 @@ impl Writer{
  }
  pub fn handle(&self)->Handle{Handle{shared:self.shared.clone(),fence:self.fence.as_ref().expect("active writer").clone()}}
  pub fn error(&self)->Option<String>{self.handle().error()}
+ pub fn retire(mut self)->Retired{let(lock,cv)=&*self.shared;if let Ok(mut q)=lock.lock(){q.stop=true;cv.notify_one();}Retired{bulk:self.thread.take(),fence:self.fence.take(),fence_thread:self.fence_thread.take()}}
+
  /// On confirmed OS session end only, let the worker finish any accepted
  /// transaction without joining a blocked disk or privacy-fence thread.
  pub fn detach(mut self){
@@ -36,20 +76,15 @@ impl Handle{
  pub fn commit_until(&self,main:Option<Main>,aux:Option<Aux>,bot:Option<Value>,critical:bool,deadline:std::time::Instant)->Result{
   self.commit_impl(main,aux,bot,critical,true,Some(deadline))
  }
- fn commit_impl(&self,main:Option<Main>,aux:Option<Aux>,bot:Option<Value>,critical:bool,wait:bool,deadline:Option<std::time::Instant>)->Result{
-  fn acknowledged(rx:mpsc::Receiver<Result>,deadline:Option<std::time::Instant>)->Result{
-   if let Some(end)=deadline{rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())).map_err(|e|format!("Checkpoint acknowledgement: {e}"))?}
-   else{rx.recv().map_err(|e|format!("Checkpoint acknowledgement: {e}"))?}
-  }
+ fn commit_impl(&self,main:Option<Main>,aux:Option<Aux>,bot:Option<Value>,critical:bool,wait:bool,deadline:Option<std::time::Instant>)->Result{self.begin(main,aux,bot,critical,wait)?.wait(deadline)}
+ pub fn begin(&self,main:Option<Main>,aux:Option<Aux>,bot:Option<Value>,critical:bool,wait:bool)->Result<Ticket>{
   let (f_tx,f_rx)=mpsc::sync_channel(1);let (a_tx,a_rx)=mpsc::sync_channel(1);
   {let(lock,cv)=&*self.shared;let mut q=lock.lock().map_err(|_|"Очередь сохранения недоступна")?;if q.stop{return Err("Очередь остановлена".into())}
    let generation=q.generation.checked_add(1).ok_or("Исчерпан счётчик сохранения")?;q.generation=generation;
    if critical{if aux.is_none()&&bot.is_none(){return Err("Нет данных для отзыва".into())}self.fence.send(Fence::Mark{generation,aux:aux.is_some(),bot:bot.is_some(),ack:f_tx}).map_err(|_|"Очередь отзыва недоступна")?;}
    let j=q.job.get_or_insert_with(Job::default);j.generation=generation;if let Some(main)=main{j.main=Some(main)}if let Some(aux)=aux{j.aux=Some((generation,aux))}if let Some(bot)=bot{j.bot=Some((generation,bot))}if wait{j.acks.push(a_tx)}cv.notify_one();
   }
-  if critical{acknowledged(f_rx,deadline)?;}
-  if wait{acknowledged(a_rx,deadline)?;}
-  Ok(())
+  Ok(Ticket{fence:critical.then_some(f_rx),bulk:wait.then_some(a_rx)})
  }
  pub fn error(&self)->Option<String>{self.shared.0.lock().ok().and_then(|q|q.error.clone())}
 }
@@ -68,7 +103,7 @@ fn run(p:profiles::Profile,me:i64,shared:Arc<(Mutex<Queue>,Condvar)>,fence:mpsc:
   let mut j={let(lock,cv)=&*shared;let mut q=match lock.lock(){Ok(q)=>q,Err(_)=>return};while q.job.is_none()&&!q.stop{q=match cv.wait(q){Ok(q)=>q,Err(_)=>return}}let Some(j)=q.job.take()else{return};j};
   #[cfg(test)] if let Some((entered,release))=j.pause.take(){let _=entered.send(());let _=release.recv();}
   let mut result:Result=Ok(());let mut a=None;let mut b=None;
-  if let Some((g,v))=j.aux.take(){match profiles::resume_aux(&p,me,Some(&v.packet())){Ok(_)=>a=Some(g),Err(e)=>result=Err(e.to_string())}}
+  if let Some((g,v))=j.aux.take(){match v.encode().and_then(|bytes|profiles::resume_aux_bytes(&p,me,&bytes.0).map_err(|e|e.to_string())){Ok(_)=>a=Some(g),Err(e)=>result=Err(e)}}
   if let Some((g,v))=j.bot.take(){match profiles::bot_history(&p,me,Some(&v)){Ok(_)=>b=Some(g),Err(e)=>result=Err(e.to_string())}}
   let(ack,rx)=mpsc::sync_channel(1);let complete=fence.send(Fence::Complete{generation:j.generation,aux:a,bot:b,ack}).map_err(|_|"Очередь отзыва недоступна".to_owned()).and_then(|_|rx.recv().map_err(|_|"Не подтверждена очистка защищённых локальных данных".to_owned())?);if let Err(e)=complete{result=Err(e)}
   if let Some(mut main)=j.main.take(){if b.is_some(){if let Some(o)=main.packet.as_object_mut(){o.remove("bot");}}if let Err(e)=persist_main(&p,me,main,&mut cache){result=Err(e)}}
@@ -100,7 +135,7 @@ fn persist_main(p:&profiles::Profile,me:i64,mut main:Main,cache:&mut BTreeMap<St
 #[cfg(test)]
 pub fn test_writer_commit(p:&profiles::Profile){
  let me=98765432;let writer=Writer::new(p.clone(),me).unwrap();let handle=writer.handle();let archive=crate::dev_archive::State::default();
- let aux=||Aux{archive:archive.snapshot_packet(),file_tools:json!({"cache":[]})};let main=|packet|Main{packet,holds:BTreeMap::new()};
+ let aux=||Aux{archive:archive.snapshot_packet(),file_tools:crate::file_tools_data::Snapshot::new(&Default::default(),vec![])};let main=|packet|Main{packet,holds:BTreeMap::new()};
  handle.commit(Some(main(json!({"drafts":[{"files":[{"snapshot":"414243","snapshot_name":"synthetic.bin"}]}],"marker":"old"}))),Some(aux()),None,false,true).unwrap();
  let stored=profiles::resume(p,me,None).unwrap();let id=stored["drafts"][0]["files"][0]["snapshot_blob"].as_str().unwrap().to_owned();assert_eq!(profiles::draft_blob_get(p,me,&id).unwrap(),b"ABC");
  for i in 0..20{handle.commit(Some(main(json!({"marker":i}))),None,None,false,false).unwrap();}
@@ -109,7 +144,7 @@ pub fn test_writer_commit(p:&profiles::Profile){
  // A real mark must be durable before the deliberately halted old bulk
  // job is allowed to write; final newer snapshot clears the exact generation.
  let(entered,entered_rx)=mpsc::sync_channel(1);let(release,release_rx)=mpsc::sync_channel(1);
- {let(lock,cv)=&*writer.shared;let mut q=lock.lock().unwrap();let generation=q.generation;q.job=Some(Job{aux:Some((generation,Aux{archive:archive.snapshot_packet(),file_tools:json!({"cache":["old"]})})),generation,pause:Some((entered,release_rx)),..Default::default()});cv.notify_one();}
+ {let(lock,cv)=&*writer.shared;let mut q=lock.lock().unwrap();let generation=q.generation;q.job=Some(Job{aux:Some((generation,Aux{archive:archive.snapshot_packet(),file_tools:{let mut state=crate::file_tools_data::State::default();state.observe(1,"fixture",0,crate::file_tools_data::Row{id:1,text:"old".into(),..Default::default()},1000);crate::file_tools_data::Snapshot::new(&state,vec![])}})),generation,pause:Some((entered,release_rx)),..Default::default()});cv.notify_one();}
  entered_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();let(done,done_rx)=mpsc::sync_channel(1);let h=handle.clone();let a=aux();let t=thread::spawn(move||{let _=done.send(h.commit(None,Some(a),None,true,false));});
  // Deadline must not join the deliberately paused bulk worker; the
  // accepted job remains queued and a later durable transaction fences it.
@@ -119,4 +154,38 @@ pub fn test_writer_commit(p:&profiles::Profile){
  let mark=done_rx.recv_timeout(std::time::Duration::from_secs(20));let pending=profiles::resume_fence(p,me,None).map(|v|v["pending"]==true);let _=release.send(());t.join().unwrap();mark.expect("critical ack blocked by bulk").unwrap();assert!(pending.unwrap());
  assert!(timeout.is_err());assert!(elapsed<std::time::Duration::from_secs(2));
  handle.commit(None,Some(aux()),None,false,true).unwrap();assert_eq!(profiles::resume_fence(p,me,None).unwrap()["pending"],false);assert_eq!(profiles::resume_aux(p,me,None).unwrap()["file_tools"]["cache"],json!([]));
+}
+
+#[cfg(test)]#[test]fn ticket_requires_fence_then_bulk_in_order(){
+ let (ft,fr)=mpsc::sync_channel(1);let (bt,br)=mpsc::sync_channel(1);let mut ticket=Ticket{fence:Some(fr),bulk:Some(br)};
+ assert!(ticket.poll().is_none());bt.send(Ok(())).unwrap();assert!(ticket.poll().is_none());ft.send(Ok(())).unwrap();assert!(ticket.poll().unwrap().is_ok());
+ let (tx,rx)=mpsc::sync_channel(1);tx.send(Err("blocked".into())).unwrap();let mut ticket=Ticket{fence:Some(rx),bulk:None};assert_eq!(ticket.poll(),Some(Err("blocked".into())));
+}
+#[cfg(test)]#[test]#[ignore="explicit isolated Windows storage only"]fn pollable_writer_and_retirement_isolated(){
+ let dir=std::path::PathBuf::from(std::env::var_os("HADAL_TEST_DIR").expect("isolated test dir"));assert!(dir.is_absolute()&&!dir.exists());
+ std::fs::create_dir(&dir).unwrap();std::env::set_var("LOCALAPPDATA",&dir);let profile=profiles::create("Synthetic writer",false).unwrap();let me=17;
+ let writer=Writer::new(profile.clone(),me).unwrap();let handle=writer.handle();let aux=Aux{archive:crate::dev_archive::State::default().snapshot_packet(),file_tools:crate::file_tools_data::Snapshot::new(&Default::default(),vec![])};handle.commit(None,Some(aux),None,false,true).unwrap();let(entered,entered_rx)=mpsc::sync_channel(1);let(release,release_rx)=mpsc::sync_channel(1);
+ {let(lock,cv)=&*writer.shared;let mut q=lock.lock().unwrap();q.job=Some(Job{pause:Some((entered,release_rx)),..Default::default()});cv.notify_one();}
+ entered_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();let mut ticket=handle.begin(Some(Main{packet:json!({"marker":"synthetic"}),holds:BTreeMap::new()}),None,None,false,true).unwrap();assert!(ticket.poll().is_none());
+ release.send(()).unwrap();ticket.wait(Some(std::time::Instant::now()+std::time::Duration::from_secs(10))).unwrap();let retired=writer.retire();std::thread::spawn(move||retired.finish()).join().unwrap();assert_eq!(profiles::resume(&profile,me,None).unwrap()["marker"],"synthetic");
+}
+
+#[cfg(test)]mod memory_aux_tests{
+ use super::*;
+ fn fixture(rows:usize,text_bytes:usize)->crate::dev_archive::State{
+    let rows=(0..rows).map(|id|json!({"kind":"delete","chat":7,"id":id+1,"previous":format!("row-{id} {}","x".repeat(text_bytes)),"media":{"kind":"photo","preview":"AAAA", "width":24},"format":{"text":"example","entities":[]}})).collect::<Vec<_>>();
+    crate::dev_archive::State::load_owned(json!({"scope":"all_ordinary","deleted":true,"edited":true,"rows":rows,"candidates":[{"chat":7,"id":99999,"order":1,"data":{"previous":"before","format":{"text":"before","entities":[]}}}]}))
+ }
+ fn files()->crate::file_tools_data::Snapshot{let mut s=crate::file_tools_data::State::default();s.observe(7,"Synthetic",1,crate::file_tools_data::Row{id:1,text:"example".into(),..Default::default()},1000);crate::file_tools_data::Snapshot::new(&s,vec![])}
+ #[test]fn streamed_aux_matches_existing_json_and_roundtrips(){
+    let a=fixture(12,512);let old=json!({"dev_archive":a.snapshot_packet().packet(),"file_tools":files().packet()});let encoded=Aux{archive:a.snapshot_packet(),file_tools:files()}.encode().unwrap();let decoded:Value=serde_json::from_slice(&encoded.0).unwrap();assert_eq!(decoded,old);let restored=crate::dev_archive::State::load_owned(decoded["dev_archive"].clone());assert_eq!(restored.packet(),a.packet());
+    let malformed=crate::dev_archive::State::load_owned(json!({"scope":"all_ordinary","deleted":true,"rows":17,"candidates":[false,"bad"]}));assert!(malformed.packet()["rows"].as_array().unwrap().is_empty());assert!(malformed.packet()["candidates"].as_array().unwrap().is_empty());
+ }
+ fn stress(compact:bool){
+    let archive=fixture(1024,30*1024);let base=crate::model::memory_test_snapshot();let t=std::time::Instant::now();
+    let bytes=if compact{Aux{archive:archive.snapshot_packet(),file_tools:files()}.encode().unwrap()}else{let packet=json!({"dev_archive":archive.snapshot_packet().packet(),"file_tools":files().packet()});let bytes=serde_json::to_vec(&packet).unwrap();let held=crate::model::memory_test_snapshot();eprintln!("old packet alive: WS={} private={} peak_commit={}",held.0,held.1,held.2);std::thread::sleep(std::time::Duration::from_millis(100));std::hint::black_box(&packet);EncodedAux(bytes)};
+    let end=crate::model::memory_test_snapshot();eprintln!("Archive aux compact={compact} encoded {}B capacity {}B; WS {}→{}B private {}→{}B peak commit {}B; {}ms",bytes.0.len(),bytes.0.capacity(),base.0,end.0,base.1,end.1,end.2,t.elapsed().as_millis());assert!(bytes.0.len()>30*1024*1024);std::hint::black_box((&archive,&bytes));std::thread::sleep(std::time::Duration::from_millis(150));
+ }
+ #[test]#[ignore="isolated memory benchmark"]fn archive_baseline(){stress(false);}
+ #[test]#[ignore="isolated memory benchmark"]fn archive_streamed(){stress(true);}
 }

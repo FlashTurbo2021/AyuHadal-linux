@@ -107,11 +107,14 @@ pub struct WebmClip{frames:Vec<u8>,stride:usize}
 impl Drop for WebmClip{fn drop(&mut self){for b in &mut self.frames{unsafe{std::ptr::write_volatile(b,0)}}}}
 impl WebmClip{
     pub fn bytes(&self)->usize{self.frames.len()}
-    pub fn frame(&self,mode:Mode,time:u32)->Option<Vec<u8>>{
-        let n=self.frames.len().checked_div(self.stride)?;if n==0{return None}
+    pub fn frame_count(&self)->usize{self.frames.len().checked_div(self.stride).unwrap_or(0)}
+    pub fn index(&self,mode:Mode,time:u32)->Option<usize>{
+        let n=self.frame_count();if n==0{return None}
         let at=(u64::from(time)*u64::from(WEBM_FPS)/1000)as usize;
-        let i=match mode{Mode::First=>0,Mode::Result=>n-1,Mode::Loop=>at%n,Mode::Once=>at.min(n-1)};
-        Some(self.frames.get(i*self.stride..(i+1)*self.stride)?.to_vec())
+        Some(match mode{Mode::First=>0,Mode::Result=>n-1,Mode::Loop=>at%n,Mode::Once=>at.min(n-1)})
+    }
+    pub fn frame(&self,mode:Mode,time:u32)->Option<Vec<u8>>{
+        let i=self.index(mode,time)?;Some(self.frames.get(i*self.stride..(i+1)*self.stride)?.to_vec())
     }
 }
 pub fn decode_webm(data:Vec<u8>,size:u16,full:bool,cancel:&dyn Fn()->bool)->Option<WebmClip>{
@@ -242,6 +245,7 @@ pub fn playback_copy(path:&str,video:bool,ordinary:bool,cancel:&AtomicBool)->Res
         let allowed=(original*0.02).clamp(0.35,2.);
         if (result_seconds-original).abs()>allowed{return Err("Длительность воспроизведения не совпала с исходником; копия отклонена.".into())}
     }
+    let _=crate::paste::owned::mark(&dest.0,&output._file);
     drop(output);drop(dir_locks);Ok(dest)
 }
 
@@ -253,6 +257,20 @@ impl PlaybackJob{
         if !ordinary{return Err("Совместимая копия защищённого медиа запрещена.".into())}
         let (tx,recv)=mpsc::sync_channel(1);let cancel=Arc::new(AtomicBool::new(false));let c=cancel.clone();
         thread::Builder::new().name("Hadal playback compatibility".into()).spawn(move||{let result=playback_copy(&path,video,ordinary,&c);let _=tx.send(result);}).map_err(|_|"Не удалось запустить нативный декодер.")?;
+        Ok(Self{cancel,recv})
+    }
+    pub fn start_rate(path:String,rate:crate::audio_speed::Rate,ordinary:bool)->Result<Self,String>{
+        if !ordinary{return Err("Изменение скорости защищённого медиа запрещено.".into())}
+        let (tx,recv)=mpsc::sync_channel(1);let cancel=Arc::new(AtomicBool::new(false));let c=cancel.clone();
+        thread::Builder::new().name("Hadal voice time stretch".into()).spawn(move||{
+            let result=(||->Result<Arc<Temporary>,String>{let pcm=playback_copy(&path,false,true,&c)?;if rate==crate::audio_speed::Rate::Normal{return Ok(pcm)}
+                let dest=playback_destination(false)?;let locks=crate::tgs_worker::lock_dirs(dest.0.parent().ok_or("Недоступная папка")?).ok_or("Временная папка недоступна")?;
+                let src=lock_local(&pcm.0,PLAYBACK_AUDIO_CAP).ok_or("PCM недоступен")?;let mut src=&src._file;
+                let output=std::fs::OpenOptions::new().create_new(true).write(true).open(&dest.0).map_err(|e|e.to_string())?;
+                let mut out=std::io::BufWriter::new(output);crate::audio_speed::stretch(&mut src,&mut out,rate,||c.load(Ordering::Acquire)).map_err(|e|format!("Обработка скорости: {e}"))?;out.flush().map_err(|e|e.to_string())?;drop(out);drop(locks);
+                if c.load(Ordering::Acquire){return Err("Отменено.".into())}Ok(dest)
+            })();let _=tx.send(result);
+        }).map_err(|_|"Не удалось запустить обработку скорости.")?;
         Ok(Self{cancel,recv})
     }
     pub fn poll(&self)->Option<Result<Arc<Temporary>,String>>{
@@ -284,7 +302,7 @@ unsafe extern "system" fn progress_proc<T>(hwnd:HWND,msg:u32,wp:usize,lp:isize)-
         let button=CreateWindowExW(0,w!("BUTTON"),w!("Отмена"),WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_DEFPUSHBUTTON as u32,s(290),s(84),s(110),s(30),hwnd,IDCANCEL as HMENU,instance,null());
         if label.is_null()||button.is_null(){EndDialog(hwnd,IDCANCEL as isize);return 1}
         let font=GetStockObject(DEFAULT_GUI_FONT)as usize;SendMessageW(label,WM_SETFONT,font,1);SendMessageW(button,WM_SETFONT,font,1);
-        SetFocus(button);if !(p.guard)()||SetTimer(hwnd,crate::timer_ids::CODEC_PROGRESS,100,None)==0{EndDialog(hwnd,IDCANCEL as isize);return 1}return 0;
+        crate::visual_system::dialog_theme(hwnd);SetFocus(button);if !(p.guard)()||SetTimer(hwnd,crate::timer_ids::CODEC_PROGRESS,100,None)==0{EndDialog(hwnd,IDCANCEL as isize);return 1}return 0;
     }
     let p=GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Progress<'_,T>;
     if p.is_null(){return 0}let p=&*p;
@@ -371,7 +389,7 @@ unsafe extern "system" fn preview_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize)->isi
             SetWindowTextW(label,accounts::wide(&format!("{desc}\nWindows не смог показать видео; можно отменить.")).as_ptr());
             EnableWindow(play,0);EnableWindow(mute,0);
         }
-        SetFocus(accept);SetTimer(hwnd,crate::timer_ids::CODEC_PREVIEW,100,None);return 0;
+        crate::visual_system::dialog_theme(hwnd);SetFocus(accept);SetTimer(hwnd,crate::timer_ids::CODEC_PREVIEW,100,None);return 0;
     }
     let raw=GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Preview<'_>;
     if raw.is_null(){return 0}let p=&*raw;

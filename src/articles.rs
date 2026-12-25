@@ -21,18 +21,19 @@ use data::{Block, Kind, Page, safe_url};
 const CACHE_TTL:std::time::Duration=std::time::Duration::from_secs(30);
 const CACHE_BYTES:usize=512*1024;
 // Single-entry per-app cache, tied to the exact profile, chat, source message,
-// change revision and TDLib instant_view_version. Cache only plain native page
-// blocks; all media-bearing / complex pages use the existing fresh path.
+// change revision and TDLib instant_view_version. Parsed native tables and
+// reloadable TDLib media references are cached, never decoded media or paths.
 pub struct PageCache{
     profile:String,chat:i64,message:i64,revision:u64,url:String,version:i64,
     created:std::time::Instant,blocks:Vec<Block>,
 }
 impl PageCache{
     fn new(profile:&str,chat:i64,message:i64,revision:u64,url:&str,version:i64,blocks:&[Block])->Option<Self>{
-        if version<=0||blocks.is_empty(){return None}
+        if version<=0||profile.is_empty()||!safe_url(url)||blocks.is_empty(){return None}
         let mut bytes=blocks.len().saturating_mul(std::mem::size_of::<Block>()).saturating_add(profile.len()).saturating_add(url.len());
         for b in blocks{bytes=bytes.saturating_add(b.cache_bytes()?);if bytes>CACHE_BYTES{return None}}
-        Some(Self{profile:profile.into(),chat,message,revision,url:url.into(),version,created:std::time::Instant::now(),blocks:blocks.to_vec()})
+        let mut blocks=blocks.to_vec();for b in &mut blocks{b.remove_file_state();}
+        Some(Self{profile:profile.into(),chat,message,revision,url:url.into(),version,created:std::time::Instant::now(),blocks})
     }
     fn matches(&self,profile:&str,chat:i64,message:i64,revision:u64,url:&str,version:i64)->bool{
         self.created.elapsed()<CACHE_TTL&&self.profile==profile&&self.chat==chat&&self.message==message&&self.revision==revision&&self.url==url&&self.version==version
@@ -51,7 +52,7 @@ impl App{
     fn article_cache_version(&self,id:i64,url:&str)->Option<i64>{
         let m=self.model.borrow();
         let row=m.row(id)?;
-        if m.selected()?.private||row.data.protected||row.data.restricted||row.data.local_deleted{return None}
+        if m.selected()?.private||row.data.protected||row.data.restricted||row.data.local_deleted||!row.data.archive_safe||!self.resume.borrow().dev_archive.policy.allowed(row.data.chat_id){return None}
         row.data.article.as_ref().filter(|v|v.url==url&&v.instant_version>0).map(|p|p.instant_version)
     }
 }
@@ -197,7 +198,7 @@ impl App {
                 self.article_launch(&url);
             }
         } else {
-            if !protected {
+            if !protected&&v["is_full"]==true {
                 if let Some(version)=self.article_cache_version(id,&url){
                     self.article_cache.replace(PageCache::new(&profile,chat,id,revision,&url,version,&blocks));
                 }
@@ -523,10 +524,10 @@ impl<'a> Reader<'a> {
         let Some(Block::DirectEmbed{embed,..})=self.blocks.get(index)else{return};
         let info=embed.source.format.map(|f|format!("Тип: {} (до {} МиБ).",f.mime(),f.limit()/1048576)).unwrap_or_else(||"Тип пока неизвестен. Hadal проверит заголовок ответа; веб-страницы, скрипты, плейлисты и неопределённые файлы не будут загружены. Максимум 512 МиБ.".into());
         let prompt=format!("Источник: https://{}\n{info}\n\nЭто прямая внешняя загрузка, не Telegram. Подтверди, что источник разрешает тебе загрузить и воспроизвести этот файл. Hadal скачает его напрямую с указанного домена, без прокси, cookies, авторизации и переходов на другие адреса, затем откроет в нативном просмотре. Продолжить?",embed.source.host);
-        if MessageBoxW(hwnd,accounts::wide(&prompt).as_ptr(),w!("Instant View · Внешнее медиа"),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES||!self.valid(){return}
+        if !modal::guarded_confirm(hwnd,"Instant View · Внешнее медиа",&prompt,"Загрузить",&||self.valid())||!self.valid(){return}
         match direct_fetch::Job::spawn(index,embed.source.clone()){
             Ok(job)=>{self.direct_job.replace(Some(job));},
-            Err(e)=>{MessageBoxW(hwnd,accounts::wide(&e).as_ptr(),w!("Instant View"),MB_OK|MB_ICONWARNING);}
+            Err(e)=>{modal::notice(hwnd,"Instant View",&e);}
         }
         InvalidateRect(hwnd,null(),0);
     }
@@ -545,11 +546,11 @@ impl<'a> Reader<'a> {
                 let w=if media.width>0{media.width}else{embed.width};let h=if media.height>0{media.height}else{embed.height};
                 let valid=||self.valid()&&!self.protected&&IsWindow(hwnd)!=0;
                 if let Err(message)=self.app.reader_local_media_view(hwnd,&media.file,media.format.kind(),w,h,&title,&caption,&valid,media.webp.clone()){
-                    if valid(){MessageBoxW(hwnd,accounts::wide(&message).as_ptr(),w!("Instant View · Внешнее медиа"),MB_OK|MB_ICONWARNING);}
+                    if valid(){modal::notice(hwnd,"Instant View · Внешнее медиа",&message);}
                 }
             }
-            Ok(Err(message))=>{MessageBoxW(hwnd,accounts::wide(&message).as_ptr(),w!("Instant View · Внешнее медиа"),MB_OK|MB_ICONWARNING);}
-            Err(_)=>{MessageBoxW(hwnd,w!("Загрузка завершилась без результата."),w!("Instant View · Внешнее медиа"),MB_OK|MB_ICONWARNING);}
+            Ok(Err(message))=>{modal::notice(hwnd,"Instant View · Внешнее медиа",&message);}
+            Err(_)=>{modal::notice(hwnd,"Instant View · Внешнее медиа","Загрузка завершилась без результата.");}
         }
         InvalidateRect(hwnd,null(),0);
     }
@@ -571,7 +572,7 @@ impl<'a> Reader<'a> {
             match action{crate::native_reader_media::ResultAction::Prev if at>0=>at-=1,crate::native_reader_media::ResultAction::Next if at+1<visuals.len()=>at+=1,_=>break}
             if let Block::Album{slideshow,..}=block{self.slides.borrow_mut().insert(index,if *slideshow{at}else{at/4*4});}
             if visuals[at].spoiler&&!self.photos.borrow().contains(&(index,at)){
-                if MessageBoxW(hwnd,w!("Следующее вложение скрыто спойлером. Показать его?"),w!("Hadal · Instant View"),MB_YESNO|MB_ICONQUESTION)!=IDYES{break}
+                if !modal::guarded_confirm(hwnd,"Hadal · Instant View","Следующее вложение скрыто спойлером. Показать его?","Показать",&||self.valid()){break}
                 self.photos.borrow_mut().insert((index,at));
             }
         }
@@ -589,7 +590,7 @@ impl<'a> Reader<'a> {
         self.pending_map.set(Some((token,index)));
         if !self.app.send(json!({"@type":"getMapThumbnailFile","location":{"@type":"location","latitude":point.lat,"longitude":point.lon,"horizontal_accuracy":0.0},"zoom":point.zoom,
             "width":point.width,"height":point.height,"scale":1,"chat_id":self.chat,"@extra":{"op":"article_map","token":token}})){
-            self.app.article_map_reset();self.pending_map.set(None);MessageBoxW(hwnd,w!("Не удалось запросить карту."),w!("Instant View"),MB_OK);
+            self.app.article_map_reset();self.pending_map.set(None);modal::notice(hwnd,"Instant View","Не удалось запросить карту.");
         }
         InvalidateRect(hwnd,null(),0);
     }
@@ -597,7 +598,7 @@ impl<'a> Reader<'a> {
         let Some((token,_))=self.pending_map.get()else{return};
         let result={let mut state=self.app.article_map.borrow_mut();if state.as_ref().is_some_and(|p|p.token==token&&p.owner==hwnd&&p.result.is_some()){state.take().and_then(|p|p.result)}else{None}};
         let Some(result)=result else{return};self.pending_map.set(None);
-        match result{Ok(item) if self.valid()&&!self.protected=>{let valid=||self.valid();self.app.reader_media_view(hwnd,item,"Карта Telegram","",false,false,false,&valid,&||{});},Err(e)=>{MessageBoxW(hwnd,accounts::wide(&e).as_ptr(),w!("Instant View"),MB_OK);},_=>{}}
+        match result{Ok(item) if self.valid()&&!self.protected=>{let valid=||self.valid();self.app.reader_media_view(hwnd,item,"Карта Telegram","",false,false,false,&valid,&||{});},Err(e)=>{modal::notice(hwnd,"Instant View",&e);},_=>{}}
         InvalidateRect(hwnd,null(),0);
     }
     fn valid(&self)->bool {
@@ -770,7 +771,7 @@ unsafe extern "system" fn reader_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize)->isiz
         let h=scale(740,dpi).min((anchor.bottom-anchor.top).max(scale(360,dpi)));
         let r=crate::gdi::owner_popup(reader.app.hwnd,w,h);
         SetWindowPos(hwnd,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER);
-        SetTimer(hwnd,READER_TIMER,900,None);SetFocus(hwnd);return 0;
+        crate::visual_system::dialog_theme(hwnd);SetTimer(hwnd,READER_TIMER,900,None);SetFocus(hwnd);return 0;
     }
     let raw=GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const Reader;
     if raw.is_null(){return 0;}
@@ -850,4 +851,21 @@ fn plain_page_cache_version_scope_and_ttl(){
     assert!(!entry.matches("p",1,2,99,"https://example.test/a",4));
     entry.created=std::time::Instant::now()-CACHE_TTL;
     assert!(!entry.matches("p",1,2,3,"https://example.test/a",4));
+}
+
+#[cfg(test)]
+#[test]
+fn complex_page_cache_uses_reloadable_ids_and_bounds_allocations(){
+    let f=|id|json!({"@type":"file","id":id,"size":12345,"local":{"is_downloading_completed":true,"path":"C:/synthetic/stale.jpg","can_be_downloaded":true}});
+    let blocks=Page::parse(&json!({"@type":"webPageInstantView","is_full":true,"blocks":[
+        {"@type":"pageBlockTable","cells":[[{"text":{"@type":"richTextBold","text":{"@type":"richTextPlain","text":"Table heading"}},"is_header":true}]]},
+        {"@type":"pageBlockPhoto","photo":{"sizes":[{"width":400,"height":300,"type":"m","photo":f(7)}]},"caption":{"text":{"@type":"richTextPlain","text":"Synthetic"}}}
+    ]}));
+    let cache=PageCache::new("profile",1,2,3,"https://example.test/a",5,&blocks).expect("native complex cache");
+    assert!(cache.blocks.iter().any(|b|matches!(b,Block::Table{..})));
+    let item=cache.blocks.iter().find_map(|b|if let Block::Media{visual,..}=b{Some(visual)}else{None}).unwrap();
+    assert_eq!(item.item.file.id,7);assert!(item.item.file.path.is_empty());assert_eq!(item.item.file.downloaded,0);assert!(item.item.can_download);
+    assert!(item.thumb.as_ref().unwrap().path.is_empty());
+    let giant=Page::parse(&json!({"@type":"webPageInstantView","blocks":(0..32).map(|_|json!({"@type":"pageBlockParagraph","text":{"@type":"richTextPlain","text":"🧭".repeat(4096)}})).collect::<Vec<_>>()}));
+    assert!(PageCache::new("profile",1,2,3,"https://example.test/a",5,&giant).is_none());
 }

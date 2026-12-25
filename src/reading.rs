@@ -12,7 +12,8 @@ impl App {
         let profile=self.profile();
         let hidden=chat.is_some_and(|id|self.invisible(id));
         let list=if stream{Vec::new()}else{match profiles::list(){Ok(p)=>p,Err(e)=>{self.alert(&e);return}}};
-        let mut items=vec![(300,format!("Telegram: {}",self.account_ui.connection()))];
+        let mut items=vec![(300,format!("Telegram: {}",self.account_ui.connection()))];if !stream{items.push((305,"Прокси Telegram…".into()));}
+        if self.account_ui.worker_failed.get(){items.insert(0,(303,"Переподключиться к Telegram".into()));}
         if chat.is_some(){items.push((301,if hidden{"Обычное прочтение в этом чате".into()}else{"Не отмечать прочтение в этом чате".into()}));}
         items.push((302,if stream{"Отключить стрим-режим".into()}else{"Включить стрим-режим".into()}));
         if !list.is_empty(){
@@ -23,16 +24,18 @@ impl App {
             }
         }
         let g=self.geo.get();self.busy.set(true);
-        let choice=popup::show(self.hwnd,&items,g.s(g.w-118),g.s(HEAD));
+        let choice=popup::show(self.hwnd,&items,g.s(crate::sidebar_layout::RAIL),g.s(g.h-80));
         self.busy.set(self.locked.get());
         if self.locked.get()||self.profile()!=profile||self.model.borrow().current_id()!=chat||self.model.borrow().stream!=stream{return}
         match choice{
             301=>if let Some(id)=chat{self.configure_read(Some(id),Some(!hidden));},
             302=>self.notice_pref(407,None),
             300=>self.alert(self.account_ui.connection()),
+            305 if !stream=>self.proxy_settings(),
+            303=>if let Some(p)=profile{self.connect(p);},
             10000.. if !stream=>{
                 let Some(target)=list.get(choice-10000) else{return};
-                if profile.as_ref()==Some(target){return}
+                if profile.as_ref()==Some(target)&&!self.account_ui.worker_failed.get(){return}
                 // Re-read the selected identity; never silently reuse a menu index.
                 if profiles::list().is_ok_and(|ps|ps.contains(target)){self.connect(target.clone());}
                 else{self.alert("Профиль изменился. Открой список ещё раз.");}
@@ -125,8 +128,9 @@ impl App {
             return;
         }
         c.read_error = !ok;
-        if ok {
-            c.last_seen = c.last_seen.max(pending.0);
-        }
+        if ok {c.last_seen=c.last_seen.max(pending.0);c.read_failures=0;c.read_retry_at=None;}
+        else if !matches!(v["code"].as_i64(),Some(400|401|403|404)){c.read_failures=c.read_failures.saturating_add(1);c.read_retry_at=Some(std::time::Instant::now()+std::time::Duration::from_secs(2u64<<c.read_failures.saturating_sub(1).min(4)));}
+        else {c.read_retry_at=None;}
+
     }
 }

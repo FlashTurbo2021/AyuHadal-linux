@@ -126,7 +126,7 @@ unsafe fn combo(hwnd:HWND,id:i32,labels:&[&str],index:usize)->bool{
 impl Chooser{
     unsafe fn init(&self,hwnd:HWND)->bool{
         SetWindowTextW(hwnd,match self.purpose{Purpose::Format=>w!("Дата и время"),Purpose::Schedule=>w!("Отложить отправку"),Purpose::History=>w!("Перейти к дате")});
-        let dark=1u32;
+        let dark=u32::from(crate::visual_system::wallpaper_allowed());
         DwmSetWindowAttribute(hwnd,DWMWA_USE_IMMERSIVE_DARK_MODE as u32,(&dark as *const u32).cast(),4);
         for (id,label) in [(DESCRIPTION,"Часовой пояс этого компьютера. Получатель увидит дату в своём часовом поясе."),
             (DATE_LABEL,"Дата"),(TIME_LABEL,"Время"),(MODE_LABEL,"Отображение"),(DATE_STYLE_LABEL,"Дата"),(TIME_STYLE_LABEL,"Время"),(PREVIEW_LABEL,"Предпросмотр"),(PREVIEW,"")]{
@@ -166,6 +166,7 @@ impl Chooser{
             SetWindowTextW(GetDlgItem(hwnd,IDOK),if self.purpose==Purpose::History{w!("Перейти")}else{w!("Запланировать")});
         }
         self.layout(hwnd,None);
+        crate::visual_system::dialog_theme(hwnd);
         self.update(hwnd);
         SetFocus(date);
         if self.purpose==Purpose::History{PostMessageW(date,WM_KEYDOWN,0x73,0);}
@@ -176,7 +177,7 @@ impl Chooser{
         let anchor=if suggested.is_some()||owner.is_null(){hwnd}else{owner};
         let dpi=GetDpiForWindow(anchor).max(96)as i32;
         let s=|v:i32|gdi::scale(v,dpi);
-        let font=CreateFontW(-s(15),0,0,0,400,0,0,0,DEFAULT_CHARSET as u32,0,0,CLEARTYPE_QUALITY as u32,0,w!("Segoe UI"));
+        let font=CreateFontW(-s((15*i32::from(crate::visual_system::text_scale())+50)/100),0,0,0,400,0,0,0,DEFAULT_CHARSET as u32,0,0,CLEARTYPE_QUALITY as u32,0,crate::gdi::text_face());
         let old=self.font.replace(font);
         let move_ =|id,x,y,w,h| {
             let c=GetDlgItem(hwnd,id);SendMessageW(c,WM_SETFONT,font as usize,1);

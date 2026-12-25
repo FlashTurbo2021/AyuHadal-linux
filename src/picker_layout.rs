@@ -1,5 +1,5 @@
 //! DPI-independent geometry. Only rows crossing the viewport are enumerated.
-pub const HEADER:i32=78;
+pub const HEADER:i32=105;
 pub const BAR:i32=38;
 pub const TITLE:i32=26;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]

@@ -11,6 +11,10 @@ pub struct Hit {
     pub rect: [i32; 4],
     pub media: Option<[i32; 4]>,
 }
+fn mouse_reply_edge([left,top,w,h]:[i32;4],x:i32,y:i32)->bool{
+    w>=45&&h>=34&&(top+6..top+h-16).contains(&y)&&((left+2..left+12).contains(&x)||(left+w-12..left+w-2).contains(&x))
+}
+#[test]fn quick_mouse_reply_only_bare_edges(){assert!(mouse_reply_edge([100,100,150,60],105,130));assert!(mouse_reply_edge([100,100,150,60],245,130));assert!(!mouse_reply_edge([100,100,150,60],150,130));assert!(!mouse_reply_edge([100,100,150,60],105,104));assert!(!mouse_reply_edge([100,100,30,20],105,110));}
 fn contains([x, y, w, h]: [i32; 4], left: i32, top: i32) -> bool {
     (x..x + w).contains(&left) && (y..y + h).contains(&top)
 }
@@ -35,6 +39,7 @@ pub struct Upload {
     pub spoiler:bool,
     pub strip_metadata:bool,
     pub conversion:Option<crate::media_input::VideoQuality>,
+    pub caption:Option<Value>,
 }
 impl Upload{
     pub fn same_selection(&self,other:&Self)->bool{
@@ -42,6 +47,7 @@ impl Upload{
             (Some(a),Some(b))=>std::sync::Arc::ptr_eq(a,b),(None,None)=>true,_=>false
         }
     }
+    pub fn same_configuration(&self,other:&Self)->bool{self.same_selection(other)&&self.photo==other.photo&&self.spoiler==other.spoiler&&self.strip_metadata==other.strip_metadata&&self.conversion==other.conversion&&self.caption==other.caption}
     pub fn verify_bytes(&self)->Result<(),String>{
         let guard=self.recent_lock.as_ref().ok_or("Вложение восстановлено без проверки. В меню вложений выбери «Проверить восстановленные» или выбери файл заново.")?;
         if !guard.matches_path(&self.path){return Err("Файл изменился или недоступен. Выбери его заново.".into())}
@@ -87,6 +93,8 @@ pub struct State {
     pub saved_tags_token:u64,
     pub viewers:crate::message_viewers::State,
     pub pins:crate::pinned_ui::State,
+    pub translation:Option<crate::translation::Pending>,
+    pub chat_stats:crate::chat_stats::State,
     pub archive_hits:Vec<([i32;4],i64)>,
     pub day_token:u64,
     pub origin_token:u64,
@@ -109,8 +117,9 @@ pub struct State {
     pub hits: Vec<Hit>,
     pub quick_text_hits:Vec<([i32;4],i64)>,
     quick_press:Option<QuickPress>,
+    quick_reply_press:Option<QuickPress>,
     quick_reaction:Option<QuickReaction>,
-    quick_reply:Option<(u64,i64,Value,i64,std::time::Instant)>,
+    quick_reply:Option<(u64,i64,Value,i64,std::time::Instant,Option<String>,u64,bool)>,
     pub links: Vec<crate::links::Link>,
     pub revealed: HashMap<i64,(u64,BTreeSet<crate::rich_semantics::Disclosure>)>,
     pub media_revealed:HashMap<i64,(i64,i64)>,
@@ -272,7 +281,7 @@ impl App {
     }
     pub unsafe fn reset_interaction(&self) {
         KillTimer(self.hwnd, MENU_TIMER);
-        KillTimer(self.hwnd,crate::timer_ids::PINNED);KillTimer(self.hwnd,crate::timer_ids::VIEWERS);
+        KillTimer(self.hwnd,crate::timer_ids::PINNED);KillTimer(self.hwnd,crate::timer_ids::VIEWERS);KillTimer(self.hwnd,crate::timer_ids::TRANSLATION);KillTimer(self.hwnd,crate::timer_ids::CHAT_STATS);
         self.picker_close();
         self.audio_stop();
         // A chat switch resets view-local controls, not the TDLib session's
@@ -554,11 +563,12 @@ impl App {
         {
             items.push((3, "Копировать текст".into()));
             if ids.len() == 1 {
-                items.push((15, "Выделить фрагмент…".into()));
+                items.push((15, "Выделить часть текста…".into()));
                 if perm.basic.reply {items.push((1601,"Ответить с цитатой…".into()));}
             }
         }
-        if !private&&ids.iter().all(|i|self.model.borrow().row(*i).is_none_or(|r|!r.data.protected&&!r.data.restricted&&!r.data.local_deleted)){items.push((1610,"Копировать безопасное превью".into()));}
+        if ids.len()==1&&self.translation_available(&msg){items.push((4472,"Перевести…".into()));}
+        if !private&&ids.iter().all(|i|self.model.borrow().row(*i).is_none_or(|r|!r.data.protected&&!r.data.restricted&&!r.data.local_deleted)){items.push((1610,"Копировать превью · без спойлеров и кодов входа".into()));}
         if ids.len() == 1 && perm.basic.link {
             items.push((4, "Копировать ссылку на сообщение".into()));
             if !private&&!demo&&!msg.protected&&!msg.restricted&&!msg.local_deleted&&!self.model.borrow().stream&&self.mcp_scope.borrow().store.as_ref().is_some_and(|s|s.work.prefs.values().any(|p|!p.tasks.is_empty())){items.push((4491,"Связать с локальной задачей…".into()));}
@@ -592,13 +602,24 @@ impl App {
             if !demo&&!bot&&!private&&self.selection_export_allowed(chat){items.push((4671,"Экспорт выбранных…".into()));}
             items.push((14, "Очистить выделение".into()));
         }
+        // A visible separator divides message actions, copying/exporting and
+        // destructive/selection actions. IDs keep the same authorization paths.
+        let mut copy=vec![];let mut ending=vec![];let mut primary=vec![];
+        for item in items{match item.0{0=>{},3|4|7|10|15|1610|4482|4671=>copy.push(item),5|6|14=>ending.push(item),_=>primary.push(item)}}
+        for group in [copy,ending]{if !group.is_empty(){if !primary.is_empty(){primary.push((0,String::new()));}primary.extend(group);}}
+        let items=primary;
         let g = self.geo.get();
         self.busy.set(true);
         let scope=(self.profile(),self.current_topic_target());
+        // Demo conversations have no TDLib chat_id (current_id is None).
+        // Bind their local menu to the actual selected demo conversation,
+        // never relax the exact server-chat guard for signed-in accounts.
+        let demo_index=demo.then(||self.model.borrow().active);
         let reaction_keys=if ids.len()==1&&!bot {&emoji[..emoji.len().min(6)]}else{&[]};
         let action = popup::message(self, &items, reaction_keys, g.s(x), g.s(y));
         self.busy.set(false);
-        if action == 0 || IsWindow(self.hwnd) == 0 || self.locked.get() || (self.profile(),self.current_topic_target())!=scope || self.model.borrow().current_id()!=Some(chat) {
+        let same_chat={let m=self.model.borrow();if let Some(index)=demo_index{m.demo&&m.active==index}else{!m.demo&&m.current_id()==Some(chat)}};
+        if action == 0 || IsWindow(self.hwnd) == 0 || self.locked.get() || (self.profile(),self.current_topic_target())!=scope || !same_chat {
             return;
         }
         let current = self
@@ -638,6 +659,7 @@ impl App {
             3 => self.copy_messages(&ids),
             1610 => if self.model.borrow().demo{let text={let m=self.model.borrow();ids.iter().map(|id|m.row(*id).filter(|r|!r.data.protected&&!r.data.restricted&&!r.data.local_deleted).map(|r|crate::notice_data::safe_text(&crate::rich::preview_message(&r.data),320))).collect::<Option<Vec<_>>>()};if let Some(lines)=text{if let Err(e)=file_ui::clipboard(self.hwnd,&lines.join("\r\n\r\n")){self.alert(&e);}}}else{self.request_batch(&ids,crate::selection::Purpose::CopyPreview)},
             1601 => self.select_quote(&msg),
+            4472=>self.translation_start(&msg,x,y),
             15 => {
                 if !self.model.borrow().selected().is_none_or(|c| c.private) {
                     if let Some(text) = copy_text(&msg) {
@@ -866,25 +888,26 @@ impl App {
     }
     fn quick_reply_message(&self,id:i64)->Option<Message>{
         let m=self.model.borrow();let ui=self.ui.borrow();
-        if self.locked.get()||self.busy.get()||m.stream||!m.can_write()||ui.recording.is_some()||ui.edit.is_some()||!ui.forward.is_empty()||!ui.selected.is_empty()||ui.zoom.is_some(){return None}
+        if self.locked.get()||self.busy.get()||self.panel.open()||self.contact_is_open()||self.picker_open()||m.stream||!m.can_write()||ui.recording.is_some()||ui.edit.is_some()||!ui.forward.is_empty()||!ui.selected.is_empty()||ui.zoom.is_some()||ui.batch.is_some(){return None}
         m.row(id).filter(|r|!r.data.pending&&!r.data.failed&&!r.data.local_deleted&&!r.data.restricted&&r.data.id>0).map(|r|r.data.clone())
     }
-    pub(crate) unsafe fn quick_reply_begin(&self,id:i64){
+    pub(crate) unsafe fn quick_reply_begin(&self,id:i64){self.quick_reply_scoped(id,false)}
+    unsafe fn quick_reply_scoped(&self,id:i64,mouse:bool){
         let Some(msg)=self.quick_reply_message(id)else{return};
         if self.model.borrow().demo{self.compose_on(&msg,false);return}
         let topic=self.current_topic_target();let token=QUICK_SERIAL.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-        self.ui.borrow_mut().quick_reply=Some((token,msg.chat_id,topic.clone(),id,std::time::Instant::now()));
+        self.ui.borrow_mut().quick_reply=Some((token,msg.chat_id,topic.clone(),id,std::time::Instant::now(),self.profile().map(|p|p.id),crate::rich_layout::fingerprint(&msg.format),mouse));
         let mut req=actions::properties(msg.chat_id,id);req["@extra"]=serde_json::json!({"op":"quick_reply","token":token});
         if !self.send(req){self.ui.borrow_mut().quick_reply=None;self.alert("Не удалось проверить разрешение ответа.");}
     }
     unsafe fn quick_reply_event(&self,v:&Value)->bool{
         if v["@extra"]["op"]!="quick_reply"{return false}
-        let pending=self.ui.borrow().quick_reply.clone();let Some((token,chat,topic,id,at))=pending else{return true};
+        let pending=self.ui.borrow().quick_reply.clone();let Some((token,chat,topic,id,at,profile,version,mouse))=pending else{return true};
         if v["@extra"]["token"].as_u64()!=Some(token){return true}
         self.ui.borrow_mut().quick_reply=None;
-        if at.elapsed().as_secs()>15||self.model.borrow().current_id()!=Some(chat)||self.current_topic_target()!=topic||crate::accessibility::focused_message(self)!=Some(id){return true}
+        if at.elapsed().as_secs()>15||self.profile().map(|p|p.id)!=profile||self.model.borrow().current_id()!=Some(chat)||self.current_topic_target()!=topic||if mouse{!self.preferences.get().quick_reply_mouse}else{crate::accessibility::focused_message(self)!=Some(id)}{return true}
         if v["@type"]!="messageProperties"||!actions::Rights::parse(v).reply{self.alert("Ответ на это сообщение недоступен.");return true}
-        if let Some(msg)=self.quick_reply_message(id){if msg.chat_id==chat{self.compose_on(&msg,false);}}true
+        if let Some(msg)=self.quick_reply_message(id){if msg.chat_id==chat&&crate::rich_layout::fingerprint(&msg.format)==version&&(!mouse||Self::quick_reply_mouse_plain(&msg)){self.compose_on(&msg,false);}}true
     }
     pub unsafe fn action_event(&self, v: &Value) -> bool {
         if self.quick_reply_event(v){return true;}
@@ -1069,8 +1092,22 @@ impl App {
         let id=ui.quick_text_hits.iter().find(|(r,_)|contains(*r,x,y)).map(|(_,id)|*id)?;let msg=&m.row(id)?.data;if msg.chat_id!=chat_id||!Self::quick_plain(msg){return None}
         Some(QuickPress{profile,chat:chat_id,topic:chat.forum.target(),id,version:crate::rich_layout::fingerprint(&msg.format)})
     }
-    pub unsafe fn quick_reaction_press(&self,x:i32,y:i32,px:i32,py:i32){let press=self.quick_target_at(x,y,px,py);self.ui.borrow_mut().quick_press=press;}
+    fn quick_reply_mouse_plain(msg:&Message)->bool{msg.id>0&&msg.plain&&!msg.pending&&!msg.failed&&!msg.restricted&&!msg.local_deleted&&msg.attachment.is_none()&&msg.card.is_none()&&msg.special.is_none()&&msg.article.is_none()&&!crate::secret_data::is_secret(msg.chat_id)}
+    unsafe fn quick_reply_target_at(&self,x:i32,y:i32,px:i32,py:i32)->Option<QuickPress>{
+        if !self.preferences.get().quick_reply_mouse||GetKeyState(VK_CONTROL as i32)<0||GetKeyState(VK_SHIFT as i32)<0||GetKeyState(VK_MENU as i32)<0||self.locked.get()||self.busy.get()||self.panel.open()||self.contact_is_open()||self.picker_open()||self.call_control_hit(x,y)||self.pinned_hit(x,y)||self.history_nav_hit(x,y)||self.chat_tabs_hit(x,y)||self.reading_filter_hit(x,y){return None}
+        let g=self.geo.get();if x<g.side||y<HEAD||y>=g.h-BOTTOM-g.extra{return None}
+        let profile=self.profile()?.id;let m=self.model.borrow();if m.demo||!m.ready||m.stream||!m.can_write(){return None}let chat=m.selected()?;let chat_id=m.current_id()?;
+        if chat.private||crate::secret_data::is_secret(chat_id){return None}
+        let ui=self.ui.borrow();if ui.recording.is_some()||ui.edit.is_some()||!ui.forward.is_empty()||!ui.selected.is_empty()||ui.zoom.is_some()||ui.batch.is_some()||ui.menu.is_some(){return None}
+        let hit=ui.hit(x,y)?;if hit.media.is_some(){return None}
+        if !mouse_reply_edge(hit.rect,x,y){return None}
+        if ui.quick_text_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.link_at_pixels(px,py).is_some()||ui.spoiler_hits.iter().any(|(r,_,_,_)|(r.left..r.right).contains(&px)&&(r.top..r.bottom).contains(&py))||ui.date_hits.iter().any(|r|(r.rect.left..r.rect.right).contains(&px)&&(r.rect.top..r.rect.bottom).contains(&py))||ui.bot_social.hits.iter().any(|r|contains(r.rect,x,y))||ui.unread_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.day_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.quote_hits.iter().any(|(r,_,_)|contains(*r,x,y))||ui.origin_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.article_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.forward_at(x,y).is_some(){return None}
+        let msg=&m.row(hit.id)?.data;if msg.chat_id!=chat_id||!Self::quick_reply_mouse_plain(msg){return None}
+        Some(QuickPress{profile,chat:chat_id,topic:chat.forum.target(),id:hit.id,version:crate::rich_layout::fingerprint(&msg.format)})
+    }
+    pub unsafe fn quick_reaction_press(&self,x:i32,y:i32,px:i32,py:i32){let press=self.quick_target_at(x,y,px,py);let reply=self.quick_reply_target_at(x,y,px,py);let mut ui=self.ui.borrow_mut();ui.quick_press=press;ui.quick_reply_press=reply;}
     pub unsafe fn quick_reaction_double(&self,x:i32,y:i32,px:i32,py:i32){
+        let reply=self.ui.borrow_mut().quick_reply_press.take();if let Some(target)=self.quick_reply_target_at(x,y,px,py).filter(|t|reply.as_ref()==Some(t)){self.ui.borrow_mut().quick_press=None;self.quick_reply_scoped(target.id,true);return}
         let first=self.ui.borrow_mut().quick_press.take();let Some(target)=self.quick_target_at(x,y,px,py)else{return};if first.as_ref()!=Some(&target){return}
         let Some(key)=self.preferred_reaction()else{self.alert("Выберите быструю реакцию: Настройки → Аккаунты → Настройки Telegram.");return};if self.ui.borrow().quick_reaction.as_ref().is_some_and(|r|r.started.elapsed()<std::time::Duration::from_secs(30)){return}
         let token=QUICK_SERIAL.fetch_add(1,std::sync::atomic::Ordering::Relaxed);let mut req=social::available(target.chat,target.id);req["row_size"]=serde_json::json!(25);req["@extra"]=serde_json::json!({"op":"quick_reaction_available","chat":target.chat,"id":target.id,"token":token,"profile":target.profile});
@@ -1280,3 +1317,5 @@ impl App {
 }
 
 #[cfg(test)]mod quick_reaction_tests{use super::*;#[test]fn quick_reaction_plain_eligibility_rejects_protected_ghost_and_media(){let mut m=Message{chat_id:-5,id:9,plain:true,text:"Test".into(),archive_safe:true,format:serde_json::json!({"text":"Test","entities":[]}),..Default::default()};assert!(App::quick_plain(&m));m.protected=true;assert!(!App::quick_plain(&m));m.protected=false;m.local_deleted=true;assert!(!App::quick_plain(&m));m.local_deleted=false;m.attachment=Some(Default::default());assert!(!App::quick_plain(&m));m.attachment=None;m.restricted=true;assert!(!App::quick_plain(&m));m.restricted=false;m.format["entities"]=serde_json::json!([{"type":{"@type":"textEntityTypeSpoiler"},"offset":0,"length":4}]);assert!(!App::quick_plain(&m));m.format["entities"]=serde_json::json!([]);m.archive_safe=false;assert!(!App::quick_plain(&m));}}
+
+#[test]fn quick_mouse_reply_defers_real_rights_without_copying_protected_text(){let mut m=Message{chat_id:-5,id:9,plain:true,text:"Test".into(),protected:true,archive_safe:false,..Default::default()};assert!(App::quick_reply_mouse_plain(&m));m.restricted=true;assert!(!App::quick_reply_mouse_plain(&m));m.restricted=false;m.attachment=Some(Default::default());assert!(!App::quick_reply_mouse_plain(&m));}

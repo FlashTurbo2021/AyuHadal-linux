@@ -1,5 +1,6 @@
 //! Isolated memory-backed Media Foundation playback. No temporary copies,
 //! URL sources, gallery/cache, shell launches or ordinary media state.
+use crate::mf_lazy::{MFStartup,MFShutdown,MFCreateMFByteStreamOnStream,MFCreateSourceResolver,MFCreateTopology,MFCreateTopologyNode,MFCreateVideoRendererActivate,MFCreateAudioRendererActivate,MFCreateMediaSession,MFGetService};
 use std::{ptr::{null,null_mut},slice};
 use windows::{core::{Interface,PCWSTR,PROPVARIANT},Win32::{
     Foundation::{BOOL,HWND as Wnd,HGLOBAL,RECT},

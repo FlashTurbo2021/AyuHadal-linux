@@ -8,9 +8,30 @@ use std::{fs::{self,File,OpenOptions},io,os::windows::{ffi::OsStrExt,fs::{OpenOp
 use windows::{core::{Interface,PCWSTR},Win32::{System::Com::{CoCreateInstance,CoInitializeEx,CoTaskMemFree,CoUninitialize,CLSCTX_INPROC_SERVER,COINIT_APARTMENTTHREADED,IPersistFile,STGM_READ,STGM_SHARE_DENY_NONE},UI::Shell::{IShellLinkW,ShellLink,FOLDERID_Programs,FOLDERID_Desktop,SHGetKnownFolderPath,KF_FLAG_CREATE,SLGP_RAWPATH,SHChangeNotify,SHCNE_CREATE,SHCNE_UPDATEITEM,SHCNE_UPDATEDIR,SHCNF_PATHW,SHCNF_FLUSHNOWAIT}}};
 use windows_sys::Win32::{Foundation::{GENERIC_READ,HANDLE},Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT,FILE_ATTRIBUTE_HIDDEN,FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,DELETE,SetFileInformationByHandle,FILE_RENAME_INFO,FileRenameInfo,MoveFileExW,MOVEFILE_WRITE_THROUGH,GetDriveTypeW,SetFileAttributesW}};
 type Result<T>=std::result::Result<T,String>;
+const APP_KEY:windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY=windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY{fmtid:windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),pid:5};
 const MARKER:&str="Hadal — нативный клиент Telegram (ярлык Hadal)";
 const MAX_LINK:u64=1024*1024;
 fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain([0]).collect()}
+/// PKEY_AppUserModel_ID is a string property. Construct the exact native
+/// VT_LPWSTR representation directly (the SDK's InitPropVariantFromString
+/// is inline, and converting a BSTR with PropVariantChangeType can fail).
+/// COM owns this CoTaskMem allocation through PROPVARIANT's Drop.
+fn string_property(value:&str)->Result<windows::core::PROPVARIANT>{unsafe{
+    let units=wide(value);if value.contains('\0'){return Err("Invalid shell property string".into())}
+    let ptr=windows::Win32::System::Com::CoTaskMemAlloc(units.len()*std::mem::size_of::<u16>()).cast::<u16>();
+    if ptr.is_null(){return Err("Shell property allocation failed".into())}
+    std::ptr::copy_nonoverlapping(units.as_ptr(),ptr,units.len());
+    let mut raw:windows::core::imp::PROPVARIANT=std::mem::zeroed();
+    raw.Anonymous.Anonymous.vt=windows::Win32::System::Variant::VT_LPWSTR.0;
+    raw.Anonymous.Anonymous.Anonymous.pwszVal=ptr;
+    Ok(windows::core::PROPVARIANT::from_raw(raw))
+}}
+fn shell_app_id_matches(value:&windows::core::PROPVARIANT)->bool{unsafe{
+    if value.as_raw().Anonymous.Anonymous.vt!=windows::Win32::System::Variant::VT_LPWSTR.0{return false}
+    let Ok(ptr)=windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc(value)else{return false};
+    let matches=!ptr.is_null()&&ptr.to_string().is_ok_and(|s|s==crate::toast_shell::APP_ID);CoTaskMemFree(Some(ptr.0.cast()));matches
+}}
+
 fn pw(p:&Path)->Vec<u16>{p.as_os_str().encode_wide().chain([0]).collect()}
 fn err(what:&str,e:io::Error)->String{format!("{what}: {e}")}
 struct Com(bool);
@@ -54,7 +75,7 @@ fn checked_exe(root:&Path)->Result<(PathBuf,Vec<File>,File)>{
     if !ordinary_file(&f.metadata().map_err(|e|err("Не удалось проверить Hadal.exe",e))?)||crate::update_winfile::file_product(&exe)?!="Hadal"||crate::update_winfile::file_version(&exe).is_err(){return Err("Не удалось подтвердить исполняемый файл продукта Hadal.".into())}
     Ok((exe,dirs,f))
 }
-#[derive(Clone,Debug)]struct LinkInfo{target:PathBuf,working:PathBuf,icon:PathBuf,icon_index:i32,description:String,args:String,hotkey:u16}
+#[derive(Clone,Debug)]struct LinkInfo{target:PathBuf,working:PathBuf,icon:PathBuf,icon_index:i32,description:String,args:String,hotkey:u16,app_id:bool}
 fn buffer_string(buf:&[u16])->Result<String>{let at=buf.iter().position(|v|*v==0).ok_or("Строка ярлыка слишком длинная")?;String::from_utf16(&buf[..at]).map_err(|_|"Некорректная строка ярлыка".into())}
 /// Native readback without Resolve() (which could access a network target or
 /// show UI). Hold an ordinary link-file read lock throughout parser use.
@@ -67,10 +88,11 @@ fn inspect(path:&Path)->Result<(LinkInfo,[u8;32])>{unsafe{
     b.fill(0);let mut icon_index=0;link.GetIconLocation(&mut b,&mut icon_index).map_err(|e|e.to_string())?;let icon=PathBuf::from(buffer_string(&b)?);
     b.fill(0);link.GetDescription(&mut b).map_err(|e|e.to_string())?;let description=buffer_string(&b)?;
     b.fill(0);link.GetArguments(&mut b).map_err(|e|e.to_string())?;let args=buffer_string(&b)?;let hotkey=link.GetHotkey().map_err(|e|e.to_string())?;
-    Ok((LinkInfo{target,working,icon,icon_index,description,args,hotkey},hash))
+    let app_id=link.cast::<windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore>().ok().and_then(|store|store.GetValue(&APP_KEY).ok()).is_some_and(|v|shell_app_id_matches(&v));
+    Ok((LinkInfo{target,working,icon,icon_index,description,args,hotkey,app_id},hash))
 }}
 impl LinkInfo{
-    fn healthy(&self,exe:&Path,root:&Path)->bool{same_path(&self.target,exe)&&same_path(&self.working,root)&&same_path(&self.icon,exe)&&self.icon_index==0&&self.args.is_empty()&&self.hotkey==0}
+    fn healthy(&self,exe:&Path,root:&Path)->bool{same_path(&self.target,exe)&&same_path(&self.working,root)&&same_path(&self.icon,exe)&&self.icon_index==0&&self.args.is_empty()&&self.hotkey==0&&self.app_id}
     fn decide(&self,exe:&Path,root:&Path)->Decision{
         let same=same_path(&self.target,exe);let healthy=self.healthy(exe,root);let marker=self.description==MARKER;
         let legacy=self.description.is_empty()&&(self.icon.as_os_str().is_empty()||same_path(&self.icon,exe))&&self.icon_index==0&&(self.working.as_os_str().is_empty()||same_path(&self.working,root));
@@ -114,6 +136,9 @@ fn write_link(path:&Path,exe:&Path,root:&Path)->Result<()> {unsafe{
     link.SetIconLocation(PCWSTR(target.as_ptr()),0).map_err(|e|e.to_string())?;
     link.SetDescription(PCWSTR(marker.as_ptr())).map_err(|e|e.to_string())?;
     link.SetArguments(PCWSTR(empty.as_ptr())).map_err(|e|e.to_string())?;
+    let store:windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore=link.cast().map_err(|e|e.to_string())?;
+    let prop=string_property(crate::toast_shell::APP_ID)?;
+    store.SetValue(&APP_KEY,&prop).map_err(|e|format!("AppUserModelID SetValue: {e}"))?;store.Commit().map_err(|e|format!("AppUserModelID Commit: {e}"))?;
     let persist:IPersistFile=link.cast().map_err(|e|e.to_string())?;let p=pw(path);persist.Save(PCWSTR(p.as_ptr()),true).map_err(|e|format!("Windows не сохранила ярлык: {e}"))?;Ok(())
 }}
 fn notify(path:&Path,folder:&Path,created:bool){unsafe{
@@ -191,6 +216,7 @@ pub fn remove_managed(root:&Path)->Result<usize>{let _com=Com::init()?;let mut n
     use super::*;
     struct TestDir(PathBuf);
     impl Drop for TestDir{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    #[test]fn native_app_id_exact_lpwstr_property(){let _com=Com::init().unwrap();let value=string_property(crate::toast_shell::APP_ID).unwrap();assert!(shell_app_id_matches(&value));assert!(!shell_app_id_matches(&string_property("wrong.identity").unwrap()));assert!(string_property("embedded\0nul").is_err());}
     #[test]fn native_shell_shortcut_roundtrip_repair_and_preserve_unrelated(){
         // Actual COM/Win32 .lnk files, under an isolated temporary directory.
         // No real Desktop/Start Menu or user data is modified by this test.

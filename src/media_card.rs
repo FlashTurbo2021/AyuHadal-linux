@@ -82,7 +82,7 @@ impl Card{
 }
 impl App{
     pub unsafe fn media_card_action(&self,msg:&dialogs::Message){
-        let Some(card)=msg.card.as_ref()else{return};
+        let Some(card)=msg.card.as_deref()else{return};
         if msg.local_deleted||msg.restricted||msg.protected||self.model.borrow().stream{return}
         match card{
             Card::Archived{..}=>{},

@@ -200,19 +200,19 @@ impl App {
         if self.ui.try_borrow().is_ok()&&self.resume.try_borrow().is_ok()&&self.model.try_borrow().is_ok(){let _=self.checkpoint_later();}
         self.sync_notices();
         self.sync_motion();
-        self.redraw();UpdateWindow(self.hwnd);
+        self.redraw();if !self.saving_ui.get(){UpdateWindow(self.hwnd);}
     }
     pub unsafe fn unlock_app(&self){
         if !self.locked.get(){return}
         if let Err(e)=self.pin_wait(){self.alert(&e);return}
         let Ok(Some(record))=read()else{
-            MessageBoxW(self.hwnd,w!("Не удалось прочитать запись локальной блокировки. Данные не удалены."),w!("Hadal"),MB_OK|MB_ICONERROR);return
+            modal::notice(self.hwnd,"Hadal","Не удалось прочитать запись локальной блокировки. Данные не удалены.");return
         };
         let Some(mut pin)=self.ask_pin("Разблокировать Hadal","Введи локальный PIN.")else{return};
         let verified=self.charged_verify(&pin,&record);config::wipe(&mut pin);
-        match verified{Ok(true)=>{},Ok(false)=>{MessageBoxW(self.hwnd,w!("Неверный PIN."),w!("Hadal"),MB_OK|MB_ICONWARNING);return},Err(e)=>{self.alert(&e);return}}
+        match verified{Ok(true)=>{},Ok(false)=>{modal::notice(self.hwnd,"Hadal","Неверный PIN.");return},Err(e)=>{self.alert(&e);return}}
         self.locked.set(false);self.busy.set(false);
-        ShowWindow(self.search,if self.panel.open(){SW_HIDE}else{SW_SHOWNA});
+        self.sync_search_visibility();
         if self.profile().is_none(){
             if let Some(id)=profiles::active(){
                 if let Ok(list)=profiles::list(){if let Some(p)=list.into_iter().find(|p|p.id==id){self.connect(p);}}

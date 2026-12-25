@@ -100,7 +100,7 @@ impl App {
         let no_context=ui.edit.is_none()&&ui.reply.is_none()&&ui.uploads.is_empty();
         let fmt = if ui.edit.is_some() {&mut ui.editing} else {&mut ui.format};
         if fmt.is_object() {
-            let snapshot=crate::editor_snapshot::read(self.editor);if fmt["text"].as_str()!=Some(snapshot.text.as_str()){*fmt=adjust(fmt,&snapshot.text);}
+            let snapshot=crate::editor_snapshot::read(self.editor);let verified=crate::editor_snapshot::take_verified_edit(fmt["text"].as_str(),&snapshot);if fmt["text"].as_str()!=Some(snapshot.text.as_str()){crate::rich_semantics::adjust_in_place_verified(fmt,&snapshot.text,verified);}
             if no_context&&snapshot.text.is_empty(){if let Some(o)=fmt.as_object_mut(){o.remove("_hadal_send_route");o.remove("_hadal_inline_expected_bot");o.remove("reply_quote");}}
         }
     }
@@ -109,23 +109,32 @@ impl App {
     }
     pub unsafe fn editor_context(&self,lp:isize){
         if self.locked.get()||!self.show_editor()||editor_art::is_composing(){return}
-        let chat=self.model.borrow().current_id();let topic=self.current_topic();let profile=self.profile();
+        let chat=self.model.borrow().current_id();let topic=self.current_topic_target();let profile=self.profile();
         let (mut a,mut b)=(0u32,0u32);
         SendMessageW(self.editor,windows_sys::Win32::UI::Controls::EM_GETSEL,(&mut a as *mut u32)as usize,(&mut b as *mut u32)as isize);
-        let menu=CreatePopupMenu();if menu.is_null(){return}
-        let formats=CreatePopupMenu();if formats.is_null(){DestroyMenu(menu);return}
-        let append=|m:HMENU,flags:u32,id:usize,label:&str|AppendMenuW(m,flags,id,accounts::wide(label).as_ptr());
-        let sel=if a!=b{MF_ENABLED}else{MF_GRAYED};
-        append(menu,if SendMessageW(self.editor,windows_sys::Win32::UI::Controls::EM_CANUNDO,0,0)!=0{MF_ENABLED}else{MF_GRAYED},20,"Отменить");
-        append(menu,MF_SEPARATOR,0,"");append(menu,sel,21,"Вырезать");append(menu,sel,22,"Копировать");append(menu,MF_ENABLED,24,"Вставить");append(menu,sel,23,"Удалить");append(menu,MF_ENABLED,26,"Выделить всё");
-        append(menu,MF_ENABLED,27,"Вставить как код…");append(menu,MF_ENABLED,28,"Сниппеты…");append(menu,sel,29,"Помощь с выделенным текстом…");
-        self.append_style_menu(formats,100);
-        append(menu,MF_SEPARATOR,0,"");append(menu,MF_POPUP|sel,formats as usize,"Форматирование");
-        let mut point=POINT{x:lp as i16 as i32,y:(lp>>16)as i16 as i32};if lp == -1 {let r=self.geo.get().editor();point=POINT{x:r.left,y:r.top};ClientToScreen(self.hwnd,&mut point);}
-        let was_busy=self.busy.replace(true);let n=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,point.x,point.y,self.hwnd,null())as usize;DestroyMenu(menu);self.busy.set(was_busy||self.locked.get());
-        if n==0||self.locked.get()||self.profile()!=profile||self.model.borrow().current_id()!=chat||self.current_topic()!=topic{return}
+        let text=get_text(self.editor);
+        let selected=a!=b;
+        let row=|id,label:&str,enabled|crate::popup::EditorRow{id,label:label.into(),enabled,checked:false};
+        let undo=SendMessageW(self.editor,windows_sys::Win32::UI::Controls::EM_CANUNDO,0,0)!=0;
+        let mut rows=vec![row(20,"Отменить · Ctrl+Z",undo),row(0,"",false),
+            row(21,"Вырезать · Ctrl+X",selected),row(22,"Копировать · Ctrl+C",selected),
+            row(24,"Вставить · Ctrl+V",true),row(23,"Удалить",selected),row(26,"Выделить всё · Ctrl+A",true),
+            row(0,"",false),row(27,"Вставить как код…",true),row(28,"Сниппеты…",true),row(29,"Помощь с выделенным текстом…",selected)];
+        let quick=if selected{
+            let (_,styles)=self.style_rows(100);
+            let quick=[(101,"B"),(102,"I"),(103,"U"),(105,"S"),(104,"••")].into_iter().filter_map(|(id,glyph)|
+                styles.iter().find(|r|r.id==id&&r.enabled).map(|r|(id,glyph,r.label.clone(),r.checked))).collect::<Vec<_>>();
+            rows.push(row(0,"",false)); rows.push(row(30,"Все стили…",true));quick
+        }else{vec![]};
+        let mut point=POINT{x:lp as i16 as i32,y:(lp>>16)as i16 as i32};
+        if lp == -1 {point=self.style_anchor(a);}
+        else if ScreenToClient(self.hwnd,&mut point)==0{return}
+        let was_busy=self.busy.replace(true);
+        let n=crate::popup::editor(self,&rows,&quick,point.x,point.y);
+        self.busy.set(was_busy||self.locked.get());
+        if n==0||self.locked.get()||self.profile()!=profile||self.model.borrow().current_id()!=chat||self.current_topic_target()!=topic||get_text(self.editor)!=text||!self.show_editor()||editor_art::is_composing(){return}
         SetFocus(self.editor);SendMessageW(self.editor,EM_SETSEL,a as usize,b as isize);
-        match n {20=>{SendMessageW(self.editor,WM_UNDO,0,0);},21=>{SendMessageW(self.editor,WM_CUT,0,0);},22=>{SendMessageW(self.editor,WM_COPY,0,0);},23=>{SendMessageW(self.editor,WM_CLEAR,0,0);},24=>{SendMessageW(self.editor,WM_PASTE,0,0);},26=>{SendMessageW(self.editor,EM_SETSEL,0,-1);},27=>self.paste_as_code(),28=>self.snippet_menu(false),29=>self.work_help_selection(),101..=112=>self.format_choice(n-100),_=>{}}
+        match n {20=>{SendMessageW(self.editor,WM_UNDO,0,0);},21=>{SendMessageW(self.editor,WM_CUT,0,0);},22=>{SendMessageW(self.editor,WM_COPY,0,0);},23=>{SendMessageW(self.editor,WM_CLEAR,0,0);},24=>{SendMessageW(self.editor,WM_PASTE,0,0);},26=>{SendMessageW(self.editor,EM_SETSEL,0,-1);},27=>self.paste_as_code(),28=>self.snippet_menu(false),29=>self.work_help_selection(),30=>self.format_menu(),101..=112=>self.format_choice(n-100),_=>{}}
         InvalidateRect(self.editor,null(),0);
     }
     pub(crate) unsafe fn normalized_style_selection(&self)->(String,std::ops::Range<usize>){
@@ -142,36 +151,52 @@ impl App {
         let range=if start==end{start..end}else{crate::rich_semantics::selection_range(&text,start,end)};
         (text,range)
     }
-    unsafe fn append_style_menu(&self,menu:HMENU,base:usize){
+    /// RichEdit's EM_POSFROMCHAR takes a pointer; classic EDIT returns a
+    /// packed point. Clamp to the visible editor before mapping to the owner.
+    unsafe fn style_anchor(&self,offset:u32)->POINT{
+        use windows_sys::Win32::UI::Controls::EM_POSFROMCHAR;
+        let mut pt=POINT{x:0,y:0};
+        if is_rich_editor(self.editor){
+            SendMessageW(self.editor,EM_POSFROMCHAR,(&mut pt as *mut POINT) as usize,offset as isize);
+        }else{
+            let packed=SendMessageW(self.editor,EM_POSFROMCHAR,offset as usize,0);
+            if packed!=-1{pt=POINT{x:packed as i16 as i32,y:(packed>>16)as i16 as i32};}
+        }
+        let r=client(self.editor);let dpi=GetDpiForWindow(self.editor).max(96)as i32;
+        pt.x=pt.x.clamp(0,r.right.max(0));pt.y=pt.y.saturating_add(scale(20,dpi)).clamp(0,r.bottom.max(0));
+        ClientToScreen(self.editor,&mut pt);ScreenToClient(self.hwnd,&mut pt);
+        pt
+    }
+    unsafe fn style_rows(&self,base:usize)->(String,Vec<crate::popup::EditorRow>){
         use crate::rich_semantics::{style_state,StyleState};
+        use crate::hotkey_data::Action as K;
         let (text,range)=self.normalized_style_selection();
         let ui=self.ui.borrow();
         let fmt=adjust(if ui.edit.is_some(){&ui.editing}else{&ui.format},&text);
-        let flags=if range.is_empty(){MF_GRAYED}else{MF_ENABLED};
-        let mut any=false;
-        for (i,label) in [(1,"Жирный"),(2,"Курсив"),(3,"Подчёркнутый"),(4,"Спойлер"),(5,"Зачёркнутый"),(6,"Моноширинный"),(7,"Блок кода"),(8,"Цитата"),(9,"Ссылка"),(10,"Сворачиваемая цитата"),(11,"Дата")]{
+        let mut rows=vec![];let mut any=false;
+        for (i,label,shortcut) in [(1,"Жирный",Some(K::Bold)),(2,"Курсив",Some(K::Italic)),(3,"Подчёркнутый",Some(K::Underline)),(4,"Спойлер",Some(K::Spoiler)),(5,"Зачёркнутый",Some(K::Strike)),(6,"Моноширинный",Some(K::Mono)),(7,"Блок кода",Some(K::Code)),(8,"Цитата",Some(K::Quote)),(9,"Ссылка",Some(K::Link)),(10,"Сворачиваемая цитата",None),(11,"Дата",Some(K::Date))]{
             let state=style_state(&fmt,range.clone(),i);
-            let checked=if state==StyleState::On{MF_CHECKED}else{0};
             any|=state!=StyleState::Off;
             let label=if state==StyleState::Mixed{format!("{label} (частично)")}else{label.to_owned()};
-            AppendMenuW(menu,flags|checked,base+i,accounts::wide(&label).as_ptr());
+            let label=if let Some(action)=shortcut{let hint=self.shortcut_label(action);if hint!="Не назначено"{format!("{label} · {hint}")}else{label}}else{label};
+            rows.push(crate::popup::EditorRow{id:base+i,label,enabled:!range.is_empty(),checked:state==StyleState::On});
         }
-        AppendMenuW(menu,MF_SEPARATOR,0,null());
-        AppendMenuW(menu,if any{flags}else{MF_GRAYED},base+12,w!("Очистить стиль"));
+        rows.push(crate::popup::EditorRow{id:0,label:String::new(),enabled:false,checked:false});
+        let hint=self.shortcut_label(K::ClearStyle);rows.push(crate::popup::EditorRow{id:base+12,label:if hint=="Не назначено"{"Очистить стиль".into()}else{format!("Очистить стиль · {hint}")},enabled:any&&!range.is_empty(),checked:false});
+        (text,rows)
     }
     pub unsafe fn format_menu(&self) {
-        if editor_art::is_composing(){return}
-        let menu=CreatePopupMenu();if menu.is_null(){return}
-        self.append_style_menu(menu,0);
+        if self.locked.get()||!self.show_editor()||editor_art::is_composing(){return}
+        let (text,rows)=self.style_rows(0);
         let (mut a,mut b)=(0u32,0u32);
         SendMessageW(self.editor,windows_sys::Win32::UI::Controls::EM_GETSEL,(&mut a as *mut u32)as usize,(&mut b as *mut u32)as isize);
-        let text=get_text(self.editor);
-        let r=self.geo.get().editor();
-        let mut pt=POINT{x:r.left,y:r.top};ClientToScreen(self.hwnd,&mut pt);
+        if a==b{return}
+        let profile=self.profile();let chat=self.model.borrow().current_id();let topic=self.current_topic_target();
+        let pt=self.style_anchor(a);
         let busy=self.busy.replace(true);
-        let n=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_NONOTIFY,pt.x,pt.y,self.hwnd,null()) as usize;
-        DestroyMenu(menu);self.busy.set(busy||self.locked.get());
-        if n!=0&&!self.locked.get()&&get_text(self.editor)==text{
+        let n=crate::popup::editor(self,&rows,&[],pt.x,pt.y);
+        self.busy.set(busy||self.locked.get());
+        if n!=0&&!self.locked.get()&&self.show_editor()&&!editor_art::is_composing()&&self.profile()==profile&&self.model.borrow().current_id()==chat&&self.current_topic_target()==topic&&get_text(self.editor)==text{
             SetFocus(self.editor);SendMessageW(self.editor,EM_SETSEL,a as usize,b as isize);
             self.format_choice(n);
         }
@@ -290,8 +315,8 @@ impl App {
         base.Base.dwMask=CFM_BOLD|CFM_ITALIC|CFM_UNDERLINE|CFM_STRIKEOUT|CFM_COLOR|CFM_BACKCOLOR|CFM_FACE|CFM_SIZE;
         base.Base.dwEffects=CFE_AUTOBACKCOLOR;
         base.Base.crTextColor=windows::Win32::Foundation::COLORREF(rgb(theme.ink));
-        base.Base.yHeight=240;
-        for (i,u) in "Segoe UI".encode_utf16().enumerate(){base.Base.szFaceName[i]=u;}
+        base.Base.yHeight=240*i32::from(crate::visual_system::text_scale())/100;
+        let face=crate::gdi::text_face();for i in 0..base.Base.szFaceName.len()-1{let ch=*face.add(i);if ch==0{break}base.Base.szFaceName[i]=ch;}
         SendMessageW(self.editor,EM_SETCHARFORMAT,SCF_ALL as usize,(&base as *const CHARFORMAT2W)as isize);
         SendMessageW(self.editor,EM_SETCHARFORMAT,SCF_DEFAULT as usize,(&base as *const CHARFORMAT2W)as isize);
         let len=text.encode_utf16().count();
@@ -330,19 +355,14 @@ pub unsafe fn verify_format_menu(a:&App){
     let bold_end="Первая 😀".encode_utf16().count();
     SendMessageW(a.editor,EM_SETSEL,0,bold_end as isize);
     a.format_choice(1);
-    let menu=CreatePopupMenu();assert!(!menu.is_null());
-    a.append_style_menu(menu,100);
-    assert_ne!(GetMenuState(menu,101,MF_BYCOMMAND)&MF_CHECKED,0);
-    assert_eq!(GetMenuState(menu,112,MF_BYCOMMAND)&MF_GRAYED,0);
-    DestroyMenu(menu);
+    let (_,rows)=a.style_rows(100);
+    assert!(rows.iter().find(|r|r.id==101).unwrap().checked);
+    assert!(rows.iter().find(|r|r.id==112).unwrap().enabled);
+    assert_eq!(rows.iter().filter(|r|r.id>=101&&r.id<=111).count(),11);
     SendMessageW(a.editor,EM_SETSEL,0,(bold_end+2) as isize);
-    let menu=CreatePopupMenu();assert!(!menu.is_null());
-    a.append_style_menu(menu,100);
-    assert_eq!(GetMenuState(menu,101,MF_BYCOMMAND)&MF_CHECKED,0);
-    let mut label=[0u16;128];
-    let len=GetMenuStringW(menu,101,label.as_mut_ptr(),label.len()as i32,MF_BYCOMMAND);
-    assert!(String::from_utf16_lossy(&label[..len.max(0)as usize]).contains("частично"));
-    DestroyMenu(menu);
+    let (_,rows)=a.style_rows(100);
+    let bold=rows.iter().find(|r|r.id==101).unwrap();
+    assert!(!bold.checked&&bold.label.contains("частично"));
     a.format_choice(12);assert_eq!(get_text(a.editor),text);
     let (mut start,mut end)=(0u32,0u32);
     SendMessageW(a.editor,windows_sys::Win32::UI::Controls::EM_GETSEL,(&mut start as *mut u32)as usize,(&mut end as *mut u32)as isize);
@@ -354,4 +374,57 @@ pub unsafe fn verify_format_menu(a:&App){
     editor_art::composing(false);
     assert_eq!(get_text(a.editor),text);
     assert!(a.ui.borrow().format["entities"].as_array().unwrap().is_empty());
+    // Actual RichEdit subclass + synchronous EN_CHANGE, not just string
+    // tests: repeated characters used to make the edit appear at the end.
+    if is_rich_editor(a.editor){
+        let prior=a.ui.borrow().format.clone();a.update_input(&accounts::wide("aaaa"));
+        a.ui.borrow_mut().format=json!({"text":"aaaa","entities":[{"offset":0,"length":1,"type":{"@type":"textEntityTypeBold"}}]});
+        a.apply_editor_format();let _=crate::editor_snapshot::read(a.editor);
+        SendMessageW(a.editor,EM_SETSEL,0,0);
+        SendMessageW(a.editor,windows_sys::Win32::UI::Controls::EM_REPLACESEL,1,w!("a") as isize);
+        assert_eq!(get_text(a.editor),"aaaaa");assert_eq!(a.ui.borrow().format["entities"][0]["offset"],1);
+        a.ui.borrow_mut().format=prior;a.update_input(&accounts::wide(text));
+    }
+}
+
+/// Dedicated native performance run; never launch a real account or show a
+/// foreground window, use only an explicitly created temporary profile root.
+#[test]
+#[ignore="isolated Windows HWND benchmark; supply a fresh HADAL_TEST_DIR"]
+fn native_mixed_composer_input_p95_p99(){
+    use std::{time::{Duration,Instant},hint::black_box};
+    let isolated=std::env::var_os("HADAL_TEST_DIR").expect("isolated test directory");
+    let path=std::path::PathBuf::from(&isolated);
+    assert!(path.is_absolute()&&!path.exists());std::fs::create_dir(&path).unwrap();std::env::set_var("LOCALAPPDATA",isolated);
+    let percentile=|mut v:Vec<Duration>,p:usize|{v.sort();v[(v.len()*p/100).min(v.len()-1)].as_micros()};
+    unsafe{
+        let a=create().unwrap();assert_eq!(IsWindowVisible(a.hwnd),0);
+        a.reset_model("Тестовый профиль",false,false);
+        {let mut m=a.model.borrow_mut();m.ready=true;m.me=11;m.handle(&json!({"@type":"updateNewChat","chat":{"id":100,"type":{"@type":"chatTypePrivate","user_id":100},"title":"Тестовый диалог","positions":[{"list":{"@type":"chatListMain"},"order":"95"}]}}));m.sort_live();}
+        a.select(0);assert!(a.model.borrow().can_write());assert!(is_rich_editor(a.editor));
+        let row="Жирный 😀 сайт https://t.me/demo · скрыто 👩‍💻\n";let row_units=row.encode_utf16().count();
+        for target in [3072usize,10240]{
+            let copies=target.div_ceil(row_units);let text=row.repeat(copies);let total=text.encode_utf16().count();
+            let entities=(0..copies).flat_map(|i|[
+                json!({"@type":"textEntity","offset":i*row_units,"length":6,"type":{"@type":"textEntityTypeBold"}}),
+                json!({"@type":"textEntity","offset":i*row_units+15,"length":17,"type":{"@type":"textEntityTypeTextUrl","url":"https://t.me/demo"}}),
+                json!({"@type":"textEntity","offset":i*row_units+35,"length":4,"type":{"@type":"textEntityTypeSpoiler"}})
+            ]).collect::<Vec<_>>();
+            a.ui.borrow_mut().format=json!({"text":text,"entities":entities});a.update_input(&accounts::wide(&text));
+            assert_eq!(get_text(a.editor),text);let before=a.ui.borrow().format.clone();let caret=(copies/2)*row_units;
+            let mut insertion=Vec::new();let mut deletion=Vec::new();
+            for _ in 0..40{
+                SendMessageW(a.editor,EM_SETSEL,caret,caret as isize);
+                let start=Instant::now();SendMessageW(a.editor,windows_sys::Win32::UI::Controls::EM_REPLACESEL,1,w!("Ж🙂") as isize);insertion.push(start.elapsed());
+                assert_eq!(crate::editor_snapshot::read(a.editor).units,total+3);
+                SendMessageW(a.editor,EM_SETSEL,caret,(caret+3) as isize);
+                let start=Instant::now();SendMessageW(a.editor,windows_sys::Win32::UI::Controls::EM_REPLACESEL,1,w!("") as isize);deletion.push(start.elapsed());
+                assert_eq!(black_box(get_text(a.editor)),text);
+                assert_eq!(&a.ui.borrow().format,&before);
+            }
+            eprintln!("native RichEdit mixed post {total} UTF-16: insert p95/p99 {} / {} us; delete p95/p99 {} / {} us",percentile(insertion.clone(),95),percentile(insertion,99),percentile(deletion.clone(),95),percentile(deletion,99));
+            SendMessageW(a.editor,windows_sys::Win32::UI::Controls::EM_EMPTYUNDOBUFFER,0,0);
+        }
+        a.ui.borrow_mut().format=Value::Null;a.update_input(&accounts::wide(""));DestroyWindow(a.hwnd);
+    }
 }

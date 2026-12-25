@@ -49,7 +49,7 @@ fn get(host:&str,path:&str,api:bool)->Result<Response,String>{
     if unsafe{WinHttpSendRequest(request.0,headers.as_ptr(),(headers.len()-1)as u32,null_mut(),0,0,0)}==0 || unsafe{WinHttpReceiveResponse(request.0,null_mut())}==0 {return Err(err("GitHub недоступен"))}
     Ok(Response{request,_connection:conn,_session:session})
 }
-fn body(response:&Response,out:&mut dyn Write,limit:u64,exact:bool,start:Instant,progress:&AtomicU64,cancel:&AtomicBool,max_time:Duration)->Result<(),String>{
+fn body(response:&Response,out:&mut dyn Write,limit:u64,exact:bool,start:Instant,progress:&AtomicU64,cancel:&AtomicBool,max_time:Duration,base:u64)->Result<(),String>{
     let request=&response.request;
     if request.header(29)?.as_deref().is_some_and(|s|!s.eq_ignore_ascii_case("identity")){return Err("Сервер применил неподдерживаемое сжатие".into())}
     if let Some(len)=request.header(5)? {let n=len.parse::<u64>().map_err(|_|"Некорректный HTTP-размер")?;if n>limit || exact && n!=limit{return Err("Размер ответа не совпал с ожидаемым".into())}}
@@ -63,25 +63,26 @@ fn body(response:&Response,out:&mut dyn Write,limit:u64,exact:bool,start:Instant
         if got as usize>buffer.len(){return Err("Некорректный объём ответа".into())}
         total=total.checked_add(got as u64).filter(|n|*n<=limit).ok_or("Превышен размер пакета обновления")?;
         out.write_all(&buffer[..got as usize]).map_err(|_|"Не удалось сохранить пакет обновления")?;
-        progress.store(total,Ordering::Release);
+        progress.store(base.saturating_add(total),Ordering::Release);
     }
     if exact&&total!=limit{return Err("Пакет скачан не полностью".into())}
     Ok(())
 }
-pub fn latest(current:Version)->Result<Option<Release>,String>{
+pub fn latest(current:Version)->Result<Option<Release>,String>{latest_info(current).map(|found|found.map(|(rel,_)|rel))}
+pub fn latest_info(current:Version)->Result<Option<(Release,String)>,String>{
     let now=Instant::now();
     let r=get("api.github.com",&format!("/repos/{REPOSITORY}/releases/latest"),true)?;
     match r.request.status()? {404=>return Ok(None),200=>{},s=>return Err(format!("GitHub API вернул HTTP {s}"))}
     let mut bytes=Vec::new();
-    body(&r,&mut bytes,2*1024*1024,false,now,&AtomicU64::new(0),&AtomicBool::new(false),Duration::from_secs(60))?;
+    body(&r,&mut bytes,2*1024*1024,false,now,&AtomicU64::new(0),&AtomicBool::new(false),Duration::from_secs(60),0)?;
     let v=serde_json::from_slice(&bytes).map_err(|_|"Некорректные данные GitHub")?;
-    update_data::latest(&v,current).map_err(str::to_owned)
+    update_data::latest(&v,current).map(|release|release.map(|rel|(rel,update_data::release_notes(&v)))).map_err(str::to_owned)
 }
 fn exact_metadata(version:Version)->Result<serde_json::Value,String>{
     let now=Instant::now();
     let r=get("api.github.com",&format!("/repos/{REPOSITORY}/releases/tags/{}",version.tag()),true)?;
     if r.request.status()?!=200{return Err("Официальный релиз установленной версии недоступен.".into())}
-    let mut bytes=Vec::new();body(&r,&mut bytes,2*1024*1024,false,now,&AtomicU64::new(0),&AtomicBool::new(false),Duration::from_secs(60))?;
+    let mut bytes=Vec::new();body(&r,&mut bytes,2*1024*1024,false,now,&AtomicU64::new(0),&AtomicBool::new(false),Duration::from_secs(60),0)?;
     serde_json::from_slice(&bytes).map_err(|_|"Некорректные данные GitHub".into())
 }
 pub fn exact(version:Version)->Result<Release,String>{
@@ -100,17 +101,31 @@ pub fn download(rel:&Release,out:&mut dyn Write,progress:&AtomicU64,cancel:&Atom
     download_path(path,out,rel.size,true,progress,cancel)
 }
 fn download_path(path:&str,out:&mut dyn Write,limit:u64,exact:bool,progress:&AtomicU64,cancel:&AtomicBool)->Result<(),String>{
+    download_path_optional(path,out,limit,exact,progress,cancel,0,false).map(|_|())
+}
+fn download_path_optional(path:&str,out:&mut dyn Write,limit:u64,exact:bool,progress:&AtomicU64,cancel:&AtomicBool,base:u64,optional:bool)->Result<bool,String>{
     let start=Instant::now();let mut r=get("github.com",path,false)?;
     for _ in 0..4{
         if cancel.load(Ordering::Acquire)||start.elapsed()>Duration::from_secs(600){return Err("Загрузка остановлена".into())}
         let status=r.request.status()?;
-        if status==200{return body(&r,out,limit,exact,start,progress,cancel,Duration::from_secs(600))}
+        if status==200{body(&r,out,limit,exact,start,progress,cancel,Duration::from_secs(600),base)?;return Ok(true)}
+        if status==404&&optional{return Ok(false)}
         if !matches!(status,301|302|303|307|308){return Err(format!("GitHub вернул HTTP {status}"))}
         let redirect=r.request.header(33)?.ok_or("Нет адреса перенаправления GitHub")?;
         let (host,path)=update_data::cdn(&redirect).ok_or("Перенаправление за пределы GitHub заблокировано")?;
         r=get(host,path,false)?;
     }
     Err("Слишком много перенаправлений GitHub".into())
+}
+
+/// Only canonical runtime member names from the verified signed manifest
+/// can form release URLs. A missing asset is the sole legacy-fallback case.
+pub fn download_member(rel:&Release,manifest:&crate::release_signature::Manifest,name:&'static str,out:&mut dyn Write,progress:&AtomicU64,cancel:&AtomicBool,base:u64)->Result<bool,String>{
+    if &manifest.release!=rel{return Err("Манифест другого релиза.".into())}
+    let asset=update_data::member_asset(name).ok_or("Недопустимый компонент обновления.")?;
+    let size=*manifest.sizes.get(name).ok_or("Компонент отсутствует в подписи.")?;
+    let path=format!("/{REPOSITORY}/releases/download/{}/{asset}",rel.version.tag());
+    download_path_optional(&path,out,size,true,progress,cancel,base,true)
 }
 
 pub fn signed(rel:&Release,cancel:&AtomicBool)->Result<crate::release_signature::Signed,String>{
@@ -123,7 +138,7 @@ pub fn signed(rel:&Release,cancel:&AtomicBool)->Result<crate::release_signature:
 pub fn vc_redist(out:&mut dyn Write)->Result<(),String>{
  let mut r=get("aka.ms","/vs/17/release/vc_redist.x64.exe",false)?;let start=Instant::now();let progress=AtomicU64::new(0);let cancel=AtomicBool::new(false);
  for _ in 0..5{let status=r.request.status()?;
- if status==200{return body(&r,out,128*1024*1024,false,start,&progress,&cancel,Duration::from_secs(600))}
+ if status==200{return body(&r,out,128*1024*1024,false,start,&progress,&cancel,Duration::from_secs(600),0)}
  if !matches!(status,301|302|303|307|308){return Err(format!("Microsoft вернула HTTP {status}"))}
  let url=r.request.header(33)?.ok_or("Нет адреса Microsoft")?;let(host,path)=url.strip_prefix("https://").and_then(|s|s.split_once('/')).ok_or("Недопустимый URL Microsoft")?;
  if !matches!(host,"download.visualstudio.microsoft.com"|"download.microsoft.com"|"aka.ms")||path.len()>16000||path.is_empty()||!path.bytes().all(|b|b.is_ascii_alphanumeric()||b"-._~!$&'()*+,;=:@/?%".contains(&b)){return Err("Перенаправление за пределы Microsoft заблокировано.".into())}

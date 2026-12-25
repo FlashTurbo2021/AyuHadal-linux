@@ -39,6 +39,11 @@ impl Release {
         format!("https://github.com/{REPOSITORY}/releases/download/{}/{}",self.version.tag(),ASSET)
     }
 }
+/// v1 signed manifests already contain exact SHA-256 + size for all eight
+/// members. These deterministic asset names add a differential transport
+/// without changing the existing signed flat ZIP or legacy installer format.
+pub fn member_asset(name:&str)->Option<String>{FILES.contains(&name).then(||format!("Hadal-member-{name}"))}
+#[test]fn member_assets_are_fixed_and_no_path_escapes(){for n in FILES{assert_eq!(member_asset(n),Some(format!("Hadal-member-{n}")));}for n in ["../Hadal.exe","hadal.exe","HadalInstaller.exe","Hadal.exe?x","tdjson.dll/","Hadal.exe.sig"]{assert!(member_asset(n).is_none());}}
 pub fn parse_digest(value: &str)->Option<[u8;32]>{
     let s=value.strip_prefix("sha256:")?;
     if s.len()!=64 || !s.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b)){return None}
@@ -62,6 +67,13 @@ pub fn latest(v:&Value,current:Version)->Result<Option<Release>, &'static str> {
     let rel=Release{version,digest,size};
     if a.get("browser_download_url").and_then(Value::as_str)!=Some(rel.download_url().as_str()){return Err("Адрес пакета не соответствует официальному релизу")}
     Ok(Some(rel))
+}
+/// GitHub release notes are display-only and not trusted release metadata.
+pub fn release_notes(v:&Value)->String{
+    let Some(body)=v["body"].as_str()else{return String::new()};
+    let clean=body.chars().filter(|c|matches!(c,'\n'|'\t')||!c.is_control()&&!matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{200e}'|'\u{200f}')).take(6000).collect::<String>();
+    let clean=clean.lines().take(100).map(|row| row.trim_start_matches('#').trim()).collect::<Vec<_>>().join("\n");
+    if body.chars().count()>6000{format!("{clean}\n… (сокращено)")}else{clean}
 }
 /// Only previously released unsigned 0.0.1 builds may be used for ownership
 /// recovery, not for updates or new installations. A release carrying either
@@ -218,6 +230,7 @@ pub fn pe_x64(b:&[u8], dll:bool)->bool{
 mod tests{
     use super::*;
     use serde_json::json;
+    #[test] fn next_product_version_with_reset_build_is_newer(){let a=Version::parse_tag("v0.0.1-build.19").unwrap();let b=Version::parse_tag("v0.0.2-build.1").unwrap();assert!(b>a);assert_eq!(Version::installed("0.0.2.build.1"),Some(b));assert!(!legacy_unsigned_allowed(b));}
     #[test] fn versions(){assert!(Version::parse_tag("v0.0.1-build.16")>Version::parse_tag("v0.0.1-build.9"));assert_eq!(Version::installed("0.0.1.build.16"),Version::parse_tag("v0.0.1-build.16"));for s in ["v0.0.1-build.016","v0.0.1-build.0","0.0.1-build.16","v0.0.1-build.65536","v0.0.1-build.16-rc","v0.0.1.1-build.16","v+0.0.1-build.1"]{assert!(Version::parse_tag(s).is_none(),"{s}");}}
     fn release()->Value{json!({"draft":false,"prerelease":false,"tag_name":"v0.0.1-build.17","assets":[{"name":ASSET,"state":"uploaded","size":1000,"digest":format!("sha256:{}","ab".repeat(32)),"browser_download_url":format!("https://github.com/{REPOSITORY}/releases/download/v0.0.1-build.17/{ASSET}")}]})}
     #[test]fn release_guard(){let current=Version([0,0,1,16]);let v=release();assert_eq!(latest(&v,current).unwrap().unwrap().digest,[0xab;32]);assert_eq!(latest(&v,Version([0,0,1,17])).unwrap(),None);for (key,bad) in [("digest",json!(null)),("digest",json!("sha256:ABC")),("browser_download_url",json!("https://evil.invalid/x")),("size",json!(MAX_PACKAGE+1)),("state",json!("new"))]{let mut v=release();v["assets"][0][key]=bad;assert!(latest(&v,current).is_err());}let mut x=release();x["prerelease"]=json!(true);assert!(latest(&x,current).is_err());}
@@ -297,3 +310,5 @@ pub fn replace_group<E>(mut apply:impl FnMut(&'static str)->Result<(),E>,restore
         }
     }
 }
+
+#[test]fn release_notes_are_bounded_plain_text(){let v=serde_json::json!({"body":"## Новая версия\n<script>alert(1)</script>\u{202e}"});let text=release_notes(&v);assert!(text.starts_with("Новая версия"));assert!(!text.contains('\u{202e}'));assert!(text.contains("<script>"));let v=serde_json::json!({"body":"x".repeat(9000)});assert!(release_notes(&v).chars().count()<6100);}

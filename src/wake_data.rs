@@ -28,3 +28,11 @@ impl Coalescer{pub fn push(&mut self,v:Value)->Option<Value>{if self.0.as_ref().
  for i in 0..230{events.push(file(1,i,false))}events.push(file(1,230,true));events.push(json!({"@type":"updateDeleteMessages","message_ids":[17]}));for _ in 0..230{events.push(typing(4,"chatActionTyping"))}events.push(typing(4,"chatActionCancel"));for i in 0..35{events.push(file(2,i,false))}events.push(file(2,1,false));events.push(json!({"@type":"ok","@extra":{"op":"cancel_download"}}));assert_eq!(events.len(),500);
  for e in events{out.extend(c.push(e))}out.extend(c.finish());assert_eq!(out,vec![file(1,229,false),file(1,230,true),json!({"@type":"updateDeleteMessages","message_ids":[17]}),typing(4,"chatActionTyping"),typing(4,"chatActionCancel"),file(2,34,false),file(2,1,false),json!({"@type":"ok","@extra":{"op":"cancel_download"}})]);}
 }
+
+/// Conservative list-order invalidation for the TDLib event drain.
+pub fn order_may_change(v:&Value,bot:bool)->bool{
+    let ty=v["@type"].as_str().unwrap_or("");
+    matches!(ty,"updateChatPosition"|"updateChatAddedToList"|"updateChatRemovedFromList"|"updateChatLastMessage"|"updateChatDraftMessage"|"updateChatFolders"|"chat"|"updateNewChat"|"localError"|"closed"|"updateAuthorizationState")
+       ||v["@extra"]=="me"||bot&&matches!(ty,"message"|"messages"|"updateNewMessage"|"updateMessageSendSucceeded"|"updateMessageSendFailed"|"updateDeleteMessages")
+}
+#[test]fn no_sort_for_status_reaction_notification_or_media(){use serde_json::json;for kind in ["updateChatAction","updateFile","updateNotificationGroup","updateMessageInteractionInfo","updateUserStatus","updateChatReadInbox"]{assert!(!order_may_change(&json!({"@type":kind}),false));}assert!(order_may_change(&json!({"@type":"updateChatPosition"}),false));assert!(order_may_change(&json!({"@type":"updateNewMessage"}),true));assert!(!order_may_change(&json!({"@type":"updateNewMessage"}),false));}

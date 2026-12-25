@@ -292,14 +292,14 @@ impl<'a> Dialog<'a>{
                 Mode::Add=>d.additions(&self.original,self.limits).map(Mutation::Add),Mode::Mark=>d.marks(&self.original).map(|(done,undone)|Mutation::Mark{done,undone}),Mode::Browse=>None,
             };
             if let Some(m)=mutation{self.result.replace(Some((m,d.clone())));drop(d);EndDialog(h,1);}
-            else{MessageBoxW(h,w!("Проверьте заголовок, задачи и ограничения Telegram или внесите изменение."),w!("Чеклист"),MB_OK|MB_ICONINFORMATION);}
+            else{modal::notice(h,"Чеклист","Проверьте заголовок, задачи и ограничения Telegram или внесите изменение.");}
             return
         }
         match id{MARK_MODE if self.mode.get()==Mode::Browse&&self.rights.mark=>{self.mode(h,Mode::Mark);return},ADD_MODE if self.mode.get()==Mode::Browse&&self.rights.add=>{self.mode(h,Mode::Add);return},EDIT_MODE if self.mode.get()==Mode::Browse&&self.rights.edit=>{self.mode(h,Mode::Edit);return},_=>{}}
         let mode=self.mode.get();let mut d=self.draft.borrow_mut();let i=Self::selected(h).filter(|i|*i<d.tasks.len());let edit=self.can_modify()||mode==Mode::Add&&i.is_some_and(|i|i>=self.original.tasks.len());
         let next=match id{
-            ADD_TASK if self.can_modify()||mode==Mode::Add=>{let s=get_text(GetDlgItem(h,TASK));if !d.push(s.trim(),self.limits){MessageBoxW(h,w!("Задача пуста, превышен лимит длины или количества."),w!("Чеклист"),MB_OK);return}Some(d.tasks.len()-1)}
-            EDIT_TASK if edit=>{let Some(i)=i else{return};if !d.edit_task(i,&get_text(GetDlgItem(h,TASK)),self.limits){MessageBoxW(h,w!("Проверьте текст задачи."),w!("Чеклист"),MB_OK);return}Some(i)}
+            ADD_TASK if self.can_modify()||mode==Mode::Add=>{let s=get_text(GetDlgItem(h,TASK));if !d.push(s.trim(),self.limits){modal::notice(h,"Чеклист","Задача пуста, превышен лимит длины или количества.");return}Some(d.tasks.len()-1)}
+            EDIT_TASK if edit=>{let Some(i)=i else{return};if !d.edit_task(i,&get_text(GetDlgItem(h,TASK)),self.limits){modal::notice(h,"Чеклист","Проверьте текст задачи.");return}Some(i)}
             REMOVE_TASK if edit=>{let Some(i)=i else{return};d.tasks.remove(i);i.checked_sub(1).or(Some(0))}
             UP if edit=>{let Some(i)=i.filter(|i|*i>if mode==Mode::Add{self.original.tasks.len()}else{0})else{return};d.tasks.swap(i,i-1);Some(i-1)}
             DOWN if edit=>{let Some(i)=i.filter(|i|i+1<d.tasks.len())else{return};d.tasks.swap(i,i+1);Some(i+1)}
@@ -311,7 +311,7 @@ impl<'a> Dialog<'a>{
     }
 }
 unsafe extern "system" fn proc(h:HWND,msg:u32,wp:usize,lp:isize)->isize{
-    if msg==WM_INITDIALOG{SetWindowLongPtrW(h,GWLP_USERDATA,lp);let d=&*(lp as *const Dialog);d.setup(h);return 0}
+    if msg==WM_INITDIALOG{SetWindowLongPtrW(h,GWLP_USERDATA,lp);let d=&*(lp as *const Dialog);d.setup(h);if IsWindow(h)!=0{crate::visual_system::dialog_theme(h);}return 0}
     let p=GetWindowLongPtrW(h,GWLP_USERDATA) as *const Dialog;if p.is_null(){return 0}let d=&*p;
     match msg{
         WM_SIZE|WM_DPICHANGED=>d.layout(h),

@@ -49,13 +49,29 @@ public:
         if (connection_) safe<wrtc::interfaces::GroupConnection>(connection_)->on_request_participants(nullptr);
         Group::stop();
     }
-    std::string init_presentation() override { throw std::runtime_error("No unencrypted presentation transport"); }
+    std::string init_presentation() override {
+        // Follow upstream ConferenceCall::init_presentation: only RTC, with
+        // the SAME authenticated TDLib callback installed before channel creation.
+        auto payload = Group::init_presentation();
+        const auto presentation = presentation_connection();
+        if (!presentation) throw std::runtime_error("Presentation connection missing");
+        presentation->set_e2e_encryptor(&crypto_);
+        return payload;
+    }
+    void connect_presentation(const std::string& payload) {
+        wrtc::interfaces::ResponsePayload response(payload);
+        if (response.is_rtmp || response.is_stream || !presentation_connection())
+            throw std::runtime_error("Non-RTC E2E presentation prohibited");
+        Group::connect(payload, true);
+        if (presentation_connection()->get_connection_mode()!=wrtc::ConnectionMode::Rtc)
+            throw std::runtime_error("E2E presentation requires RTC");
+    }
 };
 struct Handle {
     int64_t local_id;
     std::unique_ptr<wrtc::utils::SafeThread> worker;
     std::shared_ptr<Conference> call;
-    std::atomic<bool> stopped{false}; bool prepared=false; bool connected=false;
+    std::atomic<bool> stopped{false}; bool prepared=false; bool connected=false; bool presentation=false; bool presentation_connected=false;
     ntg_connection_change_callback_cb connection=nullptr;
     ntg_frames_callback_cb frames=nullptr;
     ntg_stream_end_callback_cb end=nullptr;
@@ -162,8 +178,11 @@ EXPORT int32_t hadal_e2e_connect(Handle* h, const char* response) noexcept {
 }
 EXPORT int32_t hadal_e2e_stream(Handle* h, ntg_stream_mode mode, ntg_media_description cfg) noexcept {
     if (!active(h) || !h->prepared || (mode != NTG_STREAM_MODE_CAPTURE && mode != NTG_STREAM_MODE_PLAYBACK)) return -1;
-    // Initial capture is completely off. No local screen or alternate data path.
-    if (mode == NTG_STREAM_MODE_CAPTURE && (cfg.speaker || cfg.screen || (!h->connected && (cfg.microphone || cfg.camera)))) return -1;
+    // No screen reader can open here: accept only external I420 frames after
+    // presentation RTC setup. No system audio or alternate capture path.
+    if (mode == NTG_STREAM_MODE_CAPTURE && (cfg.speaker ||
+        (cfg.screen && (!h->presentation_connected || cfg.screen->media_source!=NTG_MEDIA_SOURCE_EXTERNAL)) ||
+        (!h->connected && (cfg.microphone || cfg.camera)))) return -1;
     try { h->call->set_stream_sources(static_cast<Stream::Mode>(mode), ntgcalls::media::MediaDescription(audio(cfg.microphone), audio(cfg.speaker), video(cfg.camera), video(cfg.screen))); return 0; } catch (...) { return -1; }
 }
 EXPORT int32_t hadal_e2e_mute(Handle* h, bool value, bool* result) noexcept {
@@ -200,4 +219,36 @@ EXPORT int32_t hadal_e2e_audio(Handle* h, const ntg_ssrc_mapping* mappings, size
         for (size_t i=0;i<count;++i) { if (mappings[i].user_id <= 0 || !mappings[i].ssrc) return -1; parsed.emplace_back(mappings[i].user_id, mappings[i].ssrc); }
         h->call->update_mappings(parsed); return 0;
     } catch (...) { return -1; }
+}
+
+EXPORT int32_t hadal_e2e_presentation(Handle* h, char** payload) noexcept {
+    if (!active(h) || !h->connected || h->presentation || !payload) return -1;
+    *payload=nullptr;
+    try {
+        auto json=h->call->init_presentation();
+        if (json.empty() || json.size()>65536) throw std::runtime_error("Invalid join payload");
+        auto out=std::make_unique<char[]>(json.size()+1);
+        std::memcpy(out.get(),json.c_str(),json.size()+1);
+        *payload=out.release(); h->presentation=true; return 0;
+    } catch (...) { try { h->call->stop_presentation(); } catch (...) {} return -1; }
+}
+EXPORT int32_t hadal_e2e_connect_presentation(Handle* h,const char* response) noexcept {
+    if (!active(h)||!h->presentation||h->presentation_connected||!response) return -1;
+    try {h->call->connect_presentation(response);h->presentation_connected=true;return 0;} catch (...) {return -1;}
+}
+EXPORT int32_t hadal_e2e_stop_presentation(Handle* h) noexcept {
+    if (!active(h)||!h->presentation) return -1;
+    h->presentation_connected=false;h->presentation=false;
+    try {h->call->stop_presentation();return 0;} catch (...) {return -1;}
+}
+EXPORT int32_t hadal_e2e_send_screen_frame(Handle* h,const uint8_t* data,size_t len,ntg_frame_data frame) noexcept {
+    if (!active(h)||!h->presentation_connected||!data||frame.width!=1280||frame.height!=720||
+        len!=1280u*720u*3u/2u||frame.rotation!=NTG_VIDEO_ROTATION_VIDEO_ROTATION_0) return -1;
+    try {
+        wrtc::models::FrameData info(frame.absolute_capture_timestamp_ms,webrtc::kVideoRotation_0,frame.width,frame.height);
+        // GroupConnection's encoded frame transformer owns encryption; the
+        // callback cannot emit an unencrypted frame if TDLib rejects it.
+        h->call->send_external_frame(Stream::Device::Screen,bytes::binary(data,data+len),info);
+        return 0;
+    } catch (...) {return -1;}
 }

@@ -22,7 +22,7 @@ impl App{
             // Avoid local/deleted/expiring/service messages and special media
             // (location/story view side effects). Ordinary protected posts may
             // have public aggregate reaction metadata, but never export it.
-            (msg.chat_id==dialog.id&&!msg.local_deleted&&!msg.restricted&&!msg.pending&&!msg.failed&&msg.special.is_none()&&!matches!(msg.card.as_ref(),Some(crate::media_card::Card::Location{live:true,..}))&&!msg.format["story"].is_object()).then_some(msg.id)
+            (msg.chat_id==dialog.id&&!msg.local_deleted&&!msg.restricted&&!msg.pending&&!msg.failed&&msg.special.is_none()&&!matches!(msg.card.as_deref(),Some(crate::media_card::Card::Location{live:true,..}))&&!msg.format["story"].is_object()).then_some(msg.id)
         }).collect::<Vec<_>>();
         let scope=Scope{profile:m.profile.clone(),account:m.me,chat:dialog.id,topic:chat.forum.target()};
         ui.reaction_sync.capture(scope,ids);

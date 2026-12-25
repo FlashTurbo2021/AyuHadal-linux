@@ -13,6 +13,8 @@ pub const TITLE: usize = 4;
 pub const BOLD: usize = 5;
 pub const ICON: usize = 6;
 pub const TINY_ICON: usize = 7;
+const SMALL_TIGHT:usize=8;
+fn small_face(h:i32,percent:u16)->usize{let logical=((13*i32::from(percent)+50)/100).max(12);if h*4>=logical*5{SMALL}else{SMALL_TIGHT}}
 
 // These resources are private to the UI process. GDI automatically releases
 // their copies at process exit. The stdio MCP server never calls this code.
@@ -54,7 +56,7 @@ pub fn scale(n: i32, dpi: i32) -> i32 {
     crate::composer_geometry::scale(n,dpi)
 }
 
-pub struct Fonts(pub [HFONT; 8]);
+pub struct Fonts(pub [HFONT; 9]);
 impl Fonts {
     pub unsafe fn new(dpi: i32) -> Self {
         crate::ui_bench::gdi_font_set();
@@ -62,16 +64,17 @@ impl Fonts {
             (16, 400),
             (16, 600),
             (14, 400),
-            (12, 400),
+            (13, 400),
             (23, 600),
             (14, 600),
             (18, 400),
             (14, 400),
+            (12,400),
         ];
         Self(std::array::from_fn(|i| {
             let (h, weight) = spec[i];
             CreateFontW(
-                -scale(if i<ICON{((h*crate::visual_system::text_scale()as i32+50)/100).max(12)}else{h},dpi),
+                -scale(if i<ICON||i==SMALL_TIGHT{((h*crate::visual_system::text_scale()as i32+50)/100).max(12)}else{h},dpi),
                 0,
                 0,
                 0,
@@ -84,7 +87,7 @@ impl Fonts {
                 0,
                 CLEARTYPE_QUALITY as u32,
                 0,
-                if i >= ICON {
+                if (ICON..=TINY_ICON).contains(&i) {
                     w!("Segoe MDL2 Assets")
                 } else {
                     text_face()
@@ -121,7 +124,7 @@ impl Geo {
             h,
             extra: 0,
             channel_width: 0,
-            side: (w * 29 / 100).clamp(265, 345),
+            side: crate::visual_data::sidebar(w,0),
             dpi,
         }
     }
@@ -145,7 +148,7 @@ impl Geo {
         }
     }
     pub fn search(&self) -> RECT {
-        self.rect(50, 66, self.side - 125, 22)
+        self.rect(crate::sidebar_layout::RAIL+42,20,(self.side-crate::sidebar_layout::RAIL-98).max(24),22)
     }
     pub fn axis(&self)->(i32,i32){crate::composer_geometry::axis(self.w,self.side,self.channel_width)}
     pub fn composer(&self)->crate::composer_geometry::Composer{
@@ -323,6 +326,20 @@ impl Pen<'_> {
             );
         }
     }
+    /// Measure the actual native face for a compact label. Stack-only, bounded
+    /// exactly like text(), so sidebar topics never guess from character count.
+    pub unsafe fn label_width(&self,txt:&str,font:usize,h:i32)->i32{
+        let mut buf=[0u16;96];let mut len=0;
+        for cluster in unicode_segmentation::UnicodeSegmentation::graphemes(txt,true){
+            let n=cluster.encode_utf16().count();if len+n>buf.len(){break}
+            for c in cluster.encode_utf16(){buf[len]=c;len+=1}
+        }
+        let actual=if font==SMALL{small_face(h,crate::visual_system::text_scale())}else{font};
+        let old=SelectObject(self.dc,self.fonts.0[actual]);let mut size:SIZE=std::mem::zeroed();
+        let ok=if len>0{GetTextExtentPoint32W(self.dc,buf.as_ptr(),len as i32,&mut size)}else{0};
+        SelectObject(self.dc,old);
+        if ok!=0{((size.cx.max(0)as i64*96+self.g.dpi as i64-1)/self.g.dpi.max(1)as i64)as i32}else{0}
+    }
     pub unsafe fn text(
         &self,
         x: i32,
@@ -344,7 +361,8 @@ impl Pen<'_> {
             if n+units>buf.len(){break}
             for v in cluster.encode_utf16(){buf[n]=v;n+=1}
         }
-        SelectObject(self.dc, self.fonts.0[font]);
+        let actual=if font==SMALL{small_face(h,crate::visual_system::text_scale())}else{font};
+        SelectObject(self.dc, self.fonts.0[actual]);
         SetTextColor(self.dc, rgb(c));
         if font<ICON&&sprite_label(self.dc,self.g.rect(x,y,w,h),txt,align){return}
         DrawTextW(
@@ -357,6 +375,22 @@ impl Pen<'_> {
     }
 }
 
+/// Retain animation/file interests outside the exact native update region.
+pub(crate) fn dirty_intersects(dc:HDC,area:RECT,target:RECT)->bool{
+ let r=RECT{left:area.left.max(target.left),top:area.top.max(target.top),right:area.right.min(target.right),bottom:area.bottom.min(target.bottom)};
+ r.left<r.right&&r.top<r.bottom&&(dc.is_null()||unsafe{RectVisible(dc,&r)!=0})
+}
+/// Preserve disjoint dirty regions when drawing into the scratch DC. BeginPaint
+/// has a native system region and may additionally have an application clip;
+/// the bounding rcPaint alone is not enough to decide which panels changed.
+unsafe fn mirror_clip(target:HDC,mem:HDC,area:RECT){
+    let sys=CreateRectRgn(0,0,0,0);let clip=CreateRectRgn(0,0,0,0);if sys.is_null()||clip.is_null(){if !sys.is_null(){DeleteObject(sys);}if !clip.is_null(){DeleteObject(clip);}return}
+    let mut origin:POINT=std::mem::zeroed();let has_sys=GetRandomRgn(target,sys,4)==1&&GetDCOrgEx(target,&mut origin)!=0; // SYSRGN, screen coordinates
+    let has_clip=GetClipRgn(target,clip)==1; // device coordinates
+    if has_sys{OffsetRgn(sys,-origin.x,-origin.y);if has_clip{CombineRgn(sys,sys,clip,RGN_AND);}OffsetRgn(sys,-area.left,-area.top);ExtSelectClipRgn(mem,sys,RGN_AND);}
+    else if has_clip{OffsetRgn(clip,-area.left,-area.top);ExtSelectClipRgn(mem,clip,RGN_AND);}
+    DeleteObject(sys);DeleteObject(clip);
+}
 /// Reused main-window scratch raster, initialized from destination for every
 /// dirty paint and bounded to 32MiB. Native clip is still authoritative.
 #[derive(Default)]pub struct BackBuffer{dc:HDC,bitmap:HBITMAP,original:HGDIOBJ,width:i32,height:i32,device:[i32;3]}
@@ -378,7 +412,7 @@ impl BackBuffer{
  if !self.fit(target,w,h){paint_buffered(target,area,draw);return}
  let mem=self.dc;let saved=SaveDC(mem);if saved==0{paint_buffered(target,area,draw);return}
  if BitBlt(mem,0,0,w,h,target,area.left,area.top,SRCCOPY)==0{RestoreDC(mem,saved);paint_buffered(target,area,draw);return}
- SetViewportOrgEx(mem,-area.left,-area.top,null_mut());IntersectClipRect(mem,area.left,area.top,area.right,area.bottom);SelectObject(mem,GetStockObject(DC_BRUSH));SelectObject(mem,GetStockObject(NULL_PEN));SetBkMode(mem,TRANSPARENT as i32);
+ SetViewportOrgEx(mem,-area.left,-area.top,null_mut());IntersectClipRect(mem,area.left,area.top,area.right,area.bottom);mirror_clip(target,mem,area);SelectObject(mem,GetStockObject(DC_BRUSH));SelectObject(mem,GetStockObject(NULL_PEN));SetBkMode(mem,TRANSPARENT as i32);
  draw(mem);BitBlt(target,area.left,area.top,w,h,mem,area.left,area.top,SRCCOPY);RestoreDC(mem,saved);
  }
 }
@@ -386,7 +420,7 @@ pub unsafe fn paint_buffered(target:HDC,area:RECT,draw:impl FnOnce(HDC)){
  let(w,h)=(area.right-area.left,area.bottom-area.top);if w<1||h<1||target.is_null(){return}
  let mem=CreateCompatibleDC(target);let bitmap=CreateCompatibleBitmap(target,w,h);let mut use_buffer=!mem.is_null()&&!bitmap.is_null();let mut old=null_mut();
  if use_buffer{old=SelectObject(mem,bitmap);use_buffer=!old.is_null()&&old as isize != -1&&BitBlt(mem,0,0,w,h,target,area.left,area.top,SRCCOPY)!=0;if use_buffer{SetViewportOrgEx(mem,-area.left,-area.top,null_mut());}}
- let dc=if use_buffer{mem}else{target};let saved=SaveDC(dc);IntersectClipRect(dc,area.left,area.top,area.right,area.bottom);SelectObject(dc,GetStockObject(DC_BRUSH));SelectObject(dc,GetStockObject(NULL_PEN));SetBkMode(dc,TRANSPARENT as i32);draw(dc);
+ let dc=if use_buffer{mem}else{target};let saved=SaveDC(dc);IntersectClipRect(dc,area.left,area.top,area.right,area.bottom);if use_buffer{mirror_clip(target,mem,area);}SelectObject(dc,GetStockObject(DC_BRUSH));SelectObject(dc,GetStockObject(NULL_PEN));SetBkMode(dc,TRANSPARENT as i32);draw(dc);
  if use_buffer{BitBlt(target,area.left,area.top,w,h,dc,area.left,area.top,SRCCOPY);}RestoreDC(dc,saved);
  if !mem.is_null(){if !old.is_null()&&old as isize != -1{SelectObject(mem,old);}DeleteDC(mem);}if !bitmap.is_null(){DeleteObject(bitmap);}
 }
@@ -411,3 +445,27 @@ pub unsafe fn paint_faded(target:HDC,area:RECT,draw:impl FnOnce(HDC))->bool{
  fill(dc,&dirty,0x884422);let changed=RECT{left:30,top:20,right:50,bottom:80};let saved=SaveDC(dc);IntersectClipRect(dc,30,35,120,80);buffer.paint(dc,dirty,|mem|fill(mem,&changed,0x22bb77));RestoreDC(dc,saved);GdiFlush();
  assert_eq!(buffer.bitmap,handle);assert_eq!(GetPixel(dc,40,25),rgb(0x884422));assert_eq!(GetPixel(dc,40,45),rgb(0x22bb77));assert_eq!(GetPixel(dc,80,50),rgb(0x884422));assert_eq!(GetPixel(dc,5,5),rgb(0x336699));buffer.release();SelectObject(dc,old);DeleteObject(bmp);DeleteDC(dc);ReleaseDC(null_mut(),screen);
 }}}
+
+#[cfg(test)]mod header_geometry_tests{use super::*;#[test]fn rail_search_and_chat_lane_have_separate_widths(){for dpi in [96,120,144,192]{for w in [710,1100,1920]{let g=Geo::from_pixels(w*dpi/96,725*dpi/96,dpi);let r=g.search();assert!(r.left>=g.s(crate::sidebar_layout::RAIL));assert!(r.right<=g.s(g.side-55));assert!(g.side>=240&&g.w-g.side>=360);}}}}
+
+#[test]fn secondary_typography_respects_tight_and_normal_boxes(){for percent in [90,100,110,125,130]{assert_eq!(small_face(26,percent),SMALL);assert_eq!(small_face(14,percent),SMALL_TIGHT);}let theme=crate::view::theme();
+ for bg in [theme.base,theme.bubble,theme.own,theme.picked,theme.field]{for fg in [theme.secondary,theme.soft]{
+  assert!(crate::visual_data::contrast(bg,fg)>=4.5);
+  assert!(crate::visual_data::contrast(0xffffff-bg,0xffffff-fg)>=4.5);
+ }}
+}
+#[test]fn secondary_fonts_scale_on_a_real_gdi_dc(){unsafe{
+    let old=crate::visual_system::text_scale();let dc=CreateCompatibleDC(null_mut());assert!(!dc.is_null());
+    let mut last=0;
+    for percent in [90,110,130]{
+        crate::visual_system::set_text_scale(percent);let fonts=Fonts::new(96);
+        let before=SelectObject(dc,fonts.0[SMALL]);let mut normal:TEXTMETRICW=std::mem::zeroed();assert_ne!(GetTextMetricsW(dc,&mut normal),0);
+        SelectObject(dc,fonts.0[SMALL_TIGHT]);let mut tight:TEXTMETRICW=std::mem::zeroed();assert_ne!(GetTextMetricsW(dc,&mut tight),0);
+        assert!(normal.tmHeight>=tight.tmHeight&&normal.tmHeight>=last&&normal.tmHeight<=26);last=normal.tmHeight;
+        SelectObject(dc,before);
+    }
+    for dpi in [120,144]{let fonts=Fonts::new(dpi);let before=SelectObject(dc,fonts.0[SMALL]);let mut tm:TEXTMETRICW=std::mem::zeroed();assert_ne!(GetTextMetricsW(dc,&mut tm),0);assert!(tm.tmHeight<=scale(26,dpi));SelectObject(dc,before);}
+    DeleteDC(dc);crate::visual_system::set_text_scale(old);
+}}
+
+#[test]fn scratch_dc_preserves_disjoint_native_clip(){unsafe{let screen=GetDC(null_mut());let dc=CreateCompatibleDC(screen);let bmp=CreateCompatibleBitmap(screen,160,100);let old=SelectObject(dc,bmp);let area=RECT{left:10,top:10,right:150,bottom:90};let a=CreateRectRgn(10,10,40,90);let b=CreateRectRgn(40,10,150,30);let region=CreateRectRgn(0,0,0,0);CombineRgn(region,a,b,RGN_OR);SelectClipRgn(dc,region);assert!(dirty_intersects(dc,area,RECT{left:15,top:40,right:30,bottom:60}));assert!(!dirty_intersects(dc,area,RECT{left:70,top:40,right:100,bottom:60}));assert!(dirty_intersects(dc,area,RECT{left:70,top:15,right:100,bottom:25}));let mut buffer=BackBuffer::default();buffer.paint(dc,area,|mem|{assert_ne!(RectVisible(mem,&RECT{left:15,top:40,right:30,bottom:60}),0);assert_ne!(RectVisible(mem,&RECT{left:70,top:15,right:100,bottom:25}),0);assert_eq!(RectVisible(mem,&RECT{left:70,top:40,right:100,bottom:60}),0);});buffer.release();SelectClipRgn(dc,null_mut());for r in [a,b,region]{DeleteObject(r);}SelectObject(dc,old);DeleteObject(bmp);DeleteDC(dc);ReleaseDC(null_mut(),screen);}}

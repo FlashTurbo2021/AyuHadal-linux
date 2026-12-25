@@ -28,7 +28,7 @@ pub enum Goal {
 }
 impl Goal{fn key(self)->&'static str{match self{Self::View=>"view",Self::Listen=>"listen",Self::Save=>"save",Self::Copy=>"copy",Self::Fetch=>"fetch",Self::Preview=>"preview"}}}
 #[derive(Clone)]
-struct AutoJob{kind:AutoKind,profile:String,chat:i64,limit:u64,expected:u64,explicit:bool}
+struct AutoJob{kind:AutoKind,profile:String,chat:i64,limit:u64,expected:u64,explicit:bool,picker_generation:Option<u64>}
 fn limited_request(id:i64,priority:i32,limit:u64)->Value{
     let mut v=media::download(id,priority);
     v["limit"]=json!(limit);v["@extra"]["op"]=json!("autoload");v
@@ -154,11 +154,20 @@ impl Files {
         }
         self.evicted_complete.insert(id,Instant::now());
     }
+    fn current_victim(&self)->Option<i64>{
+        // The clipped viewport can contain hundreds of file targets. Sort
+        // their IDs once on the stack, instead of scanning the viewport for
+        // every one of the 1024 metadata candidates. Preserve the same
+        // active/manual exclusions, visibility priority and recency order.
+        let mut visible=[0i64;512];let n=self.file_targets.len();let indexed=(9..=visible.len()).contains(&n);
+        if indexed{for (slot,(id,_)) in visible.iter_mut().zip(&self.file_targets){*slot=*id;}visible[..n].sort_unstable();}
+        let is_visible=|id:i64|if indexed{visible[..n].binary_search(&id).is_ok()}else{self.file_targets.iter().any(|(target,_)|*target==id)};
+        self.current.iter().filter(|(k,f)|!f.active&&!f.uploading&&!self.manual.contains_key(*k)&&!self.queued.contains_key(*k))
+            .min_by_key(|(k,_)|(is_visible(**k),self.current_seen.get(*k).copied())).map(|(&id,_)|id)
+    }
     fn reserve_current(&mut self,id:i64)->bool{
         if self.current.len()<1024||self.current.contains_key(&id){return true}
-        let victim=self.current.iter().filter(|(k,f)|!f.active&&!f.uploading&&!self.manual.contains_key(*k)&&!self.queued.contains_key(*k))
-            .min_by_key(|(k,_)|(self.file_targets.iter().any(|(target,_)|target==*k),self.current_seen.get(*k).copied())).map(|(&id,_)|id);
-        let Some(victim)=victim else{return false};
+        let Some(victim)=self.current_victim() else{return false};
         if let Some(mut f)=self.current.remove(&victim){
             if !f.path.is_empty(){self.note_evicted(victim);crate::config::wipe(&mut f.path);}
         }
@@ -181,9 +190,10 @@ impl Files {
     }
 }
 impl Files {
-    pub fn begin_paint(&mut self,area:RECT){let a=[area.left,area.top,area.right,area.bottom];self.file_targets.retain(|(_,r)|!crate::tgs_data::intersects([r.left,r.top,r.right,r.bottom],a));self.pictures.begin_paint(area);self.tgs.begin_paint(area);}
-    pub fn end_paint(&mut self){self.pictures.end_paint();}
+    pub fn begin_paint(&mut self,area:RECT,dc:HDC){self.file_targets.retain(|(_,r)|!crate::gdi::dirty_intersects(dc,area,*r));self.pictures.begin_paint(area,dc);self.tgs.begin_paint(area,dc);}
+    pub fn end_paint(&mut self){self.pictures.end_paint();self.tgs.end_paint();}
     pub fn hide_targets(&mut self){self.file_targets.clear();self.pictures.pause_decodes();}
+    pub(crate) fn release_hidden_pixels(&mut self){self.file_targets.clear();self.pictures.release_hidden_pixels();}
     pub fn track_file(&mut self,id:i64,r:RECT){self.touch_file(id);if id>0&&self.pictures.tracking()&&!self.secret_excluded(id)&&self.file_targets.len()<512&&!self.file_targets.iter().any(|(k,o)|*k==id&&o.left==r.left&&o.top==r.top&&o.right==r.right&&o.bottom==r.bottom){self.file_targets.push((id,r));}}
     pub unsafe fn invalidate_file(&self,hwnd:HWND,id:i64){for (_,r) in self.file_targets.iter().filter(|(k,_)|*k==id){InvalidateRect(hwnd,r,0);}}
     // Interests are touched only by visible, clipped painting. The timer
@@ -215,6 +225,10 @@ impl Files {
 }
 impl App {
     fn auto_start(&self,files:&mut Files,f:&File,kind:AutoKind,hard:u64,explicit:bool){
+        let picker_generation=crate::stickers::preview_generation();
+        // A request touched outside the picker may also be used by history,
+        // gallery or another explicit preview and must never be cancelled on tab change.
+        if let Some(job)=files.autos.get_mut(&f.id){if job.picker_generation.is_some(){job.picker_generation=picker_generation;}}
         if self.locked.get()||files.secret_excluded(f.id)||f.id<=0||!f.path.is_empty()||files.manual.contains_key(&f.id){return}
         let context=if explicit{self.profile().map(|p|(p.id,0))}else{self.autoload_context(kind)};
         let Some((profile,chat))=context else{return};
@@ -249,10 +263,15 @@ impl App {
             arm=true;
             if self.send(limited_request(f.id,if explicit{24}else{4},limit)){
                 files.queued.insert(f.id,Instant::now());
-                files.autos.insert(f.id,AutoJob{kind,profile,chat,limit,expected:f.size as u64,explicit});
+                let picker_generation=if files.autos.get(&f.id).is_some_and(|job|job.picker_generation.is_none()){None}else{picker_generation};
+                files.autos.insert(f.id,AutoJob{kind,profile,chat,limit,expected:f.size as u64,explicit,picker_generation});
             }else{files.retry_after(f.id);}
         }
         if arm{unsafe{SetTimer(self.hwnd,RETRY_TIMER,2000,None);}}
+    }
+    pub(crate) unsafe fn cancel_picker_previews(&self,current:Option<u64>){
+        let obsolete={let Ok(f)=self.files.try_borrow()else{return};f.autos.iter().filter_map(|(&id,job)|job.picker_generation.filter(|generation|Some(*generation)!=current).filter(|_|!f.manual.contains_key(&id)).map(|_|id)).collect::<Vec<_>>()};
+        for id in obsolete{if self.send(policy_cancel(id)){let mut files=self.files.borrow_mut();files.autos.remove(&id);files.queued.remove(&id);files.visible.remove(&id);files.retry.remove(&id);}}
     }
     pub unsafe fn autoload_enforce(&self){
         let ids={let f=self.files.borrow();f.autos.iter().filter_map(|(&id,a)|{
@@ -380,7 +399,13 @@ impl App {
     pub(crate) unsafe fn file_tip_pointer(&self,x:i32,y:i32){
         let candidate=(||{
             if self.locked.get()||self.busy.get()||self.panel.open()||self.contact_is_open()||self.picker_contains(x,y){return None}
-            let g=self.geo.get();if (g.w-118..g.w).contains(&x)&&y>=0&&y<HEAD&&!self.call_control_visible()&&!self.forum_active(){let m=self.model.borrow();if m.ready&&m.selected().is_none_or(|c|c.forum.scope.is_none()){let hidden=m.current_id().is_some_and(|id|self.invisible(id));return Some(((0,-881),format!("Telegram: {}\n{}\n{}\nНажми для выбора режима",self.account_ui.connection(),if m.stream{"Стрим-маска включена"}else{"Обычный режим"},if hidden{"Не помечать прочитанным"}else{"Обычное чтение"})))}}
+            let g=self.geo.get();if crate::composer_geometry::contains(crate::sidebar_layout::account(g),x,y){let m=self.model.borrow();if m.ready&&!m.demo{let hidden=m.current_id().is_some_and(|id|self.invisible(id));return Some(((0,-881),format!("{}Telegram: {}\n{}\n{}\nНажми для выбора режима",if m.stream||m.profile.is_empty(){String::new()}else{format!("Профиль: {}\n",m.profile)},self.account_ui.connection(),if m.stream{"Стрим-маска включена"}else{"Обычный режим"},if hidden{"Не помечать прочитанным"}else{"Обычное чтение"})))}}
+            if x<crate::sidebar_layout::RAIL{let m=self.model.borrow();if let Some(row)=crate::sidebar_layout::items(g,&m,self.update_button_visible()).into_iter().find(|r|crate::composer_geometry::contains(r.rect,x,y)){
+                if let crate::sidebar_layout::RailAction::Folder(id)=row.action{let count=if m.stream{None}else{m.folders.unread_chats(id)};return Some(((0,-9000-i64::from(id)),format!("{}{}",row.title,count.map(|n|format!(" · непрочитанных: {n}")).unwrap_or_default())))}
+            }}
+            if crate::composer_geometry::contains(crate::sidebar_layout::search_clear(g),x,y)&&!self.nav.open.get(){let m=self.model.borrow();if m.query.is_empty()&&m.ready&&!m.stream&&!m.demo{return Some(((0,-882),format!("Команды Hadal · {}\nНажми или введи > в поиске",self.shortcut_label(crate::hotkey_data::Action::Palette))))}}
+            if let Some(id)=self.ui.borrow().archive_hits.iter().find(|(r,_)|crate::composer_geometry::contains(*r,x,y)).map(|(_,id)|*id){let m=self.model.borrow();let chat=m.current_id()?;if !m.stream&&!m.demo&&!m.bot&&self.resume.borrow().dev_archive.policy.allowed(chat){return Some(((chat,id),"Удалено в Telegram · локальная копия
+Правая кнопка: локальные действия".into()))}return None}
             let hit=self.ui.borrow().hit(x,y)?;
             let [hx,hy,hw,hh]=hit.rect;
             if x>=hx+hw-100&&y>=hy+hh-26{
@@ -421,15 +446,26 @@ impl App {
     pub unsafe fn emoji_preview(&self,p:&Pen,file:&File,rect:[i32;4],bg:u32)->bool {
         self.draw_preview(p,file,rect,pictures::Shape::Image(0),Some(bg),AutoKind::Sticker,false)
     }
-    pub unsafe fn photo_file_preview(&self,p:&Pen,file:&File,rect:[i32;4],radius:i32,allow_network:bool)->bool{
+    pub(crate) unsafe fn media_tile_preview(&self,p:&Pen,file:&File,rect:[i32;4],radius:i32)->bool{
+        self.draw_preview(p,file,rect,pictures::Shape::Tile(p.g.s(radius)),None,AutoKind::Preview,false)
+    }
+    pub unsafe fn photo_file_preview(&self,p:&Pen,file:&File,rect:[i32;4],radius:i32,allow_network:bool,tile:bool)->bool{
+        let shape=if tile{pictures::Shape::Tile(p.g.s(radius))}else{pictures::Shape::Image(p.g.s(radius))};
         // A photo's main file is not a thumbnail; respect the photo policy.
         // Protected main files can be painted if already cached, not auto-fetched.
-        if allow_network{return self.draw_preview(p,file,rect,pictures::Shape::Image(p.g.s(radius)),None,AutoKind::Photo,false)}
+        if allow_network{return self.draw_preview(p,file,rect,shape,None,AutoKind::Photo,false)}
         let [x,y,w,h]=rect;let r=p.g.rect(x,y,w,h);if w<1||h<1||RectVisible(p.dc,&r)==0{return false}
         let mut files=self.files.borrow_mut();let f=files.latest(file).clone();
         if files.secret_excluded(f.id){return false}files.track_file(f.id,r);
-        !f.path.is_empty()&&files.pictures.paint(self.hwnd,p.dc,&f.path,r,pictures::Shape::Image(p.g.s(radius)))
+        !f.path.is_empty()&&files.pictures.paint(self.hwnd,p.dc,&f.path,r,shape)
     }
+    pub(crate) fn sticker_problem(&self,file:&File)->bool{let files=self.files.borrow();let f=files.latest(file);files.retry.contains_key(&f.id)||files.pictures.failed(&f.path)||files.tgs.failed_path(&f.path)}
+    pub(crate) fn retry_sticker_preview(&self,file:&File){
+        let mut files=self.files.borrow_mut();let f=files.latest(file).clone();if self.locked.get()||files.secret_excluded(f.id)||f.id<=0||files.paused.contains(&f.id){return}
+        if !f.active&&!files.queued.contains_key(&f.id){files.retry.remove(&f.id);}
+        files.pictures.retry_path(&f.path);files.tgs.retry_path(&f.path);
+    }
+    pub(crate) unsafe fn explicit_sticker_preview(&self,p:&Pen,file:&File,rect:[i32;4])->bool{self.draw_preview(p,file,rect,pictures::Shape::Image(0),None,AutoKind::Sticker,true)}
     pub unsafe fn sticker_image_preview(&self,p:&Pen,file:&File,rect:[i32;4],radius:i32)->bool{
         self.draw_preview(p,file,rect,pictures::Shape::Image(p.g.s(radius)),None,AutoKind::Sticker,false)
     }
@@ -1080,6 +1116,14 @@ mod current_cache_tests {
   assert!(!files.latest(&file(1024,false,false)).path.is_empty());
   files.exclude_secret_ids(&[2,1023].into_iter().collect());
   assert!(!files.evicted_complete.contains_key(&2)&&!files.current.contains_key(&1023));
+ }
+ #[test]
+ fn indexed_visible_victim_matches_original_full_scan(){
+  let mut files=Files::default();for id in 1..=1024{files.remember(file(id,true,id%17==0));files.current_seen.insert(id,Instant::now()-Duration::from_secs(id as u64));}
+  for n in [0,4,8,9,64,256,512]{files.file_targets.clear();for i in 0..n{files.file_targets.push(((i*97%1024+1)as i64,RECT{left:0,top:0,right:10,bottom:10}));}
+   let old=||files.current.iter().filter(|(k,f)|!f.active&&!f.uploading&&!files.manual.contains_key(*k)&&!files.queued.contains_key(*k)).min_by_key(|(k,_)|(files.file_targets.iter().any(|(target,_)|target==*k),files.current_seen.get(*k).copied())).map(|(&id,_)|id);
+   assert_eq!(files.current_victim(),old());if n>=9{let mut b=vec![];let mut a=vec![];for i in 0..100{if i%2==0{let t=Instant::now();std::hint::black_box(old());b.push(t.elapsed().as_nanos());let t=Instant::now();std::hint::black_box(files.current_victim());a.push(t.elapsed().as_nanos());}else{let t=Instant::now();std::hint::black_box(files.current_victim());a.push(t.elapsed().as_nanos());let t=Instant::now();std::hint::black_box(old());b.push(t.elapsed().as_nanos());}}b.sort_unstable();a.sort_unstable();eprintln!("1024 file entries / {n} visible targets: old p95={}ns new p95={}ns",b[94],a[94]);}
+  }
  }
  #[test]
  fn active_saturation_never_grows_metadata_map(){

@@ -48,7 +48,7 @@ unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:usize,lp:isize)->isize{
    for (id,title,x,w) in [(CANCEL_JOB,"Отменить",12,104),(RETRY,"Повторить",122,104),(FOLDER,"Папка",232,84),(OPEN,"Открыть с помощью…",322,170),(PREVIEW,"Текст",498,90),(CLEAR,"Очистить историю",594,128)]{control(hwnd,w!("BUTTON"),title,id,WS_TABSTOP|BS_PUSHBUTTON as u32,x,368,w,32);}
    control(hwnd,w!("STATIC"),"Закрытие панели не останавливает передачи. При смене профиля текущие задания не переносятся; результат может остаться неизвестным.",0,0,12,404,600,46);
    control(hwnd,w!("BUTTON"),"Закрыть",IDCANCEL,WS_TABSTOP|BS_PUSHBUTTON as u32,620,408,102,32);
-   d.building.set(false);refresh(d,hwnd);details(d,hwnd);SetTimer(hwnd,1,350,None);SetFocus(GetDlgItem(hwnd,SEARCH));0
+   crate::visual_system::dialog_theme(hwnd);d.building.set(false);refresh(d,hwnd);details(d,hwnd);SetTimer(hwnd,1,350,None);SetFocus(GetDlgItem(hwnd,SEARCH));0
   }
   WM_TIMER=>{if d.app.transfers_scope().as_ref()!=Some(&d.scope){EndDialog(hwnd,IDCANCEL as isize);}else{d.app.transfer_maintenance();refresh(d,hwnd);}1}
   WM_COMMAND=>{let id=(wp&0xffff)as i32;if d.building.get(){return 1}if d.app.transfers_scope().as_ref()!=Some(&d.scope){EndDialog(hwnd,IDCANCEL as isize);return 1}
@@ -69,7 +69,7 @@ impl App{
     let errors=r.file_tools.data.transfer_history.iter().filter(|row|row.phase==Phase::Error&&r.dev_archive.policy.allowed(row.chat)&&now>=row.date&&now.saturating_sub(row.date)<=600).count();drop(r);
     let active=self.transfer_pending_count()+self.book.try_borrow().ok()?.upload_pending_count();
     if active+errors==0{return None}
-    Some((format!("Передачи: {active} активных, {errors} недавних ошибок"),if errors>0{"!".into()}else if active>99{"99+".into()}else{active.to_string()},[g.w-273,18,34,38]))
+    Some((format!("Передачи: {active} активных, {errors} недавних ошибок"),if errors>0{"!".into()}else if active>99{"99+".into()}else{active.to_string()},[self.header_action_x(m,155),18,34,38]))
  }
  pub(crate) unsafe fn transfer_header_click(&self,x:i32,y:i32)->bool{
     if self.panel.open()||self.picker_open()||self.contact_is_open(){return false}

@@ -111,7 +111,18 @@ def main():
         size = path.with_suffix('.size')
         if size.exists(): assert path.stat().st_size==int(size.read_text().strip()), name
         stage(path,runtime/name)
-    notes = ROOT/f'BUILD{build}-TESTS.md'; assert notes.is_file(), notes
+    # Deterministic raw members transport: each exact byte sequence is
+    # already authenticated by the v1 signature. Old clients/installers keep
+    # using the untouched flat ZIP. These assets belong to the same tag.
+    members=[]
+    for name in FILES:
+        member=out/f'Hadal-member-{name}'
+        stage(runtime/name,member)
+        assert member.stat().st_size==(runtime/name).stat().st_size and sha(member)==sha(runtime/name), member
+        members.append(member)
+    notes = ROOT/f'BUILD{product}-{build}-TESTS.md'
+    if not notes.is_file() and product=='0.0.1': notes=ROOT/f'BUILD{build}-TESTS.md'
+    assert notes.is_file(), notes
     test_report = out/f'Hadal-build{build}-tests.md'; stage(notes,test_report)
     flat = out/'Hadal-update-Windows-x64.zip'
     if not attach:
@@ -166,6 +177,6 @@ def main():
         assert z.testzip() is None
         for name in FILES:assert zip_sha(z,'Hadal/'+name)==sha(runtime/name)
     print(f'Portable compressed: {portable.stat().st_size:,} bytes vs legacy stored {flat.stat().st_size:,} bytes')
-    checks=out/'SHA256SUMS.txt'; checks.write_text(''.join(f'{sha(p)}  {p.name}\n' for p in (out/'HadalInstaller.exe',flat,manifest,signature,full,portable,test_report)),encoding='ascii')
+    checks=out/'SHA256SUMS.txt'; checks.write_text(''.join(f'{sha(p)}  {p.name}\n' for p in (out/'HadalInstaller.exe',flat,manifest,signature,full,portable,test_report,*members)),encoding='ascii')
     print(f'Release v{product}-build.{build}'); print(checks.read_text(),end='')
 if __name__=='__main__':main()

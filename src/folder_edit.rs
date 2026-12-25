@@ -455,7 +455,7 @@ mod invite_select{
         let row_y=top+list_h+scale(6);let button=WS_TABSTOP|BS_PUSHBUTTON as u32;
         let handles=[child(w!("BUTTON"),ALL,button,"Выбрать все",pad,row_y,scale(126),scale(30)),child(w!("BUTTON"),CLEAR,button,"Снять выбор",pad+scale(135),row_y,scale(132),scale(30)),child(w!("STATIC"),COUNT,0,"",pad+scale(278),row_y+scale(6),(w-pad*2-scale(278)).max(1),scale(28)),
             child(w!("BUTTON"),IDCANCEL,button,"Отмена",w-pad-scale(110),footer,scale(110),bar),child(w!("BUTTON"),IDOK,WS_TABSTOP|BS_DEFPUSHBUTTON as u32,"Продолжить",w-pad-scale(244),footer,scale(124),bar)];
-        if handles.iter().any(|h|h.is_null()){return false}count(hwnd);SetFocus(list);true
+        if handles.iter().any(|h|h.is_null()){return false}crate::visual_system::dialog_theme(hwnd);count(hwnd);SetFocus(list);true
     }
     unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:usize,lp:isize)->isize{
         if msg==WM_INITDIALOG{SetWindowLongPtrW(hwnd,GWLP_USERDATA,lp);let d=&*(lp as *const Dialog);if !init(hwnd,d){EndDialog(hwnd,IDCANCEL as isize);}return 0}

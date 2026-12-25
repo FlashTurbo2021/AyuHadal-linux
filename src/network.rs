@@ -54,6 +54,10 @@ fn spawn_serialized(
  if result.is_err(){previous.replace(pending.lock().unwrap_or_else(|e|e.into_inner()).take());}
  result
 }
+fn publish_frontend(hwnd:isize,events:&SyncSender<Value>,wake:&crate::wake_data::Wake,value:Value)->bool{
+    if let Err(e)=events.send(value){let mut unsent=e.0;config::clear_value(&mut unsent);return false;}
+    if wake.arm(){unsafe{if PostMessageW(hwnd as _,NEW,0,0)==0{wake.disarm();return false;}}}true
+}
 pub struct Session {
     pub profile: Profile,
     sender: SyncSender<Value>,
@@ -80,10 +84,7 @@ impl Session {
         let keep=retirement.clone();
         let reader_cleanup=ReaderCleanup::default();let reader_worker=reader_cleanup.clone();
         let thread = spawn_serialized(previous,move || {
-                let report = |value: Value| -> bool {
-                    if let Err(e)=events.send(value){let mut unsent=e.0;config::clear_value(&mut unsent);return false;}
-                    if producer_wake.arm(){unsafe{if PostMessageW(hwnd as _,NEW,0,0)==0{producer_wake.disarm();return false;}}}true
-                };
+                let report = |value: Value| -> bool {publish_frontend(hwnd,&events,&producer_wake,value)};
                 if let Err(e) = connect(&p, commands, crypto_worker, &reader_worker, &report) {
                     report(json!({"@type":"localError","text":e}));
                 }
@@ -247,6 +248,19 @@ impl LiveCleanup{
     }
 }
 
+/// Ramp down an entirely idle receive loop, but keep the first
+/// response after a request and conference crypto on the low-latency path.
+#[derive(Default)]
+struct IdleReceive{misses:u8}
+impl IdleReceive{
+    fn reset(&mut self){self.misses=0;}
+    fn delay(&mut self)->Duration{self.misses=self.misses.saturating_add(1);Duration::from_millis(if self.misses<=8{25}else{50})}
+}
+#[test]fn idle_receive_backoff_is_bounded_and_resets(){
+    let mut idle=IdleReceive::default();for _ in 0..8{assert_eq!(idle.delay(),Duration::from_millis(25));}
+    for _ in 0..1000{assert_eq!(idle.delay(),Duration::from_millis(50));}
+    idle.reset();assert_eq!(idle.delay(),Duration::from_millis(25));
+}
 fn connect(
     p: &Profile,
     commands: Receiver<Value>,
@@ -257,20 +271,24 @@ fn connect(
     let path = std::env::current_exe()
         .map_err(|_| "Путь к приложению недоступен.")?
         .with_file_name("tdjson.dll");
+    let lease=crate::background_notice::db_lease(&p.id);
+    let _database_guard=lease.lock().unwrap_or_else(|e|e.into_inner());
     let dirs = profiles::directories(p)?;
     let client = td::Client::open(&path)?;
     client.send(&json!({"@type":"getAuthorizationState"}));
     let mut initialized = false;
     let mut closed = false;
+    let mut logged_out=false;
     let mut call_cleanup=CallCleanup::default();
     let mut live_cleanup=LiveCleanup::default();
+    let mut idle=IdleReceive::default();
     let result = (|| -> Result<(), String> {
         loop {
             crypto.drain(|v|client.send(v));
             for _ in 0..24 {
                 match commands.try_recv() {
                     Ok(v) => {
-                        call_cleanup.before(&v);live_cleanup.before(&v);
+                        idle.reset();call_cleanup.before(&v);live_cleanup.before(&v);
                         if config::private_request(&v) {
                             config::send_private(&client, v);
                         } else {
@@ -284,12 +302,12 @@ fn connect(
             // Frame crypto is performed by TDLib and routed directly to the media callback.
             // Avoid 100 ms idle polling during an active conference.
             let Some(mut v)=client.receive(if crypto.active(){0.002}else{0.0})else{
-                if !crypto.active(){match commands.recv_timeout(std::time::Duration::from_millis(25)){
-                    Ok(v)=>{call_cleanup.before(&v);live_cleanup.before(&v);if config::private_request(&v){config::send_private(&client,v)}else{client.send(&v)}},
+                if !crypto.active(){match commands.recv_timeout(idle.delay()){
+                    Ok(v)=>{idle.reset();call_cleanup.before(&v);live_cleanup.before(&v);if config::private_request(&v){config::send_private(&client,v)}else{client.send(&v)}},
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>return Ok(()),Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{}
                 }}continue
             };
-            if crypto.route(&mut v){continue;}
+            idle.reset();if crypto.route(&mut v){continue;}
             reader_confirm(reader_cleanup,&v);
             call_cleanup.observed(&v);live_cleanup.observed(p,&client,&v);
             let ty = v["@type"].as_str().unwrap_or("");
@@ -305,9 +323,10 @@ fn connect(
                 }
                 continue;
             }
+            if auth=="authorizationStateLoggingOut"{logged_out=true;}
             if auth == "authorizationStateClosed" {
                 closed = true;
-                report(json!({"@type":"closed"}));
+                report(json!({"@type":"closed","logged_out":logged_out}));
                 return Ok(());
             }
             if v["@extra"] == "init" && ty == "error" {
@@ -316,7 +335,34 @@ fn connect(
                         .into(),
                 );
             }
-            let relevant = is_marked_update(ty) || crate::secret_data::content_open_update(ty) || !v["@extra"].is_null()
+            if !dispatch_frontend(v,report){return Ok(())}
+        }
+    })();
+    drop(crypto);
+    if !closed {
+        reader_cleanup_close(reader_cleanup,p,&client);
+        live_cleanup.close(p,&client);
+        call_cleanup.close(&client);
+        client.send(&json!({"@type":"close"}));
+        let end = Instant::now();
+        while end.elapsed() < Duration::from_secs(8) {
+            if let Some(v) = client.receive(0.15) {
+                if v["authorization_state"]["@type"] == "authorizationStateClosed" {
+                    break;
+                }
+            }
+        }
+    }
+    result
+}
+
+/// The exact TDLib-to-UI allowlist used by the real worker and the replay
+/// fixture. Unsolicited raw responses are not forwarded unless explicitly
+/// requested with @extra; updates retain their server identity.
+fn frontend_event(v:&Value)->bool{
+    let ty=v["@type"].as_str().unwrap_or("");
+    if v["@extra"]["op"]=="notice_metadata"{return ty=="error"||crate::notice_data::metadata_reply_matches(v)}
+    is_marked_update(ty) || crate::secret_data::content_open_update(ty) || !v["@extra"].is_null()
                 || matches!(
                     ty,
                     "updateAuthorizationState"
@@ -352,8 +398,23 @@ fn connect(
                         | "updateChatReadInbox"
                         | "updateChatReadOutbox"
                         | "updateNotificationGroup"
+                        | "updateNotification"
+                        | "updateActiveNotifications"
+                        | "updateChatNotificationSettings"
+                        | "updateScopeNotificationSettings"
+                        | "updateUnreadMessageCount"
+                        | "updateUnreadChatCount"
+                        | "updateUserFullInfo"
+                        | "updateActiveEmojiReactions"
+                        | "updateDefaultReactionType"
+                        | "updateSavedNotificationSounds"
+                        | "updateUserPrivacySettingRules"
+                        | "updateWebAppMessageSent"
+                        | "updateAttachmentMenuBots"
+                        | "updateChatIsMarkedAsUnread"
                         | "updateChatPermissions"
                         | "updateSupergroup"
+                        | "updateSupergroupFullInfo"
                         | "updateBasicGroup"
                         | "updateUser"
                         | "updateUserStatus"
@@ -383,28 +444,10 @@ fn connect(
                         | "updateSpeechRecognitionTrial"
                         | "updateActiveLiveLocationMessages"
                         | "updateTrendingStickerSets"
-                );
-            if relevant && !report(v) {
-                return Ok(());
-            }
-        }
-    })();
-    drop(crypto);
-    if !closed {
-        reader_cleanup_close(reader_cleanup,p,&client);
-        live_cleanup.close(p,&client);
-        call_cleanup.close(&client);
-        client.send(&json!({"@type":"close"}));
-        let end = Instant::now();
-        while end.elapsed() < Duration::from_secs(8) {
-            if let Some(v) = client.receive(0.15) {
-                if v["authorization_state"]["@type"] == "authorizationStateClosed" {
-                    break;
-                }
-            }
-        }
-    }
-    result
+                )
+}
+fn dispatch_frontend(mut v:Value,report:&dyn Fn(Value)->bool)->bool{
+    if frontend_event(&v){report(v)}else{config::clear_value(&mut v);true}
 }
 
 pub fn text_request(id: i64, text: &str, request: u64) -> Value {
@@ -457,6 +500,30 @@ pub(crate) fn memory_session() -> (Session, Receiver<Value>, SyncSender<Value>) 
         retirement:std::sync::Arc::new(std::sync::Mutex::new(None)),
     };
     (session, commands, events)
+}
+
+#[cfg(test)]
+pub(crate) struct Replay{input:SyncSender<(Value,mpsc::SyncSender<bool>)>}
+#[cfg(test)]
+impl Replay{
+    /// Ack means this value passed the real producer's dispatch step (not
+    /// that it was forwarded or applied). The fixture observes UI results.
+    pub fn push(&self,value:Value){
+        let(tx,rx)=mpsc::sync_channel(1);self.input.send((value,tx)).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap(),"synthetic producer disconnected");
+    }
+}
+#[cfg(test)]
+pub(crate) fn replay_session(hwnd:isize,profile:Profile)->(Session,Receiver<Value>,Replay){
+    let(sender,commands)=mpsc::sync_channel(128);let(events,receiver)=mpsc::sync_channel(512);
+    let(input,source)=mpsc::sync_channel::<(Value,mpsc::SyncSender<bool>)>(16);
+    let wake=std::sync::Arc::new(crate::wake_data::Wake::default());let producer=wake.clone();let(crypto,_)=crate::conference_crypto::channel();
+    let thread=thread::Builder::new().name("hadal-synthetic-td-replay".into()).spawn(move||{
+        let report=|v:Value|publish_frontend(hwnd,&events,&producer,v);
+        while let Ok((v,ack))=source.recv(){let ok=dispatch_frontend(v,&report);let _=ack.send(ok);if !ok{break}}
+    }).unwrap();
+    (Session{profile,sender,crypto,receiver,wake,staged:std::cell::RefCell::new(None),thread,
+        reader_cleanup:ReaderCleanup::default(),retirement:std::sync::Arc::new(std::sync::Mutex::new(None))},commands,Replay{input})
 }
 
 #[cfg(test)]
@@ -518,3 +585,22 @@ mod tests {
 
 fn is_marked_update(ty:&str)->bool{ty=="updateChatIsMarkedAsUnread"}
 #[test]fn server_mark_update_forwarded_without_extra(){assert!(is_marked_update("updateChatIsMarkedAsUnread"));assert!(!is_marked_update("updateChatReadInbox"));}
+
+#[test]
+fn notification_contract_forwards_all_required_updates_and_only_tagged_replies(){
+    for ty in ["updateNotificationGroup","updateNotification","updateActiveNotifications","updateChatNotificationSettings","updateScopeNotificationSettings","updateUnreadMessageCount","updateUnreadChatCount","updateChatReadInbox","updateForumTopic","updateMessageContent","updateMessageEdited","updateDeleteMessages","updateChatHasProtectedContent","updateChatMessageAutoDeleteTime","updateSupergroup","updateBasicGroup","updateNewChat"]{
+        assert!(frontend_event(&json!({"@type":ty})),"notification update missing from worker contract: {ty}");
+    }
+    for ty in ["chat","supergroup","basicGroup","forumTopic","scopeNotificationSettings","error"]{
+        assert!(!frontend_event(&json!({"@type":ty})));
+    }
+    for (ty,request,idfield) in [("chat","getChat","chat"),("supergroup","getSupergroup","supergroup"),("basicGroup","getBasicGroup","basic_group")]{
+        let mut v=json!({"@type":ty,"id":9,"@extra":{"op":"notice_metadata","request":request}});v["@extra"][idfield]=json!(9);
+        assert!(frontend_event(&v));v["id"]=json!(10);assert!(!frontend_event(&v));
+    }
+    let mut v=json!({"@type":"forumTopic","info":{"chat_id":9,"forum_topic_id":21},"@extra":{"op":"notice_metadata","request":"getForumTopic","chat":9,"topic":21}});
+    assert!(frontend_event(&v));v["info"]["forum_topic_id"]=json!(22);assert!(!frontend_event(&v));
+    assert!(frontend_event(&json!({"@type":"scopeNotificationSettings","@extra":{"op":"notice_scope","scope":"notificationSettingsScopePrivateChats"}})));
+    assert!(frontend_event(&json!({"@type":"error","@extra":{"op":"notice_metadata","request":"getChat","chat":9}})));
+    assert!(!frontend_event(&json!({"@type":"unknownTdlibUpdate"})));
+}

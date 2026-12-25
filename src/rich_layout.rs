@@ -45,9 +45,12 @@ fn with_factory<T>(f:impl FnOnce(Option<&IDWriteFactory>)->T)->T{
 /// order while COM is still initialized (not in thread-local destructors).
 pub(crate) struct ThreadGraphics;
 impl Drop for ThreadGraphics{fn drop(&mut self){release_thread_graphics();}}
-pub(crate) fn release_thread_graphics(){
+pub(crate) fn release_raster_surface(){
     trace("thread renderer take begin");let _=RENDERER.try_with(|slot|if let Ok(mut value)=slot.try_borrow_mut(){let renderer=value.take();drop(value);drop(renderer);});trace("thread renderer take end");
     trace("thread text raster release begin");release_text_rasters();trace("thread text raster release end");
+}
+pub(crate) fn release_thread_graphics(){
+    release_raster_surface();
     trace("thread DWrite factory take begin");let _=FACTORY.try_with(|slot|if let Ok(mut value)=slot.try_borrow_mut(){let factory=value.take();drop(value);drop(factory);});trace("thread DWrite factory take end");
 }
 

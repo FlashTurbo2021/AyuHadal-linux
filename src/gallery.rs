@@ -20,6 +20,7 @@ pub struct Gallery {
     pub file: Cell<i64>,
     identity:RefCell<Option<(i64,i64,String,bool,bool,u64)>>,
     pub audio:RefCell<crate::audio_ui::Inline>,
+    pub voice_rate:Cell<crate::audio_speed::Rate>,pub voice_chain:Cell<bool>,
     player: RefCell<Option<Player>>,
     gif:RefCell<Option<crate::gif_player::GifPlayer>>,
     com: Cell<bool>,
@@ -86,7 +87,7 @@ fn gallery_ids(a:&App,m: &Model) -> Vec<i64> {
     m.selected()
         .into_iter()
         .flat_map(|c| c.recent.iter())
-        .filter(|r| r.data.attachment.as_ref().is_some_and(Attachment::viewable)&&a.media_visible(&r.data))
+        .filter(|r| r.data.attachment.as_deref().is_some_and(Attachment::viewable)&&a.media_visible(&r.data))
         .map(|r| r.data.id)
         .collect()
 }

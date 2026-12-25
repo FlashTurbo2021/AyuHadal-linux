@@ -54,6 +54,23 @@ impl LockedFile{
  pub fn digest(&self)->Option<[u8;32]>{self.digest.value.get().copied()}
  pub fn failed(&self)->bool{self.failed.load(Ordering::Acquire)}
  pub fn len(&self)->u64{self.size}
+ /// Read only the exact handle held since selection, never a reopened path.
+ pub(crate) fn read_bounded(&self,max:u64,cancel:&AtomicBool)->Result<Vec<u8>,String>{
+  use std::os::windows::fs::FileExt;
+  if cancel.load(Ordering::Acquire){return Err("Очистка метаданных отменена.".into())}
+  if self.size==0||self.size>max{return Err("Изображение слишком большое для очистки метаданных.".into())}
+  let size=usize::try_from(self.size).map_err(|_|"Изображение слишком большое.")?;
+  let mut out=vec![0u8;size];let mut at=0usize;
+  while at<size{
+   if cancel.load(Ordering::Acquire){return Err("Очистка метаданных отменена.".into())}
+   let end=(at+64*1024).min(size);
+   let count=self.file.seek_read(&mut out[at..end],at as u64).map_err(|_|"Не удалось прочитать изображение.")?;
+   if count==0{return Err("Размер выбранного файла изменился.".into())}at+=count;
+  }
+  if self.file.metadata().ok().is_none_or(|m|m.len()!=self.size)||cancel.load(Ordering::Acquire){return Err("Файл изменился или операция отменена.".into())}
+  Ok(out)
+ }
+
  pub fn hash(&self,cancel:&AtomicBool)->Result<[u8;32],String>{self.hash_impl(||cancel.load(Ordering::Relaxed))}
  fn hash_impl(&self,cancel:impl Fn()->bool)->Result<[u8;32],String>{
   self.digest.get_or_compute(cancel,|cancel|{
@@ -89,7 +106,7 @@ struct TempScan{scope:(String,i64),cancel:Arc<AtomicBool>,rx:mpsc::Receiver<Stri
 impl Drop for TempScan{fn drop(&mut self){self.cancel.store(true,Ordering::Release);}}
 fn temp_pid(name:&str)->Option<u32>{
  let raw=name.strip_prefix("Hadal-")?;
- let raw=raw.strip_prefix("WebView-").or_else(||raw.strip_prefix("record-")).unwrap_or(raw);
+ let raw=raw.strip_prefix("WebView-").or_else(||raw.strip_prefix("record-")).or_else(||raw.strip_prefix("article-")).or_else(||raw.strip_prefix("playback-")).unwrap_or(raw);
  let (pid,stamp)=raw.split_once('-')?;
  let pid=pid.parse::<u32>().ok()?;let stamp=stamp.parse::<u128>().ok()?;
  (pid!=0&&stamp>0).then_some(pid)
@@ -100,7 +117,7 @@ fn old_empty_temps(cancel:&AtomicBool)->String{
  let root=std::env::temp_dir();
  let Ok(_root_locks)=update_winfile::lock_dirs(&root)else{return "Temporary directory could not be checked.".into()};
  let Ok(entries)=fs::read_dir(&root)else{return "Temporary directory could not be read.".into()};
- let (mut empty,mut retained,mut skipped)=(0,0,0);
+ let (mut empty,mut orphaned,mut retained,mut skipped)=(0,0,0,0);
  for entry in entries.take(4096){
   if cancel.load(Ordering::Acquire){break}
   let Ok(entry)=entry else{continue};
@@ -117,9 +134,9 @@ fn old_empty_temps(cancel:&AtomicBool)->String{
   if known_empty{
    // RemoveDirectory never traverses a reparse point; no recursive operation.
    if fs::remove_dir(&path).is_ok(){empty+=1}else{skipped+=1}
-  }else{retained+=1;}
+  }else if crate::paste::owned::cleanup(&path,None){orphaned+=1;}else{retained+=1;}
  }
- format!("Пустые временные папки старше 7 дней удалены: {empty}.\nНепустые папки сохранены: {retained} (могут содержать единственную копию черновика или записи).\nНе удалось безопасно проверить/удалить: {skipped}.\nПроверено не более 4096 элементов TEMP. Непустые данные не удалялись.")
+ format!("Пустые временные папки старше 7 дней удалены: {empty}.\nПодтверждённые осиротевшие копии нативного просмотра удалены: {orphaned}.\nОстальные непустые папки сохранены: {retained} (могут содержать единственную копию черновика или записи).\nНе удалось безопасно проверить/удалить: {skipped}.\nПроверено не более 4096 элементов TEMP.")
 }
 static STATS_NONCE:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
 pub fn local(path:&str)->bool{
@@ -274,10 +291,10 @@ impl App{
   let mut resume=self.resume.borrow_mut();let r=&mut *resume;
   let p=&r.dev_archive.policy;let d=&mut r.file_tools.data;
   let before=(d.chats.len(),d.chats.values().map(|c|c.rows.len()).sum::<usize>(),d.last_download);
-  d.chats.retain(|id,_|!p.denied(*id));if d.last_download.is_some_and(|(id,_)|p.denied(id)){d.last_download=None;}
+  if d.chats.keys().any(|id|p.denied(*id)){d.chats.retain(|id,_|!p.denied(*id));}if d.last_download.is_some_and(|(id,_)|p.denied(id)){d.last_download=None;}
   if matches!(tag,"updateDeleteMessages"){for id in v["message_ids"].as_array().into_iter().flatten(){d.remove(chat,live::number(id));}if d.last_download.is_some_and(|(c,id)|c==chat&&v["message_ids"].as_array().is_some_and(|a|a.iter().any(|x|live::number(x)==id))){d.last_download=None;}}
   if matches!(tag,"updateMessageEdited"|"updateMessageContent"){let id=live::number(&v["message_id"]);d.remove(chat,id);if d.last_download==Some((chat,id)){d.last_download=None;}}
-  if tag=="updateChatReadInbox"{if let Some(c)=d.chats.get_mut(&chat){let read=live::number(&v["last_read_inbox_message_id"]);updated|=c.read!=read;c.read=read;}}
+  if tag=="updateChatReadInbox"{let read=live::number(&v["last_read_inbox_message_id"]);if d.chats.get(&chat).is_some_and(|c|c.read!=read){if let Some(c)=d.chats.get_mut(&chat){updated=true;c.read=read;}}}
   let mut raw=Vec::new();match tag{
    "message"=>raw.push(v),"messages"=>raw.extend(v["messages"].as_array().into_iter().flatten().take(100)),
    "updateNewMessage"|"updateMessageSendSucceeded"=>raw.push(&v["message"]),
@@ -409,7 +426,7 @@ impl App{
   if !self.send(request){if let Some(r)=self.resume.borrow_mut().file_tools.stats_request.as_mut(){r.result=Some(None);}}
  }
  unsafe fn local_temp_scan(&self,scope:(String,i64)){
-  if !self.approve("Проверить TEMP?","Будут удалены только пустые папки Hadal старше семи дней с подтверждённо отсутствующим процессом. Непустые папки сохраняются, поскольку могут содержать несохранённый черновик/запись. Проверить?","Проверить"){return}
+  if !self.approve("Проверить TEMP?","Будут удалены только пустые папки Hadal и подтверждённые временные копии нативного просмотра старше семи дней с отсутствующим процессом. Черновики, записи и неизвестные файлы сохраняются. Проверить?","Проверить"){return}
   if self.file_scope().as_ref()!=Some(&scope){return}
   let(tx,rx)=mpsc::sync_channel(1);let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();
   if SetTimer(self.hwnd,crate::timer_ids::LOCAL_STATS,200,None)==0{return}

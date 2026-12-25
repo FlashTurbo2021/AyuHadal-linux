@@ -180,3 +180,36 @@ mod tests{
 
 pub fn intersects(a:[i32;4],b:[i32;4])->bool{a[0]<b[2]&&b[0]<a[2]&&a[1]<b[3]&&b[1]<a[3]}
 #[test]fn visibility_regions_touch_without_intersection(){assert!(intersects([0,0,10,10],[9,9,11,11]));assert!(!intersects([0,0,10,10],[10,0,20,10]));}
+
+/// Elapsed time advances only when visible playback is active. No frame
+/// duration rounding error accumulates (e.g. 15 FPS is not exactly 67 ms).
+#[derive(Default)]
+pub struct FrameClock{base:u64,start:Option<std::time::Instant>}
+impl FrameClock{
+ pub fn elapsed(&self,now:std::time::Instant)->u64{self.base.saturating_add(self.start.map_or(0,|at|now.saturating_duration_since(at).as_millis().min(u64::MAX as u128)as u64))}
+ pub fn set_running(&mut self,running:bool,now:std::time::Instant){
+  match (running,self.start){(true,None)=>self.start=Some(now),(false,Some(_))=>{self.base=self.elapsed(now);self.start=None},_=>{}}
+ }
+}
+pub fn frame_key(elapsed:u64,fps:u32)->u32{(elapsed.saturating_mul(u64::from(fps))/1000).min(u64::from(u32::MAX-1))as u32}
+pub fn frame_time(key:u32,fps:u32)->u32{(u64::from(key)*1000).div_ceil(u64::from(fps.max(1))).min(u64::from(u32::MAX))as u32}
+pub fn next_frame_ms(elapsed:u64,fps:u32)->u32{
+ let fps=u64::from(fps.max(1));let phase=elapsed%1000;
+ (((phase*fps/1000+1)*1000).div_ceil(fps)-phase).max(1)as u32
+}
+pub fn coalesce(mut rects:Vec<[i32;4]>)->Vec<[i32;4]>{
+ let mut out:Vec<[i32;4]>=vec![];
+ while let Some(mut r)=rects.pop(){let mut i=0;while i<out.len(){if intersects(r,out[i]){let b=out.swap_remove(i);r=[r[0].min(b[0]),r[1].min(b[1]),r[2].max(b[2]),r[3].max(b[3])];i=0;}else{i+=1}}out.push(r);}
+ out
+}
+#[test]
+fn resampled_frames_have_exact_rate_and_clock_pauses(){
+ use std::time::{Instant,Duration};
+ let now=Instant::now();let mut c=FrameClock::default();c.set_running(true,now);
+ assert_eq!(frame_key(c.elapsed(now+Duration::from_millis(999)),15),14);
+ c.set_running(false,now+Duration::from_millis(1000));assert_eq!(c.elapsed(now+Duration::from_secs(3)),1000);
+ c.set_running(true,now+Duration::from_secs(3));assert_eq!(frame_key(c.elapsed(now+Duration::from_secs(4)),15),30);
+ for n in 0..10_000{assert_eq!(frame_key(frame_time(n,15)as u64,15),n);}
+ assert_eq!(next_frame_ms(66,15),1);assert_eq!(next_frame_ms(67,15),67);assert_eq!(next_frame_ms(134,15),66);
+ assert_eq!(coalesce(vec![[0,0,10,10],[9,9,20,20],[50,50,60,60]]).len(),2);
+}

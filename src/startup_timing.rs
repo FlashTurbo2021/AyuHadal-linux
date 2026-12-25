@@ -5,13 +5,13 @@ use super::*;
 use std::{cell::{Cell,RefCell},time::Instant,io::Write};
 use serde_json::{json,Value};
 
-#[derive(Clone,Copy)]pub(crate) enum Span{Main,Aux,Fence,Bot,Apply,Finalize}
+#[derive(Clone,Copy)]pub(crate) enum Span{Main,Aux,Fence,Bot,Apply,Finalize,Prepare}
 impl Span{fn index(self)->usize{self as usize}}
 #[derive(Clone,Copy)]pub(crate) struct Ticket{generation:u64,start:Instant}
 #[derive(Default)]struct Boot{created:Option<f64>,shown:Option<f64>}
 struct Run{
  generation:u64,started:Instant,boot:bool,identified:Option<f64>,
- attempts:u32,parts:[Option<f64>;6],restore_end:Option<f64>,
+ attempts:u32,parts:[Option<f64>;7],restore_end:Option<f64>,
  restore_ok:Option<bool>,aux_fail_closed:Option<bool>,bot_history_read_failed:Option<bool>,
  first_history:Option<f64>,first_editor:Option<f64>,
 }
@@ -19,7 +19,7 @@ struct Run{
 impl Timeline{
  fn connect(&mut self,now:Instant){
     self.next=self.next.wrapping_add(1).max(1);
-    self.run=Some(Run{generation:self.next,started:now,boot:self.next==1,identified:None,attempts:0,parts:[None;6],restore_end:None,restore_ok:None,aux_fail_closed:None,bot_history_read_failed:None,first_history:None,first_editor:None});
+    self.run=Some(Run{generation:self.next,started:now,boot:self.next==1,identified:None,attempts:0,parts:[None;7],restore_end:None,restore_ok:None,aux_fail_closed:None,bot_history_read_failed:None,first_history:None,first_editor:None});
  }
  fn ticket(&self,now:Instant)->Option<Ticket>{self.run.as_ref().map(|r|Ticket{generation:r.generation,start:now})}
  fn finish(&mut self,t:Ticket,span:Span,now:Instant){if let Some(r)=self.run.as_mut().filter(|r|r.generation==t.generation){let n=ms(t.start,now);let slot=&mut r.parts[span.index()];*slot=Some(slot.unwrap_or(0.0)+n);}}
@@ -32,11 +32,11 @@ impl Timeline{
         "process_to_window_create_ms":if r.boot{self.boot.created}else{None},"process_to_window_show_ms":if r.boot{self.boot.shown}else{None},
         "profile_connect_to_get_me_ms":r.identified,"restore_attempts":r.attempts,
         "read_decode_ms":{"resume":r.parts[0],"aux":r.parts[1],"fence":r.parts[2],"bot_history":r.parts[3]},
-        "apply_parsed_resume_ms":r.parts[4],"finalize_restore_ms":r.parts[5],
+        "apply_parsed_resume_ms":r.parts[4],"finalize_restore_ms":r.parts[5],"prepare_local_state_worker_ms":r.parts[6],
         "profile_connect_to_restore_end_ms":r.restore_end,"main_restore_ok":r.restore_ok,"aux_fail_closed":r.aux_fail_closed,"bot_history_read_failed":r.bot_history_read_failed,
         "profile_connect_to_first_ready_history_paint_ms":r.first_history,
         "profile_connect_to_first_visible_writable_editor_ms":r.first_editor,
-        "measurement_note":"Missing milestones are null. Editor readiness is not hardware input latency. Read/decode spans include disk, DPAPI and JSON parsing. No startup scheduling change is implied."
+        "measurement_note":"Missing milestones are null. Editor readiness is not hardware input latency. Read/decode spans include disk, DPAPI and JSON parsing. Disk and profile preparation run off the UI thread."
     })))
  }
 }
@@ -55,9 +55,10 @@ pub(crate) fn lock(){if enabled(){TRACE.with(|t|t.borrow_mut().lock());}}
 pub(crate) fn identified(){if enabled(){TRACE.with(|t|if let Some(r)=t.borrow_mut().run.as_mut(){if r.identified.is_none(){r.identified=Some(ms(r.started,Instant::now()));}});}}
 pub(crate) fn resume_begin()->Option<Ticket>{
  if !enabled(){return None}
- TRACE.with(|t|{let mut t=t.borrow_mut();let r=t.run.as_mut()?;r.attempts=r.attempts.saturating_add(1);r.parts=[None;6];r.restore_end=None;r.restore_ok=None;r.aux_fail_closed=None;r.bot_history_read_failed=None;Some(Ticket{generation:r.generation,start:Instant::now()})})
+ TRACE.with(|t|{let mut t=t.borrow_mut();let r=t.run.as_mut()?;r.attempts=r.attempts.saturating_add(1);r.parts=[None;7];r.restore_end=None;r.restore_ok=None;r.aux_fail_closed=None;r.bot_history_read_failed=None;Some(Ticket{generation:r.generation,start:Instant::now()})})
 }
 pub(crate) fn timer()->Option<Ticket>{if !enabled(){return None}TRACE.with(|t|t.borrow().ticket(Instant::now()))}
+pub(crate) fn finish_elapsed(ticket:Option<Ticket>,span:Span,elapsed:std::time::Duration){if let Some(ticket)=ticket{TRACE.with(|t|t.borrow_mut().finish(ticket,span,ticket.start+elapsed));}}
 pub(crate) fn finish(ticket:Option<Ticket>,span:Span){if let Some(ticket)=ticket{TRACE.with(|t|t.borrow_mut().finish(ticket,span,Instant::now()));}}
 pub(crate) fn resume_done(ticket:Option<Ticket>,ok:bool,fail_closed:Option<bool>,bot_read_failed:Option<bool>){
  if let Some(ticket)=ticket{TRACE.with(|t|if let Some(r)=t.borrow_mut().run.as_mut().filter(|r|r.generation==ticket.generation){

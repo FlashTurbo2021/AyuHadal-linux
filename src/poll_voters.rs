@@ -171,7 +171,7 @@ impl Viewer<'_>{
     }
 }
 unsafe extern "system" fn proc(h:HWND,msg:u32,wp:usize,lp:isize)->isize{
-    if msg==WM_INITDIALOG{SetWindowLongPtrW(h,GWLP_USERDATA,lp);(&*(lp as *const Viewer)).init(h);return 0}
+    if msg==WM_INITDIALOG{SetWindowLongPtrW(h,GWLP_USERDATA,lp);(&*(lp as *const Viewer)).init(h);if IsWindow(h)!=0{crate::visual_system::dialog_theme(h);}return 0}
     let p=GetWindowLongPtrW(h,GWLP_USERDATA)as *const Viewer;if p.is_null(){return 0}let v=&*p;
     match msg{WM_SIZE|WM_DPICHANGED=>v.layout(h),CHANGED=>v.update(h),WM_COMMAND=>match (wp&0xffff)as i32{
         OPTIONS if wp>>16==CBN_SELCHANGE as usize=>v.select(h),MORE=>v.app.poll_voters_fetch(false),REFRESH=>v.app.poll_voters_refresh(),IDCANCEL=>{EndDialog(h,0);},_=>{}},

@@ -181,3 +181,86 @@ mod tests{
         assert_eq!(limited_admin()["rights"]["can_promote_members"],false);
     }
 }
+
+/// Bounded cache of unreferenced local scope mappings. Negative local keys
+/// are never reused, even after eviction or a restart; late replies from a
+/// previously evicted scope cannot target a different discussion.
+pub(crate) const UNUSED_SCOPE_LIMIT:usize=512;
+type ScopeIdentity=(i64,i64,bool);
+#[derive(Default)]
+pub struct ScopeStore{
+    rows:std::collections::BTreeMap<i32,Scope>,
+    identities:std::collections::BTreeMap<ScopeIdentity,i32>,
+    touched:std::collections::BTreeMap<i32,u64>,
+    generation:u64,
+    low_water:i32,
+}
+impl ScopeStore{
+    fn identity(s:&Scope)->ScopeIdentity{(s.chat,s.id,s.saved)}
+    pub fn len(&self)->usize{self.rows.len()}
+    pub fn get(&self,key:&i32)->Option<&Scope>{self.rows.get(key)}
+    pub fn touch(&mut self,key:i32){
+        if !self.rows.contains_key(&key){return}
+        self.generation=self.generation.saturating_add(1);self.touched.insert(key,self.generation);
+    }
+    pub fn intern(&mut self,scope:Scope)->Option<i32>{
+        if scope.chat==0||scope.id==0{return None}
+        let identity=Self::identity(&scope);
+        let key=if let Some(&key)=self.identities.get(&identity){key}else{let key=self.low_water.checked_sub(1)?;self.low_water=key;self.identities.insert(identity,key);key};
+        self.rows.insert(key,scope);self.touch(key);Some(key)
+    }
+    pub fn packet(&self)->Value{
+        Value::Array(self.rows.iter().map(|(key,scope)|{let mut v=scope.pack(*key);v["generation"]=json!(self.touched.get(key).copied().unwrap_or_default());v}).collect())
+    }
+    pub fn watermark(&self)->i32{self.low_water}
+    pub fn load(rows:&Value,watermark:&Value)->Self{
+        let mut out=Self::default();out.low_water=watermark.as_i64().and_then(|n|i32::try_from(n).ok()).filter(|n|*n<=0).unwrap_or_default();
+        for row in rows.as_array().into_iter().flatten(){
+            let Some((key,scope))=Scope::unpack(row)else{continue};
+            out.low_water=out.low_water.min(key);
+            if out.rows.contains_key(&key){continue}
+            // Migration of a legacy map: monotonically allocated negative keys
+            // also encode insertion order, but explicit recency supersedes it.
+            let g=row["generation"].as_u64().unwrap_or(u64::from(key.unsigned_abs()));
+            out.generation=out.generation.max(g);out.touched.insert(key,g);
+            out.identities.entry(Self::identity(&scope)).or_insert(key);out.rows.insert(key,scope);
+        }
+        out
+    }
+    pub fn prune(&mut self,protected:&std::collections::BTreeSet<i32>)->usize{
+        let mut unused=self.rows.keys().filter(|key|!protected.contains(key)).map(|key|(*key,self.touched.get(key).copied().unwrap_or_default())).collect::<Vec<_>>();
+        let count=unused.len().saturating_sub(UNUSED_SCOPE_LIMIT);
+        if count==0{return 0}
+        unused.sort_unstable_by_key(|(key,g)|(*g,key.unsigned_abs()));
+        for (key,_) in unused.into_iter().take(count){
+            self.rows.remove(&key);self.touched.remove(&key);
+        }
+        // Rebuild once after trimming. Legacy duplicate identities may have
+        // protected aliases; never rescan the entire map for each eviction.
+        self.identities.clear();for (&key,scope) in &self.rows{self.identities.entry(Self::identity(scope)).or_insert(key);}
+        count
+    }
+}
+
+#[cfg(test)]
+mod scope_gc_tests{
+    use super::*;
+    fn scope(i:i64)->Scope{Scope{chat:123,id:i,saved:i%2==0,title:format!("Тема {i}"),origin_chat:123,origin_message:i}}
+    #[test]fn five_thousand_scopes_preserve_references_and_key_fence(){
+        let mut s=ScopeStore::default();let mut protect=std::collections::BTreeSet::new();
+        for i in 1..=5000{let k=s.intern(scope(i)).unwrap();if [1,5,50,500,1000,3000].contains(&i){protect.insert(k);}}
+        let old=s.watermark();assert_eq!(s.intern(scope(8)),Some(-8));assert_eq!(s.prune(&protect),5000-UNUSED_SCOPE_LIMIT-protect.len());assert_eq!(s.len(),UNUSED_SCOPE_LIMIT+protect.len());for key in &protect{assert_eq!(s.get(key).unwrap().id,i64::from(-*key))}
+        assert!(s.get(&-8).is_some());assert!(s.get(&-9).is_none());
+        let mut stored=ScopeStore::load(&s.packet(),&json!(s.watermark()));assert_eq!(stored.watermark(),old);
+        assert!(stored.intern(scope(9)).unwrap()<old);for key in &protect{assert_eq!(stored.get(key).unwrap().id,i64::from(-*key))}
+    }
+    #[test]fn legacy_migration_and_evicted_minimum_never_reused(){
+        let mut legacy=vec![];for i in 1..=1000{legacy.push(scope(i).pack(-i as i32));}
+        let mut s=ScopeStore::load(&json!(legacy),&Value::Null);assert_eq!(s.watermark(),-1000);
+        // Refresh earlier aliases so even the most negative allocated ID can
+        // be evicted; the persisted fence must nevertheless remain -1000.
+        for i in 1..=600{s.touch(-i)}
+        s.prune(&Default::default());assert!(s.get(&-1000).is_none());
+        let mut s=ScopeStore::load(&s.packet(),&json!(s.watermark()));assert_eq!(s.intern(scope(1000)),Some(-1001));
+    }
+}

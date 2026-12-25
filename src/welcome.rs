@@ -77,8 +77,10 @@ pub unsafe fn draw(p: &Pen, status: &str, profile: &str, ready: bool, bot: bool,
         p.text(x,top+212-compact,w,26,"Настройки → Устройства → Подключить устройство",SUB,t.secondary,DT_CENTER);
     }else{
     p.pill(mid - 20, top, 40, 40, 13, t.field, t.wall);
-    let icon = if has_profile { "\u{e77b}" } else { "\u{e8f2}" };
-    p.text(mid - 20, top, 40, 40, icon, ICON, t.ink, DT_CENTER);
+    let icon=windows_sys::Win32::UI::WindowsAndMessaging::LoadIconW(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()),1usize as _);
+    if icon.is_null()||windows_sys::Win32::UI::WindowsAndMessaging::DrawIconEx(p.dc,g.s(mid-16),g.s(top+4),icon,g.s(32),g.s(32),0,std::ptr::null_mut(),windows_sys::Win32::UI::WindowsAndMessaging::DI_NORMAL)==0{
+        p.text(mid-20,top,40,40,"H",TITLE,t.ink,DT_CENTER);
+    }
     let title = if has_profile { profile } else { "Hadal" };
     p.text(x, top + 50, w, 34, title, TITLE, t.ink, DT_CENTER);
     if has_profile {

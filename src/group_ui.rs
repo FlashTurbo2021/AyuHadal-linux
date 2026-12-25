@@ -11,7 +11,12 @@ pub struct GroupState {
     pub saved_done:bool,
     pub member_generation:u64,
     pub sender_pending: Option<i64>,
-    pub scopes: std::collections::BTreeMap<i32,crate::group_data::Scope>,
+    pub sender_choices:std::collections::BTreeMap<i64,(usize,std::time::Instant)>,
+    pub sender_probe_pending:std::collections::BTreeMap<i64,std::time::Instant>,
+    pub scopes: crate::group_data::ScopeStore,
+    pub(crate) scope_pending:std::collections::BTreeMap<i32,std::time::Instant>,
+    pub(crate) scope_gc_at:Option<std::time::Instant>,
+    pub(crate) scope_gc_len:usize,
 }
 impl App {
     fn group_account(&self) -> Option<i64>{
@@ -45,6 +50,9 @@ impl App {
     }
     fn group_identity_title(&self,is_chat:bool,id:i64)->String{
         let m=self.model.borrow();if is_chat{m.ids.get(&id).and_then(|i|m.chats.get(*i)).map(|c|c.name.clone()).unwrap_or_else(||format!("Чат {id}"))}else{m.users.get(&id).cloned().unwrap_or_else(||format!("Пользователь {id}"))}
+    }
+    pub(crate) unsafe fn open_channel_management(&self,chat:i64){
+        if let Some(me)=self.group_account(){if self.model.borrow().current_id()==Some(chat){self.group_request(json!({"@type":"getChatMember","chat_id":chat,"member_id":{"@type":"messageSenderUser","user_id":me}}),"manage",json!({"chat":chat,"topics":false}));}}
     }
     pub unsafe fn group_menu(&self){
         let Some(me)=self.group_account() else{return};
@@ -132,17 +140,10 @@ impl App {
     pub unsafe fn open_scope(&self,scope:crate::group_data::Scope){
         self.open_scope_at(scope,0);
     }
-    unsafe fn open_scope_at(&self,scope:crate::group_data::Scope,anchor:i64){
+    pub(crate) unsafe fn open_scope_at(&self,scope:crate::group_data::Scope,anchor:i64){
         self.nav_leave_current(true);let _guard=self.nav_replay();
-        let key={
-            let mut m=self.model.borrow_mut();
-            if let Some((&k,_))=m.group_state.scopes.iter().find(|(_,s)|s.chat==scope.chat&&s.id==scope.id&&s.saved==scope.saved){
-                m.group_state.scopes.insert(k,scope.clone());k
-            }else{
-                let Some(k)=m.group_state.scopes.keys().next().copied().unwrap_or(0).checked_sub(1)else{return};
-                m.group_state.scopes.insert(k,scope.clone());k
-            }
-        };
+        let key={let mut m=self.model.borrow_mut();let Some(k)=m.group_state.scopes.intern(scope.clone())else{return};k};
+        self.prune_scopes(Some(key),true);
         let idx=self.model.borrow().ids.get(&scope.chat).copied();
         if let Some(idx)=idx{
             if self.model.borrow().current_id()!=Some(scope.chat){self.select(idx);}
@@ -154,8 +155,26 @@ impl App {
                 }
             }
         }else{
-            self.group_request(json!({"@type":"getChat","chat_id":scope.chat}),"scope_chat",json!({"scope":key,"anchor":anchor}));
+            if self.group_request(json!({"@type":"getChat","chat_id":scope.chat}),"scope_chat",json!({"scope":key,"anchor":anchor})){self.model.borrow_mut().group_state.scope_pending.insert(key,std::time::Instant::now());}
         }
+    }
+    pub(crate) fn prune_scopes(&self,keep:Option<i32>,on_open:bool){
+        use std::{collections::BTreeSet,time::{Duration,Instant}};
+        if !self.resume.borrow().unique_scope_refs_ready{return}
+        let now=Instant::now();
+        {let m=self.model.borrow();let g=&m.group_state;if g.scopes.len()<=crate::group_data::UNUSED_SCOPE_LIMIT{return}
+            if !on_open&&g.scope_gc_at.is_some_and(|at|now.saturating_duration_since(at)<Duration::from_secs(60)){return}
+            // When all 512 ordinary cache entries are current, there is no
+            // reason to sort every click. Trim in small batches on opens.
+            if on_open&&g.scopes.len()<=g.scope_gc_len.max(crate::group_data::UNUSED_SCOPE_LIMIT)+64&&g.scope_gc_at.is_some_and(|at|now.saturating_duration_since(at)<Duration::from_secs(60)){return}}
+        let mut keys=BTreeSet::new();if let Some(k)=keep{keys.insert(k);}
+        self.resume.borrow().scope_keys(&mut keys);self.book.borrow().scope_keys(&mut keys);self.nav_scope_keys(&mut keys);
+        let mut m=self.model.borrow_mut();for chat in &m.chats{
+            if chat.forum.active<0{keys.insert(chat.forum.active);}
+            keys.extend(chat.topic_drafts.keys().copied().filter(|n|*n<0));
+        }
+        let g=&mut m.group_state;g.scope_pending.retain(|_,at|now.saturating_duration_since(*at)<Duration::from_secs(90));keys.extend(g.scope_pending.keys().copied());
+        g.scopes.prune(&keys);g.scope_gc_at=Some(now);g.scope_gc_len=g.scopes.len();
     }
     pub unsafe fn scope_back(&self){
         if self.model.borrow().selected().is_some_and(|c|c.forum.scope.as_ref().is_some_and(|s|s.saved)){self.show_saved_menu();return}
@@ -169,21 +188,33 @@ impl App {
     }
     pub fn sender_label(&self,m:&Model)->Option<String>{
         let c=m.selected()?;
-        if !m.ready || m.demo || m.bot || !m.can_write() || c.supergroup==0{return None}
+        if !m.ready || m.demo || m.bot || !m.can_write() || c.supergroup==0||sender(&c.send_as).is_none(){return None}
+        if m.group_state.sender_choices.get(&m.current_id()?).is_none_or(|(count,_)|*count<2){return None}
         if m.group_state.sender_pending==m.current_id(){return Some("От имени: смена отправителя…".into())}
         let (channel,id)=sender(&c.send_as).unwrap_or_else(||{
             let channel=c.real.as_ref().is_some_and(|d|d.kind=="channel");
             (channel,if channel{m.current_id().unwrap_or(0)}else{m.me})
         });
-        let name=if m.stream {if channel{"Канал".into()}else{"Личный профиль".into()}}else{m.ids.get(&id).map(|i|m.chats[*i].name.clone()).or_else(||m.users.get(&id).cloned()).unwrap_or_else(||format!("{id}"))};
+        let name=if m.stream {if channel{"Канал".into()}else{"Личный профиль".into()}}else if channel{m.ids.get(&id).and_then(|i|m.chats.get(*i)).map(|c|c.name.clone()).unwrap_or_else(||"От имени чата".into())}else{m.users.get(&id).filter(|s|!s.is_empty()).cloned().unwrap_or_else(||"Личный профиль".into())};
         Some(format!("От имени: {name}  ▾"))
     }
     pub fn sender_strip(&self)->i32 {if self.sender_label(&self.model.borrow()).is_some(){26}else{0}}
     pub(crate) fn composer_bands(&self,m:&Model)->crate::composer_geometry::Bands{let g=self.geo.get();crate::composer_geometry::Bands::new(g.h,g.extra,self.ui.borrow().bar(),self.sender_label(m).is_some())}
     pub(crate) fn history_region(&self,m:&Model)->RECT{let g=self.geo.get();let top=HEAD+self.pinned_height(m)+self.chat_tabs_height(m)+self.reading_filter_height(m);g.rect(g.side,top,g.w-g.side+1,(self.composer_bands(m).sender_top-top).max(0))}
+    pub(crate) fn sender_probe(&self,chat:i64){
+        let now=std::time::Instant::now();
+        {let mut m=self.model.borrow_mut();if m.current_id()!=Some(chat)||!m.ready||m.demo||m.bot||m.stream||!m.can_write()||m.selected().is_none_or(|c|sender(&c.send_as).is_none()){return}
+            let g=&mut m.group_state;
+            g.sender_probe_pending.retain(|_,at|at.elapsed()<std::time::Duration::from_secs(8));
+            if g.sender_probe_pending.contains_key(&chat)||g.sender_choices.get(&chat).is_some_and(|(_,at)|at.elapsed()<std::time::Duration::from_secs(60)){return}
+            g.sender_probe_pending.insert(chat,now);
+        }
+        if !self.group_request(json!({"@type":"getChatAvailableMessageSenders","chat_id":chat}),"sender_probe",json!({"chat":chat})){self.model.borrow_mut().group_state.sender_probe_pending.remove(&chat);}
+    }
     pub unsafe fn sender_menu(&self){
         if self.model.borrow().group_state.sender_pending.is_some(){self.alert("Дождись подтверждения смены отправителя.");return}
         let Some(chat)=self.model.borrow().current_id() else{return};
+        if self.model.borrow().selected().is_none_or(|c|sender(&c.send_as).is_none()){return}
         self.group_request(json!({"@type":"getChatAvailableMessageSenders","chat_id":chat}),"senders",json!({"chat":chat}));
     }
     unsafe fn saved_menu(&self){
@@ -223,7 +254,7 @@ impl App {
         }
         if !topics_only&&status_allows(status,"can_restrict_members")&&self.model.borrow().selected().is_some_and(|c|c.real.as_ref().is_some_and(|d|d.kind=="group")) {rows.push((30,"Общие права участников…".into()));if self.model.borrow().selected().is_some_and(|c|c.supergroup!=0){rows.push((31,"Медленный режим…".into()));}}
         if !topics_only&&status_allows(status,"can_invite_users"){rows.extend([(32,"Создать пригласительную ссылку…".into()),(33,"Мои пригласительные ссылки…".into()),(35,"Заявки на вступление…".into())]);if creator{rows.push((34,"Ссылки всех администраторов…".into()));}}
-        if !topics_only&&(creator||status["@type"]=="chatMemberStatusAdministrator")&&self.model.borrow().selected().is_some_and(|c|c.supergroup!=0){rows.push((36,"Последние действия…".into()));}
+        if !topics_only&&(creator||status["@type"]=="chatMemberStatusAdministrator")&&self.model.borrow().selected().is_some_and(|c|c.supergroup!=0){rows.push((36,"Последние действия…".into()));rows.push((37,"Статистика Telegram…".into()));}
         if self.forum_active() && status_allows(status,"can_manage_topics"){
             if topics_only{rows.clear();}
             rows.extend([(20,"Создать тему…".into()),(21,"Переименовать тему…".into()),(22,"Открыть / закрыть тему…".into()),(23,"Закрепить / открепить тему…".into()),(24,"Удалить тему…".into()),(25,"Переместить закреплённую тему…".into())]);
@@ -249,6 +280,7 @@ impl App {
             20=>{if let Some(name)=self.gprompt("Новая тема","Название",128){self.group_request(json!({"@type":"createForumTopic","chat_id":chat,"name":name,"is_name_implicit":false,"icon":{"@type":"forumTopicIcon","color":0x6fb9f0,"custom_emoji_id":"0"}}),"topic_changed",json!({"chat":chat}));}},
             21..=25=>self.topic_management(chat,choice),
             30..=36=>self.admin_menu_action(chat,choice,status),
+            37=>self.chat_stats_open(),
             _=>{}
         }
     }
@@ -308,6 +340,14 @@ impl App {
     pub unsafe fn group_event(&self,v:&Value)->bool{
         let ex=&v["@extra"];if ex["op"]!="group_ui"{return false}
         let Some(me)=self.group_account()else{return true};if number(&ex["me"])!=me||ex["profile"].as_str()!=self.profile().as_ref().map(|p|p.id.as_str()){return true}
+        if ex["kind"]=="sender_probe"{
+            let chat=number(&ex["chat"]);let mut m=self.model.borrow_mut();m.group_state.sender_probe_pending.remove(&chat);
+            if v["@type"]=="chatMessageSenders"{
+                let count=v["senders"].as_array().into_iter().flatten().filter(|s|s["needs_premium"]!=true&&sender(&s["sender"]).is_some()).filter_map(|s|sender(&s["sender"])).collect::<std::collections::BTreeSet<_>>().len();
+                if m.group_state.sender_choices.len()>=128&&!m.group_state.sender_choices.contains_key(&chat){if let Some(old)=m.group_state.sender_choices.iter().min_by_key(|(_,(_,at))|*at).map(|(id,_)|*id){m.group_state.sender_choices.remove(&old);}}
+                m.group_state.sender_choices.insert(chat,(count,std::time::Instant::now()));
+            }drop(m);self.input_visible();self.redraw();return true
+        }
         if v["@type"]=="error"{
             if ex["kind"]=="create_public"{
                 self.alert("Чат создан закрытым, но публичный адрес не установлен. Участники не приглашены; проверь адрес через управление чатом.");
@@ -517,7 +557,7 @@ impl App {
                 let rows=candidates.iter().enumerate().map(|(i,s)|{
                     let (channel,id)=sender(&s["sender"]).unwrap();(i+1,format!("{} · {}",self.group_identity_title(channel,id),if channel{"От имени чата"}else{"Личный профиль"}))
                 }).collect::<Vec<_>>();
-                if rows.is_empty(){self.alert("Нет доступных отправителей.");return true}
+                if rows.len()<2{self.model.borrow_mut().group_state.sender_choices.insert(chat,(rows.len(),std::time::Instant::now()));self.input_visible();self.redraw();return true}
                 let n=self.gmenu(&rows);let Some(s)=n.checked_sub(1).and_then(|i|candidates.get(i))else{return true};
                 let (is_chat,id)=sender(&s["sender"]).unwrap();
                 if self.model.borrow().current_id()==Some(chat)&&self.approve("Отправлять от имени…", &self.group_identity_title(is_chat,id),"Выбрать"){
@@ -546,7 +586,7 @@ impl App {
             },
             "scope_chat"=>{
                 let key=number(&ex["scope"]) as i32;
-                let scope=self.model.borrow().group_state.scopes.get(&key).cloned();
+                let scope={let mut m=self.model.borrow_mut();m.group_state.scope_pending.remove(&key);m.group_state.scopes.get(&key).cloned()};
                 if let Some(scope)=scope.filter(|s|v["@type"]=="chat"&&number(&v["id"])==s.chat){
                     self.model.borrow_mut().chat_update(v);self.open_scope_at(scope,number(&ex["anchor"]));
                 }

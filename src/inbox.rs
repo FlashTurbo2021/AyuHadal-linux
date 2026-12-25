@@ -20,9 +20,10 @@ fn error_text(v: &Value) -> &'static str {
         _ => "Telegram отклонил запрос. Проверь введённые данные или повтори позже.",
     }
 }
+#[path="inbox_dirty.rs"] mod dirty;
 impl App {
     pub fn load_chats(&self, force: bool) {
-        if !self.model.borrow().ready || self.loading.get() || (!force && self.done.get()) {
+        if !self.model.borrow().ready {
             return;
         }
         if self.model.borrow().bot {
@@ -35,11 +36,28 @@ impl App {
             }
             return;
         }
-        let folder = self.model.borrow().folders.active;
-        self.loading.set(self.send(json!({"@type":"loadChats","chat_list":folders::list(folder),"limit":60,"@extra":{"op":"load","folder":folder}})));
+        let next={self.model.borrow_mut().folders.begin_load(force,Instant::now())};let Some((folder,token))=next else{self.folder_load_flags();return};
+        if !self.send(json!({"@type":"loadChats","chat_list":folders::list(folder),"limit":60,"@extra":{"op":"load","folder":folder,"token":token}})){
+            self.model.borrow_mut().folders.finish_load(folder,token,folders::LoadState::Failed);
+        }
+        self.folder_load_flags();
     }
+    fn load_archive_preview(&self,force:bool){
+        let token={let mut m=self.model.borrow_mut();if !m.ready||m.bot||m.demo{return}m.folders.begin_archive_preview(force,Instant::now())};
+        let Some(token)=token else{return};
+        if !self.send(json!({"@type":"loadChats","chat_list":folders::list(-1),"limit":3,"@extra":{"op":"load","folder":-1,"token":token}})){
+            self.model.borrow_mut().folders.finish_load(-1,token,folders::LoadState::Failed);
+        }
+    }
+    pub(crate) fn folder_load_flags(&self){let state=self.model.borrow().folders.load_state();self.loading.set(state.pending());self.done.set(state.done());}
+    pub(crate) unsafe fn folder_load_tick(&self){
+        let (active,archive)={let mut m=self.model.borrow_mut();let old=m.folders.archive_revision();let active=m.folders.expire_loads(Instant::now());(active,old!=m.folders.archive_revision())};
+        if active{self.folder_load_flags();self.model.borrow_mut().folders.restore_first=None;}
+        if active||archive{self.left_redraw();}
+    }
+
     pub unsafe fn refresh(&self) {
-        if self.resume.borrow().load_failed{if let Some(p)=self.profile(){let me=self.model.borrow().me;self.restore_session(&p,me);if self.resume.borrow().load_failed{return}self.recall();}return}
+        if self.session_loading(){return}if self.resume.borrow().load_failed{if let Some(p)=self.profile(){let me=self.model.borrow().me;self.restore_session(&p,me,true);}return}
         if self.model.borrow().demo {
             return;
         }
@@ -48,6 +66,7 @@ impl App {
             return;
         }
         self.load_chats(true);
+        self.load_archive_preview(true);
         let id = self.model.borrow().current_id();
         if id.is_some() {
             self.open_chat(None, id);
@@ -62,10 +81,11 @@ impl App {
         let _=old; // Open/close ownership is centralised; refresh is not a new open.
         if !bot{self.sync_open_chat(new);}
         let Some(id) = new else { return };if !bot&&self.resume.borrow().dev_archive.policy.access_revoked(id){return}
+        if !bot{self.sender_probe(id);}
         let mut m = self.model.borrow_mut();
         let idx = m.active;
         let c = &mut m.chats[idx];
-        c.read_error = false;
+        c.read_error = false;c.read_retry_at=None;c.read_failures=0;
         c.divider=if c.forum.active==0{(c.unread>0).then_some(c.boundary)}else if c.forum.active>0{c.forum.topics.iter().find(|t|t.id==c.forum.active&&t.unread>0).map(|t|t.read)}else{None};
         if use_cache&&!bot{
             let key=crate::nav_data::Key{chat:id,topic:c.forum.active};let view=self.nav_saved_view(key).unwrap_or_else(||c.position.map(|(row,y)|crate::nav_data::View{key,row,y,offset:0,latest:false}).unwrap_or(crate::nav_data::View::latest(key)));
@@ -238,7 +258,11 @@ impl App {
         if !reset && from != 0 && !c.recent.iter().any(|r| r.data.id == from) {
             return;
         }
-        if reset {c.recent.clear();}
+        // Preserve neighbouring rows when a partial reset response is tied to
+        // the existing contiguous range by an actual overlapping message ID.
+        let overlap=reset&&items.iter().any(|row|number(&row["chat_id"])==id&&c.recent.iter().any(|l|l.data.id==number(&row["id"])));
+        let retained_older=overlap&&c.has_more;
+        if reset&&!overlap{c.recent.clear();}
         let old = c.recent.len();
         c.paging = true;
         m.handle(v);
@@ -249,27 +273,28 @@ impl App {
                 anchor = Some((row.data.id, HEAD + 45));
             }
         }
-        if reset{c.newer=from!=0;if from==0{anchor=None;self.scroll.set(0);self.nav.suppress_read.set(false);}}
+        let known_tail=if c.forum.scope.is_some(){0}else if c.forum.active>0{c.forum.topics.iter().find(|t|t.id==c.forum.active).map_or(0,|t|t.last)}else{c.server_last_message};
+        let reached_tail=known_tail>0&&c.recent.last().is_some_and(|r|r.data.id==known_tail);
+        if reset{c.newer=from!=0&&!reached_tail;if from==0{anchor=None;self.scroll.set(0);self.nav.suppress_read.set(false);}}
         if forward {
-            c.newer = items.iter().any(|r| number(&r["id"]) > from);
+            c.newer = !reached_tail&&items.iter().any(|r| number(&r["id"]) > from);
         } else {
-            c.has_more = items.iter().any(|r| from == 0 || number(&r["id"]) < from);
+            c.has_more = retained_older||items.iter().any(|r| from == 0 || number(&r["id"]) < from)||(reset&&from>0&&!items.is_empty()&&c.recent.len()<10);
         }
         if c.recent.len()>135{let len=c.recent.len();let pos=anchor.and_then(|(id,_)|c.recent.iter().position(|r|r.data.id==id));let (start,end)=crate::nav_data::keep_window(len,135,forward||reset&&from==0,pos);if end<len{c.recent.truncate(end);c.newer=true;}if start>0{c.recent.drain(..start);c.has_more=true;}}
         if anchor.is_some_and(|(id,_)|!c.recent.iter().any(|r|r.data.id==id)){if let Some((id,y))=anchor{anchor=c.recent.iter().min_by_key(|r|r.data.id.abs_diff(id)).map(|r|(r.data.id,y));}}
         c.anchor.set(anchor);
-        let retry = from == 0
-            && !items.is_empty()
-            && c.recent.len() < 10
-            && (reset || old < c.recent.len());
+        let retry = !forward && !items.is_empty() && c.has_more && c.recent.len()<10 && (reset || old<c.recent.len());
         drop(m);
         if retry {
             self.load_older();
         }
     }
     pub fn viewed(&self) {
-        if self.locked.get() || self.reading_filter_active() || self.nav.suppress_read.get() || self.contact_is_open() || self.panel.open()
+        if self.ui.borrow().history.pending() || self.locked.get() || self.reading_filter_active() || self.nav.suppress_read.get() || self.contact_is_open() || self.panel.open()
             || !self.active.get()
+            || unsafe{IsWindowVisible(self.hwnd)==0||IsIconic(self.hwnd)!=0}
+            || self.picker_open()
             || self.scroll.get() > 0
             || self.busy.get()
             || self.ui.borrow().zoom.is_some()
@@ -290,7 +315,7 @@ impl App {
             || c.anchor.get().is_some()
             || c.marked
             || c.read_pending.is_some()
-            || c.read_error
+            || c.read_error&&c.read_retry_at.is_none_or(|at|at>std::time::Instant::now())
             || c.real.as_ref().is_some_and(|d| self.invisible(d.id))
         {
             return;
@@ -304,6 +329,7 @@ impl App {
             return;
         };
         let msg = &last.data;
+        if !self.ui.borrow().hits.iter().any(|h|h.id==msg.id){return}
         let source = if c.forum.scope.as_ref().is_some_and(|s|!s.saved) {
             "messageSourceMessageThreadHistory"
         } else if c.forum.scope.is_some(){return}
@@ -313,7 +339,7 @@ impl App {
             "messageSourceChatHistory"
         };
         let topic = c.forum.active;
-        if self.send(json!({"@type":"viewMessages","chat_id":msg.chat_id,"message_ids":[msg.id],"source":{"@type":source},"force_read":false,"@extra":{"op":"view","chat":msg.chat_id,"id":msg.id,"topic":topic}})){c.read_pending=Some((msg.id,topic));}else{c.read_error=true;}
+        if self.send(json!({"@type":"viewMessages","chat_id":msg.chat_id,"message_ids":[msg.id],"source":{"@type":source},"force_read":false,"@extra":{"op":"view","chat":msg.chat_id,"id":msg.id,"topic":topic}})){c.read_pending=Some((msg.id,topic));}else{c.read_error=true;c.read_failures=c.read_failures.saturating_add(1);c.read_retry_at=Some(std::time::Instant::now()+std::time::Duration::from_secs(2u64<<c.read_failures.saturating_sub(1).min(4)));}
     }
     pub unsafe fn typing_event(&self) {
         if self.locked.get() || self.updating.get() || GetFocus() != self.editor {
@@ -347,7 +373,7 @@ impl App {
         };
         let me = number(&v["id"]);
         if me <= 0 || p.bot != (v["type"]["@type"] == "userTypeBot") {
-            self.disconnect();
+            if !self.disconnect(){return}
             self.reset_model("", false, false);
             self.alert("Тип сеанса не совпал с выбранным профилем. Открой подходящий профиль.");
             return;
@@ -373,16 +399,16 @@ impl App {
             }
         }
         crate::startup_timing::identified();
-        self.restore_session(&p, me);
+        self.restore_session(&p,me,false);
+    }
+    pub(crate) unsafe fn finish_identify(&self,p:&profiles::Profile,me:i64,retry:bool){
+        if self.profile().as_ref()!=Some(p)||self.model.borrow().me!=me{return}
         self.secret_restore_cleanup();
         self.request_text_limits();
         self.sync_notices();
         if let Err(e) = profiles::set_active(&p.id) {
             self.alert(&e);
         }
-        let scope=mcp_state::Session::load(&p,me,crate::date_ui::now());
-        self.targets.replace(scope.targets());
-        self.mcp_scope.replace(scope);
         if !p.bot {
             self.send(
                 json!({"@type":"createPrivateChat","user_id":me,"force":false,"@extra":"saved"}),
@@ -392,19 +418,29 @@ impl App {
             }
         }
         self.load_chats(true);
+        self.load_archive_preview(retry);
+        if retry&&self.resume.borrow().loaded{self.recall();}
     }
     unsafe fn event(&self, mut v: Value) {
+        if v["@extra"]["op"]=="sidebar_topics"{
+            self.model.borrow_mut().topic_update(&v);
+            config::clear_value(&mut v);
+            return;
+        }
         if self.secret_event(&mut v){return;}
         if self.recovery_reply_event(&v){return;}
         if self.chat_tabs_event(&v){config::clear_value(&mut v);return;}
         if self.reading_extras_event(&v){config::clear_value(&mut v);return;}
         if self.nav_unread_event(&v)||self.nav_restore_event(&v){return;}
         self.nav_invalidate_event(&v);
-        if matches!(v["@type"].as_str(),Some("updateNewMessage"|"updateMessageContent"|"updateDeleteMessages"|"updateMessageEdited"|"updateMessageInteractionInfo")){self.nav_preserve_anchor();}
+        if self.model.borrow().history_affects_layout(&v){self.nav_preserve_anchor();}
         if self.mcp_event(&v){config::clear_value(&mut v);return;}
+        if self.chat_stats_event(&v)||self.call_log_event(&v)||self.translation_event(&v)||self.notice_quick_reply_event(&v)||self.notice_sound_event(&v){return;}
         self.notice_metadata(&v);if self.notice_route_event(&v){return;}
+        if v["@type"]=="updateChatMessageSender"{let chat=number(&v["chat_id"]);self.model.borrow_mut().group_state.sender_choices.remove(&chat);}
         if self.account_event(&v)||self.call_event(&v){config::clear_value(&mut v);return;}
         if self.checklist_event(&v)||self.poll_voters_event(&v)||self.story_event(&v)||self.reader_media_event(&v){return;}
+        if self.miniapp_permission_event(&v){config::clear_value(&mut v);return;}
         self.live_location_event(&v);
         self.dev_archive_event(&v);
         self.file_tools_event(&v);
@@ -496,19 +532,21 @@ impl App {
             }
         }
         if ty == "localError" || ty == "closed" {
-            let label = self.profile().map(|p| p.name).unwrap_or_default();
-            if ty == "closed" {
-                profiles::clear_active();
-                self.disconnect();
-                self.reset_model("", false, false);
-            } else {
-                let info = v["text"]
-                    .as_str()
-                    .unwrap_or("Не удалось запустить Telegram.");
-                self.model.borrow_mut().status = info.into();
-                if !label.is_empty() {
-                    self.alert(info);
-                }
+            // Keep the retiring profile, editor and receipt book intact until
+            // the checkpoint is durable. A dead worker is not an ordinary
+            // network outage; sending is now explicitly disabled.
+            self.account_ui.worker_failed.set(true);
+            let saved=self.checkpoint().is_ok();
+            if ty=="closed"&&v["logged_out"]==true&&saved{
+                if self.disconnect(){profiles::clear_active();self.reset_model("",false,false);}
+            }else{
+                self.hide_notice();
+                let info=v["text"].as_str().unwrap_or("Поток Telegram завершился.");
+                let message=if saved{format!("{info} Данные сохранены. Нажми «Переподключить» или выбери профиль повторно.")}
+                    else{format!("{info} Не удалось сохранить данные на диск. Черновики остаются в открытом клиенте. Освободи место или восстанови доступ к папке, затем нажми «Переподключить».")};
+                self.model.borrow_mut().status=message.clone();
+                if self.profile().is_some(){self.alert(&message);}
+                self.redraw();
             }
             return;
         }
@@ -551,10 +589,13 @@ impl App {
             return;
         }
         if op == "load" {
-            if number(&extra["folder"]) == i64::from(self.model.borrow().folders.active) {
-                self.loading.set(false);
-                self.done.set(ty == "error" && v["code"] == 404);
-                if ty=="error" && v["code"]!=404 {self.model.borrow_mut().folders.restore_first=None;}
+            let folder=number(&extra["folder"]) as i32;let token=extra["token"].as_u64().unwrap_or(0);
+            let state=if ty=="ok"{folders::LoadState::Ready}else if ty=="error"&&v["code"]==404{folders::LoadState::Exhausted}else{folders::LoadState::Failed};
+            let (active,preview)={let mut m=self.model.borrow_mut();let preview=m.folders.is_archive_preview(folder,token);(m.folders.finish_load(folder,token,state),preview)};
+            if active{self.folder_load_flags();if state.failed(){self.model.borrow_mut().folders.restore_first=None;}
+                // A successful page can contain only chats filtered out of the
+                // current local view. Establish the 404 boundary before saying empty.
+                if state==folders::LoadState::Ready&&(preview||self.model.borrow().chats.iter().all(|c|!c.real.as_ref().is_some_and(|d|d.kind!="secret"&&(c.list_order(folder)>0||folder==0&&d.kind=="saved"&&!c.archived())))){self.load_chats(false);}
             }
             return;
         }
@@ -562,9 +603,8 @@ impl App {
             let old = self.model.borrow().folders.active;
             self.model.borrow_mut().handle(&v);
             if old != self.model.borrow().folders.active {
-                self.loading.set(false);
-                self.done.set(false);
-                self.load_chats(true);
+                self.folder_load_flags();
+                self.load_chats(false);
             }
             return;
         }
@@ -583,6 +623,7 @@ impl App {
         if op == "sponsored" && ty == "sponsoredMessages" {
             let mut m = self.model.borrow_mut();
             if let Some(&i) = m.ids.get(&id) {
+                if i==m.active{m.history_version=m.history_version.wrapping_add(1);}
                 m.chats[i].sponsored =
                     v["messages"]
                         .as_array()
@@ -627,6 +668,7 @@ impl App {
         self.gallery_reconcile();
         if reconnect {
             self.retry_page();
+            self.load_archive_preview(true);
         }
         if !failed.is_empty() {
             for f in failed {
@@ -698,21 +740,30 @@ impl App {
         }
     }
     pub unsafe fn drain(&self) {
+        if self.session_loading(){return}
         let Some(wake)=self.session.borrow().as_ref().map(|s|s.wake.clone())else{return};
-        let slice=std::time::Instant::now();let mut changed=false;let mut structural=false;let mut header=false;let mut count=0;
+        let slice=std::time::Instant::now();let mut changed=false;let mut count=0;
+        let mut paint=dirty::Dirty::default();let mut ordering=dirty::OrderBatch::default();
+        let (before_filter,before_archive)={let m=self.model.borrow();(m.filter_revision(),m.folders.archive_revision())};
         let mut coalescer=crate::wake_data::Coalescer::default();
         let mut apply=|v:Value|{if !self.session.borrow().as_ref().is_some_and(|s|std::sync::Arc::ptr_eq(&s.wake,&wake)){return}
-            changed=true;let typ=v["@type"].as_str().unwrap_or("");let op=v["@extra"]["op"].as_str().unwrap_or("");
-            if typ=="updateFile"||matches!(op,"download"|"cancel_download"|"autoload"|"autoload_cancel"){}else if matches!(typ,"updateChatAction"|"updateUserStatus"){header=true}else{structural=true}
+            changed=true;let probe=dirty::Probe::before(self,&v);let typ=v["@type"].as_str().unwrap_or("").to_owned();
             self.event(v);
+            probe.after(self,&typ,&mut paint,&mut ordering);
         };
         loop{if count>=96||count>0&&slice.elapsed()>=std::time::Duration::from_millis(6){break}
-            let item=self.session.borrow().as_ref().filter(|s|std::sync::Arc::ptr_eq(&s.wake,&wake)).and_then(|s|s.next_event());let Some(v)=item else{break};count+=1;if let Some(v)=coalescer.push(v){apply(v)}
+            let item=self.session.borrow().as_ref().filter(|s|std::sync::Arc::ptr_eq(&s.wake,&wake)).and_then(|s|s.next_event());let Some(v)=item else{break};count+=1;
+            // Do not pull one event beyond getMe while its local resume
+            // packet is loading. Keep the existing wake armed; the restore
+            // completion explicitly resumes this same bounded inbox.
+            if v["@extra"]=="me"{if let Some(old)=coalescer.finish(){apply(old)}apply(v);if self.session_loading(){break}continue}
+            if let Some(v)=coalescer.push(v){apply(v)}
         }
-        if let Some(v)=coalescer.finish(){apply(v);}drop(apply);
+        if let Some(v)=coalescer.finish(){apply(v);}drop(apply);if self.session_loading(){return}
         let exhausted=count>=96||count>0&&slice.elapsed()>=std::time::Duration::from_millis(6);
         if let Some(s)=self.session.borrow().as_ref().filter(|s|std::sync::Arc::ptr_eq(&s.wake,&wake)){s.finish_drain(self.hwnd,exhausted);}
         self.poll_draft_restore();self.archive_capture_poll();self.persist_aux_now();
+        if !exhausted{self.finish_restore_reconcile();}
         if !changed{return}
         self.pump_bot_restore();
         self.dev_archive_verify();
@@ -721,23 +772,36 @@ impl App {
         if self.resume.borrow().bot_revoked {
             let _ = self.flush_bot_cache();
         }
-        if !structural{if header{let g=self.geo.get();if self.contact_is_open(){self.redraw()}else{InvalidateRect(self.hwnd,&g.rect(g.side,0,g.w-g.side,HEAD),0);}}return}
-        let restore_more = {
-            let mut m = self.model.borrow_mut();
-            m.sort_live();
-            if let Some(first)=m.folders.restore_first {m.first=first;}
-            m.clamp_scroll(self.geo.get().h);
-            if let Some(first)=m.folders.restore_first{
-                if m.first==first || self.done.get(){m.folders.restore_first=None;false}else{true}
-            }else{false}
-        };
-        if restore_more && !self.loading.get(){self.load_chats(false);}
-        if self.nav.open.get() && !self.forum_active() {
-            self.show_topics(false);
+        let mut restore_more=false;{
+            let mut m=self.model.borrow_mut();
+            if ordering.full||!ordering.changed.is_empty(){if ordering.full{m.sort_live();}else{m.merge_live_order(&ordering.changed);}}
+            if before_filter!=m.filter_revision(){paint.left=true;paint.header=true;}
+            if before_archive!=m.folders.archive_revision(){paint.left=true;}
+            if paint.left||paint.full||m.folders.restore_first.is_some(){
+                if let Some(first)=m.folders.restore_first {m.first=first;}
+                m.clamp_scroll(self.geo.get().h);
+                if let Some(first)=m.folders.restore_first{if m.first==first||self.done.get(){m.folders.restore_first=None;}else{restore_more=true;}}
+            }
         }
-        self.reconcile_ui();
-        self.viewed();
-        self.input_visible();
-        InvalidateRect(self.hwnd, null(), 0);
+        if restore_more && !self.loading.get(){self.load_chats(false);}
+        if paint.active_work(){
+            if self.nav.open.get()&&!self.forum_active(){self.show_topics(false);}
+            self.reconcile_ui();
+            let current=self.model.borrow().current_id();if let Some(chat)=current{self.sender_probe(chat);}
+            self.input_visible();
+        }
+        if !paint.right&&(paint.active_work()||paint.history||paint.viewed){self.viewed();}
+        if paint.full{InvalidateRect(self.hwnd,null(),0);return}
+        let g=self.geo.get();let m=self.model.borrow();
+        if paint.left{InvalidateRect(self.hwnd,&g.rect(0,0,g.side,g.h),0);}else{
+            if paint.unread{InvalidateRect(self.hwnd,&g.rect(crate::sidebar_layout::RAIL,crate::sidebar_layout::FILTER_Y,g.side-crate::sidebar_layout::RAIL,crate::sidebar_layout::FILTER_H),0);}
+            if !paint.rows.is_empty()&&!self.nav.open.get()&&!m.find.active{let visible=((g.h-TOP).max(0)/crate::model::chat_row_height()+1)as usize;for (n,i) in m.filtered().skip(m.first).take(visible).enumerate(){if m.chats[i].real.as_ref().is_some_and(|d|paint.rows.contains(&d.id)){let y=TOP+n as i32*crate::model::chat_row_height();InvalidateRect(self.hwnd,&g.rect(0,y,g.side,crate::model::chat_row_height()),0);}}}
+        }
+        if paint.right{InvalidateRect(self.hwnd,&g.rect(g.side,0,g.w-g.side,g.h),0);return}
+        if paint.header{InvalidateRect(self.hwnd,&g.rect(g.side,0,g.w-g.side,HEAD),0);}
+        if paint.tabs{let height=self.pinned_height(&m)+self.chat_tabs_height(&m)+self.reading_filter_height(&m);if height>0{InvalidateRect(self.hwnd,&g.rect(g.side,HEAD,g.w-g.side,height),0);}}
+        if paint.history||paint.layout{InvalidateRect(self.hwnd,&self.history_region(&m),0);}
+        if paint.compose||paint.reconcile{let top=self.composer_bands(&m).sender_top;InvalidateRect(self.hwnd,&g.rect(g.side,top,g.w-g.side,g.h-top),0);}
+
     }
 }

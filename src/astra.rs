@@ -15,7 +15,7 @@ impl App{
         let topic=if m.is_forum(m.active){c.forum.active}else{0};if m.is_forum(m.active)&&topic<=0{return None}let topic_name=if topic>0{let t=c.forum.topics.iter().find(|t|t.id==topic&&!t.closed)?;scope::safe_label(&t.name,150)?}else{String::new()};let chat_name=scope::safe_label(&d.title,150)?;
         Some(Selection{chat:d.id,kind,topic,topic_name,chat_name,reply_possible:!m.bot&&!c.bot_dialog&&topic==0&&matches!(kind,scope::Kind::Private(peer) if peer>0&&peer!=m.me&&peer==d.id)})
     }
-    pub(crate) fn mcp_ready(&self)->Option<(profiles::Profile,i64)>{if self.locked.get(){return None}let p=self.profile()?;let m=self.model.borrow();if !m.ready||m.me<=0||m.demo||!self.mcp_scope.borrow().ready(&p,m.me){return None}Some((p,m.me))}
+    pub(crate) fn mcp_ready(&self)->Option<(profiles::Profile,i64)>{if self.locked.get(){return None}let p=self.profile()?;let m=self.model.borrow();if !m.ready||m.me<=0||m.demo||{let s=self.mcp_scope.borrow();!s.ready(&p,m.me)||s.saving()}{return None}Some((p,m.me))}
     pub(crate) fn mcp_save(&self,p:&profiles::Profile,next:scope::Store)->Result<(),String>{let result=self.mcp_scope.borrow_mut().commit(p,next);self.targets.replace(self.mcp_scope.borrow().targets());result}
     unsafe fn mcp_copy_token(&self,mut token:String){let button=modal::confirm(self.hwnd,"Новый ключ интеграции","Ключ одноразово доступен здесь. Скопировать его в буфер обмена для настройки переменной окружения HADAL_MCP_TOKEN указанного приложения? Не вставляй его в обычный чат, историю агенту или инструмент MCP. При утрате нажми «Продлить и сменить ключ».","Скопировать");if button&&!self.locked.get(){if mcp_state::copy_capability(self.hwnd,&token).is_err(){if !self.locked.get()&&modal::confirm(self.hwnd,"Нет безопасного копирования","Windows не смогла отключить историю или облачную синхронизацию буфера. Показать ключ только в этом локальном окне вместо копирования?", "Показать локально")&&!self.locked.get(){let mut detail=format!("HADAL_MCP_TOKEN:\n{token}\n\nКлюч не был скопирован. Введи его вручную в локальную конфигурацию интеграции.");modal::confirm(self.hwnd,"Локальный ключ интеграции",&detail,"Закрыть");config::wipe(&mut detail);}}}config::wipe(&mut token);}
     pub unsafe fn astra_action(&self,action:usize){if self.busy.get()||self.locked.get(){return}
@@ -41,11 +41,20 @@ impl App{
         self.busy.set(self.locked.get());InvalidateRect(self.hwnd,null(),0);
     }
     pub unsafe fn ipc(&self){let Some(msg)=self.endpoint.borrow().as_ref().and_then(|r|r.try_recv().ok())else{return};if msg.expired(){return}
+        if msg.value["op"]=="reply_notice_token"&&msg.value["version"]==1&&msg.value.as_object().is_some_and(|o|o.len()==3){
+            let done=msg.value["token"].as_str().is_some_and(|token|self.reply_system_notice(token));
+            msg.respond(json!({"activated":done}));return
+        }
+        if msg.value["op"]=="open_notice_token"&&msg.value["version"]==1&&msg.value.as_object().is_some_and(|o|o.len()==3){
+            let done=msg.value["token"].as_str().is_some_and(|token|self.open_system_notice(token));
+            msg.respond(json!({"activated":done}));return
+        }
+        if msg.value==json!({"op":"existing_window","version":1}){msg.respond(json!({"running":true}));return}
         if msg.value==json!({"op":"activate_existing_window","version":1}){self.tray_restore();msg.respond(json!({"activated":true}));return}
         self.mcp_receive(msg);
     }
     unsafe fn mcp_receive(&self,msg:bridge::Pending){
-        let Some((p,_me))=self.mcp_ready()else{msg.respond(fail("Hadal заблокирован, профиль не готов или журнал MCP недоступен."));return};let v=&msg.value;
+        let Some((p,_me))=self.mcp_ready()else{msg.respond(fail(if self.mcp_scope.borrow().saving(){"Журнал сохраняется. Отправка не выполнена; проверь статус ключа позже."}else{"Hadal заблокирован, профиль не готов или журнал MCP недоступен."}));return};let v=&msg.value;
         if v.as_object().is_none_or(|o|o.len()!=3||!o.keys().all(|k|matches!(k.as_str(),"name"|"arguments"|"capability"))){msg.respond(fail("Некорректный запрос интеграции."));return}
         let name=v["name"].as_str().unwrap_or("");let args=&v["arguments"];if !mcp::validate(name,args){msg.respond(fail("Обязательны разрешённые route и key; устаревшие псевдонимы не принимаются."));return}
         let Some(cap)=v["capability"].as_str().filter(|s|scope::token(s))else{msg.respond(fail("Нет действующего разрешения приложения."));return};let Ok(hash)=profiles::mcp_hash(cap)else{msg.respond(fail("Нет действующего разрешения приложения."));return};let at=now();let route=args["route"].as_str();let grant=self.mcp_scope.borrow().store.as_ref().and_then(|s|s.auth(&hash,route,at)).cloned();let Some(grant)=grant else{msg.respond(fail("Маршрут не принадлежит действующему разрешению этого профиля/приложения."));return};
@@ -83,17 +92,44 @@ impl App{
         let work=if pending.msg.value["name"]=="hadal_task_events"{let prefs=next.work.prefs.get(&pending.route.handle).cloned().unwrap_or_default();let Some(events)=crate::work_events::events(&args["events"])else{pending.msg.respond(fail("Некорректные данные события."));return};match prefs.route_body(&events){Ok(Some(value))=>Some(value),_=>{pending.msg.respond(fail("Настройки рабочего маршрута изменились; ничего не отправлено."));return}}}else{None};
         let body=work.as_ref().map(|(s,_)|s.as_str()).unwrap_or_else(||args["text"].as_str().unwrap_or(""));if !pending.reviewed&&(next.work.prefs.get(&pending.route.handle).is_some_and(|p|p.preview)||crate::work_events::possible_secret(body)){pending.msg.respond(fail("Требуется новый локальный предпросмотр; отправка отменена."));return}let mut text=if ask{format!("Астра · вопрос\n\n{body}\n\nОтветь именно через «Ответить» на это сообщение в течение 24 часов.")}else{format!("Астра\n\n{body}")};if text.encode_utf16().count()>self.text_limits().text{config::wipe(&mut text);pending.msg.respond(fail("Превышен лимит текста Telegram."));return}
         let Ok(fingerprint)=profiles::mcp_payload_hash(&pending.route.handle,key,ask,body)else{config::wipe(&mut text);pending.msg.respond(fail("Не удалось вычислить отпечаток операции."));return};if fingerprint!=pending.body_hash{config::wipe(&mut text);pending.msg.respond(fail("Содержание изменилось после проверки; отправка отменена."));return}if let Err(e)=next.reserve(&pending.route,key,&pending.seq,&fingerprint,ask,at){config::wipe(&mut text);pending.msg.respond(fail(e));return}if let Some((_,entries))=work{next.work.records.push(crate::work_events::EventRecord{route:pending.route.handle.clone(),key:key.to_owned(),entries});}
-        // Durable unknown is published before the first irreversible queue call.
-        // Crash at any later instruction cannot release this logical key.
-        if let Err(e)=self.mcp_scope.borrow_mut().commit(&p,next){config::wipe(&mut text);pending.msg.respond(fail(&e));return}
+        // Durably reserve unknown in the ordered journal worker before the
+        // first irreversible queue call. While saving, external MCP requests
+        // cannot observe tentative rows, and UI stays responsive.
         let mut req=network::text_request(pending.route.chat,&text,0);config::wipe(&mut text);req["topic_id"]=pending.route.topic_value();req["@extra"]=json!({"op":"mcp_send","txn":pending.seq,"chat":pending.route.chat,"topic":pending.route.topic});
-        let enqueued=if pending.msg.expired(){config::clear_value(&mut req);false}else{self.send(req)};if !enqueued{let _=self.mcp_scope.borrow_mut().fail_before_enqueue(&p,&pending.seq);pending.msg.respond(fail("Запрос не поставлен в очередь. Ключ сохранён; не повторяй его автоматически."));return}
-        self.mcp_scope.borrow_mut().live.insert(pending.seq.clone());pending.msg.respond(json!({"ok":true,"state":"queued","route":pending.route.handle,"duplicate":false}));
+        {let mut s=self.mcp_scope.borrow_mut();if s.pending_send.is_some(){config::clear_value(&mut req);pending.msg.respond(fail("Предыдущая отправка ещё сохраняется."));return}
+            match s.begin_async(&p,next,self.hwnd as isize){
+                Ok(revision)=>s.pending_send=Some(mcp_state::PendingSend{msg:Some(pending.msg),request:req,route:pending.route,txn:pending.seq,profile:p.id,me,revision,cancelled:false}),
+                Err(e)=>{config::clear_value(&mut req);pending.msg.respond(fail(&e));return}
+            }
+        }
+        self.mcp_writer_event();
     }
+    pub(crate) unsafe fn mcp_writer_event(&self){
+        let Some(p)=self.profile()else{return};
+        let (send,confirmed,error)={let mut s=self.mcp_scope.borrow_mut();let result=s.poll(&p,self.hwnd as isize);
+            if s.saving(){return}
+            let error=result.err().or_else(||s.error.clone());let confirmed=if error.is_none(){std::mem::take(&mut s.confirmed)}else{vec![]};
+            let send=if error.is_some()||s.pending_send.as_ref().is_some_and(|x|x.revision<=s.durable_revision()){s.pending_send.take()}else{None};
+            (send,confirmed,error)
+        };
+        for chat in confirmed{self.count_send(chat,false);}
+        let Some(mut send)=send else{return};let Some(msg)=send.msg.take()else{return};
+        let cap=msg.value["capability"].as_str().unwrap_or("");let hash=profiles::mcp_hash(cap).ok();let at=now();
+        let model_ok={let m=self.model.borrow();m.connected&&m.ready&&m.me==send.me&&m.ids.get(&send.route.chat).and_then(|i|m.chats.get(*i)).is_none_or(|c|{
+            !c.blocked&&(c.send_as.is_null()||crate::group_data::sender(&c.send_as)==Some((false,send.me)))&&!(send.route.topic>0&&c.forum.topics.iter().any(|t|t.id==send.route.topic&&(t.closed||scope::safe_label(&t.name,150).as_deref()!=Some(&send.route.topic_name))))
+        })};
+        let allowed=error.is_none()&&!send.cancelled&&!msg.expired()&&!self.locked.get()&&!self.busy.get()&&IsWindowEnabled(self.hwnd)!=0&&send.profile==p.id&&model_ok&&hash.as_ref().is_some_and(|hash|self.mcp_scope.borrow().store.as_ref().is_some_and(|s|s.auth(hash,Some(&send.route.handle),at)==Some(&send.route)));
+        if !allowed||!self.send(std::mem::take(&mut send.request)){
+            let _=self.mcp_scope.borrow_mut().fail_before_enqueue(&p,&send.txn,self.hwnd as isize);
+            msg.respond(fail(error.as_deref().unwrap_or("Запрос не поставлен в очередь. Ключ сохранён; не повторяй его автоматически.")));return
+        }
+        self.mcp_scope.borrow_mut().live.insert(send.txn.clone());msg.respond(json!({"ok":true,"state":"queued","route":send.route.handle,"duplicate":false}));
+    }
+
     pub unsafe fn mcp_event(&self,v:&Value)->bool{
         if self.work_link_event(v){return true}
         let op=v["@extra"]["op"].as_str().unwrap_or("");if op=="mcp_check"{self.mcp_check_event(v);return true}
-        let ty=v["@type"].as_str().unwrap_or("");let me=self.model.borrow().me;let pending_revoked={let mut s=self.mcp_scope.borrow_mut();let revoke=s.pending.as_ref().is_some_and(|p|p.route.pending_invalidated(v,p.msg.value["name"]=="hadal_ask",me));if revoke{s.pending.take()}else{None}};if let Some(p)=pending_revoked{p.msg.respond(fail("Условия маршрута изменились во время проверки."));}if op!="mcp_send"&&!matches!(ty,"updateMessageSendSucceeded"|"updateMessageSendFailed"|"updateDeleteMessages"|"updateNewMessage"|"updateMessageContent"|"updateMessageEdited"|"updateChatHasProtectedContent"|"updateChatMessageAutoDeleteTime"|"updateChatBlockList"){return false}
+        let ty=v["@type"].as_str().unwrap_or("");let me=self.model.borrow().me;let pending_revoked={let mut s=self.mcp_scope.borrow_mut();if let Some(send)=s.pending_send.as_mut(){if send.route.pending_invalidated(v,send.msg.as_ref().is_some_and(|m|m.value["name"]=="hadal_ask"),me){send.cancelled=true;}}let revoke=s.pending.as_ref().is_some_and(|p|p.route.pending_invalidated(v,p.msg.value["name"]=="hadal_ask",me));if revoke{s.pending.take()}else{None}};if let Some(p)=pending_revoked{p.msg.respond(fail("Условия маршрута изменились во время проверки."));}if op!="mcp_send"&&!matches!(ty,"updateMessageSendSucceeded"|"updateMessageSendFailed"|"updateDeleteMessages"|"updateNewMessage"|"updateMessageContent"|"updateMessageEdited"|"updateChatHasProtectedContent"|"updateChatMessageAutoDeleteTime"|"updateChatBlockList"){return false}
         let Some(p)=self.profile()else{return false};let mut s=self.mcp_scope.borrow_mut();if !s.ready(&p,me){return false}
         let at=now();let delivery=scope::Delivery::parse(v);
         let Some(store)=s.store.as_ref()else{return false};
@@ -108,14 +144,14 @@ impl App{
         }
         let mut next=store.clone();let mut changed=false;let mut confirmed=None;
         if op=="mcp_send"{let txn=v["@extra"]["txn"].as_str().unwrap_or("");if let Some(row)=next.by_txn_mut(txn).filter(|r|r.result==scope::Outcome::Unknown){let ty=v["@type"].as_str().unwrap_or("");if ty=="error"&&n(&v["@extra"]["chat"])==row.chat{row.result=scope::Outcome::Failed;changed=true}else if ty=="message"&&v["is_outgoing"]==true&&n(&v["chat_id"])==row.chat&&if row.topic>0{v["topic_id"]["@type"]=="messageTopicForum"&&n(&v["topic_id"]["forum_topic_id"])==i64::from(row.topic)}else{v["topic_id"].is_null()}{let id=n(&v["id"]);match v["sending_state"]["@type"].as_str(){Some("messageSendingStatePending") if id!=0=>{row.temp=id;s.early.consume(row);changed=true},Some("messageSendingStateFailed")=>{row.result=scope::Outcome::Failed;changed=true},None if v["sending_state"].is_null()&&id>0=>{row.result=scope::Outcome::Sent;row.final_id=id;changed=true},_=>{}}}if row.result==scope::Outcome::Sent{confirmed=Some(row.chat);}if row.result!=scope::Outcome::Unknown||row.temp==0&&!changed{s.live.remove(txn);s.early.clear(txn);}}}
-        else if let Some(d)=delivery{if let Some(row)=next.rows.iter_mut().find(|r|r.result==scope::Outcome::Unknown&&d.matches(r)){d.finish(row);if row.result==scope::Outcome::Sent{confirmed=Some(row.chat);}s.live.remove(&row.txn);s.early.clear(&row.txn);changed=true}else{let txns=next.rows.iter().filter(|r|r.result==scope::Outcome::Unknown&&r.chat==d.chat&&r.temp==0&&s.live.contains(&r.txn)).map(|r|r.txn.clone()).collect::<BTreeSet<_>>();s.early.record(d,txns);}}
-        else if v["@type"]=="updateDeleteMessages"&&v["from_cache"]==false{let chat=n(&v["chat_id"]);if let Some(ids)=v["message_ids"].as_array(){for row in &mut next.rows{if row.result==scope::Outcome::Unknown&&row.chat==chat&&row.temp!=0&&ids.iter().any(|id|n(id)==row.temp){row.result=scope::Outcome::Failed;s.live.remove(&row.txn);s.early.clear(&row.txn);changed=true;}if row.question&&row.chat==chat&&(!row.question_closed||row.answer.is_some())&&ids.iter().any(|id|row.final_id>0&&n(id)==row.final_id||row.answer_id>0&&n(id)==row.answer_id){row.wipe_answer();row.question_closed=true;changed=true;}}}}
-        else if matches!(ty,"updateMessageContent"|"updateMessageEdited"){let chat=n(&v["chat_id"]);let id=n(&v["message_id"]);if id>0{for row in &mut next.rows{if row.question&&row.chat==chat&&(row.final_id==id||row.answer_id==id)&&(!row.question_closed||row.answer.is_some()){row.wipe_answer();row.question_closed=true;changed=true;}}}}
-        else if (ty=="updateChatHasProtectedContent"&&v["has_protected_content"]==true)||(ty=="updateChatMessageAutoDeleteTime"&&n(&v["message_auto_delete_time"])>0)||(ty=="updateChatBlockList"&&!v["block_list"].is_null()){let chat=n(&v["chat_id"]);for row in &mut next.rows{if row.question&&row.chat==chat&&(!row.question_closed||row.answer.is_some()){row.wipe_answer();row.question_closed=true;changed=true;}}}
+        else if let Some(d)=delivery{if let Some(index)=next.delivery_index(&d){next.invalidate_index();let row=&mut next.rows[index];d.finish(row);if row.result==scope::Outcome::Sent{confirmed=Some(row.chat);}s.live.remove(&row.txn);s.early.clear(&row.txn);changed=true}else{let txns=next.rows.iter().filter(|r|r.result==scope::Outcome::Unknown&&r.chat==d.chat&&r.temp==0&&s.live.contains(&r.txn)).map(|r|r.txn.clone()).collect::<BTreeSet<_>>();s.early.record(d,txns);}}
+        else if v["@type"]=="updateDeleteMessages"&&v["from_cache"]==false{let chat=n(&v["chat_id"]);if let Some(ids)=v["message_ids"].as_array(){let indices=ids.iter().flat_map(|id|next.message_indices(chat,n(id))).collect::<BTreeSet<_>>();next.invalidate_index();for i in indices{let row=&mut next.rows[i];if row.result==scope::Outcome::Unknown&&row.chat==chat&&row.temp!=0&&ids.iter().any(|id|n(id)==row.temp){row.result=scope::Outcome::Failed;s.live.remove(&row.txn);s.early.clear(&row.txn);changed=true;}if row.question&&row.chat==chat&&(!row.question_closed||row.answer.is_some())&&ids.iter().any(|id|row.final_id>0&&n(id)==row.final_id||row.answer_id>0&&n(id)==row.answer_id){row.wipe_answer();row.question_closed=true;changed=true;}}}}
+        else if matches!(ty,"updateMessageContent"|"updateMessageEdited"){let chat=n(&v["chat_id"]);let id=n(&v["message_id"]);if id>0{let indices=next.message_indices(chat,id);next.invalidate_index();for i in indices{let row=&mut next.rows[i];if row.question&&row.chat==chat&&(row.final_id==id||row.answer_id==id)&&(!row.question_closed||row.answer.is_some()){row.wipe_answer();row.question_closed=true;changed=true;}}}}
+        else if (ty=="updateChatHasProtectedContent"&&v["has_protected_content"]==true)||(ty=="updateChatMessageAutoDeleteTime"&&n(&v["message_auto_delete_time"])>0)||(ty=="updateChatBlockList"&&!v["block_list"].is_null()){let chat=n(&v["chat_id"]);let indices=next.chat_indices(chat);next.invalidate_index();for i in indices{let row=&mut next.rows[i];if row.question&&row.chat==chat&&(!row.question_closed||row.answer.is_some()){row.wipe_answer();row.question_closed=true;changed=true;}}}
         else if next.accept_reply(v,at,me){changed=true}
-        if changed{next.clock=next.clock.max(at);if let Some(prev)=s.store.as_ref(){for row in &mut next.rows{if let Some(old)=prev.find(&row.route,&row.key){if row.result!=old.result||row.temp!=old.temp||row.final_id!=old.final_id||row.question_closed!=old.question_closed||row.answer_id!=old.answer_id{row.checked=next.clock.max(row.created);}}}}let persisted=s.commit(&p,next).is_ok();drop(s);if persisted{if let Some(chat)=confirmed{self.count_send(chat,false);}}}false
+        if changed{next.clock=next.clock.max(at);if let Some(prev)=s.store.as_ref(){for row in &mut next.rows{if let Some(old)=prev.find(&row.route,&row.key){if row.result!=old.result||row.temp!=old.temp||row.final_id!=old.final_id||row.question_closed!=old.question_closed||row.answer_id!=old.answer_id{row.checked=next.clock.max(row.created);}}}}let queued=s.begin_async(&p,next,self.hwnd as isize).is_ok();if queued{if let Some(chat)=confirmed{s.confirmed.push(chat);}}drop(s);self.mcp_writer_event();}false
     }
-    pub fn mcp_tick(&self){let mut s=self.mcp_scope.borrow_mut();s.sweep();let Some(p)=self.profile()else{return};let at=now();if let Some(store)=s.store.as_ref().filter(|store|store.journal_prune_due(at)){let mut next=store.clone();next.prune(at);let _=s.commit(&p,next);}}
+    pub fn mcp_tick(&self){let mut s=self.mcp_scope.borrow_mut();s.sweep();let Some(p)=self.profile()else{return};let at=now();if let Some(store)=s.store.as_ref().filter(|store|store.journal_prune_due(at)){let mut next=store.clone();next.prune(at);let _=s.begin_async(&p,next,self.hwnd as isize);}}
     pub fn queue_message(
         &self,
         chat: i64,

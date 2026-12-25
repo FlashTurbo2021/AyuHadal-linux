@@ -35,8 +35,7 @@ fn install_vc()->Result<(),String>{
 }
 pub fn ensure()->Result<(),String>{
  if !vc_ready(){if !ask("Отсутствует Microsoft Visual C++ Redistributable x64. Скачать официальный пакет, проверить подпись Microsoft и запустить установку с UAC?"){return Err("Установка отменена: необходим VC++ x64.".into())}install_vc()?;}
- if !media_ready(){if !ask("Отсутствует Windows Media Foundation. Windows 10/11 N/KN требует Media Feature Pack. Открыть системные дополнительные компоненты?"){return Err("Требуется Media Feature Pack.".into())}
- unsafe{let mut e:SHELLEXECUTEINFOW=std::mem::zeroed();e.cbSize=std::mem::size_of::<SHELLEXECUTEINFOW>()as u32;e.lpVerb=w!("open");e.lpFile=w!("ms-settings:optionalfeatures");e.nShow=SW_SHOWNORMAL;if ShellExecuteExW(&mut e)==0{return Err("Не удалось открыть дополнительные компоненты.".into())}}
- note("Установи Media Feature Pack в настройках. Нажми OK после установки; Hadal повторно проверит компоненты.");if !media_ready(){return Err("Media Feature Pack ещё недоступен. Заверши установку, перезагрузи Windows и повтори.".into())}}
+ // Media Foundation is optional: never block install or signed updates.
+ // Affected operations report the missing feature at the point of use.
  Ok(())
 }

@@ -181,8 +181,56 @@ pub fn display_with_dates(text:&str,fmt:&Value,revealed:&std::collections::BTree
     DisplayText{words,entities:mapped,concealed}
 }
 fn number_default(v:&Value)->i64 {number(v).unwrap_or_default()}
+// Telegram counts UTF-16 units. Find the changed byte span first, then
+// round outwards to whole Unicode scalars. UTF-16 scans cover each unchanged
+// range once; the inserted range is read once rather than re-encoding both
+// complete strings. No selection, IME or undo assumption is needed.
+fn units(s:&str)->i64{if s.is_ascii(){s.len()as i64}else{s.encode_utf16().count()as i64}}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(crate) struct Splice{pub(crate) left:i64,pub(crate) right:i64,pub(crate) end:i64,pub(crate) total:i64}
+fn splice(old:&str,text:&str)->Splice{
+    let mut prefix=old.as_bytes().iter().zip(text.as_bytes()).take_while(|(a,b)|a==b).count();
+    while !old.is_char_boundary(prefix)||!text.is_char_boundary(prefix){prefix-=1;}
+    let mut suffix=old.as_bytes()[prefix..].iter().rev().zip(text.as_bytes()[prefix..].iter().rev()).take_while(|(a,b)|a==b).count();
+    while !old.is_char_boundary(old.len()-suffix)||!text.is_char_boundary(text.len()-suffix){suffix-=1;}
+    let old_end=old.len()-suffix;let new_end=text.len()-suffix;
+    let left=units(&old[..prefix]);let right=left+units(&old[prefix..old_end]);let end=left+units(&text[prefix..new_end]);
+    Splice{left,right,end,total:end+units(&text[new_end..])}
+}
+// The editor owns its formattedText. Keep untouched entities and metadata in
+// place; only offsets/lengths actually affected by the scalar splice change.
+// Other callers can still use the copying API with one clone, not two.
+pub(crate) fn adjust_in_place(source:&mut Value,text:&str){adjust_in_place_verified(source,text,None)}
+/// The optional span comes only from comparison of both complete native
+/// prefix/suffix regions and exact UTF-16 boundaries (editor snapshot).
+pub(crate) fn adjust_in_place_verified(source:&mut Value,text:&str,verified:Option<Splice>){
+    if !source.is_object(){*source=json!({});}
+    let old=source["text"].as_str().unwrap_or_default();
+    let Splice{left,right,end,total}=verified.unwrap_or_else(||splice(old,text));
+    if let Some(entities)=source["entities"].as_array_mut(){
+        entities.retain_mut(|entity|{
+            let start=number_default(&entity["offset"]);let stop=start.saturating_add(number_default(&entity["length"]));
+            let (a,b)=if stop<=left{(start,stop)}else if start>=right{(start.saturating_add(end-right),stop.saturating_add(end-right))}else{
+                if matches!(entity["type"]["@type"].as_str(),Some("textEntityTypeCustomEmoji"|"textEntityTypeMentionName")){return false;}
+                (start.min(left),end.saturating_add(stop.saturating_sub(right).max(0)))
+            };
+            if b<=a||a<0||b>total{return false}
+            // Most entities preceding an edit are already exact integer TDLib
+            // values. No replacement/allocation occurs for them.
+            if entity["offset"].as_i64()!=Some(a){entity["offset"]=json!(a);}
+            if entity["length"].as_i64()!=Some(b-a){entity["length"]=json!(b-a);}
+            true
+        });
+    }else{source["entities"]=json!([]);}
+    if source["text"].as_str()!=Some(text){source["text"]=json!(text);}
+}
+pub fn adjust(source:&Value,text:&str)->Value{
+    let mut out=if source.is_object(){source.clone()}else{json!({})};
+    adjust_in_place(&mut out,text);out
+}
+#[cfg(test)]
 // Telegram counts UTF-16 units. Compute both splice boundaries on whole scalars.
-pub fn adjust(source: &Value, text: &str) -> Value {
+fn adjust_reference(source: &Value, text: &str) -> Value {
     let old = source["text"].as_str().unwrap_or_default();
     let mut out = if source.is_object() {
         source.clone()
@@ -538,5 +586,54 @@ mod format_selection_tests {
         assert!(e.iter().any(|e|e["type"]["custom_emoji_id"]==42));
         clear_styles(&mut f,0..1,None);
         assert!(!f["entities"].as_array().unwrap().iter().any(|e|e["type"]["@type"]=="textEntityTypeDateTime"));
+    }
+}
+
+#[cfg(test)]
+mod composer_splice_perf{
+    use super::*;
+    use std::{hint::black_box,time::{Duration,Instant}};
+    fn mixed(target:usize)->Value{
+        let row="Жирный 😀 сайт https://t.me/demo · скрыто 👩‍💻\n";
+        let length=row.encode_utf16().count();
+        let mut text=String::new();let mut entities=Vec::new();
+        for pos in (0..target).step_by(length){
+            text.push_str(row);
+            for (offset,n,kind) in [(0,6,"textEntityTypeBold"),(10,4,"textEntityTypeItalic"),(15,17,"textEntityTypeTextUrl"),(35,5,"textEntityTypeSpoiler")]{
+                let ty=if kind=="textEntityTypeTextUrl"{json!({"@type":kind,"url":"https://t.me/demo"})}else{json!({"@type":kind})};
+                entities.push(json!({"@type":"textEntity","offset":pos+offset,"length":n,"type":ty}));
+            }
+        }
+        json!({"@type":"formattedText","text":text,"entities":entities,"preview":{"isDisabled":true}})
+    }
+    fn pct(mut values:Vec<Duration>,p:usize)->u128{values.sort();values[(values.len()*p/100).min(values.len()-1)].as_nanos()}
+    #[test]fn scalar_splices_match_reference_for_insert_delete_paste_and_undo(){
+        for old in ["a😀b","🧑‍💻 abc \n🇷🇺","aaééé","한글 문자","á👍🏽x","😀😀😀",""]{
+            let len=old.encode_utf16().count();let fmt=json!({"text":old,"entities":[{"offset":0,"length":len,"type":{"@type":"textEntityTypeBold"}},{"offset":1,"length":2,"type":{"@type":"textEntityTypeCustomEmoji"}}],"preview":{"x":1}});
+            for (i,_) in old.char_indices().chain(std::iter::once((old.len(),'\0'))){
+                for insert in ["","漢","🚀","abc\n🇯🇵"]{
+                    let mut new=old.to_owned();new.insert_str(i,insert);
+                    assert_eq!(adjust(&fmt,&new),adjust_reference(&fmt,&new),"{old:?}/{i}/{insert}");
+                    let mut out=fmt.clone();adjust_in_place(&mut out,&new);assert_eq!(out,adjust_reference(&fmt,&new));
+                    let reference=adjust_reference(&out,old);adjust_in_place(&mut out,old);assert_eq!(out,reference);
+                }
+                if let Some(ch)=old[i..].chars().next(){let new=format!("{}{}",&old[..i],&old[i+ch.len_utf8()..]);assert_eq!(adjust(&fmt,&new),adjust_reference(&fmt,&new));}
+            }
+        }
+    }
+    #[test]fn benchmark_mixed_3k_10k_utf16_splice_p95_p99(){
+        for target in [3072,10240]{
+            let fmt=mixed(target);let old=fmt["text"].as_str().unwrap();
+            let positions=old.char_indices().map(|(i,_)|i).collect::<Vec<_>>();let center=positions[positions.len()/2];
+            let mut inserted=old.to_owned();inserted.insert_str(center,"Ж🙂");
+            let mut old_times=vec![];let mut new_times=vec![];
+            for _ in 0..250{
+                let mut candidate=fmt.clone();
+                let t=Instant::now();let reference=black_box(adjust_reference(black_box(&fmt),black_box(&inserted)));old_times.push(t.elapsed());
+                let t=Instant::now();adjust_in_place(black_box(&mut candidate),black_box(&inserted));new_times.push(t.elapsed());
+                assert_eq!(candidate,reference);
+            }
+            eprintln!("formatted {} UTF-16, {} entities: reference p95/p99 {} / {} ns; in-place {} / {} ns",old.encode_utf16().count(),fmt["entities"].as_array().unwrap().len(),pct(old_times.clone(),95),pct(old_times,99),pct(new_times.clone(),95),pct(new_times,99));
+        }
     }
 }

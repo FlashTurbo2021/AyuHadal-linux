@@ -136,6 +136,18 @@ impl Policy{
     pub fn access_revoked(&self,id:i64)->bool{self.chats.get(&id).is_some_and(|c|c.group.is_some_and(|g|self.groups.get(&g)==Some(&false)))}
     pub fn allowed(&self,id:i64)->bool{!crate::secret_data::is_secret(id)&&self.chats.get(&id).is_some_and(|c|c.ordinary&&!c.protected&&!c.ttl&&c.group.is_none_or(|g|self.groups.get(&g)==Some(&true)))}
     pub fn denied(&self,id:i64)->bool{crate::secret_data::is_secret(id)||self.chats.get(&id).is_some_and(|c|!c.ordinary||c.protected||c.ttl||c.group.is_some_and(|g|self.groups.get(&g)==Some(&false)))}
+    // Notification metadata only: membership is independent of permission to
+    // copy, archive, or show message details. Never use this for content access.
+    pub(crate) fn notice_cache_size(&self)->usize{self.chats.len().saturating_add(self.groups.len())}
+    pub fn notice_member(&self,id:i64)->bool{self.chats.get(&id).is_some_and(|c|(c.ordinary||crate::secret_data::is_secret(id))&&c.group.is_none_or(|g|self.groups.get(&g)==Some(&true)))}
+    pub fn notice_verification_request(&self,id:i64)->Option<Value>{
+        if id==0||self.access_revoked(id)||self.notice_member(id){return None}
+        match self.chats.get(&id).and_then(|c|c.group){
+            Some((true,g)) if g!=0=>Some(serde_json::json!({"@type":"getSupergroup","supergroup_id":g})),
+            Some((false,g)) if g!=0=>Some(serde_json::json!({"@type":"getBasicGroup","basic_group_id":g})),
+            _=>Some(serde_json::json!({"@type":"getChat","chat_id":id}))
+        }
+    }
     /// View-only protected content is not exportable; expiration/membership loss still revoke.
     pub fn view_denied(&self,id:i64)->bool{crate::secret_data::is_secret(id)||self.chats.get(&id).is_some_and(|c|!c.ordinary||c.ttl||c.group.is_some_and(|g|self.groups.get(&g)==Some(&false)))}
     pub fn verification_request(&self,id:i64)->Option<Value>{

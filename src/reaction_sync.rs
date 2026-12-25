@@ -11,13 +11,13 @@ impl OpenState{
     pub fn plan(&mut self,profile:&str,account:i64,desired:Option<i64>,now:Instant)->Option<OpenOp>{
         let identity=(profile.to_owned(),account);if self.context.as_ref()!=Some(&identity){let serial=self.serial;*self=Self{context:Some(identity),serial,..Self::default()};}
         if self.desired!=desired{self.desired=desired;self.failures=0;self.retry=None;}
-        if self.pending.is_some()||self.failures>=3||self.retry.is_some_and(|at|at>now){return None}
+        if self.pending.is_some()||self.retry.is_some_and(|at|at>now){return None}
         if self.opened==self.desired{return None}
         let (chat,opening)=if let Some(old)=self.opened{(old,false)}else{(self.desired?,true)};
         self.serial=self.serial.wrapping_add(1).max(1);let op=OpenOp{chat,opening,token:self.serial};self.pending=Some(op);Some(op)
     }
     pub fn complete(&mut self,token:u64,ok:bool,closed_inaccessible:bool,now:Instant){let Some(op)=self.pending.filter(|p|p.token==token)else{return};self.pending=None;
-        if ok||!op.opening&&closed_inaccessible{self.opened=if op.opening{Some(op.chat)}else{None};self.failures=0;self.retry=None;}else{self.failures=self.failures.saturating_add(1);self.retry=Some(now+Duration::from_secs(3));}
+        if ok||!op.opening&&closed_inaccessible{self.opened=if op.opening{Some(op.chat)}else{None};self.failures=0;self.retry=None;}else{self.failures=self.failures.saturating_add(1);self.retry=Some(now+Duration::from_secs(3u64.saturating_mul(1u64<<self.failures.saturating_sub(1).min(4))));}
     }
     pub fn is_open(&self,chat:i64)->bool{self.opened==Some(chat)&&self.desired==Some(chat)&&self.pending.is_none()}
 }
@@ -49,5 +49,6 @@ pub fn request(chat:i64,ids:&[i64])->Value{json!({"@type":"viewMessages","chat_i
     #[test]fn scroll_debounce_and_privacy_suspend(){let mut s=State::default();let a=scope(-55);let n=Instant::now();s.capture(a.clone(),[11,22]);s.sent(a.clone(),vec![11,22],n);s.capture(a.clone(),[22,33]);assert!(s.due(&a,n+Duration::from_secs(1)).is_none());assert_eq!(s.due(&a,n+Duration::from_secs(2)),Some(vec![22,33]));s.suspend();assert!(s.due(&a,n).is_some());}
     #[test]fn one_open_per_chat_even_on_f5_and_topic_switch(){let mut s=OpenState::default();let n=Instant::now();let a=s.plan("a",1,Some(-5),n).unwrap();assert!(a.opening);assert!(s.plan("a",1,Some(-5),n).is_none());s.complete(a.token,true,false,n);assert!(s.is_open(-5));for _ in 0..5{assert!(s.plan("a",1,Some(-5),n).is_none());}let close=s.plan("a",1,Some(-9),n).unwrap();assert!(!close.opening);assert_eq!(close.chat,-5);s.complete(close.token,true,false,n);let open=s.plan("a",1,Some(-9),n).unwrap();assert!(open.opening);s.complete(open.token,true,false,n);let ghost=s.plan("a",1,None,n).unwrap();assert!(!ghost.opening);s.complete(ghost.token,true,false,n);assert!(s.plan("a",1,None,n).is_none());}
     #[test]fn queue_failure_and_stale_ack_do_not_duplicate_open(){let mut s=OpenState::default();let n=Instant::now();let a=s.plan("a",1,Some(3),n).unwrap();s.complete(a.token+1,true,false,n);assert!(s.plan("a",1,Some(3),n).is_none());s.complete(a.token,false,false,n);assert!(s.plan("a",1,Some(3),n+Duration::from_secs(1)).is_none());let b=s.plan("a",1,Some(3),n+Duration::from_secs(3)).unwrap();s.complete(b.token,true,false,n);assert!(s.is_open(3));let c=s.plan("b",2,Some(3),n).unwrap();assert!(c.opening);assert_ne!(c.token,b.token);}
+    #[test]fn repeated_correlated_failures_recover(){let mut s=OpenState::default();let n=Instant::now();let mut t=n;for wait in [3,6,12,24,48]{let op=s.plan("a",1,Some(3),t).unwrap();s.complete(op.token,false,false,t);assert!(s.plan("a",1,Some(3),t+Duration::from_secs(wait-1)).is_none());t+=Duration::from_secs(wait);}let op=s.plan("a",1,Some(3),t).unwrap();s.complete(op.token,true,false,t);assert!(s.is_open(3));}
     #[test]fn no_read_request(){let r=request(-55,&[11,22]);assert_eq!(r["@type"],"viewMessages");assert_eq!(r["source"]["@type"],"messageSourceOther");assert_eq!(r["force_read"],false);assert_eq!(r["message_ids"],json!([11,22]));}
 }

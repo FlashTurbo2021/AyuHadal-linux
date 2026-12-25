@@ -3,16 +3,16 @@ use crate::{gdi::*, profiles::Settings, wall};
 use std::cell::RefCell;
 use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::*};
 
-const BG: u32 = 0x141414;
-const CARD: u32 = 0x222222;
+const BG: u32 = 0x1b1b1b;
+const CARD: u32 = 0x252525;
 const INK: u32 = 0xf5f5f5;
-const SOFT: u32 = 0xa2a2a2;
+const SOFT: u32 = 0xb5b5b5;
 const GAP: i32 = 12;
 const TILE: i32 = 180;
 const IMAGE: i32 = 130;
 const TOGGLE: i32 = TILE + 18;
 const ROW: i32 = 54;
-pub const CONTENT:i32=TOGGLE+8*(ROW+8)+35;
+pub const CONTENT:i32=TOGGLE+8*(ROW+8)+142;
 const CHOICES: [(u8, &str); 3] = [(1, "Волны"), (2, "Звёзды"), (0, "Без обоев")];
 
 fn bounds(x: i32, w: i32, i: i32) -> (i32, i32) {
@@ -25,7 +25,7 @@ pub fn hit(x: i32, y: i32, w: i32, mx: i32, my: i32) -> usize {
     if !(x..x + w).contains(&mx) {
         return 0;
     }
-    for (i,id) in [303,430,431,432,433,434,435,436].into_iter().enumerate(){
+    for (i,id) in [303,430,431,432,433,434,784,436].into_iter().enumerate(){
         let top=y+TOGGLE+i as i32*(ROW+8);
         if (top..top+ROW).contains(&my){return id}
     }
@@ -170,13 +170,13 @@ pub unsafe fn draw(p: &Pen, x: i32, y: i32, w: i32, s: Settings, hot: usize) {
         let selected = s.wallpaper == kind;
         let hover = hot == 300 + usize::from(kind);
         let border = if selected {
-            INK
+            0xa9a9a9
         } else if hover {
             0x686868
         } else {
             0x323232
         };
-        let d = if selected { 2 } else { 1 };
+        let d = 1;
         card(p, left, y, width, d, border);
         preview(p, left + 7, y + 7, width - 14, kind);
         // A static sample of incoming/outgoing chat bubbles, drawn only for visible cards.
@@ -208,8 +208,9 @@ pub unsafe fn draw(p: &Pen, x: i32, y: i32, w: i32, s: Settings, hot: usize) {
         );
     }
     let top = y + TOGGLE;
-    let fill = if hot == 303 { 0x292929 } else { CARD };
-    p.pill(x, top, w, ROW, 14, fill, BG);
+    let fill = if hot == 303 { 0x303030 } else { BG };
+    if hot==303{p.pill(x,top,w,ROW,10,fill,BG);}
+    p.fill(x+16,top+ROW,w-32,1,0x343434);
     p.text(
         x + 18,
         top,
@@ -233,14 +234,25 @@ pub unsafe fn draw(p: &Pen, x: i32, y: i32, w: i32, s: Settings, hot: usize) {
         track,
     );
     let theme=match s.theme{0=>"По Windows",1=>"Тёмная монохромная",_=>"Светлая монохромная"};
-    let scale=format!("{}%",s.text_scale);let sidebar=if s.sidebar_width==0{"Авто".into()}else{format!("{} DIP · сброс",s.sidebar_width)};
-    for (i,id,label,value) in [(1,430,"Тема",theme),(2,431,"Ширина канала",if s.wide_channel{"850 DIP"}else{"590 DIP"}),(3,432,"Размер текста",scale.as_str()),(4,433,"Ширина списка чатов",sidebar.as_str()),(5,434,"Ресурсный профиль",crate::visual_data::profile_label(s.resource_profile)),(6,435,"Режим сборки",if s.build_quiet{"Вкл. · без декодеров"}else{"Выкл. · скрыть в трей"}),(7,436,"Ось обычных чатов",if s.center_chats{"850 DIP по центру"}else{"Свободная ширина"})]{
-        let y=top+i*(ROW+8);let fill=if hot==id{0x292929}else{CARD};p.pill(x,y,w,ROW,14,fill,BG);p.text(x+18,y,w/2-18,ROW,label,BODY,INK,DT_LEFT);p.text(x+w/2,y,w/2-18,ROW,value,SUB,SOFT,DT_RIGHT);
+    let scale=format!("{}%",s.text_scale);let sidebar:String=if s.sidebar_width==0{"Авто".into()}else{"Вручную · сбросить".into()};
+    for (i,id,label,value) in [(1,430,"Тема",theme),(2,431,"Ширина постов",if s.wide_channel{"Широкая"}else{"Обычная"}),(3,432,"Размер текста",scale.as_str()),(4,433,"Ширина списка чатов",sidebar.as_str()),(5,434,"Расход ресурсов",crate::visual_data::profile_label(s.resource_profile)),(6,784,"Профили спокойной работы","Настроить…"),(7,436,"Расположение чатов",if s.center_chats{"По центру"}else{"На всю ширину"})]{
+        let y=top+i*(ROW+8);if hot==id{p.pill(x,y,w,ROW,10,0x303030,BG);}
+        p.text(x+18,y,w/2-18,ROW,label,BODY,INK,DT_LEFT);
+        p.text(x+w/2,y,(w/2-46).max(1),ROW,value,SUB,SOFT,DT_RIGHT);
+        p.text(x+w-36,y,28,ROW,"\u{e76c}",TINY_ICON,SOFT,DT_CENTER);
+        p.fill(x+16,y+ROW,w-32,1,0x343434);
+    }
+    let py=top+8*(ROW+8);let half=(w-12)/2;
+    for (i,title) in ["Обычная переписка","Посты канала"].into_iter().enumerate(){let xx=x+i as i32*(half+12);
+        p.pill(xx,py,half,96,12,CARD,BG);p.text(xx+5,py+4,half-10,23,title,SUB,INK,DT_CENTER);
+        let field_w=half-22;let field_x=xx+11;p.pill(field_x,py+32,field_w,54,6,0x151515,CARD);
+        if i==0{let inner=if s.center_chats{field_w*2/3}else{field_w};let bx=field_x+(field_w-inner)/2;let bubble=(inner/2).max(10);p.pill(bx+4,py+40,bubble-8,16,5,0x363636,0x151515);p.pill(bx+inner-bubble+4,py+63,bubble-8,16,5,0x454545,0x151515);}
+        else{let inner=if s.wide_channel{field_w-12}else{field_w*3/5};p.pill(field_x+(field_w-inner)/2,py+40,inner,38,5,0x363636,0x151515);}
     }
     let note=if !crate::visual_system::wallpaper_allowed(){"Обои на паузе в светлой / контрастной теме."}
         else if !crate::visual_system::motion_enabled(s.effective_motion()){"Без анимации: отключено в клиенте или Windows."}
         else{"Анимация на паузе, пока окно неактивно."};
-    p.text(x+3,top+8*(ROW+8),w-6,26,note,SUB,SOFT,DT_LEFT);
+    p.text(x+3,py+103,w-6,26,note,SUB,SOFT,DT_LEFT);
 }
 
 pub(crate) fn accessible_items(x:i32,y:i32,w:i32)->Vec<(usize,&'static str,[i32;4])>{
@@ -250,5 +262,5 @@ pub(crate) fn accessible_items(x:i32,y:i32,w:i32)->Vec<(usize,&'static str,[i32;
     }).collect::<Vec<_>>();
     out.extend([(303,"Анимация (с учётом Windows)",[x,y+TOGGLE,w,ROW]),
         (430,"Тема",[x,y+TOGGLE+ROW+8,w,ROW]),
-        (431,"Ширина канала",[x,y+TOGGLE+2*(ROW+8),w,ROW]),(432,"Размер текста",[x,y+TOGGLE+3*(ROW+8),w,ROW]),(433,"Ширина списка чатов",[x,y+TOGGLE+4*(ROW+8),w,ROW]),(434,"Ресурсный профиль",[x,y+TOGGLE+5*(ROW+8),w,ROW]),(435,"Режим сборки",[x,y+TOGGLE+6*(ROW+8),w,ROW]),(436,"Ось обычных чатов",[x,y+TOGGLE+7*(ROW+8),w,ROW])]);out
+        (431,"Ширина постов",[x,y+TOGGLE+2*(ROW+8),w,ROW]),(432,"Размер текста",[x,y+TOGGLE+3*(ROW+8),w,ROW]),(433,"Ширина списка чатов",[x,y+TOGGLE+4*(ROW+8),w,ROW]),(434,"Расход ресурсов",[x,y+TOGGLE+5*(ROW+8),w,ROW]),(784,"Профили спокойной работы",[x,y+TOGGLE+6*(ROW+8),w,ROW]),(436,"Расположение чатов",[x,y+TOGGLE+7*(ROW+8),w,ROW])]);out
 }

@@ -76,6 +76,8 @@ fn uninstall_inner(root:PathBuf,profile:PathBuf,offline_only:bool)->Result<Strin
  let receipt=if let Some(r)=existing.filter(|r|r.version==version){r}else{if offline_only{return Err("Не совпала локальная запись владения; файлы сохранены.".into())}let r=verify_official(version)?;runtime_ownership::publish(&root,&r)?;r};
  let (removed,preserved)=remove_verified_runtime(&root,&receipt)?;
  let links=shortcuts::remove_managed(&root);
+ let startup=crate::autostart::remove_managed(&exe);
+ let _=crate::toast_shell::unregister(&exe);
  // Keep the ownership receipt for an interrupted deletion or preserved
  // foreign members. Otherwise delete just the exact, recognized record.
  let launcher_removed=if links.is_ok(){crate::install_integration::unregister(&root)?}else{false};
@@ -84,8 +86,9 @@ fn uninstall_inner(root:PathBuf,profile:PathBuf,offline_only:bool)->Result<Strin
    if Ownership::decode(&bytes).as_ref()==Some(&receipt){delete_handle(&f)?;}
   }
  }
+ let startup_msg=match startup{Ok(true)=>" Автозапуск этой копии отключён.".into(),Ok(false)=>String::new(),Err(e)=>format!(" Автозапуск не изменён: {e}")};
  let link_msg=match links{Ok(n)=>format!("Своих ярлыков удалено: {n}.{}",if launcher_removed{""}else{" Windows оставила проверенную программу обслуживания в локальном кэше; запись Installed Apps удалена."}),Err(e)=>format!("Не все ярлыки удалены: {e}. Чужие не изменены.")};
- Ok(format!("Удалено проверенных файлов: {removed}. {link_msg}\nПрофили, сессии и пользовательские файлы сохранены.{}",
+ Ok(format!("Удалено проверенных файлов: {removed}. {link_msg}{startup_msg}\nПрофили, сессии и пользовательские файлы сохранены.{}",
   if preserved.is_empty(){String::new()}else{format!("\nНе принадлежат этому релизу, сохранены: {}.",preserved.join(", "))}))
 }
 

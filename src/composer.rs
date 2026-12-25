@@ -43,8 +43,38 @@ pub(crate) fn prepare_upload_worker(path:String,temp:Option<std::sync::Arc<paste
         let can_photo=kind!=Kind::Document&&caps.allows(kind);
         let can_convert=crate::media_input::video_demuxer(&path).is_some()&&temp.is_none()&&caps.allows(Kind::Video);
         if !can_photo&&!can_convert&&!caps.allows(Kind::Document){return Err("Этот тип вложения запрещён в чате.".into())}
-        Ok(Upload{path,name,photo:can_photo,can_photo,temp,kind,info,spoiler:false,strip_metadata:false,conversion:None,recent_lock:Some(lock),recent_digest:None})
+        Ok(Upload{path,name,photo:can_photo,can_photo,temp,kind,info,spoiler:false,strip_metadata:false,conversion:None,caption:None,recent_lock:Some(lock),recent_digest:None})
     }
+
+fn prepare_clean_metadata(mut batch:Vec<Upload>,cancel:&std::sync::atomic::AtomicBool)->Result<Vec<Upload>,String>{
+    let mut budget=0u64;
+    for f in &mut batch{
+        if !f.strip_metadata{continue}
+        if f.conversion.is_some(){return Err("Выбери один способ подготовки вложения.".into())}
+        f.verify_bytes()?;
+        let guard=f.recent_lock.as_ref().ok_or("Вложение не проверено.")?;
+        let bytes=guard.read_bounded(32*1024*1024,cancel)?;
+        let cleaned=crate::media_input::strip_metadata(&bytes).ok_or("Не удалось безопасно удалить метаданные; файл не отправлен.")?;
+        budget=budget.checked_add(cleaned.len()as u64).filter(|n|*n<=crate::resume_data::MAX_PROFILE_TEMP_BYTES).ok_or("Слишком большой объём временных вложений.")?;
+        let temp=crate::paste::snapshot_named_cancellable(&cleaned,&f.name,cancel)?;
+        f.verify_bytes()?;
+        f.path=temp.0.to_str().ok_or("Недопустимый путь.")?.to_owned();f.temp=Some(temp);f.strip_metadata=false;
+        f.recent_lock=Some(crate::file_tools::LockedFile::capture_temp(&f.path,f.temp.as_ref().ok_or("Временный файл недоступен.")?.clone())?);f.recent_digest=None;
+    }
+    if cancel.load(std::sync::atomic::Ordering::Acquire){return Err("Подготовка отменена.".into())}
+    Ok(batch)
+}
+#[cfg(test)]
+#[test]fn metadata_preparation_exact_locked_copy_and_cancel(){
+ use std::sync::atomic::AtomicBool;
+ let src=b"\xff\xd8\xff\xe1\0\x06Exif\xff\xe2\0\x06ICC!\xff\xfe\0\x06text\xff\xda\0\x04\x00\x00\x77\xff\xd9";
+ let temp=crate::paste::snapshot_named(src,"synthetic.jpg").unwrap();let path=temp.0.to_str().unwrap().to_owned();
+ let mut original=prepare_upload_worker(path.clone(),Some(temp),UploadCaps{allowed:[true;5]}).unwrap();original.strip_metadata=true;
+ let done=prepare_clean_metadata(vec![original.clone()],&AtomicBool::new(false)).unwrap();
+ assert_eq!(std::fs::read(&path).unwrap(),src);assert!(!done[0].strip_metadata);assert_ne!(done[0].path,path);done[0].verify_bytes().unwrap();
+ assert_eq!(std::fs::read(&done[0].path).unwrap(),crate::media_input::strip_metadata(src).unwrap());
+ assert!(prepare_clean_metadata(vec![original],&AtomicBool::new(true)).is_err());
+}
 
 impl App {
     pub unsafe fn compose_on(&self, msg: &Message, edit: bool) {
@@ -216,12 +246,12 @@ impl App {
                 let i = m.active;
                 if let Some(row) = m.chats[i].recent.last_mut() {
                     if let Some(id) = reply {
-                        row.data.reply = Some(actions::Reply {
+                        row.data.reply = Some(Box::new(actions::Reply {
                             id,
                             chat: 0,
                             quote: String::new(),
                             ..Default::default()
-                        });
+                        }));
                     }
                     if let Some(u) = upload {
                         let (width,height)=(u.info.width,u.info.height);
@@ -235,7 +265,7 @@ impl App {
                             path: u.path,
                             ..Default::default()
                         };
-                        row.data.attachment = Some(media::Attachment {
+                        row.data.attachment = Some(Box::new(media::Attachment {
                             thumb: (kind==crate::media_input::Kind::Photo).then(|| f.clone()),
                             file: f,
                             kind:kind.key().into(),
@@ -248,7 +278,7 @@ impl App {
                             sticker_set:0,
                             sticker_webp:false,
                             sticker_webm:false,sticker_tgs:false,speech:Default::default(),waveform:u.info.waveform.map(|v|media::decode_waveform(&crate::calls_data::b64_encode(&v))).unwrap_or_default(),emoji_sound:None,
-                        });
+                        }));
                         row.data.plain = false;
                     }
                 }
@@ -323,6 +353,7 @@ impl App {
             }
             .into(),
         )];
+        if ui.uploads.len()>1||ui.uploads.iter().any(|f|f.caption.is_some()){items.insert(0,(3,"Порядок и подписи вложений…".into()));}
         if ui.uploads.iter().any(|f|f.recent_lock.is_none()){items.push((2,"Проверить восстановленные вложения…".into()));}
         for (i,file) in ui.uploads.iter().enumerate(){
             let name=file.name.chars().take(24).collect::<String>();
@@ -350,8 +381,9 @@ impl App {
         self.busy.set(self.locked.get());
         if self.locked.get()||scope!=(self.profile(),self.model.borrow().current_id(),self.current_topic()){return}
         let mut ui = self.ui.borrow_mut();
-        if ui.uploads.len()!=originals.len()||ui.uploads.iter().zip(&originals).any(|(a,b)|!a.same_selection(b)){return}
+        if ui.uploads.len()!=originals.len()||ui.uploads.iter().zip(&originals).any(|(a,b)|!a.same_configuration(b)){return}
         if n == 2 {drop(ui);self.verify_restored_attachments();return;}
+        if n == 3 {drop(ui);self.album_editor();return;}
         if n == 1 {
             ui.split_files = !ui.split_files;
         }
@@ -391,10 +423,30 @@ impl App {
     }
     pub(crate) unsafe fn send_files_to(&self,chat:i64,files:&[Upload],body:&str,reply:Option<i64>,target:&serde_json::Value)->Result<(),String>{
         let original_files=files;
+        // Validate every caption and its exact destination before the first
+        // album is queued, so a later invalid item cannot send half a batch.
+        let original_format=self.ui.borrow().format.clone();let quoted=original_format["reply_quote"].clone();
+        let captions=crate::album_ui::captions(files,body,&original_format,self.text_limits().caption)?;
         let mut prepared=files.to_vec();
         let original_profile=self.profile();let original_topic=self.current_topic();
+        let original_text=get_text(self.editor);let original_mode=self.ui.borrow().send_mode;let original_split=self.ui.borrow().split_files;
+        let current=||{
+            if self.locked.get()||self.profile()!=original_profile||self.model.borrow().current_id()!=Some(chat)||self.current_topic()!=original_topic||!self.show_editor(){return false}
+            let ui=self.ui.borrow();
+            ui.reply==reply&&ui.send_mode==original_mode&&ui.split_files==original_split&&ui.format==original_format&&ui.uploads.len()==original_files.len()
+                &&ui.uploads.iter().zip(original_files).all(|(a,b)|a.same_configuration(b))&&get_text(self.editor)==original_text
+        };
+        let needs_preparation=prepared.iter().any(|f|f.strip_metadata||f.conversion.is_some());
+        // One cancellable worker prepares all metadata-stripped copies using
+        // the exact selected handles. No original file is modified, and no
+        // read/strip/write work occurs in the message/UI thread.
+        for f in &prepared{f.verify_bytes()?;}
+        if prepared.iter().any(|f|f.strip_metadata){
+            let batch=prepared;
+            prepared=crate::tgs::codec::progress_named(self,"Hadal · Подготовка вложений","Удаляю метаданные изображений. Исходные файлы не изменяются…",&current,move|cancel|prepare_clean_metadata(batch,cancel))?;
+            if !current(){return Err("Черновик, маршрут или профиль изменились. Копии не отправлены.".into())}
+        }
         for f in &mut prepared{
-            f.verify_bytes()?;
             if let Some(q)=f.conversion{
                 if f.temp.is_some()||self.locked.get()||!self.model.borrow().can_media(crate::media_input::Kind::Video){return Err("Подготовка видео недоступна.".into())}
                 let video=crate::tgs::codec::prepare(self,&f.path,q)?;
@@ -405,13 +457,14 @@ impl App {
                 f.name=format!("{}.mp4",Path::new(&f.name).file_stem().and_then(|s|s.to_str()).unwrap_or("video"));
                 f.info=video.info;f.temp=Some(video.file);f.kind=crate::media_input::Kind::Video;f.can_photo=true;f.photo=true;f.conversion=None;f.recent_lock=Some(crate::file_tools::LockedFile::capture_temp(&f.path,f.temp.as_ref().ok_or("Временный файл недоступен.")?.clone())?);f.recent_digest=None;
             }
-            if f.strip_metadata{
-                if !std::fs::metadata(&f.path).is_ok_and(|m|m.len()<=32*1024*1024){return Err("Изображение слишком большое для очистки метаданных.".into())}
-                let bytes=std::fs::read(&f.path).map_err(|_|"Не удалось прочитать изображение.")?;
-                let cleaned=crate::media_input::strip_metadata(&bytes).ok_or("Не удалось безопасно удалить метаданные; файл не отправлен.")?;
-                let temp=crate::paste::snapshot_named(&cleaned,&f.name)?;
-                f.path=temp.0.to_str().ok_or("Недопустимый путь.")?.to_owned();f.temp=Some(temp);f.strip_metadata=false;f.recent_lock=Some(crate::file_tools::LockedFile::capture_temp(&f.path,f.temp.as_ref().ok_or("Временный файл недоступен.")?.clone())?);f.recent_digest=None;
-            }
+
+        }
+        if needs_preparation{
+            if !current(){return Err("Черновик, маршрут или профиль изменились. Проверь вложения.".into())}
+            // Validate both the current originals and exact generated handles
+            // again immediately before giving any path to TDLib.
+            for f in original_files.iter().chain(prepared.iter()){f.verify_bytes()?;}
+            self.check_temp_budget(&prepared)?;
         }
         let files=&prepared;
         if !body.trim().is_empty() && files.first().is_some_and(|f|!f.actual_kind().caption()){
@@ -423,9 +476,10 @@ impl App {
         while start < files.len() {
             if self.locked.get()||self.profile()!=original_profile||self.model.borrow().current_id()!=Some(chat)||self.current_topic()!=topic{return Err("Профиль, чат или тема изменились.".into())}
             {let ui=self.ui.borrow();let expected=&original_files[start..];
-             if ui.uploads.len()!=expected.len()||ui.uploads.iter().zip(expected).any(|(a,b)|!a.same_selection(b)||a.photo!=b.photo||a.spoiler!=b.spoiler||a.strip_metadata!=b.strip_metadata||a.conversion!=b.conversion){return Err("Список вложений изменился. Проверь черновик и повтори отправку.".into())}}
+             if ui.uploads.len()!=expected.len()||ui.uploads.iter().zip(expected).any(|(a,b)|!a.same_configuration(b)){return Err("Список вложений изменился. Проверь черновик и повтори отправку.".into())}}
+            if self.ui.borrow().reply!=reply||self.composition_target(chat,reply).as_ref()!=Ok(target)||!self.validate_reply_quote(){return Err("Источник ответа или маршрут изменились. Проверь черновик.".into())}
             if !self.send_mode_valid(){return Err("Время запланированной отправки прошло.".into())}
-            if start==0&&body.encode_utf16().count()>self.text_limits().caption{return Err("Лимит подписи изменился.".into())}
+            if captions[start..].iter().any(|f|crate::text_data::source_text(f).encode_utf16().count()>self.text_limits().caption){return Err("Лимит подписи изменился.".into())}
             let kind=files[start].actual_kind();
             if !self.model.borrow().can_media(kind) {
                 return Err("Права на отправку изменились.".into());
@@ -440,14 +494,18 @@ impl App {
                     .take_while(|(i,f)|*i==0||kind.compatible(f.actual_kind()))
                     .count()
             };
+            if files[start..start+n].iter().any(|f|!self.model.borrow().can_media(f.actual_kind())){return Err("Права на отправку одного из вложений изменились.".into())}
             let mut seqs = Vec::new();
             let mut contents = Vec::new();
             let mut request = serde_json::Value::Null;
             for (i, file) in files[start..start + n].iter().enumerate() {
                 let actual=file.actual_kind();
-                let caption=if start+i==0&&actual.caption(){body}else{""};
+                let fmt=&captions[start+i];let caption=crate::text_data::source_text(fmt);
                 let mut book = self.book.borrow_mut();
-                let seq = match book.allocate_upload(chat, file.clone(), caption, reply) {
+                // The receipt owns its actual caption independently. Retrying
+                // this item in the editor must never duplicate it.
+                let mut receipt_file=file.clone();receipt_file.caption=None;
+                let seq = match book.allocate_upload(chat, receipt_file, caption, reply) {
                     Ok(seq) => seq,
                     Err(e) => {
                         for seq in seqs {
@@ -460,9 +518,9 @@ impl App {
                 seqs.push(seq);
                 let mut part=crate::media_input::request(chat,&file.path,caption,actual,file.info,file.spoiler&&actual.spoiler(),seq,reply.unwrap_or(0));
                 {
-                    let fmt=crate::rich::adjust(&self.ui.borrow().format,caption);
                     if !caption.is_empty(){part["input_message_content"]["caption"]["entities"]=fmt["entities"].clone();}
-                    book.format(seq,fmt);
+                    let mut receipt_fmt=fmt.clone();if !quoted.is_null(){receipt_fmt["reply_quote"]=quoted.clone();}
+                    book.format(seq,receipt_fmt);
                     book.destination(seq,chat,topic,target);
                 }
                 if n == 1 {
@@ -491,7 +549,10 @@ impl App {
             self.ui.borrow_mut().uploads.drain(..n);
             if start == 0 {
                 self.update_input(&wide(""));
-                self.ui.borrow_mut().format = serde_json::Value::Null;
+                let mut next=json!({"text":"","entities":[]});
+                if original_format["_hadal_send_route"].is_object(){next["_hadal_send_route"]=original_format["_hadal_send_route"].clone();}
+                if !quoted.is_null(){next["reply_quote"]=quoted.clone();}
+                self.ui.borrow_mut().format = next;
             }
             start += n;
         }

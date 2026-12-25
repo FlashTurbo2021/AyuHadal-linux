@@ -3,6 +3,7 @@
 use super::*;
 use crate::{dialogs::Message,media::Attachment,player::Player,transfers::Goal};
 use std::time::{Duration,Instant};
+use crate::audio_speed::Rate;
 pub const AUDIO_TIMER:usize=crate::timer_ids::AUDIO;
 static SOUND_SERIAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
 #[link(name="ole32")]
@@ -32,6 +33,7 @@ pub struct Inline {
     converted:Option<std::sync::Arc<crate::paste::Temporary>>,
     fallback_tried:bool,
     opened:bool,
+    rate:Rate,wanted_rate:Rate,resume_seek:Option<(f64,bool)>,voice:bool,
 }
 impl Inline{
     unsafe fn close(&mut self){
@@ -57,7 +59,7 @@ impl Inline{
         self.fallback_tried=true;
         let Some(path)=self.original.clone()else{self.error=why;return};
         self.close();
-        match crate::tgs::codec::PlaybackJob::start(path,false,ordinary){Ok(job)=>{self.fallback=Some(job);self.error.clear();},Err(e)=>self.error=e}
+        let job=if self.voice&&self.wanted_rate!=Rate::Normal{crate::tgs::codec::PlaybackJob::start_rate(path,self.wanted_rate,ordinary)}else{crate::tgs::codec::PlaybackJob::start(path,false,ordinary)};match job{Ok(job)=>{self.fallback=Some(job);self.error.clear();},Err(e)=>self.error=e}
     }
 }
 impl Drop for Inline{
@@ -169,9 +171,28 @@ impl App{
         // this emoji finishes. Only consume an explicitly routed response.
         consume
     }
+    unsafe fn audio_rate_menu(&self,msg:&Message,rect:[i32;4]){
+        if !self.ordinary_audio(msg.chat_id,msg.id){return}
+        let old=self.gallery.voice_rate.get();let profile=self.profile();let options=Rate::ALL.iter().enumerate().map(|(i,r)|(i+1,format!("{}{}",if *r==old{"✓ "}else{""},r.label()))).chain(std::iter::once((5,if self.gallery.voice_chain.get(){"✓ Воспроизводить следующие голосовые".into()}else{"Воспроизводить следующие голосовые".into()}))).collect::<Vec<_>>();
+        let geo=self.geo.get();let choice=popup::show(self.hwnd,&options,geo.s(rect[0]+rect[2]-110),geo.s(rect[1]+rect[3]));
+        if self.profile()!=profile||!self.ordinary_audio(msg.chat_id,msg.id)||self.locked.get(){return}
+        if choice==5{self.gallery.voice_chain.set(!self.gallery.voice_chain.get());self.redraw();return}
+        let Some(rate)=choice.checked_sub(1).and_then(|i|Rate::ALL.get(i)).copied()else{return};
+        self.gallery.voice_rate.set(rate);
+        if self.audio_requested(msg.chat_id,msg.id)&&self.audio_valid(){
+            let mut s=self.gallery.audio.borrow_mut();s.wanted_rate=rate;
+            if let Some(path)=s.original.clone(){
+                let old=s.player.as_ref().map(|p|{let (at,_)=p.time();(at*s.rate.factor(),p.playing())}).or(s.resume_seek).unwrap_or((0.,true));
+                let job=crate::tgs::codec::PlaybackJob::start_rate(path,rate,true);
+                match job{Ok(job)=>{if let Some(p)=s.player.as_ref(){if p.playing(){p.toggle();}}s.fallback=Some(job);s.resume_seek=Some(old);s.error.clear();SetTimer(self.hwnd,AUDIO_TIMER,180,None);},Err(e)=>s.error=e}
+            }
+        }
+        self.redraw();
+    }
     pub unsafe fn audio_action(&self,msg:&Message,rect:[i32;4],x:i32,y:i32){
         let Some(media)=msg.attachment.as_ref().filter(|a|a.is_audio())else{return};
         if self.model.borrow().stream||!self.media_visible(msg){return}
+        if media.kind=="voice"&&x>=rect[0]+rect[2]-55&&y>=rect[1]+rect[3]-18&&self.ordinary_audio(msg.chat_id,msg.id){self.audio_rate_menu(msg,rect);return}
         let current=self.audio_requested(msg.chat_id,msg.id);
         if current{
             // A pointer event can arrive before the idle reconcile timer.
@@ -196,7 +217,7 @@ impl App{
         {
             let mut s=self.gallery.audio.borrow_mut();
             s.requested=Some((msg.chat_id,msg.id));s.file=media.file.id;s.revision=self.transfer_revision(msg.chat_id,msg.id);
-            s.profile=self.profile().map(|p|p.id).unwrap_or_default();s.initially_ordinary=self.ordinary_audio(msg.chat_id,msg.id);
+            s.profile=self.profile().map(|p|p.id).unwrap_or_default();s.initially_ordinary=self.ordinary_audio(msg.chat_id,msg.id);s.voice=media.kind=="voice";s.wanted_rate=if s.voice&&s.initially_ordinary{self.gallery.voice_rate.get()}else{Rate::Normal};
         }
         SetTimer(self.hwnd,AUDIO_TIMER,180,None);
         self.attachment_action(msg,Goal::Listen);
@@ -207,7 +228,9 @@ impl App{
         let ordinary=self.ordinary_audio(msg.chat_id,msg.id);
         let mut s=self.gallery.audio.borrow_mut();s.close();s.error.clear();
         s.original=Some(path.to_owned());s.fallback_tried=false;s.opened=false;
-        if let Err(e)=s.open_player(self.hwnd,path){s.fallback(ordinary,e);}
+        if s.voice&&ordinary&&s.wanted_rate!=Rate::Normal{
+            match crate::tgs::codec::PlaybackJob::start_rate(path.into(),s.wanted_rate,true){Ok(job)=>s.fallback=Some(job),Err(e)=>s.error=e}
+        }else if let Err(e)=s.open_player(self.hwnd,path){s.fallback(ordinary,e);}
         if s.player.is_some()||s.fallback.is_some(){SetTimer(self.hwnd,AUDIO_TIMER,180,None);}
         let opened=s.player.is_some();s.opened=opened;drop(s);
         if opened{self.send(serde_json::json!({"@type":"openMessageContent","chat_id":msg.chat_id,"message_id":msg.id,"@extra":{"op":"audio_open","chat":msg.chat_id}}));}
@@ -231,9 +254,17 @@ impl App{
             else{match result{
                 Ok(tmp)=>{
                     let path=tmp.0.to_str().unwrap_or_default().to_owned();
-                    match s.open_player(self.hwnd,&path){Ok(())=>s.converted=Some(tmp),Err(e)=>s.error=e}
-                },Err(e)=>s.error=e,
+                    match s.open_player(self.hwnd,&path){Ok(())=>{s.converted=Some(tmp);s.rate=s.wanted_rate;},Err(e)=>s.error=e}
+                },Err(e)=>{s.error=e;s.wanted_rate=s.rate;s.resume_seek=None;if s.voice{self.gallery.voice_rate.set(s.rate);}}
             }}
+        }
+        if let Some((at,play))=s.resume_seek{if let Some(player)=s.player.as_ref(){let (_,len)=player.time();if len>0.&&s.fallback.is_none(){player.seek((at/s.rate.factor()).min(len));if !play&&player.playing(){player.toggle();}s.resume_seek=None;}}}
+        let next_voice=s.voice&&!emoji&&s.fallback.is_none()&&s.resume_seek.is_none()&&self.gallery.voice_chain.get()&&s.player.as_ref().is_some_and(|p|{let (at,len)=p.time();len>0.&&!p.playing()&&s.started.is_none()&&at>=len-0.15});
+        if next_voice{
+            drop(s);
+            let next={let m=self.model.borrow();m.selected().and_then(|c|c.recent.iter().skip_while(|r|r.data.id!=id).skip(1).find(|r|r.data.attachment.as_ref().is_some_and(|a|a.kind=="voice")&&!r.data.local_deleted&&!r.data.protected&&!r.data.restricted&&r.data.archive_safe)).map(|r|r.data.clone())};
+            self.audio_stop();if let Some(msg)=next.filter(|m|self.ordinary_audio(m.chat_id,m.id)){if let Some(a)=msg.attachment.as_ref(){let mut s=self.gallery.audio.borrow_mut();s.requested=Some((msg.chat_id,msg.id));s.file=a.file.id;s.profile=self.profile().map(|p|p.id).unwrap_or_default();s.revision=self.transfer_revision(msg.chat_id,msg.id);s.initially_ordinary=true;s.voice=true;s.wanted_rate=self.gallery.voice_rate.get();drop(s);SetTimer(self.hwnd,AUDIO_TIMER,180,None);self.attachment_action(&msg,Goal::Listen);}}
+            self.redraw();return
         }
         let failed=if let Some(player)=s.player.as_ref(){
             let (now,len)=player.time();
@@ -254,7 +285,7 @@ impl App{
         let (playing,time,duration,error,loading,converting)={
             let s=self.gallery.audio.borrow();
             if s.requested==Some((msg.chat_id,msg.id)){
-                let (now,len)=s.player.as_ref().map(|p|p.time()).unwrap_or_default();
+                let (now,len)=s.player.as_ref().map(|p|p.time()).unwrap_or_default();let (now,len)=(now*s.rate.factor(),len*s.rate.factor());
                 (s.player.as_ref().is_some_and(|p|p.playing()),now,if len>0.{len}else{item.duration as f64},
                     s.error.clone(),s.player.is_none()&&s.error.is_empty(),s.fallback.is_some())
             }else{(false,0.,item.duration as f64,String::new(),false,false)}
@@ -275,6 +306,7 @@ impl App{
                 let px=i*seek_w/count;let bw=((i+1)*seek_w/count-px-1).max(1);p.pill(left+px,y+27-bar/2,bw,bar,1,if px<done{t.accent}else{t.line},bg);}
         }
         p.text(left+seek_w+3,y+17,45,21,&stamp(if playing||time>0.{time}else{duration}),SMALL,t.secondary,DT_RIGHT);
-        p.text(left,y+h-17,room,16,if converting{"Нажми, чтобы отменить подготовку"}else if loading{"Нажми, чтобы отменить загрузку"}else{"Воспроизведение · позиция по полосе"},SMALL,t.secondary,DT_LEFT);
+        let rate_control=item.kind=="voice"&&self.ordinary_audio(msg.chat_id,msg.id);let footer_room=if rate_control{(room-50).max(1)}else{room};if rate_control{p.pill(x+w-52,y+h-20,48,18,8,t.field,bg);p.text(x+w-52,y+h-20,48,18,self.gallery.voice_rate.get().label(),SMALL,t.ink,DT_CENTER);}
+        p.text(left,y+h-17,footer_room,16,if converting{"Нажми, чтобы отменить подготовку"}else if loading{"Нажми, чтобы отменить загрузку"}else{"Воспроизведение · позиция по полосе"},SMALL,t.secondary,DT_LEFT);
     }
 }

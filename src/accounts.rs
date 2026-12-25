@@ -24,17 +24,14 @@ impl App {
         Ok(())
     }
     pub unsafe fn alert(&self, text: &str) {
+        #[cfg(test)] if crate::check::headless_popup_guard(){panic!("Unexpected alert in hidden scenario: {text}");}
         if self.locked.get(){return;}
         let prior = self.busy.replace(true);
-        MessageBoxW(
-            self.hwnd,
-            wide(text).as_ptr(),
-            w!("Hadal"),
-            MB_OK | MB_ICONINFORMATION,
-        );
+        modal::notice(self.hwnd,"Hadal",text);
         self.busy.set(prior);
     }
     pub fn send(&self, mut v: Value) -> bool {
+        if self.account_ui.worker_failed.get(){config::clear_value(&mut v);return false}
         // Secret conversations cannot be reached by the normal composer,
         // history/MCP route, forwarding, draft or media-cache entry points.
         if v["@extra"]["op"]!="secret_chat"&&["chat_id","from_chat_id"].iter().any(|k|crate::secret_data::is_secret(crate::live::number(&v[*k]))){config::clear_value(&mut v);return false;}
@@ -67,39 +64,41 @@ impl App {
         self.session.borrow().as_ref().map(|s| s.profile.clone())
     }
 
-    pub fn disconnect(&self) {
-        crate::startup_timing::clear();
-        crate::ui_bench::live_clear();
-        unsafe{self.reading_reset();}
+    pub fn disconnect(&self)->bool {
+        // The retiring transfer journal contains UNKNOWN, never an apparent
+        // success. Commit that final snapshot before we release the old UI.
+        self.transfer_retire_snapshot();
+        if self.resume.borrow().loaded{
+            if let Err(e)=unsafe{self.checkpoint()}{unsafe{self.alert(&format!("Не удалось сохранить профиль. Смена/выход отменены: {e}"));}return false}
+        }
+        crate::startup_timing::clear();crate::ui_bench::live_clear();
+        unsafe{KillTimer(self.hwnd,crate::timer_ids::SESSION_RESTORE);KillTimer(self.hwnd,crate::timer_ids::SAVE_ACK);self.reading_reset();}
         self.local_extras.borrow_mut().clear();
         self.story_reset();self.reader_media_disconnect();self.poll_voters_reset();self.checklist_reset();self.article_map_reset();
         self.live_location_retire();
         unsafe{self.secret_reset();}
-        self.call_reset_profile();
-        self.miniapp_stop();
+        self.call_reset_profile();self.miniapp_stop();
         unsafe{self.picker_close();self.audio_stop();}
         self.stickers.borrow_mut().reset_session();
-        self.contact_ui.replace(Default::default());
-        unsafe{KillTimer(self.hwnd,contacts::TIMER);}
-        self.transfer_retire_snapshot();
-        if self.resume.borrow().loaded {
-            let _ = unsafe { self.checkpoint() };
+        self.contact_ui.replace(Default::default());unsafe{KillTimer(self.hwnd,contacts::TIMER);self.notice_disconnect();}
+        let writer=self.retire_resume_writer();self.resume.replace(Default::default());
+        let old=self.session.borrow_mut().take();let mcp_profile=old.as_ref().map(|s|s.profile.clone());
+        self.ui.borrow_mut().reaction_sync=Default::default();self.login.set("");self.account_ui.clear();self.done.set(false);self.loading.set(false);self.targets.borrow_mut().clear();
+        let mut mcp=std::mem::take(&mut *self.mcp_scope.borrow_mut());mcp.pending_send.take();
+        let book=std::mem::take(&mut *self.book.borrow_mut());let network=old.map(|s|s.retire_with_uploads(book));
+        let previous=self.retiring.take();
+        // Keep the accepted writer and exact MCP journal alive. The same
+        // Session::spawn serialization now protects the old disk state too.
+        if previous.is_some()||network.is_some()||writer.is_some()||mcp.saving(){
+            let parts=std::sync::Arc::new(std::sync::Mutex::new(Some((previous,network,writer,mcp,mcp_profile))));
+            let work=parts.clone();let finish=|parts:std::sync::Arc<std::sync::Mutex<Option<(Option<std::thread::JoinHandle<()>>,Option<std::thread::JoinHandle<()>>,Option<crate::resume_writer::Retired>,crate::mcp_state::Session,Option<Profile>)>>>|{
+                let Some((previous,network,writer,mut mcp,profile))=parts.lock().unwrap_or_else(|e|e.into_inner()).take()else{return};
+                if let Some(t)=previous{let _=t.join();}if let Some(profile)=profile{if mcp.saving(){let _=mcp.flush(&profile);}}drop(mcp);
+                if let Some(writer)=writer{writer.finish();}if let Some(t)=network{let _=t.join();}
+            };
+            match std::thread::Builder::new().name("Hadal profile retirement".into()).spawn(move||finish(work)){Ok(thread)=>{self.retiring.replace(Some(thread));},Err(_)=>{finish(parts);}}
         }
-        unsafe {
-            self.notice_disconnect();
-        }
-        self.resume.replace(Default::default());
-        let old = self.session.borrow_mut().take();
-        self.ui.borrow_mut().reaction_sync=Default::default();
-        self.login.set("");self.account_ui.clear();
-        self.done.set(false);
-        self.loading.set(false);
-        self.targets.borrow_mut().clear();
-        self.mcp_scope.replace(Default::default());
-        let book=std::mem::take(&mut *self.book.borrow_mut());
-        if let Some(old)=old{
-            self.retiring.replace(Some(old.retire_with_uploads(book)));
-        }
+        true
     }
     pub fn show_editor(&self) -> bool {
         let ui = self.ui.borrow();
@@ -109,7 +108,17 @@ impl App {
             && ui.selected.is_empty()
             && ui.forward.is_empty()
     }
+    pub(crate) fn search_control_available(&self)->bool{
+        let m=self.model.borrow();(m.ready||m.demo)&&!self.locked.get()&&!self.panel.open()&&!(self.contact_is_open()&&self.contact_overlay())
+    }
+    pub(crate) unsafe fn sync_search_visibility(&self){
+        let show=self.search_control_available();
+        let style=GetWindowLongPtrW(self.search,GWL_STYLE)as u32;
+        if (style&WS_VISIBLE!=0)!=show{ShowWindow(self.search,if show{SW_SHOWNA}else{SW_HIDE});}
+        if !show&&GetFocus()==self.search{SetFocus(self.hwnd);}
+    }
     pub unsafe fn input_visible(&self) {
+        self.sync_search_visibility();
         self.visual_sync_axis();
         let show = self.show_editor();
         if !show && self.picker_open() && !self.pack_view_open() && self.ui.borrow().bot_social.reaction_target.is_none(){self.picker_close();}
@@ -147,7 +156,7 @@ impl App {
         self.loading.set(false);
         self.done.set(false);
         self.panel.reset();
-        ShowWindow(self.search, SW_SHOWNA);
+        ShowWindow(self.search, SW_HIDE);
         self.reset_interaction();
         self.files.borrow_mut().pictures.clear();
         self.files.replace(Default::default());
@@ -193,10 +202,10 @@ impl App {
     }
     pub unsafe fn connect(&self, p: Profile) {
         if !self.ensure_api_credentials(){return;}
-        if !self.leave_ready() {
+        if !self.leave_for_retire() {
             return;
         }
-        self.disconnect();
+        if !self.disconnect(){return}
         self.reset_model(&p.name, p.bot, false);
         crate::startup_timing::connect();
         if !p.bot{match profiles::qr_proxy_backup(&p,None){Ok(mut backup)=>{if let Some(rows)=backup.as_array_mut(){self.account_ui.qr_restore.replace(std::mem::take(rows));self.account_ui.qr_restore_boot.set(!self.account_ui.qr_restore.borrow().is_empty());}config::clear_value(&mut backup);},Err(e)=>self.alert(&format!("Не удалось прочитать защищённую резервную копию прокси. {e}"))}}
@@ -252,10 +261,10 @@ impl App {
             }
             3 => self.accounts(),
             4 | 7 => {
-                if !self.leave_ready() {
+                if !self.leave_for_retire() {
                     return;
                 }
-                self.disconnect();
+                if !self.disconnect(){return}
                 profiles::clear_active();
                 self.reset_model("", false, action == 4);
             }
@@ -282,6 +291,7 @@ impl App {
                         self.busy.set(false);
                         yes
                     } else { false };
+                    if self.background_suspend_consent().is_err(){self.alert("Не удалось отключить фоновые уведомления этого аккаунта. Повтори выход.");return}
                     self.call_stop();
                     if self.send(json!({"@type":"logOut","@extra":"logout"})) {
                         self.resume.borrow_mut().delete_bot_on_logout = delete;
@@ -404,6 +414,8 @@ pub struct AccountUi {
     pending:Cell<u64>,
     qr_pending:Cell<u64>,
     connection:Cell<&'static str>,
+    proxy_anchor:Cell<Option<(i32,i32)>>,
+    pub(crate) worker_failed:Cell<bool>,
     auth_recovery_pattern:RefCell<String>,
     force_phone:Cell<bool>,
     qr_switch:Cell<bool>,
@@ -416,8 +428,8 @@ pub struct AccountUi {
 }
 impl AccountUi {
     pub fn qr_active(&self)->bool{self.qr_mode.get()}
-    pub fn connection(&self)->&'static str{let s=self.connection.get();if s.is_empty(){"Подключение…"}else{s}}
-    fn clear(&self){self.qr.replace(None);self.qr_mode.set(false);self.pending.set(0);self.qr_pending.set(0);self.connection.set("");config::wipe(&mut self.auth_recovery_pattern.borrow_mut());self.auth_recovery_pattern.replace(String::new());self.force_phone.set(false);self.qr_switch.set(false);self.qr_restoring.set(false);self.qr_restore_failed.set(false);self.qr_restore_boot.set(false);self.qr_restore_login.set(false);if let Some(mut v)=self.qr_restore_inflight.take(){config::clear_value(&mut v);}for mut v in self.qr_restore.take(){config::clear_value(&mut v);}}
+    pub fn connection(&self)->&'static str{if self.worker_failed.get(){return "Переподключить"}let s=self.connection.get();if s.is_empty(){"Подключение…"}else{s}}
+    fn clear(&self){self.qr.replace(None);self.qr_mode.set(false);self.pending.set(0);self.qr_pending.set(0);self.connection.set("");self.proxy_anchor.set(None);self.worker_failed.set(false);config::wipe(&mut self.auth_recovery_pattern.borrow_mut());self.auth_recovery_pattern.replace(String::new());self.force_phone.set(false);self.qr_switch.set(false);self.qr_restoring.set(false);self.qr_restore_failed.set(false);self.qr_restore_boot.set(false);self.qr_restore_login.set(false);if let Some(mut v)=self.qr_restore_inflight.take(){config::clear_value(&mut v);}for mut v in self.qr_restore.take(){config::clear_value(&mut v);}}
 }
 static ACCOUNT_TOKEN:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
 impl App {
@@ -446,8 +458,11 @@ impl App {
         if self.send(req){if action.starts_with("qr_"){self.account_ui.qr_pending.set(token);}else{self.account_ui.pending.set(token);}true}else{self.alert("Не удалось отправить запрос Telegram. Проверь подключение.");false}
     }
     pub unsafe fn proxy_settings(&self){
+        let g=self.geo.get();self.proxy_settings_at(crate::sidebar_layout::RAIL,g.h-80);
+    }
+    pub unsafe fn proxy_settings_at(&self,x:i32,y:i32){
         let Some(p)=self.profile()else{self.alert("Сначала выбери профиль Telegram.");return;};
-        self.account_request(&p,"proxies",json!({"@type":"getProxies"}),false);
+        if self.account_request(&p,"proxies",json!({"@type":"getProxies"}),false){self.account_ui.proxy_anchor.set(Some((x,y)));}
     }
     pub unsafe fn device_settings(&self){
         let Some(p)=self.profile()else{return};
@@ -558,10 +573,13 @@ impl App {
             let q=&r["proxy"];let kind=proxy_kind(q).unwrap_or("Не поддерживается");
             items.push((3000+i,format!("{} · {}:{}{}",kind,label(&q["server"],80),crate::live::number(&q["port"]),if r["is_enabled"]==true{" · включён"}else{""})));
         }
-        let chosen=self.account_menu(&items);if !self.account_context(p,false){return}
+        let g=self.geo.get();let (x,y)=self.account_ui.proxy_anchor.take().unwrap_or((crate::sidebar_layout::RAIL,g.h-80));
+        let x=x.clamp(0,g.w.saturating_sub(1).max(0));let y=y.clamp(0,g.h.saturating_sub(1).max(0));
+        let old=self.busy.replace(true);let chosen=popup::show(self.hwnd,&items,g.s(x),g.s(y));self.busy.set(old||self.locked.get());
+        if !self.account_context(p,false){return}
         match chosen{
             1=>self.add_proxy(p),
-            2=>self.proxy_settings(),
+            2=>self.proxy_settings_at(x,y),
             4=>{if self.approve("Восстановить прокси?","Hadal сверит текущий список прокси с зашифрованной резервной копией предыдущего QR-входа и восстановит отсутствующие записи и выбранный активный прокси.","Восстановить"){self.account_ui.qr_restore_login.set(!self.model.borrow().ready);self.account_ui.qr_restoring.set(true);self.account_ui.qr_restore_boot.set(false);self.account_ui.qr_restore_failed.set(false);if !self.account_request(p,"qr_reconcile",json!({"@type":"getProxies"}),false){self.account_ui.qr_restoring.set(false);}}},
             3=>{if self.approve("Отключить прокси?","Hadal переключит соединение на прямое подключение к Telegram в выбранном профиле.","Отключить"){self.account_request(p,"disable",json!({"@type":"disableProxy"}),false);}},
             3000.. =>{
@@ -727,7 +745,7 @@ impl App {
     }
     unsafe fn qr_restart_closed(&self){
         let Some(p)=self.profile()else{return};let rows=self.account_ui.qr_restore.take();
-        self.disconnect();self.reset_model(&p.name,p.bot,false);
+        if !self.disconnect(){return}self.reset_model(&p.name,p.bot,false);
         self.account_ui.qr_restore.replace(rows);self.account_ui.qr_restoring.set(true);self.account_ui.qr_restore_login.set(true);self.account_ui.force_phone.set(true);
         match Session::spawn(self.hwnd as isize,p,&self.retiring){
             Ok(s)=>{self.session.replace(Some(s));},Err(e)=>{self.account_ui.clear();self.alert(&e);}

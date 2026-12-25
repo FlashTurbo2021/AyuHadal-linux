@@ -56,6 +56,9 @@ pub struct Book {
 }
 
 impl Book {
+    pub(crate) fn scope_keys(&self,out:&mut std::collections::BTreeSet<i32>){
+        out.extend(self.active.iter().map(|s|s.topic).chain(self.failures.iter().map(|s|s.topic)).chain(self.failed_uploads.iter().map(|(_,s)|s.topic)).filter(|n|*n<0));
+    }
     pub fn take_completed(&mut self)->Vec<(i64,bool)>{std::mem::take(&mut self.completed)}
     pub fn format(&mut self, seq: u64, fmt: Value) {
         if let Some(s) = self.active.iter_mut().find(|s| s.seq == seq) {
@@ -361,7 +364,7 @@ mod tests {
             name: "image.png".into(),
             photo: true,
             can_photo: true,
-            kind:crate::media_input::Kind::Photo,info:Default::default(),spoiler:false,strip_metadata:false,conversion:None,
+            kind:crate::media_input::Kind::Photo,info:Default::default(),spoiler:false,strip_metadata:false,conversion:None,caption:None,
         };
         let seq = b.allocate_upload(11, file.clone(), "", None).unwrap();
         b.update(&json!({"@type":"error","@extra":{"op":"send","seq":seq,"chat":11}}));

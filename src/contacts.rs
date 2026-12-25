@@ -8,16 +8,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[path="profile_extra.rs"] mod extra;
 use extra::{SoundTarget,status_custom};
+#[path="channel_profile.rs"] mod channel_profile;
+use channel_profile::*;
 pub const TIMER: usize = crate::timer_ids::CONTACT;
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Page { Chat(i64), User(i64), Own, Contacts, Messages(i64, &'static str), Members(i64), Privacy(&'static str), PrivacyEdit(&'static str,&'static str,Option<usize>), Server, Scope(&'static str), Blocked(bool), Photos(i64), Photo(i64,i64), Sound(SoundTarget), Reaction, EmojiStatus, Report(i64) }
+enum Page { Chat(i64), User(i64), Own, Contacts, Messages(i64, &'static str), Members(i64), Admins(i64), ChannelQr, Privacy(&'static str), PrivacyEdit(&'static str,&'static str,Option<usize>), Server, Scope(&'static str), Blocked(bool), Photos(i64), Photo(i64,i64), Sound(SoundTarget), Reaction, EmojiStatus, Report(i64) }
 #[derive(Clone)]
 enum Action {
     None, LocalLabel(i64), LocalNote(i64), Detail(String), Search, User(i64), ContactSearch, Write(i64), Add(i64), Remove(i64),
-    List(i64, &'static str), Members(i64), More, Jump(i64,i64), Pin, Mute, Block, BlockChat(i64),
+    List(i64, &'static str), Members(i64), Admins(i64), More, Jump(i64,i64), Pin, Mute, Block, BlockChat(i64),
     Name, Bio, Username, Avatar, Privacy(&'static str), PrivacyChoice(&'static str), PrivacyEdit(&'static str,Option<usize>), ExceptionMember(i64,bool), ExceptionSearch, ChatIdentity(i64), VoiceCall(i64),
     Server, Scope(&'static str), ScopeMute, ScopeBool(&'static str), DefaultTtl, ChatTtl, MuteDefault,
-    Blocked(bool), Unblock(bool,i64,bool), RestartExtra, Photos(i64), PhotoSelect(i64), DeletePhoto, PhotoStep(i32), Sound(SoundTarget), SoundSelect(i64), Reaction, ReactionInput, ReactionSelect(usize), EmojiStatus, StatusSelect(usize), StatusClear, Report(i64), ReportContinue, VideoCall(i64), GroupCall(i64), SecretChat(i64), Stories(i64), StoryIndex,
+    Blocked(bool), Unblock(bool,i64,bool), RestartExtra, Photos(i64), PhotoSelect(i64), DeletePhoto, PhotoStep(i32), Sound(SoundTarget), SoundSelect(i64), Reaction, ReactionInput, ReactionSelect(usize), EmojiStatus, StatusSelect(usize), StatusClear, Report(i64), ReportContinue, ChannelOpen(i64), ChannelDiscussion(i64), ChannelCopy(String), ChannelQr(String), ChannelLeave(i64), ChannelJoin(i64), ChannelMore(i64), ChannelManage(i64), VideoCall(i64), GroupCall(i64), SecretChat(i64), Stories(i64), StoryIndex,
 }
 #[derive(Clone)]
 struct Row { name: String, detail: String, action: Action, thumb: Option<media::File>, video: bool }
@@ -26,7 +28,8 @@ fn row(name: impl Into<String>, detail:impl Into<String>, action:Action)->Row { 
 pub struct State {
     page: Option<Page>, back: Vec<PanelSnapshot>, generation: u64, scroll: usize, pending: bool,
     chat: Value, user: Value, full: Value, group: Value, scope: Value, group_meta: Value, ids: Vec<i64>, results: Vec<Row>,
-    next: i64, note: String, exception_query:String, extras:Vec<Value>, context:Value, active_reactions:Vec<String>, default_reaction:Value, status_cursor:Option<usize>, active_draft: bool, privacy_revision:u64,
+    next: i64, note: String, exception_query:String, extras:Vec<Value>, context:Value, active_reactions:Vec<String>, default_reaction:Value, status_cursor:Option<usize>, active_draft: Option<(i64,String)>, privacy_revision:u64,
+    qr:Option<crate::account_data::QrMatrix>,
     status: HashMap<i64, Value>,
     typing: HashMap<(i64,i64,i64),(Instant,String)>,
 }
@@ -194,8 +197,9 @@ fn can_change_ttl(m:&Model,chat:&Value,meta:&Value)->bool{
 }
 fn pages_setting(page:Option<Page>)->Option<&'static str>{match page{Some(Page::Privacy(t)|Page::PrivacyEdit(t,_,_))=>Some(t),_=>None}}
 fn page_is_profile(page:Page)->bool{matches!(page,Page::Chat(_)|Page::User(_)|Page::Own)}
+fn media_grid(t:&str)->bool{matches!(t,"searchMessagesFilterPhotoAndVideo"|"searchMessagesFilterPhoto"|"searchMessagesFilterVideo")}
 fn filter_name(t:&str)->&str {
-    match t{"searchMessagesFilterPhotoAndVideo"=>"Фото и видео","searchMessagesFilterDocument"=>"Файлы","searchMessagesFilterUrl"=>"Ссылки","searchMessagesFilterVoiceNote"=>"Голосовые","searchMessagesFilterPinned"=>"Закреплённые сообщения",_=>"Сообщения"}
+    match t{"searchMessagesFilterPhotoAndVideo"=>"Фото и видео","searchMessagesFilterPhoto"=>"Фотографии","searchMessagesFilterVideo"=>"Видео","searchMessagesFilterAnimation"=>"GIF","searchMessagesFilterPoll"=>"Опросы","searchMessagesFilterDocument"=>"Файлы","searchMessagesFilterUrl"=>"Ссылки","searchMessagesFilterVoiceNote"=>"Голосовые","searchMessagesFilterPinned"=>"Закреплённые сообщения",_=>"Сообщения"}
 }
 // Shared geometry for drawing, scroll clamp and hit-testing; resizable
 // popup remains comfortably inside the minimum window at any DPI.
@@ -209,7 +213,7 @@ fn row_glyph(action:&Action)->&'static str{match action{
 }}
 unsafe fn rounded_panel(p:&Pen,x:i32,y:i32,w:i32,h:i32,color:u32){let g=p.g;let old_brush=SelectObject(p.dc,GetStockObject(DC_BRUSH));let old_pen=SelectObject(p.dc,GetStockObject(NULL_PEN));SetDCBrushColor(p.dc,rgb(color));RoundRect(p.dc,g.s(x),g.s(y),g.s(x+w),g.s(y+h),g.s(24),g.s(24));SelectObject(p.dc,old_pen);SelectObject(p.dc,old_brush);}
 fn panel_title(page:Page)->&'static str {
-    match page{Page::Chat(_)=>"Информация о чате",Page::User(_)=>"Профиль",Page::Own=>"Мой профиль Telegram",Page::Contacts=>"Новый чат · контакты",Page::Messages(_,_)=>"Общие материалы",Page::Members(_)=>"Участники",Page::Privacy(_)=>"Приватность",Page::PrivacyEdit(_,_,_)=>"Исключения",Page::Server=>"Настройки Telegram",Page::Scope(t)=>scope_name(t),Page::Blocked(_)=>"Заблокированные",Page::Photos(_)=>"Фото профиля",Page::Photo(..)=>"Просмотр фото",Page::Sound(_)=>"Звуки Telegram",Page::Reaction=>"Быстрая реакция",Page::EmojiStatus=>"Emoji-статус",Page::Report(_)=>"Жалоба Telegram"}
+    match page{Page::Chat(_)=>"Информация о чате",Page::User(_)=>"Профиль",Page::Own=>"Мой профиль Telegram",Page::Contacts=>"Новый чат · контакты",Page::Messages(_,_)=>"Общие материалы",Page::Members(_)=>"Участники",Page::Admins(_)=>"Администраторы",Page::ChannelQr=>"QR-код канала",Page::Privacy(_)=>"Приватность",Page::PrivacyEdit(_,_,_)=>"Исключения",Page::Server=>"Настройки Telegram",Page::Scope(t)=>scope_name(t),Page::Blocked(_)=>"Заблокированные",Page::Photos(_)=>"Фото профиля",Page::Photo(..)=>"Просмотр фото",Page::Sound(_)=>"Звуки Telegram",Page::Reaction=>"Быстрая реакция",Page::EmojiStatus=>"Emoji-статус",Page::Report(_)=>"Жалоба Telegram"}
 }
 impl App {
     pub fn contact_overlay(&self)->bool {self.contact_ui.borrow().page.is_some_and(|p|!matches!(p,Page::Contacts|Page::Messages(_,_)))}
@@ -225,8 +229,8 @@ impl App {
     }
     pub unsafe fn contact_close(&self){
         self.cancel_profile_photo_view();
-        let mut s=self.contact_ui.borrow_mut();s.page=None;s.back.clear();s.generation=s.generation.wrapping_add(1);s.chat=Value::Null;s.user=Value::Null;s.full=Value::Null;s.group=Value::Null;s.scope=Value::Null;s.group_meta=Value::Null;s.results.clear();s.ids.clear();s.extras.clear();s.context=Value::Null;drop(s);
-        if !self.locked.get()&&!self.panel.open(){ShowWindow(self.search,SW_SHOWNA);}
+        let mut s=self.contact_ui.borrow_mut();s.page=None;s.back.clear();s.generation=s.generation.wrapping_add(1);s.chat=Value::Null;s.user=Value::Null;s.full=Value::Null;s.group=Value::Null;s.scope=Value::Null;s.group_meta=Value::Null;s.results.clear();s.ids.clear();s.extras.clear();s.context=Value::Null;s.qr=None;drop(s);
+        self.sync_search_visibility();
         self.input_visible();self.sync_motion();self.redraw();
     }
     pub unsafe fn open_user_profile(&self,id:i64){if id>0 && self.contact_allowed(){self.contact_open(Page::User(id),self.contact_is_open());}}
@@ -240,15 +244,15 @@ impl App {
         {
             let mut s=self.contact_ui.borrow_mut();
             if push {if let Some(old)=s.snapshot(){if s.back.len()>=8{s.back.remove(0);}s.back.push(old);}}else{s.back.clear();}
-            s.page=Some(page);s.generation=s.generation.wrapping_add(1);s.scroll=0;s.next=0;s.status_cursor=None;s.pending=false;s.note.clear();s.exception_query.clear();s.chat=Value::Null;s.user=Value::Null;s.full=Value::Null;s.group=Value::Null;s.scope=Value::Null;s.group_meta=Value::Null;s.results.clear();s.ids.clear();s.extras.clear();s.context=Value::Null;
+            s.page=Some(page);s.generation=s.generation.wrapping_add(1);s.scroll=0;s.next=0;s.status_cursor=None;s.pending=false;s.note.clear();s.exception_query.clear();s.chat=Value::Null;s.user=Value::Null;s.full=Value::Null;s.group=Value::Null;s.scope=Value::Null;s.group_meta=Value::Null;s.results.clear();s.ids.clear();s.extras.clear();s.context=Value::Null;s.qr=None;
         }
-        self.picker_close(); self.discard_context();ShowWindow(self.search,if self.contact_overlay(){SW_HIDE}else{SW_SHOWNA});self.input_visible();self.sync_motion();SetFocus(self.hwnd);
+        self.picker_close(); self.discard_context();self.sync_search_visibility();self.input_visible();self.sync_motion();SetFocus(self.hwnd);
         self.contact_load(page);self.redraw();
     }
     fn contact_request(&self,req:Value,kind:&str){self.contact_request_with(req,kind,json!({}));}
     fn contact_request_with(&self,mut req:Value,kind:&str,mut extra:Value){
-        let begins_pending=kind=="mutation"||kind.ends_with("_check")||matches!(kind,"extra_unblock"|"extra_photo_deleted"|"extra_report_result"|"extra_report_verify"|"extra_report_messages"|"extra_photo_next");
-        if begins_pending{if !self.contact_allowed(){return;}let mut s=self.contact_ui.borrow_mut();if s.pending||s.page.is_none(){return;}s.pending=true;s.note=if kind=="mutation"{"Сохраняю в Telegram…"}else{"Перепроверяю состояние Telegram…"}.into();}
+        let begins_pending=matches!(kind,"mutation"|"channel_left"|"channel_joined")||kind.ends_with("_check")||matches!(kind,"extra_unblock"|"extra_photo_deleted"|"extra_report_result"|"extra_report_verify"|"extra_report_messages"|"extra_photo_next");
+        if begins_pending{if !self.contact_allowed(){return;}let mut s=self.contact_ui.borrow_mut();if s.pending||s.page.is_none(){return;}s.pending=true;s.note=if matches!(kind,"mutation"|"channel_left"|"channel_joined"){"Сохраняю в Telegram…"}else{"Перепроверяю состояние Telegram…"}.into();}
         let generation=self.contact_ui.borrow().generation;let profile=self.profile().map(|p|p.id).unwrap_or_default();
         extra["op"]=json!("contact_ui");extra["kind"]=json!(kind);extra["generation"]=json!(generation);extra["profile"]=json!(profile);req["@extra"]=extra;
         if !self.send(req){let mut s=self.contact_ui.borrow_mut();s.note="Нет соединения с Telegram. Повторите после подключения.".into();if begins_pending||matches!(kind,"extra_blocked"|"extra_photos"|"messages"|"members"){s.pending=false;}}
@@ -264,6 +268,8 @@ impl App {
             Page::User(id)=>self.contact_user_load(id),
             Page::Contacts=>self.contact_request(json!({"@type":"getContacts"}),"contacts"),
             Page::Messages(id,filter)=>self.contact_message_page(id,filter),
+            Page::ChannelQr=>{},
+            Page::Admins(id)=>self.contact_request(json!({"@type":"getChatAdministrators","chat_id":id}),"channel_admins"),
             Page::Members(id)=>self.contact_request(json!({"@type":"getChat","chat_id":id}),"member_chat"),
             Page::Privacy(t)=>self.contact_request(json!({"@type":"getUserPrivacySettingRules","setting":{"@type":t}}),"privacy"),
             Page::PrivacyEdit(_,kind,_)=>{if exception_field(kind)==Some("user_ids"){self.contact_request(json!({"@type":"getContacts"}),"exception_contacts");}},
@@ -307,6 +313,8 @@ impl App {
         }
         if ty=="updateScopeNotificationSettings"{let mut s=self.contact_ui.borrow_mut();let scope=match s.page{Some(Page::Scope(t))=>Some(t),Some(Page::Chat(_)) if s.chat.is_object()=>Some(scope_kind(&s.chat)),_=>None};if scope.is_some_and(|t|v["scope"]["@type"]==t){s.scope=v["notification_settings"].clone();}}
         if matches!(ty,"updateBasicGroup"|"updateSupergroup") {let mut s=self.contact_ui.borrow_mut();let (field,id)=if ty=="updateBasicGroup"{("basic_group",number(&s.chat["type"]["basic_group_id"]))}else{("supergroup",number(&s.chat["type"]["supergroup_id"]))};if id!=0&&number(&v[field]["id"])==id{s.group_meta=v[field].clone();}}
+        if ty=="updateSupergroupFullInfo"{let mut s=self.contact_ui.borrow_mut();let id=number(&s.chat["type"]["supergroup_id"]);if id!=0&&number(&v["supergroup_id"])==id{s.group=v["supergroup_full_info"].clone();if s.group["can_get_star_revenue_statistics"]!=true&&is_channel_profile(&s){s.context["channel_stars"]=Value::Null;}}}
+        if matches!(ty,"updateChatTitle"|"updateChatPhoto"){let mut s=self.contact_ui.borrow_mut();if s.chat.is_object()&&number(&s.chat["id"])==number(&v["chat_id"]){let k=if ty=="updateChatTitle"{"title"}else{"photo"};s.chat[k]=v[k].clone();}}
         if ty=="updateChatNotificationSettings"||ty=="updateChatBlockList"||ty=="updateChatPosition"||ty=="updateChatMessageAutoDeleteTime" {
             let mut s=self.contact_ui.borrow_mut();
             if number(&s.chat["id"])==number(&v["chat_id"])&&s.chat.is_object(){
@@ -329,11 +337,15 @@ impl App {
         if v["@extra"]["op"]!="contact_ui"{return false;}
         if v["@extra"]["generation"].as_u64()!=Some(self.contact_ui.borrow().generation)||!self.contact_is_open()||v["@extra"]["profile"].as_str()!=self.profile().as_ref().map(|p|p.id.as_str()){return true;}
         let kind=v["@extra"]["kind"].as_str().unwrap_or("");
+        if ty=="error"&&matches!(kind,"channel_counts"|"channel_stars"){return true;}
         if ty=="error"{self.extra_error(kind);let mut s=self.contact_ui.borrow_mut();s.note=format!("Telegram: {}",v["message"].as_str().unwrap_or("операция не выполнена"));if !matches!(kind,"extra_blocked_identity"|"extra_profile_current"|"extra_sounds"|"extra_sound_state"|"extra_status_ids"|"extra_statuses"|"extra_status_me"|"extra_reactions"){s.pending=false;}return true;}
         if self.extra_event(v,kind){return true}
         match kind {
             "chat"=> {
                 self.contact_ui.borrow_mut().chat=v.clone();
+                if v["type"]["is_channel"]==true{
+                    self.contact_request(json!({"@type":"getChatMessageCounts","chat_id":number(&v["id"]),"topic_id":null,"filters":CHANNEL_MEDIA.iter().map(|(f,_)|json!({"@type":f})).collect::<Vec<_>>(),"return_local":false}),"channel_counts");
+                }
                 let user=number(&v["type"]["user_id"]);let basic=number(&v["type"]["basic_group_id"]);let group=number(&v["type"]["supergroup_id"]);
                 if user>0{self.contact_user_load(user);}
                 let scope=scope_kind(v);
@@ -343,7 +355,17 @@ impl App {
             },
             "user"=> {self.contact_ui.borrow_mut().user=v.clone();self.model.borrow_mut().handle(&json!({"@type":"updateUser","user":v}));if self.contact_ui.borrow().page==Some(Page::Own){self.contact_request(json!({"@type":"getUserFullInfo","user_id":number(&v["id"])}),"full");}},
             "full"=>self.contact_ui.borrow_mut().full=v.clone(),
-            "group"=>self.contact_ui.borrow_mut().group=v.clone(),
+            "group"=>{
+                let chat={let mut s=self.contact_ui.borrow_mut();s.group=v.clone();number(&s.chat["id"])};
+                if v["can_get_star_revenue_statistics"]==true&&self.contact_ui.borrow().chat["type"]["is_channel"]==true{
+                    self.contact_request(json!({"@type":"getStarRevenueStatistics","owner_id":{"@type":"messageSenderChat","chat_id":chat},"is_dark":true}),"channel_stars");
+                }
+            },
+            "channel_counts"=>{if ty=="chatMessageCounts"&&v["counts"].as_array().is_some_and(|a|a.len()==CHANNEL_MEDIA.len()){self.contact_ui.borrow_mut().context["channel_counts"]=v["counts"].clone();}},
+            "channel_stars"=>{if ty=="starRevenueStatistics"&&v["status"]["current_amount"]["@type"]=="starAmount"{self.contact_ui.borrow_mut().context["channel_stars"]=v["status"]["current_amount"].clone();}},
+            "channel_admins"=>{if ty=="chatAdministrators"{let m=self.model.borrow();let mut s=self.contact_ui.borrow_mut();s.results=v["administrators"].as_array().into_iter().flatten().take(1000).filter_map(|a|{let id=number(&a["user_id"]);(id>0).then(||row(user_label(&m,id),if a["is_owner"]==true{"Владелец"}else{a["custom_title"].as_str().filter(|v|!v.is_empty()).unwrap_or("Администратор")},Action::User(id)))}).collect();}},
+            "channel_left"=>{self.contact_close();},
+            "channel_joined"=>{let page={let mut s=self.contact_ui.borrow_mut();s.pending=false;s.note.clear();s.page};if let Some(Page::Chat(id))=page{self.contact_load(Page::Chat(id));}},
             "group_meta"=>self.contact_ui.borrow_mut().group_meta=v.clone(),
             "member_chat"=>{
                 let basic=number(&v["type"]["basic_group_id"]);let group=number(&v["type"]["supergroup_id"]);self.contact_ui.borrow_mut().chat=v.clone();
@@ -361,7 +383,7 @@ impl App {
                 let m=self.model.borrow();
                 let mut s=self.contact_ui.borrow_mut();s.pending=false;let Some(Page::Messages(chat,filter))=s.page else{return true;};
                 let protected_chat=m.ids.get(&chat).is_none_or(|&idx|m.chats[idx].private);
-                let grid=filter=="searchMessagesFilterPhotoAndVideo";
+                let grid=media_grid(filter);
                 if let Some(items)=v["messages"].as_array(){for raw in items{
                     let id=number(&raw["id"]);if id==0||s.results.iter().any(|r|matches!(r.action,Action::Jump(_,i) if i==id)){continue;}
                     let protected=protected_chat||raw["can_be_saved"]!=true;
@@ -491,6 +513,7 @@ impl App {
                 for t in ["userPrivacySettingShowStatus","userPrivacySettingShowProfilePhoto","userPrivacySettingShowPhoneNumber","userPrivacySettingShowBio","userPrivacySettingAllowCalls","userPrivacySettingAllowPeerToPeerCalls"]{r.push(row(privacy_name(t),"Правила и исключения Telegram",Action::Privacy(t)));}
             },
             Page::Messages(_,filter)=>{r.push(row(filter_name(filter),"Нажмите, чтобы перейти к сообщению",Action::None));r.extend(s.results.clone());if s.next!=0&&!s.pending{r.push(row("Ещё","Загрузить следующую страницу",Action::More));}},
+            Page::Admins(_)=>{r.extend(s.results.clone());},
             Page::Members(_)=>{r.extend(s.results.clone());if s.next!=0&&!s.pending{r.push(row("Ещё","Загрузить следующих участников",Action::More));}},
             Page::Server=>{
                 r.push(row("Уведомления аккаунта","Действуют во всех клиентах Telegram",Action::None));r.push(row("Заблокированные пользователи и чаты","Основной список Telegram",Action::Blocked(false)));r.push(row("Скрытые истории","Список блокировки историй",Action::Blocked(true)));r.push(row("Быстрая реакция","Стандартная реакция Telegram",Action::Reaction));
@@ -547,13 +570,14 @@ impl App {
     pub unsafe fn draw_contacts(&self,p:&Pen,m:&Model){
         let s=self.contact_ui.borrow();let Some(page)=s.page else{return;};if m.stream{return;}
         if self.contact_overlay(){
-            let g=p.g;let t=view::theme();let [x,y,w,h]=profile_area(g);let profile=page_is_profile(page);
+            let g=p.g;let t=view::theme();let [x,y,w,h]=if is_channel_profile(&s){channel_area(g,&s)}else{profile_area(g)};let profile=page_is_profile(page);
             // Shade the live chat, including the sidebar; render true rounded
             // panel with no opaque corner squares over the existing window.
             let dc=CreateCompatibleDC(p.dc);let bmp=CreateCompatibleBitmap(p.dc,1,1);
             if !dc.is_null()&&!bmp.is_null(){let old=SelectObject(dc,bmp);SetPixel(dc,0,0,rgb(0));GdiAlphaBlend(p.dc,0,0,g.s(g.w),g.s(g.h),dc,0,0,1,1,BLENDFUNCTION{BlendOp:AC_SRC_OVER as u8,BlendFlags:0,SourceConstantAlpha:142,AlphaFormat:0});SelectObject(dc,old);}
             if !bmp.is_null(){DeleteObject(bmp);}if !dc.is_null(){DeleteDC(dc);}
             rounded_panel(p,x+2,y+5,w,h,0x080808);rounded_panel(p,x,y,w,h,t.base);
+            if is_channel_profile(&s){self.draw_channel_profile(p,m,&s,[x,y,w,h]);return;}
             if !s.back.is_empty(){p.text(x+12,y+7,37,35,"‹",TITLE,t.ink,DT_CENTER);}
             p.text(x+50,y+7,w-100,35,panel_title(page),BOLD,t.ink,DT_CENTER);
             p.text(x+w-49,y+7,37,35,"×",TITLE,t.secondary,DT_CENTER);
@@ -570,6 +594,7 @@ impl App {
                 p.text(x+20,y+158,w-40,21,&tag,SUB,t.secondary,DT_CENTER);
             }else if !s.note.is_empty(){p.text(x+18,y+42,w-36,26,&s.note,SUB,t.secondary,DT_CENTER);}
             if matches!(page,Page::Photo(..)){self.extra_draw_photo(p,&s,[x,y,w,h]);return;}
+            if page==Page::ChannelQr{draw_channel_qr(p,&s,[x,y,w,h]);return;}
             if page==Page::EmojiStatus{self.extra_draw_statuses(p,&s,[x,y,w,h]);return;}
             let rows=self.contact_rows(m,&s);let skip=profile_skip(page);let count=profile_visible(h,profile);let total=rows.len().saturating_sub(skip);let scroll=s.scroll.min(total.saturating_sub(count));let list_top=y+profile_list_top(profile);
             let shown=total.saturating_sub(scroll).min(count) as i32;
@@ -601,7 +626,7 @@ impl App {
         }
     }
     unsafe fn draw_shared(&self,p:&Pen,m:&Model,s:&State,filter:&str){
-        let grid=filter=="searchMessagesFilterPhotoAndVideo";
+        let grid=media_grid(filter);
         let a=MediaLayout::new(p.g,grid);let t=view::theme();
         for (i,(label,f)) in MEDIA_TABS.iter().enumerate(){
             let l=a.x+a.width*i as i32/MEDIA_TABS.len() as i32;
@@ -646,9 +671,13 @@ impl App {
     pub unsafe fn contact_wheel(&self,x:i32,delta:i32)->bool{
         if !self.contact_is_open()||(!self.contact_overlay()&&x<self.geo.get().side){return false;}
         let page=self.contact_ui.borrow().page;
+        if is_channel_profile(&self.contact_ui.borrow()){
+            let mut s=self.contact_ui.borrow_mut();let h=channel_area(self.geo.get(),&s)[3];let max=channel_rows(&s).len().saturating_sub(channel_visible(h));s.scroll=if delta>0{s.scroll.saturating_sub(2)}else{(s.scroll+2).min(max)};drop(s);self.redraw();return true;
+        }
+        if page==Some(Page::ChannelQr){return true;}
         if page==Some(Page::EmojiStatus){self.extra_status_scroll(delta);return true}
         let (count,visible,step)=if let Some(Page::Messages(_,filter))=page{
-            let grid=filter=="searchMessagesFilterPhotoAndVideo";let a=MediaLayout::new(self.geo.get(),grid);
+            let grid=media_grid(filter);let a=MediaLayout::new(self.geo.get(),grid);
             (self.contact_ui.borrow().results.len().div_ceil(a.cols),a.visible,if grid{1}else{3})
         }else{let m=self.model.borrow();let n=self.contact_rows(&m,&self.contact_ui.borrow()).len();if let Some(p)=page.filter(|_|self.contact_overlay()){(n.saturating_sub(profile_skip(p)),profile_visible(profile_area(self.geo.get())[3],page_is_profile(p)),2)}else{(n,((self.geo.get().h-90)/54).max(1)as usize,3)}};
         let mut s=self.contact_ui.borrow_mut();s.scroll=if delta>0{s.scroll.saturating_sub(step)}else{(s.scroll+step).min(count.saturating_sub(visible))};drop(s);self.redraw();true
@@ -657,14 +686,19 @@ impl App {
         let g=self.geo.get();
         if self.contact_is_open(){
             if self.model.borrow().stream{self.contact_close();return false;}
-            if self.contact_overlay(){let [left,top,w,h]=profile_area(g);
+            if self.contact_overlay(){let channel=is_channel_profile(&self.contact_ui.borrow());let [left,top,w,h]=if channel{channel_area(g,&self.contact_ui.borrow())}else{profile_area(g)};
                 if x<left||x>=left+w||y<top||y>=top+h{self.contact_close();return true;}
                 if y<top+46&&x>=left+w-52{self.contact_close();return true;}
                 if y<top+46&&x<left+58&&!self.contact_ui.borrow().back.is_empty(){self.contact_back();return true;}
+                if channel{
+                    let action={let s=self.contact_ui.borrow();channel_items(&s,[left,top,w,h]).into_iter().find(|(_,r)|crate::composer_geometry::contains(*r,x,y)).map(|(r,_)|r.action)};
+                    if let Some(action)=action{self.contact_action(action);}return true;
+                }
                 let profile_photo_user={let s=self.contact_ui.borrow();if s.page.is_some_and(page_is_profile)&&(top+47..top+123).contains(&y)&&(left+(w-76)/2..left+(w+76)/2).contains(&x){let user=number(&s.user["id"]);(user>0&&(s.user["have_access"]==true||s.page==Some(Page::Own))).then_some(user)}else{None}};
                 if let Some(user)=profile_photo_user{self.contact_open(Page::Photos(user),true);return true;}
                 let page=self.contact_ui.borrow().page;
                 if matches!(page,Some(Page::Photo(..))){self.extra_photo_hit(x,y,[left,top,w,h]);return true;}
+                if page==Some(Page::ChannelQr){let link={let s=self.contact_ui.borrow();(y>=top+h-58&&y<top+h-12&&x>=left+20&&x<left+w-20).then(||s.context["qr_link"].as_str().map(str::to_owned)).flatten()};if let Some(link)=link{self.contact_action(Action::ChannelCopy(link));}return true;}
                 if page==Some(Page::EmojiStatus){self.extra_status_hit(x,y,[left,top,w,h]);return true;}
                 let action={let m=self.model.borrow();let s=self.contact_ui.borrow();let page=s.page.unwrap();let list_top=top+profile_list_top(page_is_profile(page));let count=profile_visible(h,page_is_profile(page));let skip=profile_skip(page);let rows=self.contact_rows(&m,&s);let scroll=s.scroll.min(rows.len().saturating_sub(skip+count));
                     if y>=list_top&&y<list_top+count as i32*PROFILE_ROW&&x>=left+12&&x<left+w-12{rows.get(skip+scroll+((y-list_top)/PROFILE_ROW)as usize).map(|r|r.action.clone())}else{None}};
@@ -676,7 +710,7 @@ impl App {
             if y<55&&x>=left&&x<left+45{self.contact_back();return true;}
             let page=self.contact_ui.borrow().page;
             if let Some(Page::Messages(id,filter))=page{
-                let a=MediaLayout::new(g,filter=="searchMessagesFilterPhotoAndVideo");
+                let a=MediaLayout::new(g,media_grid(filter));
                 if let Some(tab)=a.tab(x,y){let f=MEDIA_TABS[tab].1;if filter!=f{self.contact_switch_media(id,f);}return true;}
                 let action={let s=self.contact_ui.borrow();
                     if x>=a.x&&x<a.x+a.width&&y>=a.bottom&&y<g.h&&s.next!=0&&!s.pending{Some(Action::More)}
@@ -687,15 +721,15 @@ impl App {
             if y>=90&&x>=left&&x<left+w{let action={let m=self.model.borrow();let s=self.contact_ui.borrow();self.contact_rows(&m,&s).get(s.scroll+((y-90)/54)as usize).map(|x|x.action.clone())};if let Some(a)=action{self.contact_action(a);}}
             return true;
         }
-        if x>g.side&&x<g.w-160&&y<HEAD&&self.contact_allowed(){let id=self.model.borrow().current_id();if let Some(id)=id{self.open_chat_profile(id);return true;}}
+        if x>g.side&&x<self.header_content_end(&self.model.borrow())&&y<HEAD&&self.contact_allowed(){let id=self.model.borrow().current_id();if let Some(id)=id{self.open_chat_profile(id);return true;}}
         false
     }
     unsafe fn contact_back(&self){
         self.cancel_profile_photo_view();
-        let snapshot=self.contact_ui.borrow_mut().back.pop();
+        let snapshot={let mut s=self.contact_ui.borrow_mut();s.qr=None;s.back.pop()};
         if let Some(snapshot)=snapshot{
             let page=snapshot.page;self.contact_ui.borrow_mut().restore(snapshot);if matches!(page,Page::Privacy(_)){self.contact_ui.borrow_mut().full=Value::Null;}
-            ShowWindow(self.search,if self.contact_overlay(){SW_HIDE}else{SW_SHOWNA});
+            self.sync_search_visibility();
             if matches!(page,Page::Chat(_)|Page::User(_)|Page::Own|Page::Privacy(_)|Page::Server|Page::Scope(_)){self.contact_load(page);}
             self.redraw();
         }else{self.contact_close();}
@@ -712,10 +746,25 @@ impl App {
         let (page,chat,user,full,scope)={let s=self.contact_ui.borrow();if s.pending{return;}(s.page,s.chat.clone(),s.user.clone(),s.full.clone(),s.scope.clone())};
         let id=number(&chat["id"]);let uid=number(&user["id"]);
         match a{
+            Action::ChannelOpen(i)=>{self.contact_close();if self.model.borrow().current_id()!=Some(i){self.jump(i,0,true);}},
+            Action::ChannelDiscussion(i)=>{if number(&self.contact_ui.borrow().group["linked_chat_id"])==i{self.contact_request(json!({"@type":"getChat","chat_id":i}),"private");}},
+            Action::ChannelQr(link)=>{if let Some(qr)=crate::account_data::QrMatrix::from_channel_link(&link){self.contact_open(Page::ChannelQr,true);let mut s=self.contact_ui.borrow_mut();if s.page==Some(Page::ChannelQr){s.qr=Some(qr);s.context["qr_link"]=json!(link);}}},
+            Action::ChannelCopy(link)=>{if let Err(e)=file_ui::clipboard(self.hwnd,&link){self.alert(&e);}},
+            Action::ChannelLeave(i) if i==id=>{let member=channel_member(&self.contact_ui.borrow().group_meta["status"]);if member&&self.contact_confirm("Покинуть канал?","Вы отпишетесь от канала. История у других пользователей сохранится."){self.contact_request(json!({"@type":"leaveChat","chat_id":id}),"channel_left");}},
+            Action::ChannelJoin(i) if i==id=>{if self.contact_confirm("Вступить в канал?","Подписаться на канал в Telegram?"){self.contact_request(json!({"@type":"joinChat","chat_id":id}),"channel_joined");}},
+            Action::ChannelManage(i) if i==id=>{let allowed=channel_admin(&self.contact_ui.borrow().group_meta["status"]);if allowed{self.contact_close();self.open_channel_management(i);}},
+            Action::ChannelMore(i) if i==id=>{
+                let actions={let s=self.contact_ui.borrow();channel_more(&s)};
+                let choices:Vec<_>=actions.iter().enumerate().map(|(i,r)|(i+1,r.name.clone())).collect();
+                let gen=self.contact_ui.borrow().generation;let profile=self.profile();self.busy.set(true);let g=self.geo.get();let [x,y,w,_]=channel_area(g,&self.contact_ui.borrow());let n=popup::show_danger(self.hwnd,&choices,&[],g.s(x+w-180),g.s(y+233));self.busy.set(self.locked.get());
+                if !self.locked.get()&&self.profile()==profile&&self.contact_ui.borrow().generation==gen{if let Some(r)=n.checked_sub(1).and_then(|i|actions.get(i)){self.contact_action(r.action.clone());}}
+            },
+            Action::ChannelMore(_)|Action::ChannelJoin(_)|Action::ChannelLeave(_)|Action::ChannelManage(_)=>{},
             Action::None=>{}, Action::LocalLabel(id)=>self.local_label_edit(id),Action::LocalNote(id)=>self.local_note_edit(id), Action::Detail(detail)=>self.alert(&detail),
             Action::User(i)=>self.contact_open(Page::User(i),true),
             Action::List(i,f)=>self.contact_open(Page::Messages(i,f),true),
             Action::Members(i)=>self.contact_open(Page::Members(i),true),
+            Action::Admins(i)=>{let allowed=channel_admin(&self.contact_ui.borrow().group_meta["status"]);if allowed{self.contact_open(Page::Admins(i),true);}},
             Action::Privacy(t)=>self.contact_open(Page::Privacy(t),true),
             Action::ChatIdentity(i)=>self.contact_open(Page::Chat(i),true),
             Action::VoiceCall(i)=>{self.contact_close();self.start_voice_call(i);},
@@ -784,15 +833,29 @@ impl App {
         true
     }
     pub unsafe fn contact_draft_changed(&self){
-        let current={let Ok(ui)=self.ui.try_borrow() else{return;};ui.edit.is_none()&&(GetWindowTextLengthW(self.editor)>0||!ui.uploads.is_empty())};
-        let mut state=self.contact_ui.borrow_mut();if state.active_draft!=current{state.active_draft=current;drop(state);let g=self.geo.get();InvalidateRect(self.hwnd,&g.rect(0,TOP,g.side,g.h-TOP),0);}
+        if self.updating.get(){return}
+        let Ok(m)=self.model.try_borrow()else{return};let chat=m.current_id();
+        let current=chat.and_then(|id|self.contact_draft(&m,m.active).map(|preview|(id,preview)));
+        let mut state=self.contact_ui.borrow_mut();if state.active_draft==current{return}state.active_draft=current;drop(state);
+        let g=self.geo.get();let limit=((g.h-TOP).max(0)/crate::model::chat_row_height()+1)as usize;
+        if let Some(row)=m.filtered().skip(m.first).take(limit).position(|i|i==m.active){let y=TOP+row as i32*crate::model::chat_row_height();InvalidateRect(self.hwnd,&g.rect(0,y,g.side,crate::model::chat_row_height()),0);}
     }
-    pub unsafe fn contact_draft(&self,m:&Model,idx:usize)->bool{
-        if m.stream||m.demo||!m.ready{return false;}
-        let c=&m.chats[idx];if idx==m.active{
-            let ui=self.ui.borrow();if ui.edit.is_none()&&(GetWindowTextLengthW(self.editor)>0||!ui.uploads.is_empty()){return true;}
+    pub unsafe fn contact_draft(&self,m:&Model,idx:usize)->Option<String>{
+        if m.stream||m.demo||!m.ready||self.locked.get(){return None;}
+        let c=m.chats.get(idx)?;let id=c.real.as_ref()?.id;
+        let r=self.resume.borrow();let safe=!c.private&&!m.bot&&r.dev_archive.policy.allowed(id);
+        if idx==m.active{
+            let ui=self.ui.borrow();let files=ui.uploads.len();
+            if ui.edit.is_none()&&(GetWindowTextLengthW(self.editor)>0||files>0){
+                if !safe||c.forum.active!=0{return Some("Черновик".into())}
+                let snapshot=crate::editor_snapshot::read(self.editor);
+                return Some(crate::resume::Resume::draft_excerpt(id,m.me,&snapshot.text,&ui.format,files))
+            }
+            // The empty active editor is authoritative even before the next
+            // durable stash. Other topics may still have independent drafts.
+            if ui.edit.is_none(){return r.contains_unsent_except(id,Some(c.forum.active)).then(||"Черновик".into())}
         }
-        c.real.as_ref().is_some_and(|d|self.resume.borrow().contains_unsent(d.id))
+        r.inactive_draft_excerpt(id,m.me,safe)
     }
 }
 #[cfg(test)]
@@ -829,10 +892,15 @@ impl App{
         let g=self.geo.get();let gen=s.generation;let mut out=Vec::new();
         let mut add=|id:String,label:String,rect:[i32;4]|out.push((format!("contact:{gen}:{id}"),label,rect));
         if self.contact_overlay(){
-            let [x,y,w,h]=profile_area(g);let profile=page_is_profile(page);
+            let [x,y,w,h]=if is_channel_profile(&s){channel_area(g,&s)}else{profile_area(g)};let profile=page_is_profile(page);
             add("close".into(),"Закрыть".into(),[x+w-49,y+7,37,35]);
             if !s.back.is_empty(){add("back".into(),"Назад".into(),[x+12,y+7,37,35]);}
+            if is_channel_profile(&s){
+                for (i,(r,rect)) in channel_items(&s,[x,y,w,h]).into_iter().enumerate(){if !matches!(r.action,Action::None){add(format!("channel:{i}"),format!("{} {}",r.name,r.detail),rect);}}
+                return out
+            }
             if profile&&number(&s.user["id"])>0&&(s.user["have_access"]==true||page==Page::Own){add("photo".into(),"Фотографии профиля".into(),[x+(w-76)/2,y+47,76,76]);}
+            if page==Page::ChannelQr{add("qr-copy".into(),"Копировать ссылку".into(),[x+20,y+h-58,w-40,46]);return out;}
             if page==Page::EmojiStatus{
                 for (id,label,r) in self.accessible_status_items(&s,[x,y,w,h]){add(id,label,r);}
                 return out
@@ -851,7 +919,7 @@ impl App{
             let w=(g.w-g.side-36).min(570);let x=g.side+(g.w-g.side-w)/2;
             add("back".into(),"Назад".into(),[x,10,40,44]);
             if let Page::Messages(id,filter)=page{
-                let a=MediaLayout::new(g,filter=="searchMessagesFilterPhotoAndVideo");
+                let a=MediaLayout::new(g,media_grid(filter));
                 for (i,(label,_)) in MEDIA_TABS.iter().enumerate(){let l=a.x+a.width*i as i32/MEDIA_TABS.len()as i32;let w=a.x+a.width*(i+1)as i32/MEDIA_TABS.len()as i32-l;add(format!("media-tab:{i}"),(*label).into(),[l,82,w,31]);}
                 let scroll=s.scroll.min(s.results.len().div_ceil(a.cols).saturating_sub(a.visible));
                 let protected=m.ids.get(&id).is_none_or(|i|m.chats[*i].private);
@@ -865,4 +933,12 @@ impl App{
         out
     }
     pub(crate) fn accessible_chat_profile(&self)->bool{self.contact_allowed()}
+}
+
+#[cfg(test)]
+impl App{
+    pub(crate) fn fixture_channel_profile(&self,owner:bool){
+        let status=if owner{json!({"@type":"chatMemberStatusCreator","is_member":true})}else{json!({"@type":"chatMemberStatusMember"})};
+        self.contact_ui.replace(State{page:Some(Page::Chat(-701)),chat:json!({"id":-701,"title":"Hadal · тестовый канал","type":{"@type":"chatTypeSupergroup","supergroup_id":701,"is_channel":true},"can_be_reported":!owner,"notification_settings":{"use_default_mute_for":false,"mute_for":0}}),group:json!({"description":"Тестовый канал для проверки интерфейса","member_count":37,"administrator_count":3,"can_get_members":owner,"can_get_star_revenue_statistics":owner,"linked_chat_id":-702}),group_meta:json!({"status":status,"usernames":{"active_usernames":["hadal_fixture"]}}),context:json!({"channel_counts":[540,43,10,178,45,10,4],"channel_stars":{"star_count":136,"nanostar_count":0}}),..Default::default()});
+    }
 }

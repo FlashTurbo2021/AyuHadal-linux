@@ -10,6 +10,8 @@
 #[path="../update_winfile.rs"] mod update_winfile;
 #[path="../installer_data.rs"] mod installer_data;
 #[path="../install_integration.rs"] mod install_integration;
+#[path="../autostart.rs"] mod autostart;
+#[path="../toast_shell.rs"] mod toast_shell;
 #[path="../installer_fs.rs"] mod installer_fs;
 #[path="../shortcuts.rs"] mod shortcuts;
 #[path="../runtime_ownership.rs"] mod runtime_ownership;

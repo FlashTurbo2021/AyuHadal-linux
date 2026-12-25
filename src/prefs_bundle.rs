@@ -107,7 +107,7 @@ impl Bundle{
         }else{exact(w,&["wallpaper","theme","wide_channel","minimize_to_tray","close_to_tray"])?;exact(r,&["avatars","thumbnails","motion"])?;}
         let compact_density=if density_version{Some(opt(w,"compact_density")?)}else{None};
         let center_chats=if center_version{Some(opt(w,"center_chats")?)}else{None};
-        let text_scale=if modern{Some(w["text_scale"].as_u64().filter(|n|matches!(*n,90|100|110|125)).ok_or("Неверный масштаб.")?as u16)}else{None};
+        let text_scale=if modern{Some(w["text_scale"].as_u64().filter(|n|matches!(*n,90|100|110|125|130)).ok_or("Неверный масштаб.")?as u16)}else{None};
         let sidebar_width=if modern{Some(w["sidebar_width"].as_u64().filter(|n|*n==0||(180..=600).contains(n)).ok_or("Неверная ширина списка.")?as u16)}else{None};
         let profile=if modern{Some(enum8(r,"profile",3)?)}else{None};
         exact(k,&["ctrl_enter","hotkeys"])?;

@@ -33,16 +33,28 @@ pub struct Draft {
     pub failed: VecDeque<String>,
     pub failed_uploads: VecDeque<FailedUpload>,
 }
-pub fn rows<'a>(c: &'a Chat, query: &str) -> Vec<&'a topics::Topic> {
-    c.forum
-        .topics
-        .iter()
-        .filter(|t| query.is_empty() || t.name.to_lowercase().contains(query))
-        .collect()
+/// The common unfiltered forum view can borrow its exact ordered rows.
+/// Only an actual search builds the filtered pointer list; rendering, hit
+/// testing and accessibility keep identical indices and ordering.
+pub struct TopicRows<'a>{all:&'a [topics::Topic],filtered:Vec<&'a topics::Topic>}
+impl<'a> TopicRows<'a>{
+    pub fn len(&self)->usize{self.all.len()+self.filtered.len()}
+    pub fn is_empty(&self)->bool{self.len()==0}
+    pub fn get(&self,i:usize)->Option<&'a topics::Topic>{if self.all.is_empty(){self.filtered.get(i).copied()}else{self.all.get(i)}}
+    pub fn iter(&self)->impl Iterator<Item=&'a topics::Topic>+'_ {self.all.iter().chain(self.filtered.iter().copied())}
+}
+pub fn rows<'a>(c: &'a Chat, query: &str) -> TopicRows<'a> {
+    if query.is_empty(){TopicRows{all:&c.forum.topics,filtered:Vec::new()}}
+    else{TopicRows{all:&[],filtered:c.forum.topics.iter().filter(|t|t.matches_folded(query)).collect()}}
 }
 pub(crate) fn unread_boundary(c:&Chat)->Option<(i64,u32)>{if c.forum.scope.is_some(){None}else if c.forum.active>0{c.forum.topics.iter().find(|t|t.id==c.forum.active).map(|t|(t.read,t.unread))}else{Some((c.boundary,c.unread))}}
 impl App {
     fn nav_profile(&self)->String{self.profile().map(|p|p.id).unwrap_or_default()}
+    pub(crate) fn nav_scope_keys(&self,out:&mut std::collections::BTreeSet<i32>){
+        self.nav.trail.borrow().scope_keys(out);out.extend(self.nav.cache.borrow().iter().map(|v|v.view.key.topic).filter(|n|*n<0));
+        if let Some(v)=self.nav.unread_seek.borrow().as_ref(){if v.key.topic<0{out.insert(v.key.topic);}}
+        if let Some((_,_,v))=self.nav.restore_pending.borrow().as_ref(){if v.key.topic<0{out.insert(v.key.topic);}}
+    }
     pub fn nav_reset(&self){self.nav.profile.borrow_mut().clear();self.nav.trail.replace(Default::default());self.nav.cache.borrow_mut().clear();self.nav.scroll.borrow_mut().clear();self.nav.unread_seek.replace(None);self.nav.restore_pending.replace(None);self.nav.suppress_read.set(false);self.nav.replay.set(false);}
     fn nav_ensure_profile(&self)->String{let profile=self.nav_profile();if self.nav.profile.borrow().as_str()!=profile{self.nav.trail.replace(Default::default());self.nav.cache.borrow_mut().clear();self.nav.unread_seek.replace(None);self.nav.restore_pending.replace(None);self.nav.profile.replace(profile.clone());}profile}
     pub fn nav_clear_read_cache(&self){self.nav.cache.borrow_mut().clear();self.nav.unread_seek.replace(None);self.nav.restore_pending.replace(None);}
@@ -96,7 +108,7 @@ impl App {
     pub unsafe fn nav_restore_event(&self,v:&Value)->bool{if v["@extra"]["op"]!="nav_restore_topic"{return false}let Some((token,profile,view))=self.nav.restore_pending.borrow().clone()else{return true};if v["@extra"]["token"].as_u64()!=Some(token){return true}self.nav.restore_pending.replace(None);if self.locked.get()||self.nav_profile()!=profile{return true}if v["@type"]=="forumTopic"&&crate::live::number(&v["info"]["chat_id"])==view.key.chat&&crate::live::number(&v["info"]["forum_topic_id"])==i64::from(view.key.topic)&&v["info"]["is_hidden"]!=true{self.model.borrow_mut().topic_update(v);if !self.nav_restore_view(view){self.alert("Не удалось восстановить тему.");}}else{self.alert("Тема недоступна.");}true}
     pub unsafe fn nav_step(&self,forward:bool){let Some(current)=self.nav_current_view()else{return};for _ in 0..64{let target=self.nav.trail.borrow_mut().step(current,forward);let Some(v)=target else{return};if self.nav_restore_view(v){return}self.nav.trail.borrow_mut().failed_step(current,forward);}}
     pub fn history_leave_position(&self,m:&Model)->Option<View>{let c=m.selected()?;let d=c.real.as_ref()?;if c.private||m.stream{return None}let v=self.nav.trail.borrow().saved(Key{chat:d.id,topic:c.forum.active})?;let current=if self.scroll.get()==0&&!c.newer{View::latest(v.key)}else{let(row,y)=c.visible.get().or(c.anchor.get()).unwrap_or((0,0));View{key:v.key,row,y,offset:self.scroll.get(),latest:false}};(!v.equivalent(current)).then_some(v)}
-    pub unsafe fn history_latest(&self,remember:bool){self.nav.scroll.borrow_mut().cancel_deferred();let m=self.model.borrow();let Some(c)=m.selected()else{return};if m.demo{drop(m);self.scroll.set(0);self.redraw();return}let Some(chat)=m.current_id()else{return};let key=Key{chat,topic:c.forum.active};drop(m);self.nav.unread_seek.replace(None);if remember{self.nav_leave_current(true);}self.resume.borrow().dev_archive.reset_ghost_cursor(key.chat,key.topic);self.ui.borrow_mut().history.invalidate();self.nav_apply_view(View::latest(key));}
+    pub unsafe fn history_latest(&self,remember:bool){self.nav.scroll.borrow_mut().cancel_deferred();let m=self.model.borrow();let Some(c)=m.selected()else{return};if m.demo{c.anchor.set(None);drop(m);self.ui.borrow_mut().history.cancel_pending_anchor();self.scroll.set(0);self.redraw();return}let Some(chat)=m.current_id()else{return};let key=Key{chat,topic:c.forum.active};drop(m);self.nav.unread_seek.replace(None);if remember{self.nav_leave_current(true);}self.resume.borrow().dev_archive.reset_ghost_cursor(key.chat,key.topic);self.ui.borrow_mut().history.invalidate();self.nav_apply_view(View::latest(key));}
     pub unsafe fn history_leave(&self){let v={let m=self.model.borrow();self.history_leave_position(&m)};if let Some(v)=v{self.nav_leave_current(true);self.nav_restore_view(v);}}
     pub unsafe fn history_jump_menu(&self){let (first,leave,latest)={let m=self.model.borrow();let Some(c)=m.selected()else{return};(unread_boundary(c).is_some_and(|(_,n)|n>0),self.history_leave_position(&m).is_some(),self.scroll.get()>0||c.newer)};let mut items=vec![];if self.nav_seek_active(){items.push((6,"Отменить поиск…".into()));}if first{items.push((1,"К первому непрочитанному".into()));}if latest||!first{items.push((2,"К последнему сообщению".into()));}if leave{items.push((3,"К месту ухода".into()));}if self.nav_can_back(){items.push((4,"← Назад по переходам".into()));}if self.nav_can_forward(){items.push((5,"Вперёд по переходам →".into()));}let g=self.geo.get();self.busy.set(true);let pick=popup::show(self.hwnd,&items,g.s(g.w-193),g.s(54));self.busy.set(false);if self.locked.get(){return}match pick{1=>self.history_first_unread(),2=>self.history_latest(true),3=>self.history_leave(),4=>self.nav_step(false),5=>self.nav_step(true),6=>{self.nav_cancel_seek();self.redraw();},_=>{}}}
     pub unsafe fn history_first_unread(&self){
@@ -132,7 +144,17 @@ impl App {
             request["@extra"]["topic"] = json!(topic);
         }
     }
+    pub(crate) unsafe fn sidebar_topic_tick(&self,require_visible:bool){
+        if self.locked.get()||self.busy.get()||self.session_loading()||self.panel.open()||self.contact_is_open()||self.nav.open.get()||require_visible&&(IsWindowVisible(self.hwnd)==0||IsIconic(self.hwnd)!=0){return}
+        let request={let mut m=self.model.borrow_mut();if m.find.active{return}m.plan_sidebar_topic_preview(Instant::now())};
+        if let Some(q)=request{
+            let chat=crate::live::number(&q["@extra"]["chat"]);let token=q["@extra"]["token"].as_u64().unwrap_or(0);
+            // Existing local membership/protection policy is the final gate.
+            if self.resume.borrow().dev_archive.policy.access_revoked(chat)||!self.send(q){self.model.borrow_mut().reject_sidebar_topic_preview(chat,token,Instant::now());}
+        }
+    }
     pub(crate) fn refresh_topic_order(&self){
+        unsafe{self.sidebar_topic_tick(true);}
         if !self.nav.open.get()||!self.forum_active()||self.locked.get()||self.busy.get(){return}
         let mut m=self.model.borrow_mut();let Some(chat)=m.current_id()else{return};let idx=m.active;let f=&mut m.chats[idx].forum;if f.loading{return}
         let continuation=(f.refresh_remaining>0).then_some(f.next).flatten();
@@ -262,6 +284,7 @@ impl App {
         self.typing.set(None);
         let mut m = self.model.borrow_mut();
         let idx = m.active;
+        if id<0{m.group_state.scopes.touch(id);}
         let c = &mut m.chats[idx];
         old.failed = std::mem::take(&mut c.failed);
         old.failed_uploads = std::mem::take(&mut c.failed_uploads);
@@ -283,7 +306,7 @@ impl App {
         c.forum.scope = scope;
         c.last_seen = 0;
         c.highlight = 0;
-        c.read_error = false;
+        c.read_error = false;c.read_retry_at=None;c.read_failures=0;
         c.divider = None;
         c.recent.clear();
         c.newer = false;
@@ -318,21 +341,21 @@ impl App {
             }
             let previous=m.folders.active; let offset=m.folders.restore_first.take().unwrap_or(m.first);
             m.folders.offsets.insert(previous,offset);
-            m.folders.active = id;
+            m.folders.record_switch(previous,id);m.folders.active = id;
             m.only_unread = false;
             m.first = m.folders.offsets.get(&id).copied().unwrap_or(0);
             m.query.clear();
             m.sort_live();
         }
         SetWindowTextW(self.search, w!(""));
-        {let mut m=self.model.borrow_mut();let first=m.folders.offsets.get(&id).copied().unwrap_or(0);m.first=first;m.folders.restore_first=Some(first);}
-        self.loading.set(false);
-        self.done.set(false);
-        self.load_chats(true);
+        let needs_load={let mut m=self.model.borrow_mut();let first=m.folders.offsets.get(&id).copied().unwrap_or(0);m.first=first;m.clamp_scroll(self.geo.get().h);let state=m.folders.load_state();let available=m.first==first;
+            m.folders.restore_first=(!available&&!state.done()).then_some(first);state.should_load_on_switch(!m.order.is_empty(),available)};
+        self.folder_load_flags();
+        if needs_load{self.load_chats(false);}
         self.left_redraw();
     }
     pub unsafe fn folder_menu(&self) {
-        let (choices, active, can_new) = {
+        let (choices, active, can_new,stream) = {
             let m = self.model.borrow();
             if !m.ready || m.bot || self.busy.get() {
                 return;
@@ -340,13 +363,13 @@ impl App {
             (
                 m.folders.choices(),
                 m.folders.active,
-                m.current_id().is_some(),
+                m.current_id().is_some()&&!m.stream,m.stream,
             )
         };
         let mut items: Vec<_> = choices
             .iter()
             .enumerate()
-            .map(|(i, (key, name))| ((if *key == active { 2000 } else { 1000 }) + i, name.clone()))
+            .map(|(i, (key, name))| ((if *key == active { 2000 } else { 1000 }) + i, if stream&&*key>0{format!("Папка {}",i+1)}else{name.clone()}))
             .collect();
         if active > 0 || can_new {
             items.push((0, String::new()));
@@ -354,8 +377,8 @@ impl App {
         if can_new {
             items.push((8000, "Новая папка с этим чатом…".into()));
         }
-        items.push((316,"Присоединиться по ссылке…".into()));
-        if active > 0 {
+        if !stream{items.push((316,"Присоединиться по ссылке…".into()));}
+        if active > 0 && !stream {
             items.push((315,"Общие ссылки папки…".into()));
             items.push((303, "Переименовать папку…".into()));
             items.push((310, "Переместить выше".into()));
@@ -364,7 +387,7 @@ impl App {
         }
         let g = self.geo.get();
         self.busy.set(true);
-        let choice = popup::show_danger(self.hwnd, &items, &[312],g.s(14), g.s(49));
+        let anchor={let m=self.model.borrow();crate::sidebar_layout::items(g,&m,self.update_button_visible()).into_iter().find(|r|r.action==crate::sidebar_layout::RailAction::More).map(|r|r.rect[1]).unwrap_or(49)};let choice=popup::show_danger(self.hwnd,&items,&[312],g.s(crate::sidebar_layout::RAIL),g.s(anchor));
         self.busy.set(false);
         match choice {
             8000 => self.new_folder(),
@@ -381,7 +404,7 @@ impl App {
         }
     }
     pub unsafe fn chat_menu(&self, x: i32, y: i32) {
-        if self.model.borrow().find.active || self.nav.open.get() || self.busy.get() || y < TOP {
+        if x<crate::sidebar_layout::RAIL||self.model.borrow().find.active || self.nav.open.get() || self.busy.get() || y < TOP {
             return;
         }
         self.discard_context();
@@ -466,59 +489,38 @@ impl App {
             _ => {}
         }
     }
-    pub fn nav_hit(&self, x: i32, y: i32) -> bool {
-        let g = self.geo.get();
-        if x >= g.side {
-            return y < HEAD && self.forum_active();
-        }
-        if self.nav.open.get() {
-            return !(53..100).contains(&y);
-        }
-        let m = self.model.borrow();
-        m.ready && !m.bot && ((y < 52 && x < g.side - 56) || (99..139).contains(&y))
+    pub fn nav_hit(&self,x:i32,y:i32)->bool{
+        use crate::sidebar_layout as sl;
+        let g=self.geo.get();if x>=g.side{return y<HEAD&&self.forum_active();}
+        if x<sl::RAIL{return sl::hit(g,&self.model.borrow(),self.update_button_visible(),x,y).is_some();}
+        if self.nav.open.get(){return y>=sl::FILTER_Y;}
+        let m=self.model.borrow();
+        crate::composer_geometry::contains(sl::filter_all(),x,y)||crate::composer_geometry::contains(sl::filter_unread(g),x,y)
+        ||m.ready&&!m.bot&&!m.demo&&crate::composer_geometry::contains(sl::archive(g),x,y)
     }
-    pub unsafe fn nav_click(&self, x: i32, y: i32) -> bool {
-        let g = self.geo.get();
-        if x >= g.side {
-            if y < HEAD && self.forum_active() {
-                self.show_topics(!self.nav.open.get());
-                return true;
-            }
-            return false;
-        }
-        if self.nav.open.get() {
-            if y < 53 {
-                if x < g.side - 103 {
-                    self.show_topics(false);
-                } else if x < g.side - 56 {
-                    self.load_topics(false);
-                } else {
-                    return false;
-                }
-            } else if y < 99 {
-                return false;
-            } else if y < TOP {
-                self.switch_topic(0);
-            } else {
-                self.choose_topic_row(((y - TOP) / TOPIC_ROW) as usize);
-            }
+    pub unsafe fn nav_click(&self,x:i32,y:i32)->bool{
+        use crate::sidebar_layout as sl;
+        let g=self.geo.get();
+        if x>=g.side{if y<HEAD&&self.forum_active(){self.show_topics(!self.nav.open.get());return true;}return false;}
+        if x<sl::RAIL{return false;}
+        if self.nav.open.get(){
+            if y<sl::FILTER_Y{return false;}
+            if y<99{
+                if crate::composer_geometry::contains(sl::topic_refresh(g),x,y){self.load_topics(false);}
+                else{self.show_topics(false);}
+            }else if y<TOP{self.switch_topic(0);}
+            else{self.choose_topic_row(((y-TOP)/TOPIC_ROW)as usize);}
             return true;
         }
-        if !self.nav_hit(x, y) {
-            return false;
+        let archive={let m=self.model.borrow();m.ready&&!m.bot&&!m.demo&&crate::composer_geometry::contains(sl::archive(g),x,y)};
+        if archive{let next={let m=self.model.borrow();if m.folders.active==-1{m.folders.archive_back()}else{-1}};self.switch_folder(next);return true;}
+        if crate::composer_geometry::contains(sl::filter_all(),x,y)||crate::composer_geometry::contains(sl::filter_unread(g),x,y){
+            let mut m=self.model.borrow_mut();m.only_unread=crate::composer_geometry::contains(sl::filter_unread(g),x,y);m.first=0;drop(m);self.left_redraw();return true;
         }
-        if y < 52 {
-            self.folder_menu();
-        } else if x >= g.side - 72 {
-            let archive = self.model.borrow().folders.active == -1;
-            self.switch_folder(if archive { 0 } else { -1 });
-        } else {
-            let mut m = self.model.borrow_mut();
-            m.only_unread = x >= 62;
-            m.first = 0;
-            drop(m);
-            self.left_redraw();
-        }
-        true
+        false
     }
+}
+
+#[cfg(test)]mod topic_row_projection_tests{use super::*;
+ #[test]fn unfiltered_topics_borrow_live_order_and_preserve_indices(){let mut c=Chat::default();for id in 1..=20000{let mut t=topics::Topic::default();t.id=id;c.forum.topics.push(t);}let a=rows(&c,"");assert_eq!(a.len(),20000);assert_eq!(a.filtered.capacity(),0);assert_eq!(a.all.as_ptr(),c.forum.topics.as_ptr());assert_eq!(a.get(19999).unwrap().id,20000);assert_eq!(a.iter().skip(15000).take(4).map(|t|t.id).collect::<Vec<_>>(),vec![15001,15002,15003,15004]);let b=rows(&c,"no match");assert_eq!(b.len(),0);assert!(b.get(0).is_none());}
 }

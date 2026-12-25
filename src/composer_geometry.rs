@@ -18,7 +18,7 @@ pub fn reading_width(selected:bool,channel:bool,wide_channel:bool,center_chats:b
 // Centered reading column, retaining a gutter for sharing and the scrollbar.
 pub fn axis(w:i32,side:i32,channel_width:i32)->(i32,i32){
     if channel_width==0{return(side,w)}
-    let width=channel_width.min((w-side-80).max(270)).min(w-side);
+    let width=channel_width.min((w-side-104).max(180)).min(w-side);
     let left=side+(w-side-width)/2;
     (left,left+width)
 }

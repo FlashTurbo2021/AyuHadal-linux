@@ -21,13 +21,15 @@ pub unsafe fn draw(hwnd:HWND,dc:HDC,a:&App){
     let font=SendMessageW(hwnd,WM_GETFONT,0,0)as HFONT;if !font.is_null(){SelectObject(dc,font);}
     let mut metrics:TEXTMETRICW=zeroed();GetTextMetricsW(dc,&mut metrics);
     let normal=metrics.tmHeight.max(a.geo.get().s(20)).max(12);let theme=view::theme();
-    let spoiler=if let Ok(ui)=a.ui.try_borrow(){let f=if ui.edit.is_some(){&ui.editing}else{&ui.format};f["entities"].as_array().into_iter().flatten().filter(|v|v["type"]["@type"]=="textEntityTypeSpoiler").map(|v|{let s=live::number(&v["offset"]).max(0)as usize;(s,s.saturating_add(live::number(&v["length"]).max(0)as usize))}).collect::<Vec<_>>()}else{vec![]};
     let first=SendMessageW(hwnd,windows_sys::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE,0,0).max(0) as usize;
     let line_start=SendMessageW(hwnd,windows_sys::Win32::UI::Controls::EM_LINEINDEX,first.saturating_sub(1),0).max(0)as usize;
     let end_line=first.saturating_add(((clip.bottom-clip.top)/normal.max(1)).max(1)as usize+4);
     let line_end=SendMessageW(hwnd,windows_sys::Win32::UI::Controls::EM_LINEINDEX,end_line,0);let line_end=if line_end<0{snapshot.units}else{line_end as usize};
-    let sprites=snapshot.sprites();let lo=sprites.partition_point(|(_,end,_)|*end<=line_start);let hi=sprites.partition_point(|(start,_,_)|*start<=line_end);
-    for &(start,end,asset) in &sprites[lo..hi.max(lo)]{
+    let sprites=snapshot.sprites_in(line_start,line_end);
+    let Some(&(sprite_start,_,_))=sprites.first()else{RestoreDC(dc,saved);return};
+    let sprite_end=sprites.last().unwrap().1;
+    let spoiler=if let Ok(ui)=a.ui.try_borrow(){let f=if ui.edit.is_some(){&ui.editing}else{&ui.format};f["entities"].as_array().into_iter().flatten().filter(|v|v["type"]["@type"]=="textEntityTypeSpoiler").map(|v|{let s=live::number(&v["offset"]).max(0)as usize;(s,s.saturating_add(live::number(&v["length"]).max(0)as usize))}).filter(|&(s,e)|s<sprite_end&&e>sprite_start).collect::<Vec<_>>()}else{vec![]};
+    for &(start,end,asset) in sprites.iter(){
         // Leave native highlighting and IME feedback intact. On the next
         // ordinary paint the sprite returns; clipboard always retains Unicode.
         if selection.0!=selection.1&&start<selection.1&&end>selection.0{continue}

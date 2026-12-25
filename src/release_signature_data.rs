@@ -9,6 +9,9 @@ pub const SIG_BYTES:u64=384;
 pub struct Manifest{pub release:Release,pub commit:String,pub installer_size:u64,pub installer_digest:[u8;32],pub files:BTreeMap<&'static str,[u8;32]>,pub sizes:BTreeMap<&'static str,u64>}
 fn bounded(s:&str)->Option<u64>{let n=s.parse::<u64>().ok()?;(n>0&&n<=MAX_PACKAGE&&s==n.to_string()).then_some(n)}
 impl Manifest{
+ pub fn matches_member(&self,name:&str,size:u64,digest:[u8;32])->bool{
+  self.sizes.get(name)==Some(&size)&&self.files.get(name)==Some(&digest)
+ }
  pub fn parse(bytes:&[u8])->Option<Self>{
   if bytes.len()as u64>MAX_MANIFEST{return None}
   let mut l=std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?.split('\n');
@@ -27,5 +30,6 @@ impl Manifest{
 }
 #[cfg(test)]mod tests{
  use super::*;fn fixture()->String{let h=format!("sha256:{}","ab".repeat(32));let mut s=format!("Hadal release manifest v1\nrepository=kpaakeh/Hadal\ntarget=windows-x86_64\nversion=v0.0.1-build.19\ncommit={}\nsize=123\npackage={h}\ninstaller=123,{h}\n","12".repeat(20));for n in FILES{s+=&format!("{n}=10,{h}\n")}s}
+ #[test]fn reuse_requires_signed_name_size_and_sha(){let m=Manifest::parse(fixture().as_bytes()).unwrap();assert!(m.matches_member("tdjson.dll",10,[0xab;32]));assert!(!m.matches_member("tdjson.dll",11,[0xab;32]));assert!(!m.matches_member("tdjson.dll",10,[0xac;32]));assert!(!m.matches_member("other.dll",10,[0xab;32]));}
  #[test]fn exact_canonical_manifest(){let s=fixture();assert_eq!(Manifest::parse(s.as_bytes()).unwrap().files.len(),8);for bad in [s.replace("size=123","size=0123"),s.replace("windows-x86_64","linux-x86_64"),s.replace("tdjson.dll","unknown.dll"),s.replace("\n","\r\n"),s.clone()+"extra\n"]{assert!(Manifest::parse(bad.as_bytes()).is_none());}}
 }

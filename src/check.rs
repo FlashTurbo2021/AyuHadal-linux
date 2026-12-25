@@ -1,5 +1,8 @@
 //! Windows integration smoke test. Never displays the window or accesses the network.
 use super::*;
+thread_local!{static HEADLESS_TEST:Cell<bool>=const{Cell::new(false)};}
+pub(crate) fn headless_popup_guard()->bool{HEADLESS_TEST.with(Cell::get)}
+
 #[allow(dead_code)]
 #[path = "../build.rs"]
 mod app_icon;
@@ -15,6 +18,7 @@ unsafe fn gdi_count() -> u32 {
 }
 
 unsafe fn frame(a: &App, name: &str) {
+    eprintln!("fixture frame: {name}");
     offscreen(a, |dc, w, h| {
         let Some(dir) = std::env::var_os("HADAL_TEST_FRAMES") else {
             return;
@@ -69,6 +73,8 @@ unsafe fn frame(a: &App, name: &str) {
 
 #[test]
 fn win32_scenario() {
+    HEADLESS_TEST.with(|v|v.set(true));
+
     unsafe {
         let _apartment=accessibility::Apartment::new();let _graphics=rich_layout::ThreadGraphics;
         let a = create().unwrap();
@@ -86,6 +92,7 @@ fn win32_scenario() {
         ReleaseDC(a.hwnd, dc);
 
         a.reset_model("", false, false);
+        assert!(!a.search_control_available());assert_eq!(GetWindowLongPtrW(a.search,GWL_STYLE)as u32&WS_VISIBLE,0);
         frame(&a, "hadal-login");
         assert!(a.model.borrow().selected().is_none());
         a.reset_model("Тестовый профиль", false, false);
@@ -149,12 +156,14 @@ fn win32_scenario() {
         frame(&a, "waves");
         SetWindowTextW(a.editor, w!("Текст до настроек"));
         let g = a.geo.get();
-        a.click(g.side - 34, 28);
+        a.click(crate::sidebar_layout::RAIL/2,28);
         assert!(a.panel.open() && !a.show_editor());
         frame(&a, "Hadal-Settings");
-        a.click(80, 86 + 2 * 46 + 12);
+        a.click(80, 86 + 3 * 46 + 12);
+        assert_eq!(a.panel.tab.get(),3);
         frame(&a, "Hadal-Downloads");
-        a.click(80, 86 + 4 * 46 + 12);
+        a.click(80, 86 + 5 * 46 + 12);
+        assert_eq!(a.panel.tab.get(),5);
         frame(&a, "Hadal-About");
         a.key(VK_ESCAPE, a.hwnd);
         assert!(!a.panel.open() && a.show_editor());
@@ -188,7 +197,7 @@ fn win32_scenario() {
             a.model.borrow().messages(0).next().unwrap().2,
             "Тест черновика"
         );
-        a.click(a.geo.get().side - 31, 20);
+        a.click(crate::sidebar_layout::RAIL/2,20);
         assert!(a.panel.open());
         a.close_settings();
         a.change_wall();
@@ -235,7 +244,7 @@ fn win32_scenario() {
         let(measured,all)=a.ui.borrow().history.test_progress();assert_eq!(all,135);assert!((1..=12).contains(&measured));assert!(a.ui.borrow().history.pending());assert!(a.history_test_track().is_none());
         for _ in 0..135{if !a.ui.borrow().history.pending(){break}let before=a.ui.borrow().history.test_progress().0;assert!(a.history_test_track().is_none());offscreen(&a,|_,_,_|{});let after=a.ui.borrow().history.test_progress().0;assert!((before+1..=before+12).contains(&after));}
         assert!(!a.ui.borrow().history.pending());assert_eq!(a.ui.borrow().history.test_progress(),(135,135));
-        let origin=a.composer_bands(&a.model.borrow()).sender_top-21;let top=a.ui.borrow().history.test_anchor_top(anchor_id).expect("measured anchor");assert_eq!(origin+a.scroll.get()-top,anchor_y);
+        let origin=a.composer_bands(&a.model.borrow()).sender_top-crate::history_geometry::BOTTOM_SPACE;let top=a.ui.borrow().history.test_anchor_top(anchor_id).expect("measured anchor");assert_eq!(origin+a.scroll.get()-top,anchor_y);
         a.wheel(a.geo.get().w,420);offscreen(&a,|_,_,_|{});assert!(a.scroll.get()>0);
         a.wheel(a.geo.get().w,2_000_000);offscreen(&a,|_,_,_|{});assert!(a.scroll.get()<2_000_000);
         // Exercise the actual pointer dispatch, not a standalone geometry helper.
@@ -268,6 +277,7 @@ fn win32_scenario() {
         if let Some(r)=a.history_jump_rect(){SendMessageW(a.hwnd,WM_LBUTTONDOWN,0,click_lp(r[0]+r[2]/2,r[1]+r[3]/2));}
         assert_eq!(a.scroll.get(),0);
         offscreen(&a,|_,_,_|{});
+        assert_eq!(a.scroll.get(),0,"incremental measurement must not restore a stale anchor");
         assert!(a.history_jump_rect().is_none());
         assert!(jump[2]>0&&jump[3]>0);
         let(session,commands,_events)=network::memory_session();assert!(a.session.replace(Some(session)).is_none());
@@ -277,9 +287,9 @@ fn win32_scenario() {
         assert!(!a.ui.borrow().history.pending());SendMessageW(a.hwnd,history_scroll::LAYOUT_READY,0,0);let page=commands.try_recv().expect("deferred wheel without additional input");assert_eq!(page["@type"],"getChatHistory");assert_eq!(page["chat_id"],701);assert_eq!(page["from_message_id"],10000);
         SendMessageW(a.hwnd,history_scroll::LAYOUT_READY,0,0);assert!(commands.try_recv().is_err());a.session.borrow_mut().take();{let mut m=a.model.borrow_mut();m.ready=old_ready;let i=m.active;let c=&mut m.chats[i];c.has_more=false;c.loading=false;c.retry=None;}a.history_latest(true);
 
-        a.click(110, 110);
+        let r=crate::sidebar_layout::filter_unread(a.geo.get());a.click(r[0]+r[2]/2,r[1]+r[3]/2);
         assert!(a.model.borrow().only_unread);
-        a.click(25, TOP + 15);
+        a.click(crate::sidebar_layout::RAIL+25, TOP+15);
         assert_eq!(a.model.borrow().active, 3);
         assert_eq!(a.scroll.get(), 0);
         let before = gdi_count();
@@ -455,7 +465,7 @@ fn preauth_profiles() {
                 hotkeys:Default::default(),
                 avatars: false,
                 thumbnails: false,
-                motion: false,emoji_sound:false,compact_density:false,theme:0,text_scale:100,sidebar_width:0,resource_profile:0,build_quiet:false,wide_channel:false,center_chats:false,minimize_to_tray:false,close_to_tray:true
+                motion: false,emoji_sound:false,compact_density:false,quick_reply_mouse:false,theme:0,text_scale:100,sidebar_width:0,resource_profile:0,build_quiet:false,wide_channel:false,center_chats:false,minimize_to_tray:false,close_to_tray:true
             }
         );
         a.show_settings(settings::ACCOUNTS);
@@ -509,6 +519,7 @@ unsafe fn drain_fixture(a:&App){for _ in 0..16{a.drain();}}
 
 #[test]
 fn mcp_approved_second_account_confirms_and_deduplicates() {
+    HEADLESS_TEST.with(|v|v.set(true));
     use serde_json::{json, Value};
     use std::sync::mpsc::{sync_channel, TryRecvError};
 
@@ -560,6 +571,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
             article_map:RefCell::default(),
             article_cache:RefCell::default(),
             banner: Default::default(),
+            background: Default::default(),
             nav: Default::default(),
             gallery: Default::default(),
             panel: settings::Panel::default(),
@@ -574,6 +586,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
             endpoint: RefCell::new(Some(endpoint)),
             login: Cell::new(""),
             busy: Cell::default(),
+            saving_ui: Cell::default(),
             locked: Cell::default(),
             privacy: privacy::State::default(),
             typing: Cell::default(),
@@ -590,7 +603,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
             editor: hwnd,
             model: RefCell::new(model),
             geo: Cell::new(Geo::from_pixels(800, 600, 96)),
-            fonts: RefCell::new(Fonts([null_mut(); 8])),
+            fonts: RefCell::new(Fonts([null_mut(); 9])),
             scroll: Cell::default(),
             active: Cell::default(),
             bench_motion: Cell::default(),
@@ -701,6 +714,14 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
         assert_eq!(retry["from_message_id"], next["from_message_id"]);
         assert_eq!(retry["chat_id"], next["chat_id"]);
         assert_ne!(retry["@extra"]["page_token"], next["@extra"]["page_token"]);
+        // Reconnect also initiates exactly one bounded archive metadata
+        // preload. Check the real request and settle it before transfer tests.
+        let archive=commands.try_recv().expect("bounded archive preview on reconnect");
+        assert_eq!(archive["@type"],"loadChats");assert_eq!(archive["chat_list"],folders::list(-1));assert_eq!(archive["limit"],3);
+        assert_eq!(archive["@extra"]["op"],"load");assert_eq!(archive["@extra"]["folder"],-1);
+        assert!(archive["@extra"]["token"].as_u64().is_some_and(|id|id>0));
+        events.send(json!({"@type":"error","code":404,"@extra":archive["@extra"]})).unwrap();
+        drain_fixture(&app);
         let next = retry;
         events
             .send(json!({"@type":"messages","@extra":next["@extra"],"messages":[message]}))
@@ -891,12 +912,12 @@ unsafe fn attachment_scenario(a: &App) {
     {
         let mut m = a.model.borrow_mut();
         let row = m.chats[0].recent.last_mut().unwrap();
-        row.data.reply = Some(actions::Reply {
+        row.data.reply = Some(Box::new(actions::Reply {
             id: 10,
             chat: 0,
             quote: String::new(),
             ..Default::default()
-        });
+        }));
         row.data.edited = true;
     }
     offscreen(a, |_, _, _| {});
@@ -927,6 +948,10 @@ unsafe fn attachment_scenario(a: &App) {
     a.toggle_selection(11);
     frame(a, "Hadal-Select");
     a.dismiss();
+    // Closing selection may publish another layout. A real user sees the
+    // newly painted hit map, not the coordinates from before the overlay.
+    offscreen(a, |_,_,_| {});
+    let [x,y,_,_]=a.ui.borrow().hits.iter().find(|h|h.id==10).and_then(|h|h.media).expect("photo is visible after selection dismissal");
     popup::choose_for_test(1);
     a.context(x + 5, y + 5);
     assert_eq!(a.ui.borrow().reply, Some(10));
@@ -984,7 +1009,7 @@ unsafe fn navigation_scenario(a: &App) {
     events.send(json!({"@type":"updateNewChat","chat":{"id":45,"title":"Старая переписка","type":{"@type":"chatTypePrivate","user_id":45},"positions":[{"list":folders::list(-1),"order":"4"}]}})).unwrap();
     drain_fixture(a);
     let g = a.geo.get();
-    a.click(g.side - 41, 118);
+    let r=crate::sidebar_layout::archive(g);a.click(r[0]+r[2]/2,r[1]+r[3]/2);
     assert_eq!(
         commands
             .try_iter()
@@ -994,15 +1019,14 @@ unsafe fn navigation_scenario(a: &App) {
     );
     {let m=a.model.borrow();assert_eq!(m.order.iter().map(|&i|m.chats[i].real.as_ref().unwrap().id).collect::<Vec<_>>(),vec![45]);}
     popup::choose_for_test(301);
-    a.chat_menu(40, TOP + 6);
+    a.chat_menu(crate::sidebar_layout::RAIL+40, TOP+6);
     let restore = commands
         .try_iter()
         .find(|q| q["@type"] == "addChatToList")
         .unwrap();
     assert_eq!(restore["@type"], "addChatToList");
     assert_eq!(restore["chat_list"], folders::list(0));
-    popup::choose_for_test(1001);
-    a.click(35, 25);
+    let folder={let m=a.model.borrow();crate::sidebar_layout::items(g,&m,a.update_button_visible()).into_iter().find(|r|r.action==crate::sidebar_layout::RailAction::Folder(7)).unwrap().rect};a.click(folder[0]+folder[2]/2,folder[1]+folder[3]/2);
     assert_eq!(
         commands
             .try_iter()
@@ -1011,7 +1035,7 @@ unsafe fn navigation_scenario(a: &App) {
         folders::list(7)
     );
     {let m=a.model.borrow();assert_eq!(m.order.iter().map(|&i|m.chats[i].real.as_ref().unwrap().id).collect::<Vec<_>>(),vec![-111]);}
-    a.click(45, TOP + 22);
+    a.click(crate::sidebar_layout::RAIL+45, TOP+22);
     assert!(a.nav.open.get());
     let list = commands
         .try_iter()
@@ -1025,42 +1049,63 @@ unsafe fn navigation_scenario(a: &App) {
         "Материалы",
         "Встречи",
     ];
-    let rows=names.iter().enumerate().map(|(i,name)| json!({"info":{"chat_id":-111,"forum_topic_id":i+1,"name":name,"is_closed":i==5},"order":100-i,"is_pinned":i==0,"unread_count":if i==2{8}else{0}})).collect::<Vec<_>>();
+    let rows=names.iter().enumerate().map(|(i,name)| json!({"info":{"chat_id":-111,"forum_topic_id":i+1,"name":name,"is_closed":i==5},"order":100-i,"is_pinned":i==0,"unread_count":if i==2{8}else{0},"last_message":{"id":if i==1{2}else{0}}})).collect::<Vec<_>>();
     events
         .send(json!({"@type":"forumTopics","topics":rows,"@extra":list["@extra"]}))
         .unwrap();
     drain_fixture(a);
-    a.click(32, TOP + navigation::TOPIC_ROW + 10);
+    a.click(crate::sidebar_layout::RAIL+32, TOP+navigation::TOPIC_ROW+10);
     let get = commands
         .try_iter()
         .find(|q| q["@type"] == "getForumTopicHistory")
         .unwrap();
     assert_eq!(get["forum_topic_id"], 2);
     a.update_input(&accounts::wide("Черновик темы"));
-    a.click(30, TOP + 2 * navigation::TOPIC_ROW + 15);
+    a.click(crate::sidebar_layout::RAIL+30, TOP+2*navigation::TOPIC_ROW+15);
     assert_eq!(a.current_topic(), 3);
     assert!(get_text(a.editor).is_empty());
     let stale = commands
         .try_iter()
         .find(|q| q["@type"] == "getForumTopicHistory")
         .unwrap();
-    a.click(32, TOP + navigation::TOPIC_ROW + 10);
+    a.click(crate::sidebar_layout::RAIL+32, TOP+navigation::TOPIC_ROW+10);
     assert_eq!(get_text(a.editor), "Черновик темы");
-    let get = commands
-        .try_iter()
-        .find(|q| q["@type"] == "getForumTopicHistory")
-        .unwrap();
+    let requests=commands.try_iter().collect::<Vec<_>>();
+    let get=requests.iter().find(|q|q["@type"]=="getForumTopicHistory").unwrap();
+    let pin_request=requests.iter().rev().find(|q|q["@extra"]["op"]=="pinned_strip"&&q["@extra"]["topic"]==2).unwrap();
     let msg = |id: i64, body: &str| json!({"id":id,"chat_id":-111,"topic_id":topics::target(id as i32),"date":1700000000,"content":{"@type":"messageText","text":{"text":body}}});
     events
         .send(
             json!({"@type":"messages","messages":[msg(3,"Старая тема")],"@extra":stale["@extra"]}),
         )
         .unwrap();
-    events.send(json!({"@type":"messages","messages":[msg(2,"Кто возьмёт макет для мобильной версии?")],"@extra":get["@extra"]})).unwrap();
+    let mut previous=msg(1,"Соседнее сообщение до последнего закрепа");previous["topic_id"]=topics::target(2);previous["date"]=json!(1699999999);
+    let mut pinned=msg(2,"Кто возьмёт макет для мобильной версии?");pinned["is_pinned"]=json!(true);
+    events.send(json!({"@type":"messages","messages":[pinned.clone(),previous],"@extra":get["@extra"]})).unwrap();
+    events.send(json!({"@type":"foundChatMessages","messages":[pinned.clone()],"total_count":1,"next_from_message_id":0,"@extra":pin_request["@extra"]})).unwrap();
     drain_fixture(a);
-    assert!(a.model.borrow().row(3).is_none());
-    assert!(a.model.borrow().row(2).is_some());
+    assert!(a.model.borrow().row(3).is_none());assert!(a.model.borrow().row(2).is_some());assert!(a.model.borrow().row(1).is_some());
+    // A latest pinned message may arrive alone from a reset while an older
+    // request is active. The real strip click must preserve neighboring rows.
+    {let mut m=a.model.borrow_mut();let i=m.active;m.chats[i].loading=true;m.chats[i].has_more=true;}
+    commands.try_iter().for_each(drop);
+    assert_eq!(a.pinned_height(&a.model.borrow()),pinned_ui::HEIGHT);
+    assert!(a.pinned_click(a.geo.get().side+52,HEAD+10));
+    assert!(!a.nav.open.get()); // navigating a pin returns focus to history
+    let reset=commands.try_iter().find(|q|q["@type"]=="getForumTopicHistory"&&q["@extra"]["reset"]==true).expect("anchored pin request");
+    events.send(json!({"@type":"messages","messages":[pinned],"@extra":reset["@extra"]})).unwrap();drain_fixture(a);
+    {let m=a.model.borrow();assert!(m.row(1).is_some()&&m.row(2).is_some());assert!(!m.selected().unwrap().newer);}
+    commands.try_iter().for_each(drop);
+    {let mut m=a.model.borrow_mut();let i=m.active;m.chats[i].loading=false;m.chats[i].retry=None;}
+    let revision=a.model.borrow().history_version;
+    events.send(json!({"@type":"updateChatTitle","chat_id":45,"title":"Фоновый чат"})).unwrap();drain_fixture(a);
+    assert_eq!(a.model.borrow().history_version,revision);
+    offscreen(a,|_,_,_|{});assert!(a.ui.borrow().hits.iter().any(|h|h.id==1));assert!(a.ui.borrow().hits.iter().any(|h|h.id==2));
     frame(a, "Hadal-Topics");
+    // Real service/emoji rows through the worker, not a stand-alone drawing.
+    let mut service=msg(5,"");service["topic_id"]=topics::target(2);service["date"]=json!(1700000001);service["can_be_saved"]=json!(true);service["content"]=json!({"@type":"messagePinMessage","message_id":2});
+    let mut emoji=msg(6,"😀");emoji["topic_id"]=topics::target(2);emoji["date"]=json!(1700000002);emoji["can_be_saved"]=json!(true);events.send(json!({"@type":"updateNewMessage","message":service})).unwrap();events.send(json!({"@type":"updateNewMessage","message":emoji})).unwrap();drain_fixture(a);a.scroll.set(0);offscreen(a,|_,_,_|{});
+    {let ui=a.ui.borrow();let pin=ui.hits.iter().find(|h|h.id==5).expect("compact service hit");assert!(pin.rect[3]<=60);assert!(ui.quote_hits.iter().any(|(r,chat,id)|*chat==-111&&*id==2&&*r==pin.rect));let emoji=ui.hits.iter().find(|h|h.id==6).expect("compact emoji hit");assert!(emoji.rect[2]<=170&&emoji.rect[3]<=140);}
     a.submit();
     let send = commands
         .try_iter()
@@ -1081,15 +1126,353 @@ unsafe fn navigation_scenario(a: &App) {
             .unwrap()["topic_id"],
         topics::target(2)
     );
+    // Genuine album request: each caption travels with its selected file,
+    // in the reordered sequence, through the same receipt and topic route.
+    let mut first=a.prepare_upload(std::env::current_dir().unwrap().join("Cargo.toml").to_string_lossy().into_owned(),None).unwrap();
+    let mut second=a.prepare_upload(std::env::current_dir().unwrap().join("Cargo.lock").to_string_lossy().into_owned(),None).unwrap();
+    first.caption=Some(json!({"@type":"formattedText","text":"первый","entities":[]}));second.caption=Some(json!({"@type":"formattedText","text":"второй","entities":[{"offset":0,"length":6,"type":{"@type":"textEntityTypeBold"}}]}));
+    for f in [&first,&second]{let guard=f.recent_lock.as_ref().unwrap();let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);while guard.digest().is_none()&&std::time::Instant::now()<deadline{std::thread::sleep(std::time::Duration::from_millis(10));}assert!(f.verify_bytes().is_ok());}
+    let old_caption=second.caption.clone();let packed=resume::pack(&second).unwrap();assert_eq!(album_ui::restore_caption(&packed["album_caption"]).unwrap(),old_caption);
+    a.ui.borrow_mut().uploads=vec![second,first];a.submit();
+    let album=commands.try_iter().find(|q|q["@type"]=="sendMessageAlbum").expect("native composer album request");assert_eq!(album["topic_id"],topics::target(2));let parts=album["input_message_contents"].as_array().unwrap();assert_eq!(parts.len(),2);assert_eq!(parts[0]["caption"]["text"],"второй");assert_eq!(parts[0]["caption"]["entities"][0]["type"]["@type"],"textEntityTypeBold");assert!(parts[0]["document"]["document"]["path"].as_str().unwrap().ends_with("Cargo.lock"));assert_eq!(parts[1]["caption"]["text"],"первый");assert!(parts[1]["document"]["document"]["path"].as_str().unwrap().ends_with("Cargo.toml"));
     a.switch_topic(0);commands.try_iter().for_each(drop);
     {let mut m=a.model.borrow_mut();m.handle(&json!({"@type":"message","id":23,"chat_id":-111,"topic_id":topics::target(2),"date":1700000000,"can_be_saved":true,"content":{"@type":"messageText","text":{"text":"Исходный ответ"}}}));m.text_limits.text=8;}
     a.ui.borrow_mut().format=serde_json::Value::Null;a.ui.borrow_mut().reply=Some(23);a.update_input(&accounts::wide("abcdefgh ijklmnop qrst"));
     popup::choose_for_test(1);a.submit();let chunks=commands.try_iter().filter(|q|q["@type"]=="sendMessage").collect::<Vec<_>>();
     assert!(chunks.len()>=3);for q in &chunks{assert_eq!(q["topic_id"],topics::target(2));}assert_eq!(chunks[0]["reply_to"]["message_id"],23);assert!(chunks[1]["reply_to"].is_null());
     let seq=chunks[1]["@extra"]["seq"].clone();let mut book=a.book.borrow_mut();book.update(&json!({"@type":"error","@extra":{"op":"send","chat":-111,"seq":seq}}));let failure=book.take_failures();assert_eq!(failure[0].topic,2);assert_eq!(failure[0].format["_hadal_send_route"]["target"],topics::target(2));drop(book);
-    a.click(23, 23);
+    // Pin navigation intentionally closed the topic pane. Reopen through
+    // the same real header control, then test the explicit return button.
+    let g=a.geo.get();a.click(g.w-60,HEAD/2);assert!(a.nav.open.get());
+    let r=crate::sidebar_layout::topic_back();a.click(r[0]+r[2]/2,r[1]+r[3]/2);
     assert!(!a.nav.open.get());
     frame(a, "Hadal-Folders");
     a.session.take().unwrap().retire().join().unwrap();
     eprintln!("Verified folder and archive navigation, topic drafts, stale history, text and file routing.");
+}
+
+/// Replay a real producer/dispatch/wakeup path through the native HWND's
+/// network::NEW handler. Unlike memory_session(), no synthetic value is
+/// injected past the worker allowlist. No TDLib client or live network.
+#[test]
+#[ignore="explicit hidden fixture with a fresh HADAL_TEST_DIR; no personal storage, network, OS toast or visible UI"]
+fn notification_worker_replay_windows(){
+    use serde_json::{json,Value};
+    use crate::notice_data::{GroupCount,Topic};
+    let isolated=std::env::var_os("HADAL_TEST_DIR").expect("fresh isolated fixture directory");
+    let root=std::path::PathBuf::from(&isolated);
+    assert!(root.is_absolute()&&!root.exists());std::fs::create_dir(&root).unwrap();
+    // This ignored test is launched alone by the isolated Windows runner.
+    std::env::set_var("LOCALAPPDATA",&isolated);std::env::set_var("APPDATA",&isolated);
+    HEADLESS_TEST.with(|v|v.set(true));
+    unsafe{
+        let _apartment=accessibility::Apartment::new();let _graphics=rich_layout::ThreadGraphics;
+        let a=create().unwrap();assert_eq!(IsWindowVisible(a.hwnd),0);
+        let mut prefs=a.preferences.get();prefs.close_to_tray=false;prefs.minimize_to_tray=false;prefs.motion=false;a.preferences.set(prefs);
+        let setup=|a:&App,p:profiles::Profile|{
+            a.reset_model("Synthetic notice fixture",false,false);
+            {let mut m=a.model.borrow_mut();m.ready=true;m.connected=true;m.me=99123;}
+            {let mut r=a.resume.borrow_mut();r.loaded=true;let mut prefs=notice_data::Prefs::default();prefs.enabled=true;prefs.content=true;prefs.grouped_tray=true;prefs.system=false;prefs.signal=false;r.notices=prefs;}
+            network::replay_session(a.hwnd as isize,p)
+        };
+        // Dispatch only our real production wake message, not unrelated timer,
+        // foreground or user-input messages from the host desktop.
+        let pump=|a:&App,message:u32|{
+            let mut msg:MSG=zeroed();let mut count=0;
+            while PeekMessageW(&mut msg,a.hwnd,message,message,PM_REMOVE)!=0{
+                DispatchMessageW(&msg);count+=1;assert!(count<1000,"producer wake runaway");
+            }
+        };
+        let count=|a:&App|a.notice_group_count().unwrap_or_default();
+        let tile=|id:i64,msg:Value|json!({"id":id,"date":1700000000,"is_silent":false,
+            "type":{"@type":"notificationTypeNewMessage","message":msg,"show_preview":true}});
+        let text=|chat:i64,id:i64,topic:i32,safe:bool|json!({"@type":"message","id":id,"chat_id":chat,"date":1700000000,"sender_id":{"@type":"messageSenderUser","user_id":42},"is_outgoing":false,"can_be_saved":safe,
+            "topic_id":if topic==0{Value::Null}else{topics::target(topic)},
+            "content":{"@type":"messageText","text":{"@type":"formattedText","text":"Synthetic public notification","entities":[]}}});
+        let group=|g:i64,chat:i64,total:i64,add:Vec<Value>,removed:Vec<i64>|json!({
+            "@type":"updateNotificationGroup","notification_group_id":g,"chat_id":chat,"notification_settings_chat_id":chat,"type":{"@type":"notificationGroupTypeMessages"},
+            "notification_sound_id":0,"total_count":total,"added_notifications":add,"removed_notification_ids":removed});
+        let chat=|id:i64,kind:Value,protected:bool|json!({"@type":"chat","id":id,"type":kind,"title":"Synthetic chat","has_protected_content":protected,"message_auto_delete_time":0,
+            "notification_settings":{"use_default_mute_for":true,"use_default_show_preview":true},
+            "permissions":{"can_send_basic_messages":true},"positions":[{"list":{"@type":"chatListMain"},"order":"95"}]});
+        let private=|id:i64|json!({"@type":"chatTypePrivate","user_id":id});
+        let scope=|which:&str,mute:i64|json!({"@type":"updateScopeNotificationSettings","scope":{"@type":which},"notification_settings":{"mute_for":mute,"show_preview":true}});
+        let topic=|id:i32|json!({"@type":"updateForumTopic","chat_id":-111,"forum_topic_id":id,"info":{"chat_id":-111,"forum_topic_id":id,"name":format!("Fixture topic {id}"),"is_hidden":false},
+           "notification_settings":{"use_default_mute_for":true,"use_default_show_preview":true},"last_read_inbox_message_id":0});
+        let p=profiles::create("Synthetic replay A",false).unwrap();let(session,commands,replay)=setup(&a,p.clone());a.session.replace(Some(session));
+        // Session's real outgoing queue is 128 entries: bounded saturation
+        // is an explicit send failure, not a blocking HWND or fake success.
+        for id in 1..=128{assert!(a.send(json!({"@type":"getChat","chat_id":5000+id,"@extra":"synthetic_queue"})));}
+        assert!(!a.send(json!({"@type":"getChat","chat_id":9999,"@extra":"synthetic_queue"})));assert_eq!(commands.try_iter().count(),128);
+        let send=|v:Value|{replay.push(v);pump(&a,network::NEW);};
+        // Startup active-notification snapshot, then a duplicate. Neither is
+        // a new delivery (including unread old events).
+        let old=tile(1,text(101,10,0,true));
+        send(json!({"@type":"updateActiveNotifications","groups":[{"id":10,"chat_id":101,"notifications":[old.clone()]}]}));
+        send(group(10,101,1,vec![old],vec![]));
+        assert_eq!(count(&a),GroupCount::default());assert!(a.notice_fixture_faces().is_empty());
+        // Cold chat: the real worker must send a *tagged* getChat request,
+        // otherwise its raw reply would be dropped at frontend_event().
+        send(group(10,101,2,vec![tile(2,text(101,11,0,true))],vec![]));
+        assert_eq!(a.notice_fixture_pending(),1);assert_eq!(count(&a),GroupCount::default());
+        let request=commands.try_iter().find(|q|q["@type"]=="getChat"&&q["chat_id"]==101&&q["@extra"]["op"]=="notice_metadata").expect("cold chat targeted metadata request");
+        // Even a raw correct-looking response is not a request correlation.
+        send(chat(101,private(101),false));assert_eq!(a.notice_fixture_pending(),1);assert!(!a.model.borrow().ids.contains_key(&101));
+        let mut wrong=chat(102,private(102),false);wrong["@extra"]=request["@extra"].clone();send(wrong);
+        SendMessageW(a.hwnd,WM_TIMER,notice::TIMER,0);assert_eq!(count(&a),GroupCount::default());assert!(!a.model.borrow().ids.contains_key(&102));
+        // API errors are not permissions, and a later exact reply may still
+        // satisfy the pending event. An error never admits a popup.
+        send(json!({"@type":"error","code":503,"message":"synthetic","@extra":request["@extra"]}));
+        assert_eq!(a.notice_fixture_pending(),1);
+        let mut answer=chat(101,private(101),false);answer["@extra"]=request["@extra"].clone();send(answer);
+        SendMessageW(a.hwnd,WM_TIMER,notice::TIMER,0);
+        let req=commands.try_iter().find(|q|q["@type"]=="getScopeNotificationSettings"&&q["scope"]["@type"]=="notificationSettingsScopePrivateChats").expect("scope metadata requested");
+        send(json!({"@type":"scopeNotificationSettings","mute_for":0,"show_preview":true,"@extra":req["@extra"]}));
+        SendMessageW(a.hwnd,WM_TIMER,notice::TIMER,0);
+        assert_eq!(a.notice_fixture_pending(),0);assert_eq!(count(&a),GroupCount{groups:1,events:1});
+        let cold=a.notice_fixture_faces();assert_eq!(cold.len(),1);assert!(cold[0].3,"cold chat is generic until exact access known");
+        assert_eq!(IsWindowVisible(cold[0].0),0);
+        a.notice_fixture_age(std::time::Duration::from_secs(8));
+        SendMessageW(a.hwnd,WM_TIMER,notice::TIMER,0);assert_eq!(a.notice_fixture_faces().len(),1,"not the former 7-second timeout");
+        a.notice_fixture_age(std::time::Duration::from_secs(31));
+        SendMessageW(a.hwnd,WM_TIMER,notice::TIMER,0);assert!(a.notice_fixture_faces().is_empty(),"default 30-second timeout");
+
+        // Server read reconciliation does not mark the chat read locally or
+        // resurrect the active snapshot later.
+        send(json!({"@type":"updateUnreadMessageCount","chat_list":{"@type":"chatListMain"},"unread_count":20,"unread_unmuted_count":5}));
+        assert_eq!(a.banner.tray.unread.get(),Some(5));
+        send(json!({"@type":"updateChatReadInbox","chat_id":101,"last_read_inbox_message_id":11,"unread_count":0}));
+        assert_eq!(count(&a),GroupCount::default());assert!(a.notice_fixture_faces().is_empty());assert_eq!(a.banner.tray.unread.get(),Some(5));
+        // Separate topic faces group only exact chat+topic.
+        send(json!({"@type":"updateSupergroup","supergroup":{"id":21,"is_forum":true,"status":{"@type":"chatMemberStatusMember"}}}));
+        let f=chat(-111,json!({"@type":"chatTypeSupergroup","supergroup_id":21,"is_channel":false}),false);send(json!({"@type":"updateNewChat","chat":f}));
+        send(scope("notificationSettingsScopeGroupChats",0));
+        for id in [7,8]{let mut info=topic(id);info["@type"]=json!("updateForumTopicInfo");send(info);send(topic(id));}
+        commands.try_iter().for_each(drop);
+        send(group(20,-111,3,vec![tile(3,text(-111,70,7,true)),tile(4,text(-111,71,7,true)),tile(5,text(-111,80,8,true))],vec![]));
+        assert_eq!(count(&a),GroupCount{groups:2,events:3});
+        let faces=a.notice_fixture_faces();assert_eq!(faces.len(),2);
+        let f7=faces.iter().find(|x|x.2.topic==Topic::Forum(7)).unwrap();assert_eq!(f7.2.message,71);assert_eq!(f7.4,2);assert!(!f7.3);
+        let f8=faces.iter().find(|x|x.2.topic==Topic::Forum(8)).unwrap();assert_eq!(f8.2.message,80);
+        let mut work:MONITORINFO=zeroed();work.cbSize=std::mem::size_of::<MONITORINFO>()as u32;
+        assert_ne!(GetMonitorInfoW(MonitorFromWindow(a.hwnd,MONITOR_DEFAULTTONEAREST),&mut work),0);
+        let mut rects=vec![];for face in &faces{
+            assert_eq!(IsWindowVisible(face.0),0);let mut r:RECT=zeroed();assert_ne!(GetWindowRect(face.0,&mut r),0);
+            assert!(r.left>=work.rcWork.left&&r.top>=work.rcWork.top&&r.right<=work.rcWork.right&&r.bottom<=work.rcWork.bottom);
+            assert!(!GetDlgItem(face.0,811).is_null());assert!(!GetDlgItem(face.0,812).is_null());rects.push([r.left,r.top,r.right,r.bottom]);
+        }
+        assert!(!notice_data::banner_overlap(rects[0],rects[1]));
+        // Edited notification reconciles only its existing ID and does not
+        // produce a new popup. Scope mute then removes admitted metadata.
+        send(json!({"@type":"updateNotification","notification_group_id":20,"notification":tile(4,text(-111,71,7,true))}));
+        assert_eq!(count(&a),GroupCount{groups:2,events:3});
+        let close_face=a.notice_fixture_faces().into_iter().find(|f|f.2.topic==Topic::Forum(8)).expect("native close face");
+        let close=GetDlgItem(close_face.0,812);assert!(!close.is_null());SendMessageW(close_face.0,WM_COMMAND,812,close as isize);pump(&a,notice::DISMISS);
+        assert_eq!(count(&a),GroupCount{groups:1,events:2});
+        send(scope("notificationSettingsScopeGroupChats",3600));assert_eq!(count(&a),GroupCount::default());assert!(a.notice_fixture_faces().is_empty());
+        send(scope("notificationSettingsScopeGroupChats",0));assert!(a.notice_fixture_faces().is_empty());
+        // Protected content stays generic without obtaining a private preview.
+        let guarded=chat(303,private(303),true);send(json!({"@type":"updateNewChat","chat":guarded}));
+        send(group(30,303,1,vec![tile(6,text(303,99,0,false))],vec![]));
+        let face=a.notice_fixture_faces();assert_eq!(face.len(),1);assert!(face[0].3);assert_eq!(face[0].2.chat,303);
+        send(group(30,303,0,vec![],vec![6]));assert!(a.notice_fixture_faces().is_empty());
+        // Exact native open button -> real WM_APP route -> request + reply.
+        send(group(20,-111,1,vec![tile(7,text(-111,72,7,true))],vec![]));
+        let face=a.notice_fixture_faces().into_iter().find(|x|x.2.message==72).unwrap();
+        let open=GetDlgItem(face.0,811);assert!(!open.is_null());commands.try_iter().for_each(drop);
+        SendMessageW(face.0,WM_COMMAND,811,open as isize);pump(&a,notice::OPEN);
+        let request=commands.try_iter().find(|q|q["@type"]=="getMessage"&&q["@extra"]["op"]=="notice_open").expect("exact native route request");
+        assert_eq!(request["chat_id"],-111);assert_eq!(request["message_id"],72);
+        // Wrong token cannot advance route, even with correct ID.
+        let mut stale=text(-111,72,7,true);stale["@extra"]=json!({"op":"notice_open","token":u64::MAX});send(stale);
+        assert!(!commands.try_iter().any(|q|q["@extra"]["op"]=="notice_forum"));
+        let mut response=text(-111,72,7,true);response["@extra"]=request["@extra"].clone();send(response);
+        let route=commands.try_iter().find(|q|q["@extra"]["op"]=="notice_forum").expect("topic proof request");assert_eq!(route["chat_id"],-111);assert_eq!(route["forum_topic_id"],7);
+        let mut proof=topic(7);proof["@type"]=json!("forumTopic");proof["@extra"]=route["@extra"].clone();send(proof);
+        assert_eq!(a.model.borrow().current_id(),Some(-111));assert_eq!(a.current_topic(),7);
+        assert!(commands.try_iter().any(|q|q["@type"]=="getForumTopicHistory"&&q["chat_id"]==-111&&q["forum_topic_id"]==7&&q["from_message_id"]==72));
+        assert_eq!(IsWindowVisible(a.hwnd),0);
+        // Bounded queue/drain slices: 300 real dispatched count updates,
+        // one edge-triggered wake, final update observed after reposts.
+        for n in 1..=300{replay.push(json!({"@type":"updateUnreadMessageCount","chat_list":{"@type":"chatListMain"},"unread_count":n+2,"unread_unmuted_count":n}));}
+        pump(&a,network::NEW);assert_eq!(a.banner.tray.unread.get(),Some(300));
+        // A late event in the retiring worker queue belongs to the old
+        // profile, not the next session (same chat/notification IDs).
+        replay.push(group(20,-111,1,vec![tile(8,text(-111,73,7,true))],vec![]));drop(replay);a.disconnect();
+        if let Some(thread)=a.retiring.take(){let _=thread.join();}
+        let p2=profiles::create("Synthetic replay B",false).unwrap();let(s2,c2,replay2)=setup(&a,p2);a.session.replace(Some(s2));
+        pump(&a,network::NEW);assert!(a.notice_fixture_faces().is_empty());assert_eq!(count(&a),GroupCount::default());
+        replay2.push(json!({"@type":"updateNewChat","chat":chat(101,private(101),false)}));replay2.push(scope("notificationSettingsScopePrivateChats",0));
+        replay2.push(group(10,101,1,vec![tile(2,text(101,11,0,true))],vec![]));pump(&a,network::NEW);
+        assert_eq!(count(&a),GroupCount{groups:1,events:1});assert_eq!(a.notice_fixture_faces().len(),1);
+        // Local lock suppresses even a queued real producer event.
+        a.locked.set(true);replay2.push(group(10,101,2,vec![tile(3,text(101,12,0,true))],vec![]));pump(&a,network::NEW);
+        assert!(a.notice_fixture_faces().is_empty());a.locked.set(false);
+        c2.try_iter().for_each(drop);drop(replay2);
+        assert_eq!(IsWindowVisible(a.hwnd),0);assert_ne!(DestroyWindow(a.hwnd),0);
+    }
+}
+
+/// Only synthetic pixels and TDLib-shaped local fixtures. No account login,
+/// network, real messages or foreground desktop. Tests both the rendered
+/// rectangles and the same hit map used by actual click/navigation.
+#[test]
+fn responsive_native_media_lane_and_album_tiles(){
+    use serde_json::json;
+    HEADLESS_TEST.with(|v|v.set(true));
+    unsafe{
+        let _apartment=accessibility::Apartment::new();let _graphics=rich_layout::ThreadGraphics;
+        let a=create().unwrap();assert_eq!(IsWindowVisible(a.hwnd),0);
+        let mut prefs=a.preferences.get();prefs.motion=false;prefs.wide_channel=false;prefs.center_chats=false;a.preferences.set(prefs);
+        // Produce real 1280×720 and 640×1024 BMPs. Distinct content makes
+        // clipping/letterboxing visible in the offscreen preview.
+        let dir=std::env::temp_dir().join(format!("hadal-responsive-media-{}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mk=|name:&str,w:u32,h:u32,seed:u32|{
+            let path=dir.join(name);let stride=(w*3).div_ceil(4)*4;let bytes=stride*h;
+            let mut out=vec![0u8;54+bytes as usize];
+            out[0..2].copy_from_slice(b"BM");out[2..6].copy_from_slice(&(54+bytes).to_le_bytes());out[10..14].copy_from_slice(&54u32.to_le_bytes());out[14..18].copy_from_slice(&40u32.to_le_bytes());out[18..22].copy_from_slice(&w.to_le_bytes());out[22..26].copy_from_slice(&h.to_le_bytes());out[26..28].copy_from_slice(&1u16.to_le_bytes());out[28..30].copy_from_slice(&24u16.to_le_bytes());out[34..38].copy_from_slice(&bytes.to_le_bytes());
+            for y in 0..h{for x in 0..w{let idx=(54+y*stride+x*3)as usize;let bands=((x/64+y/64+seed)%7)*19;out[idx]=(55+(x*120/w)+bands/2)as u8;out[idx+1]=(72+y*100/h+bands/3)as u8;out[idx+2]=(35+((w-x)*110/w)+bands/2)as u8;}}
+            std::fs::write(&path,out).unwrap();json!({"id":1000+seed,"size":54+bytes,"local":{"is_downloading_completed":true,"path":path.to_str().unwrap()}})
+        };
+        let landscape=mk("landscape.bmp",1280,720,1);let portrait=mk("portrait.bmp",640,1024,2);
+        let square=mk("square.bmp",720,720,3);
+        let sender=json!({"@type":"messageSenderChat","chat_id":-200});
+        let photo=|chat:i64,id:i64,file:&serde_json::Value,w:i32,h:i32,album:i64,out:bool,caption:&str|{
+            json!({"@type":"message","id":id,"chat_id":chat,"date":1797931800+id,"sender_id":sender.clone(),"is_outgoing":out,"media_album_id":album,"can_be_saved":true,"content":{"@type":"messagePhoto","photo":{"sizes":[{"width":w,"height":h,"photo":file}]},"caption":{"text":caption}}})
+        };
+        // Size the hidden viewport to a realistic desktop before changing
+        // the channel width preference. Actual right/left lane is shared.
+        let dpi=GetDpiForWindow(a.hwnd).max(96)as i32;let mut r=RECT{left:0,top:0,right:scale(1440,dpi),bottom:scale(900,dpi)};
+        AdjustWindowRectExForDpi(&mut r,STYLE,0,0,dpi as u32);
+        SetWindowPos(a.hwnd,null_mut(),0,0,r.right-r.left,r.bottom-r.top,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+        a.reset_model("Тестовый профиль",false,false);
+        {
+            let mut m=a.model.borrow_mut();m.ready=true;m.connected=true;m.me=22;
+            m.handle(&json!({"@type":"chat","id":-200,"title":"Адаптивные посты","type":{"@type":"chatTypeSupergroup","supergroup_id":200,"is_channel":true},"positions":[{"list":folders::list(0),"order":"900"}]}));
+            m.sort_live();let ix=m.ids[&-200];m.choose(ix,String::new());
+            m.handle(&photo(-200,100,&landscape,1280,720,0,false,"Фотография выравнивается с текстом и зависит от ширины поста."));
+            m.handle(&json!({"@type":"message","id":101,"chat_id":-200,"date":1797931901,"sender_id":sender.clone(),"can_be_saved":true,"content":{"@type":"messageText","text":{"text":"Обычный пост без медиа в той же колонке."}}}));
+        }
+        let draw=|a:&App,name:&str|{
+            a.relayout();offscreen(a,|_,_,_|{});
+            for _ in 0..20{std::thread::sleep(std::time::Duration::from_millis(12));a.files.borrow_mut().pictures.drain();}
+            frame(a,name);
+        };
+        draw(&a,"responsive-channel-normal");
+        let media_width=|a:&App,id:i64|{
+            let g=a.geo.get();let ui=a.ui.borrow();
+            let hit=ui.hits.iter().find(|h|h.id==id&&h.media.is_some()).expect("visible photo with a media hit");
+            let tile=hit.media.unwrap();let lane=crate::history_geometry::Lane::new(g.w,g.side,g.channel_width,true);
+            assert_eq!(hit.rect[0],lane.left);assert_eq!(tile[0],lane.left+crate::history_geometry::PAD);
+            assert_eq!(tile[2],lane.width()-2*crate::history_geometry::PAD);
+            let text=ui.hits.iter().find(|h|h.id==101).expect("text post");
+            assert_eq!(text.rect[0],hit.rect[0]);assert_eq!(text.rect[2],hit.rect[2]);
+            tile[2]
+        };
+        let normal=media_width(&a,100);
+        let mut prefs=a.preferences.get();prefs.wide_channel=true;a.preferences.set(prefs);
+        draw(&a,"responsive-channel-wide");let wide=media_width(&a,100);assert!(wide>normal+100,"{normal} -> {wide}");
+        // Album tiles share their cached paint/hit geometry and adapt to the
+        // wide channel; no image can run into a neighboring tile.
+        {let mut m=a.model.borrow_mut();
+            m.handle(&photo(-200,200,&portrait,640,1024,900,false,""));
+            m.handle(&photo(-200,201,&landscape,1280,720,900,false,""));
+            m.handle(&photo(-200,202,&square,720,720,900,false,"Один альбом, разные пропорции."));
+        }
+        a.scroll.set(0);draw(&a,"responsive-channel-album");
+        let tiles={let ui=a.ui.borrow();[200,201,202].map(|id|ui.hits.iter().find(|h|h.id==id&&h.media.is_some()).map(|h|h.media.unwrap()).expect("album tile independently addressable"))};
+        for(i,r)in tiles.iter().enumerate(){for b in tiles.iter().skip(i+1){assert!(r[0]+r[2]<=b[0]||b[0]+b[2]<=r[0]||r[1]+r[3]<=b[1]||b[1]+b[3]<=r[1]);}}
+        {let ui=a.ui.borrow();for(id,r)in [200,201,202].into_iter().zip(tiles){assert_eq!(ui.hit(r[0]+r[2]/2,r[1]+r[3]/2).unwrap().id,id);}}
+        // Normal chats use their own selected reading width, even when the
+        // composer is centered. Incoming/outgoing anchors are different.
+        a.reset_model("Тестовый профиль",false,false);
+        {let mut m=a.model.borrow_mut();m.ready=true;m.connected=true;m.me=22;
+            m.handle(&json!({"@type":"chat","id":55,"title":"Личная переписка","type":{"@type":"chatTypePrivate","user_id":55},"permissions":{"can_send_basic_messages":true},"positions":[{"list":folders::list(0),"order":"900"}]}));
+            m.sort_live();let ix=m.ids[&55];m.choose(ix,String::new());
+            let mut first=photo(55,301,&landscape,1280,720,0,false,"");
+            first["sender_id"]=json!({"@type":"messageSenderUser","user_id":55});m.handle(&first);
+            let mut second=photo(55,302,&portrait,640,1024,0,true,"Исходящее фото");
+            second["sender_id"]=json!({"@type":"messageSenderUser","user_id":22});m.handle(&second);
+        }
+        let mut prefs=a.preferences.get();prefs.center_chats=true;a.preferences.set(prefs);
+        draw(&a,"responsive-private-centered");
+        let g=a.geo.get();let lane=crate::history_geometry::Lane::new(g.w,g.side,g.channel_width,false);
+        let ui=a.ui.borrow();let outgoing=ui.hits.iter().find(|h|h.id==302).expect("outgoing photo");
+        assert_eq!(outgoing.rect[0]+outgoing.rect[2],lane.right-20);
+        assert!(outgoing.media.is_some_and(|r|r[0]==outgoing.rect[0]+crate::history_geometry::PAD));drop(ui);
+        a.files.borrow_mut().pictures.clear();DestroyWindow(a.hwnd);
+        for name in ["landscape.bmp","portrait.bmp","square.bmp"]{std::fs::remove_file(dir.join(name)).unwrap();}
+        std::fs::remove_dir(&dir).unwrap();
+    }
+}
+
+#[test]
+fn native_channel_owner_and_member_profile_cards(){
+    HEADLESS_TEST.with(|v|v.set(true));
+    unsafe{
+        let _apartment=accessibility::Apartment::new();let _graphics=rich_layout::ThreadGraphics;
+        let a=create().unwrap();assert_eq!(IsWindowVisible(a.hwnd),0);
+        let dpi=GetDpiForWindow(a.hwnd).max(96)as i32;let mut r=RECT{left:0,top:0,right:scale(1440,dpi),bottom:scale(900,dpi)};
+        AdjustWindowRectExForDpi(&mut r,STYLE,0,0,dpi as u32);
+        SetWindowPos(a.hwnd,null_mut(),0,0,r.right-r.left,r.bottom-r.top,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+        a.reset_model("Тестовый профиль",false,false);
+        {let mut m=a.model.borrow_mut();m.ready=true;m.connected=true;m.me=22;m.handle(&serde_json::json!({"@type":"chat","id":-701,"title":"Hadal · тестовый канал","type":{"@type":"chatTypeSupergroup","supergroup_id":701,"is_channel":true},"positions":[{"list":folders::list(0),"order":"900"}]}));m.sort_live();let ix=m.ids[&-701];m.choose(ix,String::new());}
+        for owner in [true,false]{
+            a.fixture_channel_profile(owner);a.relayout();frame(&a,if owner{"channel-profile-owner"}else{"channel-profile-member"});
+            let items=a.accessible_contacts();let labels=items.iter().map(|(_,l,_)|l.as_str()).collect::<Vec<_>>();
+            assert_eq!(labels.iter().any(|s|s.contains("Администраторы")),owner);
+            assert_eq!(labels.iter().any(|s|s.contains("Пожаловаться")),!owner);
+            assert!(labels.iter().any(|s|s.contains("Фотографии 540")));
+            assert!(labels.iter().any(|s|s.contains("Обсуждение")));
+            let items=if !owner{
+                let (_,_,qr)=items.iter().find(|(_,l,_)|l.contains("QR-код")).unwrap();
+                assert!(a.contact_click(qr[0]+qr[2]/2,qr[1]+qr[3]/2));
+                frame(&a,"channel-profile-qr");
+                let qr_items=a.accessible_contacts();assert!(qr_items.iter().any(|(_,l,_)|l=="Копировать ссылку"));qr_items
+            }else{items};
+            let (_,_,rect)=items.iter().find(|(_,l,_)|l=="Закрыть").unwrap();
+            assert!(a.contact_click(rect[0]+rect[2]/2,rect[1]+rect[3]/2));
+            assert!(!a.contact_is_open());
+        }
+        // Populate actual TDLib-style folder/count/archive/forum objects in the
+        // synthetic native model. No real account or messages are accessed.
+        {let mut m=a.model.borrow_mut();
+            m.handle(&serde_json::json!({"@type":"updateChatFolders","chat_folders":[
+                {"id":7,"name":{"text":{"text":"Работа"}},"icon":{"name":"Work"}},
+                {"id":8,"name":{"text":{"text":"Личные"}},"icon":{"name":"Private"}},
+                {"id":9,"name":{"text":{"text":"Группы"}},"icon":{"name":"Groups"}},
+                {"id":10,"name":{"text":{"text":"Каналы"}},"icon":{"name":"Channels"}}]}));
+            for (id,total,unread) in [(0,18,3),(7,8,2),(8,3,1),(-1,37,5)]{m.handle(&serde_json::json!({"@type":"updateUnreadChatCount","chat_list":folders::list(id),"total_count":total,"unread_count":unread}));}
+            m.handle(&serde_json::json!({"@type":"updateSupergroup","supergroup":{"id":702,"is_forum":true,"status":{"@type":"chatMemberStatusMember"}}}));
+            m.handle(&serde_json::json!({"@type":"chat","id":-702,"title":"Команда разработки","type":{"@type":"chatTypeSupergroup","supergroup_id":702,"is_channel":false},"has_protected_content":false,"positions":[{"list":folders::list(0),"order":"1000"},{"list":folders::list(7),"order":"1000"}],"last_message":{"id":200,"chat_id":-702,"date":1797931800,"content":{"@type":"messageText","text":{"text":"Готово, смотрим новый интерфейс."}}}}));
+            m.handle(&serde_json::json!({"@type":"forumTopics","@extra":{"op":"topics","chat":-702,"offset":[0,0,0]},"topics":[
+                {"info":{"chat_id":-702,"forum_topic_id":1,"name":"Общий","is_general":true,"is_hidden":false,"icon":{"color":7649456}},"order":"110","last_message":{"id":196,"date":1797931700}},
+                {"info":{"chat_id":-702,"forum_topic_id":2,"name":"Дизайн","is_hidden":false,"icon":{"color":16753920}},"order":"100","last_message":{"id":199,"date":1797931750}},
+                {"info":{"chat_id":-702,"forum_topic_id":3,"name":"Разработка","is_hidden":false,"icon":{"color":7645696}},"order":"90","last_message":{"id":200,"date":1797931800}}
+            ]}));
+            for (id,title,order) in [(801,"Архив проектов",30),(802,"Старая переписка",20),(803,"Заметки",10)]{m.handle(&serde_json::json!({"@type":"chat","id":id,"title":title,"type":{"@type":"chatTypePrivate","user_id":id},"has_protected_content":false,"positions":[{"list":folders::list(-1),"order":order.to_string()}]}));}
+            m.sort_live();
+            assert!(m.sidebar_topic_previews(m.ids[&-702]).iter().flatten().any(|r|r.name=="Дизайн"));
+            assert_eq!(m.folders.unread_chats(-1),Some(5));
+        }
+        a.account_event(&serde_json::json!({"@type":"updateConnectionState","state":{"@type":"connectionStateReady"}}));
+        a.relayout();frame(&a,"account-rail-online");
+        let g=a.geo.get();let [x,y,w,_]=crate::sidebar_layout::account(g);let dot_x=x+(w-30)/2+28;
+        offscreen(&a,|dc,_,_|{assert_eq!(GetPixel(dc,g.s(dot_x),g.s(y+32)),rgb(0x71cf9a),"online rail dot is painted with actual connection state");});
+        // Clicking the real rail and archive row changes the real Model list,
+        // and returning from the archive restores the prior custom folder.
+        let work={let m=a.model.borrow();crate::sidebar_layout::items(g,&m,false).into_iter().find(|r|r.action==crate::sidebar_layout::RailAction::Folder(7)).unwrap().rect};
+        a.click(work[0]+work[2]/2,work[1]+work[3]/2);assert_eq!(a.model.borrow().folders.active,7);
+        let ar=crate::sidebar_layout::archive(g);a.click(ar[0]+ar[2]/2,ar[1]+ar[3]/2);assert_eq!(a.model.borrow().folders.active,-1);
+        frame(&a,"sidebar-archive-open");
+        a.click(ar[0]+ar[2]/2,ar[1]+ar[3]/2);assert_eq!(a.model.borrow().folders.active,7);
+        a.switch_folder(0);
+        let mut r=RECT{left:0,top:0,right:scale(710,dpi),bottom:scale(465,dpi)};
+        AdjustWindowRectExForDpi(&mut r,STYLE,0,0,dpi as u32);
+        SetWindowPos(a.hwnd,null_mut(),0,0,r.right-r.left,r.bottom-r.top,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+        a.account_event(&serde_json::json!({"@type":"updateConnectionState","state":{"@type":"connectionStateWaitingForNetwork"}}));
+        a.relayout();frame(&a,"account-rail-narrow-offline");
+        DestroyWindow(a.hwnd);drop(a);HEADLESS_TEST.with(|v|v.set(false));
+    }
 }

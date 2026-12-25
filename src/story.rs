@@ -205,7 +205,7 @@ impl<'a> Picker<'a>{
     }
 }
 unsafe extern "system" fn picker_proc(h:HWND,msg:u32,wp:usize,lp:isize)->isize{
-    if msg==WM_INITDIALOG{SetWindowLongPtrW(h,GWLP_USERDATA,lp);(&*(lp as *const Picker)).init(h);return 0}
+    if msg==WM_INITDIALOG{SetWindowLongPtrW(h,GWLP_USERDATA,lp);(&*(lp as *const Picker)).init(h);if IsWindow(h)!=0{crate::visual_system::dialog_theme(h);}return 0}
     let p=GetWindowLongPtrW(h,GWLP_USERDATA)as *const Picker;if p.is_null(){return 0}let p=&*p;
     match msg{WM_SIZE|WM_DPICHANGED=>p.layout(h),WM_COMMAND=>match (wp&0xffff)as i32{
         SEARCH if wp>>16==EN_CHANGE as usize=>p.filter(h),LIST if wp>>16==LBN_DBLCLK as usize=>p.choose(h),IDOK=>p.choose(h),IDCANCEL=>{EndDialog(h,0);},_=>{}},

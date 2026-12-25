@@ -18,7 +18,52 @@ fetch clang.tar.xz a1f881d528ffd8f67a752cdcbad35595dafcf89c177b33931ec2c80228039
 fetch boost.zip ef03a50e34925c0635e11590dc83b0ca8635f53d22b86b026ba31faf66848797 https://github.com/pytgcalls/boost/releases/download/v1.92.1/boost.windows-x86_64.zip
 fetch ffmpeg.zip 734dc3947386ce173b0150d8cc9b20277e2ae352bc0e4f107739a512a7e12044 https://github.com/pytgcalls/ffmpeg/releases/download/v9.0.2/ffmpeg.windows-x86_64.zip
 fetch xwin.tar.gz d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88 https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-unknown-linux-musl.tar.gz
-fetch libcxx-include.tar.gz cb2510db374bbbb53abfb21ba1259f675333c82ba44c2e843f8c38bc4ebcdb76 https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libcxx.git/+archive/97b436da4c33663581d394f4ee0a5977fc38c2f4/include.tar.gz
+# Gitiles generates tar archives with retrieval-time mtimes. Authenticate
+# the exact complete Git tree at the pinned commit, not mutable tar metadata.
+if [[ ! -f libcxx-include.tar.gz ]]; then
+  curl --fail --location --retry 2 --max-time 180 https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libcxx.git/+archive/97b436da4c33663581d394f4ee0a5977fc38c2f4/include.tar.gz -o libcxx-include.tar.gz.part
+  mv libcxx-include.tar.gz.part libcxx-include.tar.gz
+fi
+python3 - "$build/libcxx-include.tar.gz" <<'PYVERIFY'
+import hashlib, pathlib, sys, tarfile
+expected = "f1dcb74c194cf37c2cf61f334c53919809c871ff" # include tree at 97b436da...
+entries = {}
+def blob(body):
+    return hashlib.sha1(b"blob " + str(len(body)).encode() + b"\0" + body).digest()
+with tarfile.open(sys.argv[1], "r:gz") as archive:
+    for member in archive:
+        path = pathlib.PurePosixPath(member.name)
+        if path.is_absolute() or ".." in path.parts or not path.parts:
+            raise SystemExit("Unsafe libc++ archive path")
+        key = tuple(path.parts)
+        if key in entries:
+            raise SystemExit("Duplicate libc++ archive member")
+        if member.isdir():
+            entries[key] = ("40000", None)
+        elif member.issym():
+            target = pathlib.PurePosixPath(member.linkname)
+            if target.is_absolute() or ".." in target.parts:
+                raise SystemExit("Unsafe libc++ archive symlink")
+            entries[key] = ("120000", blob(member.linkname.encode()))
+        elif member.isfile():
+            entries[key] = ("100755" if member.mode & 0o111 else "100644", blob(archive.extractfile(member).read()))
+        else:
+            raise SystemExit("Unsupported libc++ archive member")
+if any(key[:-1] and entries.get(key[:-1], ("missing", None))[0] != "40000" for key in entries):
+    raise SystemExit("Unreachable or non-directory libc++ archive parent")
+def tree(prefix):
+    children = [(p[-1], mode, digest, p) for p, (mode, digest) in entries.items() if p[:-1] == prefix]
+    data = b""
+    for name, mode, digest, path in sorted(children, key=lambda x: (x[0] + ("/" if x[1] == "40000" else "")).encode()):
+        if mode == "40000":
+            digest = tree(path)
+        data += mode.encode() + b" " + name.encode() + b"\0" + digest
+    return hashlib.sha1(b"tree " + str(len(data)).encode() + b"\0" + data).digest()
+actual = tree(()).hex()
+if actual != expected:
+    raise SystemExit(f"libc++ include Git tree mismatch: {actual}")
+print(f"libc++ include Git tree verified: {actual} ({len(entries)} entries)")
+PYVERIFY
 if [[ ! -e lib/ntgcalls.lib ]]; then unzip -oq ntg-static.zip 'lib/*'; fi
 if [[ ! -e webrtc/VERSIONS ]]; then unzip -oq webrtc.zip 'webrtc/include/*' 'webrtc/VERSIONS'; fi
 if [[ ! -x clang/bin/clang-cl ]]; then mkdir -p clang; tar -xJf clang.tar.xz -C clang; fi

@@ -9,7 +9,7 @@ fn parse(v:&Value)->Option<Fixture>{
  let emoji=v["sticker_emoji"].as_str().filter(|s|s.encode_utf16().count()<=64).map(str::to_owned);Some(Fixture{format:fmt.clone(),buttons,emoji,local:None,pictures:RefCell::default(),scroll:Cell::new(0)})
 }
 unsafe extern "system" fn proc(h:HWND,msg:u32,wp:usize,lp:isize)->isize{
- if msg==WM_INITDIALOG{SetWindowLongPtrW(h,GWLP_USERDATA,lp);SetWindowTextW(h,w!("Hadal · Локальный предпросмотр бота (без отправки)"));let mut rc:RECT=zeroed();GetWindowRect(GetParent(h),&mut rc);SetWindowPos(h,null_mut(),rc.left+40,rc.top+40,620,490,SWP_NOZORDER);return 1}
+ if msg==WM_INITDIALOG{SetWindowLongPtrW(h,GWLP_USERDATA,lp);SetWindowTextW(h,w!("Hadal · Локальный предпросмотр бота (без отправки)"));let mut rc:RECT=zeroed();GetWindowRect(GetParent(h),&mut rc);SetWindowPos(h,null_mut(),rc.left+40,rc.top+40,620,490,SWP_NOZORDER);crate::visual_system::dialog_theme(h);return 1}
  let ptr=GetWindowLongPtrW(h,GWLP_USERDATA)as *const Fixture;let Some(f)=ptr.as_ref()else{return 0};
  match msg{WM_PAINT=>{let mut ps:PAINTSTRUCT=zeroed();let dc=BeginPaint(h,&mut ps);let rc=client(h);let dpi=GetDpiForWindow(h).max(96)as i32;let fonts=Fonts::new(dpi);let g=Geo::from_pixels(rc.right,rc.bottom,dpi);let p=Pen{dc,g,fonts:&fonts,underlay:None};let t=view::theme();p.fill(0,0,g.w,g.h,t.wall);p.fill(0,0,g.w,44,t.base);p.text(14,0,g.w-28,44,"Локальный fixture · кнопки не исполняются",BOLD,t.ink,0);
  let save=SaveDC(dc);IntersectClipRect(dc,0,g.s(44),rc.right,rc.bottom);let x=20;let width=(g.w-40).max(100);let mut y=56-f.scroll.get();let bg=t.field;let raw=f.format["text"].as_str().unwrap_or_default();

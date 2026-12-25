@@ -193,6 +193,15 @@ impl App{
             if let Some(arr)=v.get_mut("messages").and_then(Value::as_array_mut){arr.retain_mut(|m|{let safe=!data::is_secret(data::num(&m["chat_id"]));if !safe{let mut ids=BTreeSet::new();data::files(m,&mut ids);self.secret.borrow_mut().known_files.extend(&ids);self.files.borrow_mut().exclude_secret_ids(&ids);config::clear_value(m);}safe});}
             return false;
         }
+        // The only notification path for secret chats is a transient,
+        // generic signal. No secret body, sender, media or navigation leaves
+        // this boundary. Metadata is evaluated before the event is wiped.
+        match ty{
+            "updateNewChat"|"chat"|"updateChatNotificationSettings"|"updateChatHasProtectedContent"|"updateChatMessageAutoDeleteTime"|"updateDeleteMessages"|"updateMessageContent"|"updateMessageEdited"=>self.notice_metadata(v),
+            "updateNotificationGroup"=>self.notify(v),
+            "updateSecretChat"|"secretChat"=>{let raw=if ty=="secretChat"{&*v}else{&v["secret_chat"]};if raw["state"]["@type"]=="secretChatStateClosed"{if let Some(id)=i32::try_from(data::num(&raw["id"])).ok().and_then(data::chat_id){self.notice_forget_chat(id);}}},
+            _=>{}
+        }
         self.secret_upload_event(v);let mut ids=BTreeSet::new();match ty{"updateNewChat"=>data::files(&v["chat"]["last_message"],&mut ids),"chat"=>data::files(&v["last_message"],&mut ids),"updateMessageContent"=>data::files(&v["new_content"],&mut ids),"updateMessageEphemeralContent"=>data::files(&v["ephemeral_content"],&mut ids),"updateNewMessage"|"updateMessageSendSucceeded"|"updateMessageSendFailed"=>data::files(&v["message"],&mut ids),"messages"=>data::files(&v["messages"],&mut ids),"message"=>data::files(v,&mut ids),_=>{}}if !ids.is_empty(){self.secret.borrow_mut().known_files.extend(&ids);self.files.borrow_mut().exclude_secret_ids(&ids);}self.secret_event_inner(v,chat,extra_chat,op);if !self.secret_media_valid(){self.secret_media_close();}config::clear_value(v);true
     }
     unsafe fn secret_event_inner(&self,v:&Value,chat:i64,extra_chat:i64,op:bool){

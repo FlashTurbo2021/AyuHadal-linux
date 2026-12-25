@@ -21,6 +21,7 @@ const BASE: u32 = 0x232323;
 const EDGE: u32 = 0x464646;
 const INK: u32 = 0xf2f2f2;
 const NONE: usize = usize::MAX;
+const QUICK_HINT:i32=28;
 
 fn glyph(id: usize, label: &str) -> &'static str {
     match id {
@@ -29,13 +30,13 @@ fn glyph(id: usize, label: &str) -> &'static str {
         3 => "\u{e8c8}",
         4 => "\u{e71b}",
         5 => "\u{e74d}",
-        15 => "\u{e8b3}",
+        15 => "\u{e8b7}",
         6 if label.starts_with("Снять") => "\u{e739}",
         6 => "\u{e73a}",
         7 => "\u{e792}",
         8 => "\u{e896}",
         9 => "\u{e711}",
-        10 => "\u{e91b}",
+        10 => "\u{e8c8}",
         11 => "\u{e8a7}",
         12 if label.starts_with("Откреп") => "\u{e77a}",
         12 => "\u{e718}",
@@ -50,6 +51,10 @@ fn glyph(id: usize, label: &str) -> &'static str {
         303 => "\u{e70f}",
         304 => "\u{e8bd}",
         305 => "\u{e8a1}",
+        1601 => "\u{e97a}", // reply with quote
+        1610 => "\u{e72e}", // safe preview (no hidden content)
+        4482 => "\u{e8c8}", // copy code
+        4671 => "\u{e896}", // export
         8000 | 8100..=8199 => "\u{e710}",
         8200..=8299 => "\u{e738}",
         1000..=1999 => "\u{e8b7}",
@@ -59,7 +64,7 @@ fn glyph(id: usize, label: &str) -> &'static str {
 }
 
 #[derive(Clone)]
-enum Kind{Action, MessageAction{icon:&'static str,danger:bool}, Reaction(String), Separator}
+enum Kind{Action, EditorAction{enabled:bool,checked:bool}, QuickStyle{glyph:&'static str,checked:bool}, MessageAction{icon:&'static str,danger:bool}, Reaction(String), Separator}
 #[derive(Clone)]
 struct MenuItem{id:usize,label:String,kind:Kind}
 fn actions(items:&[(usize,String)],message:bool)->Vec<MenuItem>{items.iter().map(|(id,label)|MenuItem{id:*id,label:label.clone(),kind:if *id==0{Kind::Separator}else if message{Kind::MessageAction{icon:glyph(*id,label),danger:matches!(*id,5|4382)}}else{Kind::Action}}).collect()}
@@ -105,17 +110,18 @@ impl<'a> Menu<'a> {
             let dip=|p:i32|(p*96+dpi-1)/dpi;
             (dip(r.right-r.left),dip(r.bottom-r.top))
         };
-        let w=items.iter().filter(|i|matches!(i.kind,Kind::Action|Kind::MessageAction{..}))
+        let w=items.iter().filter(|i|matches!(i.kind,Kind::Action|Kind::MessageAction{..}|Kind::EditorAction{..}|Kind::QuickStyle{..}))
             .map(|i|measure(&i.label,None).0.saturating_add(65))
             .max().unwrap_or(264).max(264).min(width);
         let inner = w - PAD * 2;
         let mut slots = Vec::new();
         let mut y = PAD;
-        for item in items.iter().filter(|i|matches!(i.kind,Kind::Reaction(_))) {
+        for item in items.iter().filter(|i|matches!(i.kind,Kind::Reaction(_)|Kind::QuickStyle{..})) {
             slots.push(Slot {ready:Cell::new(!matches!(&item.kind,Kind::Reaction(k) if crate::social::custom_id(k).is_some())),kind:&item.kind,id:item.id,label:&item.label,x:0,y,w:0,line:false,h:ROW,text_h:ROW});
         }
         let reactions = slots.len();
         if reactions > 0 {
+            if slots.iter().any(|slot|matches!(slot.kind,Kind::Reaction(_))){
             let face = CreateFontW(
                 -scale(21, dpi),
                 0,
@@ -135,6 +141,7 @@ impl<'a> Menu<'a> {
             if !face.is_null() {
                 DeleteObject(std::mem::replace(&mut fonts.0[TITLE], face));
             }
+            }
             let step = (inner / reactions as i32).min(42);
             let start = (w - reactions as i32 * step) / 2;
             for (i, slot) in slots.iter_mut().enumerate() {
@@ -143,14 +150,15 @@ impl<'a> Menu<'a> {
             }
             y += ROW;
         }
+        if slots.first().is_some_and(|s|matches!(s.kind,Kind::QuickStyle{..})){y+=QUICK_HINT;}
         let mut line = reactions != 0;
         for item in items{
-            match item.kind{Kind::Reaction(_)=>continue,Kind::Separator=>{line=!slots.is_empty();continue},_=>{}}
+            match item.kind{Kind::Reaction(_)|Kind::QuickStyle{..}=>continue,Kind::Separator=>{line=!slots.is_empty();continue},_=>{}}
             if line{y+=9;}
-            let left=if matches!(item.kind,Kind::MessageAction{icon,..} if !icon.is_empty()){49}else{16};
+            let left=if matches!(item.kind,Kind::MessageAction{icon,..} if !icon.is_empty())||matches!(item.kind,Kind::EditorAction{..}){49}else{16};
             let text_h=measure(&item.label,Some(w-left-16)).1.max(18);
             let h=ROW.max(text_h+12);
-            slots.push(Slot{ready:Cell::new(true),kind:&item.kind,id:item.id,label:&item.label,x:PAD,y,w:inner,line,h,text_h});
+            slots.push(Slot{ready:Cell::new(!matches!(item.kind,Kind::EditorAction{enabled:false,..})),kind:&item.kind,id:item.id,label:&item.label,x:PAD,y,w:inner,line,h,text_h});
             y+=h;line=false;
         }
         if !dc.is_null(){SelectObject(dc,previous);DeleteDC(dc);}
@@ -270,6 +278,14 @@ impl<'a> Menu<'a> {
                 }
                 let active = self.hot.get() == i;
                 if i < self.reactions {
+                    if let Kind::QuickStyle{glyph,checked}=item.kind{
+                        let d=item.w.min(ROW);
+                        if active||*checked {
+                            let color=if crate::visual_system::high_contrast(){if active{0x343434}else{0x393939}}else if active{0x666666}else{0x3e3e3e};p.pill(item.x+(item.w-d)/2,y+(ROW-d)/2,d,d,6,color,BASE);
+                        }
+                        p.text(item.x,y,item.w,ROW,glyph,BOLD,INK,DT_CENTER);
+                        continue;
+                    }
                     if active {
                         let d = item.w.min(ROW);
                         p.pill(
@@ -301,8 +317,8 @@ impl<'a> Menu<'a> {
                     }
                     continue;
                 }
-                let (glyph,danger)=match item.kind{Kind::MessageAction{icon,danger}=>(*icon,*danger),_=>( "",false)};
-                if active {
+                let (glyph,danger)=match item.kind{Kind::MessageAction{icon,danger}=>(*icon,*danger),Kind::EditorAction{checked:true,..}=>("\u{e73e}",false),_=>( "",false)};
+                if active && item.ready.get() {
                     p.pill(
                         item.x,
                         y,
@@ -313,7 +329,7 @@ impl<'a> Menu<'a> {
                         BASE,
                     );
                 }
-                let ink = if danger { 0xff9292 } else { INK };
+                let ink = if !item.ready.get(){0x888888}else if danger { 0xff9292 } else { INK };
                 let icon = if danger || active { ink } else { 0xcacaca };
                 p.text(
                     10,
@@ -325,12 +341,16 @@ impl<'a> Menu<'a> {
                     icon,
                     DT_CENTER,
                 );
-                let left=if glyph.is_empty(){16}else{49};
+                let left=if glyph.is_empty()&&!matches!(item.kind,Kind::EditorAction{..}){16}else{49};
                 let mut r=g.rect(left,y+(item.h-item.text_h)/2,g.w-left-16,item.text_h);
                 let text:Vec<u16>=item.label.encode_utf16().collect();
                 SelectObject(dc,self.fonts.0[SUB]);
-                SetTextColor(dc,rgb(ink));SetBkMode(dc,TRANSPARENT as i32);
+                SetTextColor(dc,if !item.ready.get()&&crate::visual_system::high_contrast(){GetSysColor(COLOR_GRAYTEXT)}else{rgb(ink)});SetBkMode(dc,TRANSPARENT as i32);
                 DrawTextW(dc,text.as_ptr(),text.len() as i32,&mut r,DT_WORDBREAK|DT_NOPREFIX|DT_EDITCONTROL);
+            }
+            if self.slots.first().is_some_and(|s|matches!(s.kind,Kind::QuickStyle{..})){
+                let label=self.slots.get(self.hot.get()).filter(|s|matches!(s.kind,Kind::QuickStyle{..})).map(|s|s.label).unwrap_or("Быстрое форматирование");
+                p.text(PAD+3,PAD+ROW-self.offset.get(),g.w-2*PAD-6,QUICK_HINT,label,SUB,0xcecece,DT_CENTER);
             }
             if self.overflow > 0 {
                 let track = g.h - PAD * 2;
@@ -470,6 +490,14 @@ fn anchor(at: i32, size: i32, lo: i32, hi: i32, gap: i32) -> i32 {
 /// Coordinates are client pixels of the owner. Release all RefCell borrows first:
 /// while tracking the menu the owner continues to receive paint and worker messages.
 pub unsafe fn show(owner: HWND, items: &[(usize, String)], x: i32, y: i32) -> usize { show_impl(owner,&actions(items,false),None,x,y) }
+/// Native menu rows reserve aligned checkmarks, have actual disabled state,
+/// and use the exact same keyboard/hit geometry and MSAA provider as message menus.
+pub(crate) struct EditorRow{pub id:usize,pub label:String,pub enabled:bool,pub checked:bool}
+pub(crate) unsafe fn editor(app:&crate::App,rows:&[EditorRow],quick:&[(usize,&'static str,String,bool)],x:i32,y:i32)->usize{
+    let mut items=quick.iter().map(|(id,glyph,label,checked)|MenuItem{id:*id,label:label.clone(),kind:Kind::QuickStyle{glyph,checked:*checked}}).collect::<Vec<_>>();
+    items.extend(rows.iter().map(|r|MenuItem{id:r.id,label:r.label.clone(),kind:if r.id==0{Kind::Separator}else{Kind::EditorAction{enabled:r.enabled,checked:r.checked}}}));
+    show_impl(app.hwnd,&items,Some(app),x,y)
+}
 /// A caller explicitly identifies destructive actions in its own namespace.
 pub unsafe fn show_danger(owner:HWND,items:&[(usize,String)],danger:&[usize],x:i32,y:i32)->usize{
     let mut rows=actions(items,false);for item in &mut rows{if !matches!(item.kind,Kind::Separator)&&danger.contains(&item.id){item.kind=Kind::MessageAction{icon:"\u{e74d}",danger:true};}}show_impl(owner,&rows,None,x,y)
@@ -479,10 +507,12 @@ pub unsafe fn message(app:&crate::App,items:&[(usize,String)],keys:&[String],x:i
 unsafe fn show_impl(owner: HWND, items:&[MenuItem], app:Option<&crate::App>,x: i32, y: i32) -> usize {
     #[cfg(test)]
     if let Some(choice) = TEST_CHOICE.take() {
-        assert!(choice == 0 || items.iter().any(|i| i.id == choice));
+        assert!(choice == 0 || items.iter().any(|i| i.id == choice&&!matches!(i.kind,Kind::EditorAction{enabled:false,..})));
         TEST_MENU.with(|m| *m.borrow_mut() = items.to_vec());
         return choice;
     }
+    #[cfg(test)]
+    if crate::check::headless_popup_guard(){panic!("Unexpected unconfigured native popup in hidden scenario; choice IDs {:?}",items.iter().map(|i|i.id).collect::<Vec<_>>());}
     let mut point = POINT { x, y };
     if !items.iter().any(|i|!matches!(i.kind,Kind::Separator))
         || IsWindow(owner) == 0
@@ -643,8 +673,8 @@ pub(crate) unsafe fn accessible_geo(hwnd:HWND)->Option<Geo>{
 pub(crate) unsafe fn accessible_nodes(hwnd:HWND)->Option<Vec<crate::accessibility::Node>>{
     let menu=(GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Menu).as_ref()?;
     if menu.closed.get(){return None}
-    Some(menu.slots.iter().enumerate().map(|(i,s)|crate::accessibility::Node::new(format!("slot:{i}"),&match s.kind{Kind::Reaction(key) if crate::social::custom_id(key).is_some()=>format!("Пользовательская реакция · {key}{}",if s.ready.get(){""}else{" · предпросмотр недоступен"}),_=>s.label.into()},
-        [s.x,s.y-menu.offset.get(),s.w,s.h],0x0c,false,crate::accessibility::Action::Popup(i))).collect())
+    Some(menu.slots.iter().enumerate().map(|(i,s)|crate::accessibility::Node::new(format!("slot:{i}"),&match s.kind{Kind::Reaction(key) if crate::social::custom_id(key).is_some()=>format!("Пользовательская реакция · {key}{}",if s.ready.get(){""}else{" · предпросмотр недоступен"}),Kind::EditorAction{enabled:false,..}=>format!("{} · недоступно",s.label),_=>s.label.into()},
+        [s.x,s.y-menu.offset.get(),s.w,s.h],0x0c,matches!(s.kind,Kind::EditorAction{checked:true,..}|Kind::QuickStyle{checked:true,..}),crate::accessibility::Action::Popup(i))).collect())
 }
 pub(crate) unsafe fn accessible_focus_key(hwnd:HWND)->Option<String>{
     let menu=(GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Menu).as_ref()?;
@@ -654,6 +684,9 @@ pub(crate) unsafe fn accessible_focus(hwnd:HWND,i:usize)->bool{
     let Some(menu)=(GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Menu).as_ref()else{return false};
     if menu.closed.get()||i>=menu.slots.len(){return false}
     menu.focus(i);crate::accessibility::popup_event(hwnd,0x8005,(i+1)as i32);InvalidateRect(hwnd,null(),0);true
+}
+pub(crate) unsafe fn accessible_ready(hwnd:HWND,i:usize)->bool{
+    (GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Menu).as_ref().is_some_and(|menu|!menu.closed.get()&&menu.slots.get(i).is_some_and(|s|s.ready.get()))
 }
 pub(crate) unsafe fn accessible_action(hwnd:HWND,i:usize)->bool{
     let Some(menu)=(GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const Menu).as_ref()else{return false};
@@ -694,4 +727,17 @@ pub(crate) unsafe fn accessible_action(hwnd:HWND,i:usize)->bool{
         assert_eq!(narrow.hit(narrow.g.s(20),narrow.g.s(second.y+2)),1);
         assert_eq!(first.label,label);
     }
+}}
+
+#[test]fn quick_styles_are_compact_and_disabled_actions_cannot_invoke(){unsafe{
+    let mut rows=vec![MenuItem{id:1,label:"Жирный · Ctrl+B".into(),kind:Kind::QuickStyle{glyph:"B",checked:true}},
+        MenuItem{id:2,label:"Курсив · Ctrl+I".into(),kind:Kind::QuickStyle{glyph:"I",checked:false}},
+        MenuItem{id:20,label:"Отменить".into(),kind:Kind::EditorAction{enabled:false,checked:false}},
+        MenuItem{id:21,label:"Копировать".into(),kind:Kind::EditorAction{enabled:true,checked:false}}];
+    for dpi in [96,120,144]{let m=Menu::new(&rows,None,dpi,340,500);
+        assert_eq!(m.reactions,2);assert_eq!(m.slots[0].y,m.slots[1].y);assert_ne!(m.slots[0].x,m.slots[1].x);
+        assert!(m.slots[2].y>=m.slots[0].y+ROW+QUICK_HINT);assert!(!m.slots[2].ready.get());assert!(m.slots[3].ready.get());
+        m.focus(0);assert_eq!(m.next(VK_RIGHT),1);assert_eq!(m.next(VK_DOWN),2);
+    }
+    rows.clear();
 }}

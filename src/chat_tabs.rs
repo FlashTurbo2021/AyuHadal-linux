@@ -28,14 +28,14 @@ impl App{
         if !self.send(q){let mut r=self.resume.borrow_mut();r.tab_probe=None;r.tab_metadata.push((k,topic));}
     }
     fn tabs_controls(&self,m:&Model)->Vec<Control>{
-        if !self.tabs_allowed(m){return vec![]}let r=self.resume.borrow();let tabs=&r.tabs.rows;if tabs.is_empty(){return vec![]}let g=self.geo.get();let width=g.w-g.side;if width<130{return vec![]}let y=HEAD+self.pinned_height(m);let n=tabs.len();let usable=width-42;let overflow=n as i32*104>usable;let available=usable-if overflow{38}else{0};let cap=(available/104).max(1)as usize;let active=current(m);let range=visible(n,active.and_then(|k|tabs.iter().position(|x|*x==k)),cap);let count=range.len().max(1)as i32;let w=(available/count).clamp(52,190);let mut controls=Vec::new();let mut x=g.side+4;for i in range{let k=tabs[i];let selected=active==Some(k);controls.push(Control{hit:Hit::Tab(k),label:self.tabs_label(m,k,i),rect:[x,y+3,w-26,30],active:selected});controls.push(Control{hit:Hit::Close(k),label:"Закрыть вкладку".into(),rect:[x+w-26,y+3,23,30],active:selected});x+=w;}
+        if !self.tabs_allowed(m){return vec![]}let r=self.resume.borrow();let tabs=&r.tabs.rows;if tabs.is_empty(){return vec![]}let g=self.geo.get();let width=g.w-g.side;if width<130{return vec![]}let y=HEAD+self.pinned_height(m);let n=tabs.len();let usable=width-48;let overflow=n>1&&n as i32*104>usable;let available=usable-if overflow{38}else{0};let cap=(available/104).max(1)as usize;let active=current(m);let range=visible(n,active.and_then(|k|tabs.iter().position(|x|*x==k)),cap);let count=range.len().max(1)as i32;let w=(available/count).clamp(1,190);let mut controls=Vec::new();let mut x=g.side+4;for i in range{let k=tabs[i];let selected=active==Some(k);controls.push(Control{hit:Hit::Tab(k),label:self.tabs_label(m,k,i),rect:[x,y+3,w-26,30],active:selected});controls.push(Control{hit:Hit::Close(k),label:"Закрыть вкладку".into(),rect:[x+w-26,y+3,23,30],active:selected});x+=w;}
         if overflow{controls.push(Control{hit:Hit::Overflow,label:"Все вкладки".into(),rect:[g.w-79,y+3,35,30],active:false});}
         controls.push(Control{hit:Hit::Add,label:"Добавить вкладку".into(),rect:[g.w-40,y+3,35,30],active:false});controls
     }
     pub fn chat_tabs_height(&self,m:&Model)->i32{if self.tabs_allowed(m)&&self.resume.borrow().tabs.rows.len()>0&&self.geo.get().w-self.geo.get().side>=130{HEIGHT}else{0}}
     pub unsafe fn chat_tabs_draw(&self,p:&Pen,m:&Model,t:&view::Theme){if self.chat_tabs_height(m)==0{return}let g=p.g;let y=HEAD+self.pinned_height(m);p.fill(g.side,y,g.w-g.side,HEIGHT,t.base);p.fill(g.side,y+HEIGHT-1,g.w-g.side,1,t.line);for c in self.tabs_controls(m){let [x,y,w,h]=c.rect;match c.hit{
-        Hit::Tab(_)=>{p.pill(x,y,w+23,h,9,if c.active{t.picked}else{t.field},t.base);p.text(x+8,y,(w-10).max(1),h,&c.label,SMALL,if c.active{t.accent}else{t.ink},0);if c.active{p.fill(x+8,y+h-2,(w-10).max(1),2,t.accent);}}
-        Hit::Close(_)=>p.text(x,y,w,h,"×",SUB,t.secondary,DT_CENTER),
+        Hit::Tab(_)=>{if c.active{p.pill(x,y,w+20,h,9,t.picked,t.base);}p.text(x+8,y,(w-10).max(1),h,&c.label,SMALL,if c.active{t.accent}else{t.secondary},0);}
+        Hit::Close(_)=>p.text(x,y,w,h,"×",NAME,if c.active{t.ink}else{t.soft},DT_CENTER),
         Hit::Add=>p.text(x,y,w,h,"+",NAME,t.accent,DT_CENTER),
         Hit::Overflow=>p.text(x,y,w,h,"⋯",NAME,t.ink,DT_CENTER),
     }}}
@@ -65,7 +65,10 @@ impl App{
             if !self.tabs_allowed(&self.model.borrow()){return true}
             if !topic&&v["@type"]=="chat"&&live::number(&v["id"])==k.chat&&!crate::secret_data::is_secret(k.chat){{let mut m=self.model.borrow_mut();m.chat_update(v);m.topic_update(v);}}
             else if topic&&v["@type"]=="forumTopic"&&live::number(&v["info"]["chat_id"])==k.chat&&live::number(&v["info"]["forum_topic_id"])==i64::from(k.topic)&&v["info"]["is_hidden"]!=true{self.model.borrow_mut().topic_update(v);}
-            self.resume.borrow_mut().tab_metadata.push((k,topic));self.redraw();
+            self.resume.borrow_mut().tab_metadata.push((k,topic));
+            // Metadata for an inactive tab changes its label, not the current
+            // message plan. The drain separately handles actual order changes.
+            let m=self.model.borrow();let g=self.geo.get();let y=HEAD+self.pinned_height(&m);let h=self.chat_tabs_height(&m);if h>0{InvalidateRect(self.hwnd,&g.rect(g.side,y,g.w-g.side,h),0);}
         }}return true
     }if !matches!(op,"chat_tab_lookup"|"chat_tab_topic"){return false}let pending=self.resume.borrow_mut().tab_pending.take();let Some((nonce,k))=pending else{return true};if v["@extra"]["token"].as_u64()!=Some(nonce){self.resume.borrow_mut().tab_pending=Some((nonce,k));return true}if !self.tabs_can_switch()||!self.resume.borrow().tabs.rows.contains(&k){return true}if op=="chat_tab_lookup"&&v["@type"]=="chat"&&live::number(&v["id"])==k.chat&&!crate::secret_data::is_secret(k.chat){{let mut m=self.model.borrow_mut();m.chat_update(v);m.topic_update(v);}}else if op=="chat_tab_topic"&&v["@type"]=="forumTopic"&&live::number(&v["info"]["chat_id"])==k.chat&&live::number(&v["info"]["forum_topic_id"])==i64::from(k.topic)&&v["info"]["is_hidden"]!=true{self.model.borrow_mut().topic_update(v);}else{self.alert("Чат или тема недоступны. Вкладку можно закрыть.");return true}self.chat_tab_activate(k);true}
     pub unsafe fn chat_tabs_cycle(&self,back:bool){if !self.tabs_can_switch(){return}let active=current(&self.model.borrow());let next=self.resume.borrow().tabs.cycle(active,back);if let Some(k)=next{self.chat_tab_activate(k);}}

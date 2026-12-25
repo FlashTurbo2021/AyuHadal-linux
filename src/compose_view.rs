@@ -153,8 +153,9 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, a: &App) {
     if let Some(label)=a.sender_label(m) {
         let sy=bands.sender_top;
         p.fill(s,sy,g.w-s+2,26,t.base);
-        p.fill(s,sy,g.w-s+2,1,t.line);
-        p.text(g.axis().0+16,sy,g.axis().1-g.axis().0-32,26,&label,SUB,t.ink,DT_LEFT);
+        let (left,right)=g.axis();
+        p.fill(left+12,sy,(right-left-24).max(1),1,t.line);
+        p.text(left+16,sy,(right-left-32).max(1),26,&label,SUB,t.secondary,DT_LEFT);
     }
     if !ui.selected.is_empty() {
         let label = format!("Выбрано {}", ui.selected.len());
@@ -190,8 +191,12 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, a: &App) {
         );
         return;
     }
-    // One flat full-width surface, without a second field capsule or a large
-    // detached send button. Native editor and chrome use the same background.
+    // One inset workspace for the existing native RichEdit and its tools.
+    // Everything keeps the same hit rectangles, keyboard and IME behavior.
+    let (left,right)=g.axis();
+    let outer=[left+8,bands.body_top+4,(right-left-16).max(1),BOTTOM+g.extra-8];
+    p.fill(left,bands.body_top,(right-left).max(1),BOTTOM+g.extra,t.wall);
+    p.pill(outer[0],outer[1],outer[2],outer[3],12,t.base,t.wall);
     let controls=g.composer();
     let [x,y,w,h]=controls.attach;
     p.text(x,y,w,h,ATTACH,ICON,t.secondary,DT_CENTER);
@@ -213,6 +218,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, a: &App) {
         p.text(x,y,w,h,"",ICON,t.secondary,DT_CENTER);
     }
     let [x,y,w,h]=controls.emoji;
+    if a.picker_open(){p.pill(x+5,y+5,w-10,h-10,9,t.picked,t.base);}
     p.text(x,y,w,h,"\u{e899}",ICON,
         if a.picker_open() { t.ink } else { t.secondary }, DT_CENTER);
     let active = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(a.editor) > 0
@@ -225,5 +231,8 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, a: &App) {
     let editing=ui.edit.as_ref().is_some_and(|e|e.sending);
     let glyph=if preparing||editing{"\u{e823}"}else if invalid{"\u{e783}"}else if ui.edit.is_some(){"\u{e73e}"}else{"\u{e724}"};
     let [x,y,w,h]=controls.send;
-    p.text(x,y,w,h,glyph,ICON,if invalid{0xff9292}else if active&&!preparing&&!editing{t.accent}else{t.secondary},DT_CENTER);
+    let primary=active&&!invalid&&!preparing&&!editing;
+    if primary{p.pill(x+4,y+5,w-8,h-10,10,t.accent,t.base);}
+    let ink=if invalid{0xff9292}else if primary{crate::visual_system::on_accent(t.accent)}else{t.secondary};
+    p.text(x,y,w,h,glyph,ICON,ink,DT_CENTER);
 }

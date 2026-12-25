@@ -35,7 +35,7 @@ impl App {
         InvalidateRect(self.hwnd, null(), 0);
     }
     pub unsafe fn sync_motion(&self) {
-        self.sync_tgs();if self.locked.get()||IsWindowVisible(self.hwnd)==0||IsIconic(self.hwnd)!=0{if let Ok(mut files)=self.files.try_borrow_mut(){files.hide_targets();}}
+        self.sync_tgs();if self.locked.get()||IsWindowVisible(self.hwnd)==0||IsIconic(self.hwnd)!=0{if let Ok(mut files)=self.files.try_borrow_mut(){files.release_hidden_pixels();}crate::rich_layout::release_raster_surface();}
         let active = !self.locked.get() && !self.panel.open() && !self.contact_is_open()
             && crate::visual_system::motion_enabled(self.preferences.get().effective_motion())
             && self.ui.borrow().zoom.is_none()&&!self.picker_open()&&!self.reading_scene_active()

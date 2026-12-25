@@ -7,14 +7,22 @@ mod qrcodegen;
 
 pub struct QrMatrix { pub size:i32, modules:Vec<bool> }
 impl QrMatrix {
-    pub fn from_login_link(link:&str)->Option<Self>{
-        let token=link.strip_prefix("tg://login?token=")?;
-        let bare=token.trim_end_matches('=');
-        if bare.len()<16||token.len()>512||token.len()-bare.len()>2||!bare.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){return None}
+    pub fn from_channel_link(link:&str)->Option<Self>{
+        let name=link.strip_prefix("https://t.me/")?;
+        if name.is_empty()||name.len()>64||!name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'){return None}
+        Self::encode(link)
+    }
+    fn encode(link:&str)->Option<Self>{
         let qr=qrcodegen::QrCode::encode_text(link,qrcodegen::QrCodeEcc::Medium).ok()?;
         let size=qr.size();let mut modules=Vec::with_capacity((size*size)as usize);
         for y in 0..size{for x in 0..size{modules.push(qr.get_module(x,y));}}
         Some(Self{size,modules})
+    }
+    pub fn from_login_link(link:&str)->Option<Self>{
+        let token=link.strip_prefix("tg://login?token=")?;
+        let bare=token.trim_end_matches('=');
+        if bare.len()<16||token.len()>512||token.len()-bare.len()>2||!bare.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){return None}
+        Self::encode(link)
     }
     pub fn dark(&self,x:i32,y:i32)->bool{
         x>=0&&y>=0&&x<self.size&&y<self.size&&self.modules[(y*self.size+x)as usize]
@@ -51,7 +59,7 @@ pub fn revoke_request(session:&Value)->Option<Value>{
     Some(json!({"@type":"terminateSession","session_id":session_id(session)?}))
 }
 pub fn is_private_request(v:&Value)->bool{
-    matches!(v["@extra"]["op"].as_str(),Some("secret_chat"|"mcp_send"))||v["@extra"]=="auth"||v["payload"]["@type"]=="callbackQueryPayloadDataWithPassword"||
+    matches!(v["@extra"]["op"].as_str(),Some("secret_chat"|"mcp_send"|"miniapp_phone"|"miniapp_download"|"miniapp_custom"))||v["@extra"]=="auth"||v["payload"]["@type"]=="callbackQueryPayloadDataWithPassword"||
         matches!(v["@type"].as_str(),Some("addProxy"|"editProxy"|"pingProxy"|"testProxy"|"sendCallSignalingData"|"joinVideoChat"|"joinLiveStory"|"createGroupCall"|"joinGroupCall"|"getGroupCallParticipants"|"setPassword"|"setRecoveryEmailAddress"|"checkRecoveryEmailAddressCode"|"getRecoveryEmailAddress"|"recoverPassword"|"checkPasswordRecoveryCode"|"recoverAuthenticationPassword"|"checkAuthenticationPasswordRecoveryCode"))
 }
 pub fn label(v:&Value,max:usize)->String{v.as_str().unwrap_or_default().chars().filter(|c|!c.is_control()).take(max).collect()}

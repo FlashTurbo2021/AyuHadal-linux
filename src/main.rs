@@ -7,6 +7,15 @@ mod release_signature;
 mod prerequisites;
 mod installer_data;
 mod install_integration;
+mod autostart;
+mod toast_shell;
+mod toast_native;
+mod mf_lazy;
+mod audio_speed;
+mod translation;
+mod call_history;
+mod stats_chart;
+mod chat_stats;
 mod update_install;
 mod runtime_ownership;
 mod update_winfile;
@@ -43,6 +52,7 @@ mod clip_png;
 mod compose_view;
 mod composer_geometry;
 mod composer;
+mod album_ui;
 mod config;
 mod credentials;
 mod demo;
@@ -77,6 +87,7 @@ mod gdi;
 mod group_data;
 mod group_ui;
 mod history;
+mod history_geometry;
 mod history_logic;
 mod inbox;
 mod interaction;
@@ -115,6 +126,7 @@ mod history_scroll;
 mod network;
 mod notice;
 mod notice_data;
+mod background_notice;
 mod preview_privacy;
 mod tray;
 mod tray_policy;
@@ -167,9 +179,12 @@ mod tgs_worker;
 mod topics;
 mod transfers;
 mod unread;
+mod sidebar_layout;
 mod view;
 mod wall;
 mod welcome;
+mod unique_data;
+mod unique_ui;
 mod secret_chat;
 mod secret_data;
 
@@ -217,6 +232,7 @@ struct App {
     article_cache:RefCell<Option<articles::PageCache>>,
     miniapp: RefCell<miniapp::State>,
     banner: notice::Banner,
+    background: RefCell<background_notice::State>,
     nav: navigation::Nav,
     gallery: gallery::Gallery,
     panel: settings::Panel,
@@ -231,6 +247,7 @@ struct App {
     endpoint: RefCell<Option<std::sync::mpsc::Receiver<bridge::Pending>>>,
     login: Cell<&'static str>,
     busy: Cell<bool>,
+    saving_ui: Cell<bool>,
     locked: Cell<bool>,
     privacy: privacy::State,
     typing: Cell<Option<std::time::Instant>>,
@@ -290,11 +307,12 @@ unsafe extern "system" fn field_proc(
     hint: usize,
 ) -> isize {
     if msg==WM_NCDESTROY{accessibility::clear_native(hwnd);editor_snapshot::unregister(hwnd);}
-    if id==TYPE&&matches!(msg,WM_SETTEXT|WM_CHAR|WM_PASTE|WM_CUT|WM_CLEAR|WM_UNDO|windows_sys::Win32::UI::Controls::EM_REPLACESEL|windows::Win32::UI::Controls::RichEdit::EM_SETTEXTEX|windows::Win32::UI::Controls::RichEdit::EM_REDO){editor_snapshot::invalidate(hwnd);}
+    let mutating=id==TYPE&&(matches!(msg,WM_SETTEXT|WM_CHAR|WM_PASTE|WM_CUT|WM_CLEAR|WM_UNDO|WM_IME_COMPOSITION|windows_sys::Win32::UI::Controls::EM_REPLACESEL|windows::Win32::UI::Controls::RichEdit::EM_SETTEXTEX|windows::Win32::UI::Controls::RichEdit::EM_REDO)||msg==WM_KEYDOWN&&wp as u16==VK_DELETE);
+    if mutating{editor_snapshot::begin_mutation(hwnd,msg,wp);}
     if msg == WM_PASTE && id == TYPE && GetFocus() == hwnd {
         let ptr = GetWindowLongPtrW(GetParent(hwnd), GWLP_USERDATA) as *const App;
         if !ptr.is_null() && (*ptr).paste_attachment() {
-            return 0;
+            editor_snapshot::end_mutation(hwnd);return 0;
         }
     }
     if matches!(msg,WM_CONTEXTMENU|WM_RBUTTONUP) && id==TYPE {
@@ -305,6 +323,7 @@ unsafe extern "system" fn field_proc(
     if matches!(msg,WM_IME_ENDCOMPOSITION|WM_KILLFOCUS|WM_NCDESTROY){hotkey_ui::composition(hwnd,false);}
     let before=if id==TYPE&&matches!(msg,WM_KEYUP|WM_CHAR|WM_LBUTTONUP|WM_MOUSEWHEEL){Some(field_visual_position(hwnd))}else{None};
     let result = DefSubclassProc(hwnd, msg, wp, lp);
+    if mutating{editor_snapshot::end_mutation(hwnd);}
     if id==TYPE&&matches!(msg,WM_PAINT|WM_PRINTCLIENT)&&GetWindowTextLengthW(hwnd)>0{
         let ptr=GetWindowLongPtrW(GetParent(hwnd),GWLP_USERDATA)as *const App;
         if !ptr.is_null(){let own=msg==WM_PAINT;let dc=if own{GetDC(hwnd)}else{wp as HDC};if !dc.is_null(){if own{HideCaret(hwnd);}editor_art::draw(hwnd,dc,&*ptr);if own{ShowCaret(hwnd);ReleaseDC(hwnd,dc);}}}
@@ -499,8 +518,7 @@ impl App {
                 } else {
                     None
                 };
-                let count = chat.recent.len().saturating_sub(3);
-                chat.recent.drain(..count);
+                chat.retain_recent_preview();
                 chat.loading = false;
                 chat.newer = false;
             }
@@ -536,14 +554,16 @@ impl App {
         InvalidateRect(self.hwnd, &g.rect(0, 0, g.side, g.h), 0);
     }
     unsafe fn search_changed(&self) {
-        let query = get_text(self.search).trim().to_lowercase();
+        if !self.search_control_available(){return}
+        let text=get_text(self.search);
+        if !self.nav.open.get()&&self.model.borrow().find.tab_mode{self.tab_search_changed(text.trim());self.left_redraw();return}
+        let query = text.trim().to_lowercase();
         if self.nav.open.get() {
             self.nav.query.replace(query);
             self.nav.first.set(0);
             self.left_redraw();
             return;
         }
-        if self.model.borrow().find.tab_mode{self.tab_search_changed(&query);self.left_redraw();return}
         let mut m = self.model.borrow_mut();
         m.find.reset();
         m.query = query;
@@ -551,6 +571,18 @@ impl App {
         m.first = 0;
         drop(m);
         self.left_redraw();
+    }
+    pub(crate) fn header_action_x(&self,m:&Model,offset:i32)->i32{
+        let g=self.geo.get();let topics=m.selected().is_some_and(|c|c.forum.scope.is_some())||self.forum_active();
+        g.w-if topics{118}else{10}-offset
+    }
+    pub(crate) fn header_content_end(&self,m:&Model)->i32{
+        let g=self.geo.get();let mut end=if m.selected().is_some_and(|c|c.forum.scope.is_some())||self.forum_active(){g.w-118}else{g.w-12};
+        if m.ready&&!m.demo&&!m.bot{end=end.min(self.header_action_x(m,33)-8);}
+        if self.history_header_available(m){end=end.min(self.history_header_rect()[0]-8);}
+        if self.reading_filter_button(m){end=end.min(self.header_action_x(m,115)-8);}
+        if let Some((_,_,r))=self.transfer_header(m){end=end.min(r[0]-8);}
+        end.max(g.side)
     }
     unsafe fn click(&self,x:i32,y:i32){
         let g=self.geo.get();self.click_pixel(x,y,g.s(x),g.s(y));
@@ -567,17 +599,32 @@ impl App {
             self.settings_click(self.settings_hit(x, y));
             return;
         }
+        if x<g.side&&{let m=self.model.borrow();!m.ready&&!m.demo}{if settings::gear(g,x,y){self.show_settings(self.panel.last_tab());}return;}
         if self.picker_click(x, y) { return; }
         if self.contact_click(x,y) {return;}
         if self.chat_tabs_click(x,y){return;}
         if self.reading_filter_click(x,y){return;}
         if self.pinned_click(x,y){return;}
         self.discard_context();
+        if x<crate::sidebar_layout::RAIL{
+            let action={let m=self.model.borrow();crate::sidebar_layout::hit(g,&m,self.update_button_visible(),x,y)};
+            use crate::sidebar_layout::RailAction::*;
+            match action{
+                Some(Settings)=>self.show_settings(self.panel.last_tab()),
+                Some(Folder(id))=>self.switch_folder(id),
+                Some(More)=>self.folder_menu(),
+                Some(Account)=>self.connection_mode_menu(),
+                Some(Update)=>self.update_action(),
+                None=>{}
+            }
+            return;
+        }
         if x < g.side && self.model.borrow().find.active && !self.nav.open.get() && y >= 99 {
             if y >= TOP {
                 self.result_click(((y - TOP) / crate::model::chat_row_height()) as usize);
             } else {
-                self.find_more();
+                let remote={let m=self.model.borrow();let f=&m.find;f.tab_remote_available()&&!f.pending()&&!f.failed()&&(!f.more||x>=g.side-86)};
+                if remote{self.search_chats();}else{self.find_more();}
             }
             return;
         }
@@ -599,11 +646,11 @@ impl App {
                 m.ready
                     && !m.bot
                     && !m.find.active
-                    && (m.only_unread || !m.query.is_empty())
+                    && (m.only_unread || !m.query.is_empty() || m.folders.load_state().failed())
                     && y >= m.more_y(g.h)
             };
             if action {
-                if x > g.side / 2 && !self.model.borrow().query.is_empty() {
+                if x > (g.side+crate::sidebar_layout::RAIL)/2 && !self.model.borrow().query.is_empty() {
                     self.search_chats()
                 } else {
                     self.load_chats(false);
@@ -611,13 +658,10 @@ impl App {
                 return;
             }
         }
-        if x>=g.w-118&&x<g.w&&y<HEAD&&!self.call_control_visible()&&self.model.borrow().ready&&!self.forum_active()&&self.model.borrow().selected().is_none_or(|c|c.forum.scope.is_none()){
-            self.connection_mode_menu();return;
-        }
         if x>=g.w-115 && y<HEAD && self.model.borrow().selected().is_some_and(|c|c.forum.scope.is_some()){
             self.scope_back();return;
         }
-        if x>=g.side && y<HEAD && (g.w-151..g.w-121).contains(&x) && self.model.borrow().selected().is_some() {
+        if x>=g.side && y<HEAD && {let m=self.model.borrow();let l=self.header_action_x(&m,33);(l..l+30).contains(&x)} && {let m=self.model.borrow();m.ready&&!m.demo&&!m.bot&&m.selected().is_some()} {
             self.group_menu();return;
         }
         if (g.axis().0..g.axis().1).contains(&x) && self.sender_strip()>0 {
@@ -637,19 +681,15 @@ impl App {
                     self.select(i);
                     if !forwarding && self.model.borrow().selected().is_some_and(|c|c.forum.scope.is_some()) {self.switch_topic(0);}
                 }
-            } else if (99..139).contains(&y) && (10..237).contains(&x) {
-                let mut m = self.model.borrow_mut();
-                m.only_unread = x >= 66;
-                m.first = 0;
-                drop(m);
-                self.left_redraw();
-            } else if (57..96).contains(&y) {
-                if x > g.side - 72 {
-                    SetWindowTextW(self.search, w!(""));
+            } else if (crate::sidebar_layout::SEARCH_Y..crate::sidebar_layout::SEARCH_Y+crate::sidebar_layout::SEARCH_H).contains(&y) {
+                if crate::composer_geometry::contains(crate::sidebar_layout::search_clear(g),x,y){
+                    let empty=get_text(self.search).trim().is_empty();
+                    if empty&&!self.nav.open.get(){self.command_palette("");return;}
+                    if !empty{SetWindowTextW(self.search,w!(""));}
                 }
                 SetFocus(self.search);
             } else if settings::gear(g, x, y) {
-                self.show_settings(settings::LOOK);
+                self.show_settings(self.panel.last_tab());
             }
         } else if y < HEAD {
         } else if self.model.borrow().selected().is_none() {
@@ -676,6 +716,7 @@ impl App {
             return;
         }
         if x < g.side {
+            if x<crate::sidebar_layout::RAIL{return;}
             if self.nav.open.get() {
                 self.topic_scroll(delta);
                 return;
@@ -741,7 +782,7 @@ impl App {
             match key {
                 VK_ESCAPE => self.close_settings(),
                 VK_UP | VK_DOWN | VK_TAB => self.panel_next(if key == VK_UP { -1 } else { 1 }),
-                VK_PRIOR | VK_NEXT => self.settings_scroll(if key == VK_PRIOR { 1 } else { -1 }),
+                VK_PRIOR | VK_NEXT => self.settings_page(if key == VK_PRIOR { 1 } else { -1 }),
                 _ => {}
             }
             return true;
@@ -776,7 +817,7 @@ impl App {
     }
     unsafe fn render(&self, dc: HDC, area: RECT) {
         let geo = self.geo.get();
-        let _measure=ui_bench::measure(ui_bench::Phase::Render);self.files.borrow_mut().begin_paint(area);
+        let _measure=ui_bench::measure(ui_bench::Phase::Render);self.files.borrow_mut().begin_paint(area,dc);
         let draw=|dc| {
             let p = Pen {
                 dc,
@@ -844,7 +885,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     let a = &*raw;
     // Handle OS session end before tray/locked routing. Query is reversible
     // and only accepts after the local snapshot has been acknowledged.
-    if msg==WM_QUERYENDSESSION{return a.checkpoint_session_end().is_ok() as LRESULT}
+    if msg==WM_QUERYENDSESSION{return (!a.saving_ui.get()&&a.checkpoint_session_end().is_ok()) as LRESULT}
+    if a.saving_ui.get()&&matches!(msg,WM_CLOSE|WM_COMMAND|WM_LBUTTONDOWN|WM_LBUTTONUP|WM_RBUTTONUP|WM_KEYDOWN|WM_SYSKEYDOWN){return 0}
     if msg==WM_ENDSESSION{
         if wp!=0&&!a.session_ending.replace(true){
             let _=a.checkpoint_session_end();
@@ -858,7 +900,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     if a.tray_taskbar_message(msg){return 0}
     if msg==tray::CALLBACK{a.tray_callback(wp,lp);return 0}
     if msg==WM_CLOSE&&a.tray_close(){return 0}
-    if msg==privacy::SESSION_CHANGE&&wp==privacy::SESSION_LOCK{startup_timing::lock();a.notice_session_lock(true);a.live_location_stop();a.lock_app();return 0}
+    if msg==privacy::SESSION_CHANGE&&wp==privacy::SESSION_LOCK{startup_timing::lock();a.call_stop();a.notice_session_lock(true);a.live_location_stop();a.lock_app();return 0}
     if msg==privacy::SESSION_CHANGE&&wp==8{a.notice_session_lock(false);return 0}
     if a.locked.get() {
         match msg {
@@ -866,16 +908,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_RBUTTONUP|WM_MOUSEWHEEL|WM_MOUSEMOVE|WM_LBUTTONUP|WM_LBUTTONDBLCLK|WM_COMMAND=>return 0,
             WM_DROPFILES=>{windows_sys::Win32::UI::Shell::DragFinish(wp as HANDLE);return 0},
             WM_SETFOCUS=>return 0,
-            WM_CLOSE=>{if a.checkpoint().is_ok(){a.transfer_retire_snapshot();a.resume.borrow_mut().loaded=false;DestroyWindow(hwnd);}return 0},
+            WM_CLOSE=>{a.transfer_retire_snapshot();if a.checkpoint().is_ok(){a.resume.borrow_mut().loaded=false;DestroyWindow(hwnd);}return 0},
             _=>{}
         }
     }
     match msg {
         WM_CLOSE => {
-            if a.leave_ready() {
+            if a.leave_for_retire() {
                 a.transfer_retire_snapshot();
-                a.resume.borrow_mut().loaded = false;
-                DestroyWindow(hwnd);
+                match a.checkpoint(){Ok(())=>{a.resume.borrow_mut().loaded=false;DestroyWindow(hwnd);},Err(e)=>a.alert(&format!("Закрытие отменено: {e}")),}
             }
         }
         WM_TIMER if wp == timer_ids::UPDATE => a.update_tick(),
@@ -927,8 +968,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         notice::DISMISS=>a.dismiss_notice(wp),
         WM_TIMER if wp == contacts::TIMER => a.contact_tick(),
         WM_TIMER if wp == notice::TIMER => a.notice_tick(),
+        WM_TIMER if wp == background_notice::TIMER => a.background_tick(),
         WM_TIMER if wp == tray::TIMER => a.tray_tick(),
+        resume::SESSION_RESTORE_READY => a.restore_session_tick(),
+        WM_TIMER if wp==timer_ids::SESSION_RESTORE=>a.restore_session_tick(),
+        WM_TIMER if wp==timer_ids::SAVE_ACK=>a.save_ack_tick(),
         network::NEW => a.drain(),
+        mcp_state::WRITTEN=>a.mcp_writer_event(),
         pictures::READY => {
             let dirty=a.files.borrow_mut().pictures.drain();for r in dirty{InvalidateRect(hwnd,&r,0);}
             if a.files.borrow().pictures.retry_pending(){SetTimer(hwnd,transfers::RETRY_TIMER,2000,None);}
@@ -969,6 +1015,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             a.active.set((wp & 0xffff) != WA_INACTIVE as usize);
             a.sync_motion();
             if a.active.get() {
+                a.notice_client_opened();
                 a.viewed();
             } else {
                 if let Ok(mut ui)=a.ui.try_borrow_mut(){ui.revealed.clear();}
@@ -1046,7 +1093,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let dc = wp as HDC;
             let t = view::theme();
             SetTextColor(dc, rgb(t.ink));
-            let bg=if lp as HWND==a.editor {t.base}else{t.field};
+            let bg=if lp as HWND==a.editor{t.base}else{t.field};
             SetBkColor(dc, rgb(bg));
             SetDCBrushColor(dc, rgb(bg));
             return GetStockObject(DC_BRUSH) as isize;
@@ -1057,14 +1104,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 SetFocus(a.editor);
             }
         }
-        WM_LBUTTONDOWN=>{a.file_tip_hide();accessibility::mouse(a);let(x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));if !a.sidebar_press(x,y)&&!a.history_scroll_press(x,y){a.quick_reaction_press(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);a.click_pixel(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);}},
+        WM_LBUTTONDOWN=>{a.file_tip_hide();accessibility::mouse(a);let(x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));if !a.settings_scroll_press(x,y)&&!a.sidebar_press(x,y)&&!a.history_scroll_press(x,y){a.quick_reaction_press(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);a.click_pixel(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);}},
         WM_LBUTTONDBLCLK=>{let(x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));if !a.sidebar_reset(x,y)&&!a.chat_tabs_hit(x,y)&&!a.history_nav_hit(x,y){a.quick_reaction_double(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);}},
-        WM_LBUTTONUP|WM_CAPTURECHANGED=>{if !a.sidebar_release()&&!a.history_scroll_release(){a.picker_end_drag();}},
+        WM_LBUTTONUP|WM_CAPTURECHANGED=>{if !a.settings_scroll_release()&&!a.sidebar_release()&&!a.history_scroll_release(){a.picker_end_drag();}},
         windows_sys::Win32::UI::Controls::WM_MOUSELEAVE=>{a.settings_tip_hide();a.file_tip_hide();}
         WM_MOUSEMOVE => {
             let (x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16) as i16 as i32));
             let mut track=windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT{cbSize:std::mem::size_of::<windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>()as u32,dwFlags:windows_sys::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,hwndTrack:hwnd,dwHoverTime:0};windows_sys::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut track);
-            if a.sidebar_move(x)||a.history_scroll_move(x,y){a.file_tip_hide();a.settings_tip_hide();return 0}a.file_tip_pointer(x,y);if !(a.contact_is_open()&&(a.contact_overlay()||x>=g.side))&&!a.picker_pointer(x,y){a.pointer(x,y);}
+            if a.settings_scroll_move(y)||a.sidebar_move(x)||a.history_scroll_move(x,y){a.file_tip_hide();a.settings_tip_hide();return 0}a.file_tip_pointer(x,y);if !(a.contact_is_open()&&(a.contact_overlay()||x>=g.side))&&!a.picker_pointer(x,y){a.pointer(x,y);}
         },
         WM_MOUSEWHEEL => {
             a.file_tip_hide();
@@ -1083,20 +1130,20 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let (x, y) = (g.hit_unit(pt.x), g.hit_unit(pt.y));
             if a.sidebar_drag.get().is_some()||a.sidebar_split_hit(x,y){SetCursor(LoadCursorW(null_mut(),IDC_SIZEWE));return 1}
             let hit = if a.chat_tabs_hit(x,y)||a.reading_filter_hit(x,y)||a.history_nav_hit(x,y)||a.call_control_hit(x,y)||a.update_button_hit(x,y)||a.pinned_hit(x,y){true}else if a.contact_is_open()&&(a.contact_overlay()||x>=g.side) {true} else if a.picker_contains(x,y) {true} else if a.panel.open() {
-                a.settings_hit(x, y) != 0
+                a.settings_hit(x, y) != 0 || a.settings_scroll_hit(x,y)
             } else if a.nav_hit(x, y) {
                 true
             } else if x < g.side {
-                settings::gear(g, x, y)
-                    || ((99..139).contains(&y) && x < 237)
-                    || ((57..96).contains(&y)
-                        && x > g.side - 72
+                crate::sidebar_layout::hit(g,&a.model.borrow(),a.update_button_visible(),x,y).is_some()
+                    || crate::composer_geometry::contains(crate::sidebar_layout::filter_all(),x,y)
+                    || crate::composer_geometry::contains(crate::sidebar_layout::filter_unread(g),x,y)
+                    || (crate::composer_geometry::contains(crate::sidebar_layout::search_clear(g),x,y)
                         && (if a.nav.open.get() {
                             !a.nav.query.borrow().is_empty()
                         } else {
                             !a.model.borrow().query.is_empty()
                         }))
-                    || (y >= TOP
+                    || (x>=crate::sidebar_layout::RAIL&&y >= TOP
                         && ((y - TOP) / crate::model::chat_row_height())
                             < a.model
                                 .borrow()
@@ -1133,7 +1180,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_TIMER if wp==audio_ui::AUDIO_TIMER=>a.audio_tick(),
         WM_TIMER if wp==speech_ui::TIMER=>a.speech_tick(),
-        WM_TIMER if wp==autoload::TIMER=>{a.autoload_tick();a.reaction_refresh_tick();a.expire_export_batch();a.refresh_topic_order();a.find_tick();a.article_cache_tick();},
+        WM_TIMER if wp==translation::TIMER=>a.translation_tick(),
+        WM_TIMER if wp==call_history::TIMER=>a.call_log_tick(),
+        WM_TIMER if wp==chat_stats::TIMER=>a.chat_stats_tick(),
+        WM_TIMER if wp==autoload::TIMER=>{a.autoload_tick();a.viewed();a.reaction_refresh_tick();a.expire_export_batch();a.refresh_topic_order();a.find_tick();a.article_cache_tick();},
         WM_TIMER if wp==live_location::TIMER=>a.live_location_tick(),
         WM_TIMER if wp==record_ui::RECORD_TIMER=>a.record_tick(),
         history_scroll::LAYOUT_READY=>a.history_scroll_finish_pending(),
@@ -1154,6 +1204,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             a.hide_gallery();
             a.disconnect();
             a.call_join_retired();
+            a.background_join();
             if let Some(thread) = a.retiring.take() {
                 let _ = thread.join();
             }
@@ -1185,7 +1236,16 @@ unsafe fn create() -> Result<Box<App>, u32> {
         ..zeroed()
     };
     if RegisterClassExW(&wc) == 0 {
-        return Err(GetLastError());
+        let error=GetLastError();
+        // Native test fixtures share this process. Reuse only the class
+        // registered here, never a conflicting window procedure.
+        #[cfg(test)]
+        {
+            let mut existing:WNDCLASSEXW=zeroed();existing.cbSize=std::mem::size_of::<WNDCLASSEXW>() as u32;
+            if error!=1410||GetClassInfoExW(instance,class,&mut existing)==0||existing.lpfnWndProc.map(|f|f as usize)!=wc.lpfnWndProc.map(|f|f as usize){return Err(error);}
+        }
+        #[cfg(not(test))]
+        return Err(error);
     }
     let dpi = GetDpiForSystem().max(96) as i32;
     let mut work: RECT = zeroed();
@@ -1236,6 +1296,7 @@ unsafe fn create() -> Result<Box<App>, u32> {
         article_cache:RefCell::default(),
         miniapp: RefCell::default(),
         banner: Default::default(),
+        background: Default::default(),
         nav: Default::default(),
         gallery: Default::default(),
         panel: settings::Panel::default(),
@@ -1253,6 +1314,7 @@ unsafe fn create() -> Result<Box<App>, u32> {
         secret: Default::default(),
         calls: RefCell::default(),
         busy: Cell::new(false),
+        saving_ui: Cell::new(false),
         locked: Cell::new(false),
         privacy: privacy::State::default(),
         typing: Cell::new(None),
@@ -1296,7 +1358,7 @@ unsafe fn offscreen(a: &App, inspect: impl FnOnce(HDC, i32, i32)) {
     a.render(mem, rc);
     let g = a.geo.get();
     for (field, rect) in [(a.search, g.search()), (a.editor, g.editor())] {
-        if a.panel.open() || (field == a.editor && !a.show_editor()) {
+        if a.panel.open() || (field == a.editor && !a.show_editor()) || (field==a.search&&!a.search_control_available()) {
             continue;
         }
         let saved = SaveDC(mem);
@@ -1325,6 +1387,12 @@ fn main() {
     let process_started=std::time::Instant::now();
     unsafe {
         let arg = std::env::args_os().nth(1).unwrap_or_default();
+        if arg=="--toast-uri"{
+            let Some(uri)=std::env::args().nth(2)else{return};let (token,op)=if let Some(token)=toast_shell::token(&uri){(token,"open_notice_token")}else if let Some(token)=toast_shell::reply_token(&uri){(token,"reply_notice_token")}else{return};
+            if bridge::request(&serde_json::json!({"op":op,"version":1,"token":token})).is_ok(){return}
+            // A stale center entry from a crashed process can only open the
+            // normal client; its session-only token cannot navigate or send.
+        }
         if arg=="--startup-timing"{startup_timing::begin(process_started);}
         if arg == "--tgs-worker" {
             std::process::exit(if tgs_worker::run().is_ok(){0}else{2});
@@ -1333,7 +1401,7 @@ fn main() {
             std::process::exit(if articles::webp_anim::worker().is_ok(){0}else{2});
         }
         if arg == "--runtime-probe" {
-            let healthy=prerequisites::vc_ready()&&prerequisites::media_ready()&&std::env::current_exe().ok().and_then(|p|td::probe(&p.with_file_name("tdjson.dll")).ok()).is_some();
+            let healthy=prerequisites::vc_ready()&&std::env::current_exe().ok().and_then(|p|td::probe(&p.with_file_name("tdjson.dll")).ok()).is_some();
             std::process::exit(if healthy{0}else{2});
         }
         if arg == "--update-worker" { std::process::exit(update_install::worker()); }
@@ -1351,10 +1419,11 @@ fn main() {
         }
         let _accessibility_apartment=accessibility::Apartment::new();let _thread_graphics=rich_layout::ThreadGraphics;
         if arg=="--ui-bench"{let args=std::env::args_os().skip(2).collect::<Vec<_>>();if args.len()<3||args.len()>5{std::process::exit(2)}let path=std::path::PathBuf::from(&args[0]);let scenario=args[1].to_string_lossy();let mode=args[2].to_string_lossy();let width=args.get(3).and_then(|x|x.to_string_lossy().parse::<i32>().ok()).unwrap_or(1100);let height=args.get(4).and_then(|x|x.to_string_lossy().parse::<i32>().ok()).unwrap_or(725);let result=ui_bench::run(&path,&scenario,&mode,width,height);rich_layout::release_thread_graphics();std::process::exit(if result.is_ok(){0}else{2});}
+        let start_in_tray=arg=="--start-in-tray";let auto_started=start_in_tray||arg=="--start-visible";
         let hidden = arg == "--bench" || arg == "--motion-bench" || arg == "--ipc-check";
         let updating_from = if arg == "--update-post" {std::env::args_os().nth(2)} else {None};
         if arg == "--update-post" && updating_from.is_none() {std::process::exit(2);}
-        if !hidden&&updating_from.is_none()&&activate_existing_window(){return}
+        if !hidden&&updating_from.is_none()&&if auto_started{bridge::request(&serde_json::json!({"op":"existing_window","version":1})).is_ok_and(|v|v["running"]==true)}else{activate_existing_window()}{return}
         // Serialize ordinary startup against native installation/removal.
         let startup_operation=if !hidden&&updating_from.is_none(){
             let op=std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.to_owned())).ok_or_else(||"Не найден путь Hadal.".to_owned()).and_then(|p|runtime_ownership::Operation::acquire(&p));
@@ -1372,6 +1441,7 @@ fn main() {
             let op=std::env::var_os("LOCALAPPDATA").map(|p|std::path::PathBuf::from(p).join("Hadal")).ok_or_else(||"Не найдена папка профилей.".to_owned()).and_then(|p|runtime_ownership::Operation::acquire(&p));
             match op{Ok(v)=>Some(v),Err(e)=>{MessageBoxW(null_mut(),accounts::wide(&e).as_ptr(),w!("Hadal"),MB_ICONWARNING);return}}
         }else{None};
+        if !hidden{let id=accounts::wide(toast_shell::APP_ID);let _=windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows::core::PCWSTR(id.as_ptr()));}
         let a = create().unwrap_or_else(|_| {
             if !hidden {
                 MessageBoxW(
@@ -1399,7 +1469,7 @@ fn main() {
             if let Err(e) = a.startup() {
                 // Cover a simultaneous first launch: its listener may have
                 // appeared between the preflight activation and create().
-                if updating_from.is_none()&&activate_existing_window(){DestroyWindow(a.hwnd);return}
+                if updating_from.is_none()&&if auto_started{bridge::request(&serde_json::json!({"op":"existing_window","version":1})).is_ok_and(|v|v["running"]==true)}else{activate_existing_window()}{DestroyWindow(a.hwnd);return}
                 let msg: Vec<u16> = e.encode_utf16().chain([0]).collect();
                 MessageBoxW(a.hwnd, msg.as_ptr(), w!("Hadal"), MB_ICONWARNING);
                 DestroyWindow(a.hwnd);
@@ -1408,7 +1478,7 @@ fn main() {
             SetTimer(a.hwnd, timer_ids::CHECKPOINT, 60000, None);
             SetTimer(a.hwnd,autoload::TIMER,1000,None);
             windows_sys::Win32::UI::Shell::DragAcceptFiles(a.hwnd, 1);
-            ShowWindow(a.hwnd, SW_SHOWNORMAL);
+            if !start_in_tray||!a.tray_autostart_hide(){ShowWindow(a.hwnd, SW_SHOWNORMAL);}
             a.sync_motion();
             UpdateWindow(a.hwnd);
             startup_timing::shown();

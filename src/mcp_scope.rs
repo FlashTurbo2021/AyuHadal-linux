@@ -70,63 +70,83 @@ impl Drop for Receipt{fn drop(&mut self){self.wipe_answer();}}
 fn wipe(s:&mut String){unsafe{for x in s.as_bytes_mut(){std::ptr::write_volatile(x,0)}}s.clear();}
 fn visible_reply_text(v:&Value)->Option<String>{let text=v["text"].as_str()?;let units=text.encode_utf16().count();let entities=v["entities"].as_array()?;if entities.len()>256{return None}let mut boundaries=BTreeSet::new();boundaries.insert(0u64);let mut at=0u64;for ch in text.chars(){at+=ch.len_utf16()as u64;boundaries.insert(at);}for e in entities{let kind=e["type"]["@type"].as_str()?;let offset=e["offset"].as_u64()?;let length=e["length"].as_u64()?;let end=offset.checked_add(length)?;if matches!(kind,"textEntityTypeSpoiler"|"textEntityTypeExpandableBlockQuote")||length==0||end>units as u64||!boundaries.contains(&offset)||!boundaries.contains(&end){return None}}answer_text(text)}
 fn answer_text(s:&str)->Option<String>{let s=s.trim();if s.is_empty()||s.chars().count()>ANSWER_MAX||s.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\t')||matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){None}else{Some(s.to_owned())}}
-#[derive(Clone,Debug,Default)]pub struct Store{pub grants:Vec<Route>,pub rows:Vec<Receipt>,pub clock:i64,pub work:crate::work_events::Work}
+#[derive(Clone,Debug,Default)]pub(crate) struct JournalIndex{
+    route:std::collections::BTreeMap<String,std::collections::BTreeMap<String,usize>>,
+    txn:std::collections::BTreeMap<String,usize>,
+    message:std::collections::BTreeMap<(i64,i64),Vec<usize>>,
+    chat:std::collections::BTreeMap<i64,Vec<usize>>,
+    prune_at:Option<i64>,
+}
+impl JournalIndex{
+    fn build(rows:&[Receipt])->Self{let mut out=Self::default();for (i,r) in rows.iter().enumerate(){
+        out.route.entry(r.route.clone()).or_default().insert(r.key.clone(),i);out.txn.insert(r.txn.clone(),i);out.chat.entry(r.chat).or_default().push(i);
+        for id in [r.temp,r.final_id,r.answer_id].into_iter().filter(|id|*id!=0){let a=out.message.entry((r.chat,id)).or_default();if a.last()!=Some(&i){a.push(i);}}
+        let expire=r.created.saturating_add(RETENTION);let expire=if r.answer.is_some(){expire.min(r.created.saturating_add(QUESTION_TTL))}else{expire};out.prune_at=Some(out.prune_at.map_or(expire,|a|a.min(expire)));
+    }out}
+}
+#[derive(Clone,Debug,Default)]pub struct Store{pub grants:Vec<Route>,pub rows:Vec<Receipt>,pub clock:i64,pub work:crate::work_events::Work,pub(crate) index:std::cell::RefCell<Option<std::sync::Arc<JournalIndex>>>}
 impl Store{
-    pub fn decode(v:&Value,profile:&str,me:i64)->Option<Self>{if v.is_null(){return Some(Self::default())}if v["version"]!=2||v["profile"].as_str()!=Some(profile)||n(&v["account"])!=me{return None}let grants=v["grants"].as_array()?;let rows=v["rows"].as_array()?;if grants.len()>MAX_GRANTS||rows.len()>MAX_KEYS{return None}let data=Self{grants:grants.iter().map(Route::decode).collect::<Option<_>>()?,rows:rows.iter().map(Receipt::decode).collect::<Option<_>>()?,clock:v["clock"].as_i64()?,work:crate::work_events::Work::decode(&v["work"])?};let mut ids=BTreeSet::new();let mut tokens=BTreeSet::new();if data.clock<0||data.grants.iter().any(|r|!ids.insert(&r.handle)||!tokens.insert(&r.hash)){return None}let mut keys=BTreeSet::new();let mut txns=BTreeSet::new();if data.rows.iter().any(|r|!keys.insert((&r.route,&r.key))||!txns.insert(&r.txn)||r.checked>data.clock||data.grants.iter().any(|g|g.handle==r.route&&(g.chat!=r.chat||g.topic!=r.topic))){return None}if data.work.prefs.keys().any(|k|!ids.contains(k))||data.work.records.iter().any(|e|!keys.contains(&(&e.route,&e.key))){return None}Some(data)}
+    pub fn decode(v:&Value,profile:&str,me:i64)->Option<Self>{if v.is_null(){return Some(Self::default())}if v["version"]!=2||v["profile"].as_str()!=Some(profile)||n(&v["account"])!=me{return None}let grants=v["grants"].as_array()?;let rows=v["rows"].as_array()?;if grants.len()>MAX_GRANTS||rows.len()>MAX_KEYS{return None}let data=Self{grants:grants.iter().map(Route::decode).collect::<Option<_>>()?,rows:rows.iter().map(Receipt::decode).collect::<Option<_>>()?,clock:v["clock"].as_i64()?,work:crate::work_events::Work::decode(&v["work"])?,index:Default::default()};let mut ids=BTreeSet::new();let mut tokens=BTreeSet::new();if data.clock<0||data.grants.iter().any(|r|!ids.insert(&r.handle)||!tokens.insert(&r.hash)){return None}let mut keys=BTreeSet::new();let mut txns=BTreeSet::new();if data.rows.iter().any(|r|!keys.insert((&r.route,&r.key))||!txns.insert(&r.txn)||r.checked>data.clock||data.grants.iter().any(|g|g.handle==r.route&&(g.chat!=r.chat||g.topic!=r.topic))){return None}if data.work.prefs.keys().any(|k|!ids.contains(k))||data.work.records.iter().any(|e|!keys.contains(&(&e.route,&e.key))){return None}Some(data)}
     pub fn encode(&self,profile:&str,me:i64)->Value{json!({"version":2,"profile":profile,"account":me,"clock":self.clock,"grants":self.grants.iter().map(Route::encode).collect::<Vec<_>>(),"rows":self.rows.iter().map(Receipt::encode).collect::<Vec<_>>(),"work":self.work.encode()})}
     pub fn auth(&self,hash:&str,route:Option<&str>,now:i64)->Option<&Route>{if !token(hash)||now<=0||now<self.clock{return None}self.grants.iter().find(|g|now<g.until&&same_secret(&g.hash,hash)&&route.is_none_or(|r|r==g.handle))}
-    pub fn find(&self,route:&str,key:&str)->Option<&Receipt>{self.rows.iter().find(|r|r.route==route&&r.key==key)}
-    pub fn by_txn_mut(&mut self,txn:&str)->Option<&mut Receipt>{self.rows.iter_mut().find(|r|r.txn==txn)}
-    pub fn prune(&mut self,now:i64){if now<self.clock||now<=0{return}self.clock=now;for row in &mut self.rows{if row.question&&now>=row.created.saturating_add(QUESTION_TTL){row.wipe_answer();row.question_closed=true;}}self.rows.retain(|r|now<r.created.saturating_add(RETENTION));let keys=self.rows.iter().map(|r|(&r.route,&r.key)).collect::<BTreeSet<_>>();self.work.records.retain(|e|keys.contains(&(&e.route,&e.key)));}
+    fn indexed(&self)->std::cell::Ref<'_,JournalIndex>{if self.index.borrow().is_none(){self.index.replace(Some(std::sync::Arc::new(JournalIndex::build(&self.rows))));}std::cell::Ref::map(self.index.borrow(),|i|i.as_ref().unwrap().as_ref())}
+    pub(crate) fn invalidate_index(&mut self){self.index.get_mut().take();}
+    pub fn find(&self,route:&str,key:&str)->Option<&Receipt>{let i=*self.indexed().route.get(route)?.get(key)?;self.rows.get(i)}
+    pub fn by_txn(&self,txn:&str)->Option<&Receipt>{let i=*self.indexed().txn.get(txn)?;self.rows.get(i)}
+    pub fn by_txn_mut(&mut self,txn:&str)->Option<&mut Receipt>{let i=*self.indexed().txn.get(txn)?;self.invalidate_index();self.rows.get_mut(i)}
+    pub(crate) fn message_indices(&self,chat:i64,id:i64)->Vec<usize>{self.indexed().message.get(&(chat,id)).cloned().unwrap_or_default()}
+    pub(crate) fn chat_indices(&self,chat:i64)->Vec<usize>{self.indexed().chat.get(&chat).cloned().unwrap_or_default()}
+    pub(crate) fn delivery_index(&self,d:&Delivery)->Option<usize>{self.message_indices(d.chat,d.temp).into_iter().find(|&i|self.rows.get(i).is_some_and(|r|r.result==Outcome::Unknown&&d.matches(r)))}
+
+    pub fn prune(&mut self,now:i64){if now<self.clock||now<=0{return}self.invalidate_index();self.clock=now;for row in &mut self.rows{if row.question&&now>=row.created.saturating_add(QUESTION_TTL){row.wipe_answer();row.question_closed=true;}}self.rows.retain(|r|now<r.created.saturating_add(RETENTION));let keys=self.rows.iter().map(|r|(&r.route,&r.key)).collect::<BTreeSet<_>>();self.work.records.retain(|e|keys.contains(&(&e.route,&e.key)));}
     pub fn reserve(&mut self,route:&Route,key_:&str,txn:&str,payload_hash:&str,question:bool,now:i64)->Result<(),&'static str>{
         if now<=0||now<self.clock||now>=route.until||!self.grants.iter().any(|r|r==route)||!key(key_)||!transaction(txn)||!token(payload_hash)||question&&!route.reply{return Err("Разрешение или время изменилось.")}
-        self.prune(now);if self.find(&route.handle,key_).is_some()||self.rows.iter().any(|r|r.txn==txn){return Err("Ключ уже использован.")}
+        self.prune(now);if self.find(&route.handle,key_).is_some()||self.by_txn(txn).is_some(){return Err("Ключ уже использован.")}
         if self.rows.len()>=MAX_KEYS{return Err("Журнал MCP заполнен; новые ключи недоступны до истечения гарантированного окна 30 дней.")}
         let recent=|seconds:i64,scope:bool|self.rows.iter().filter(|r|(!scope||r.route==route.handle)&&r.created>=now.saturating_sub(seconds)).count();if recent(60,true)>=PER_MIN||recent(3600,true)>=PER_HOUR||recent(60,false)>=PROFILE_MIN{return Err("Лимит MCP: 5 отправок/мин и 40/час на маршрут, 20/мин на профиль.")}
         if question&&self.rows.iter().filter(|r|r.question&&!r.question_closed&&r.result!=Outcome::Failed&&r.answer.is_none()&&now<r.created.saturating_add(QUESTION_TTL)).count()>=MAX_QUESTIONS{return Err("Слишком много ожидающих ответов.")}
-        self.rows.push(Receipt{route:route.handle.clone(),key:key_.to_owned(),txn:txn.to_owned(),payload_hash:payload_hash.to_owned(),chat:route.chat,topic:route.topic,created:now,checked:now,result:Outcome::Unknown,temp:0,final_id:0,question,question_closed:false,answer:None,answer_id:0});Ok(())
+        self.invalidate_index();self.rows.push(Receipt{route:route.handle.clone(),key:key_.to_owned(),txn:txn.to_owned(),payload_hash:payload_hash.to_owned(),chat:route.chat,topic:route.topic,created:now,checked:now,result:Outcome::Unknown,temp:0,final_id:0,question,question_closed:false,answer:None,answer_id:0});Ok(())
     }
-    pub fn revoke(&mut self,route:&str){self.grants.retain(|g|g.handle!=route);self.work.prefs.remove(route);for row in &mut self.rows{if row.route==route&&row.question{row.wipe_answer();row.question_closed=true;}}}
-    pub fn revoke_all(&mut self){self.grants.clear();self.work.prefs.clear();for row in &mut self.rows{if row.question{row.wipe_answer();row.question_closed=true;}}}
+    pub fn revoke(&mut self,route:&str){self.invalidate_index();self.grants.retain(|g|g.handle!=route);self.work.prefs.remove(route);for row in &mut self.rows{if row.route==route&&row.question{row.wipe_answer();row.question_closed=true;}}}
+    pub fn revoke_all(&mut self){self.invalidate_index();self.grants.clear();self.work.prefs.clear();for row in &mut self.rows{if row.question{row.wipe_answer();row.question_closed=true;}}}
     pub fn route_for_row(&self,row:&Receipt)->Option<&Route>{self.grants.iter().find(|r|r.handle==row.route&&r.chat==row.chat&&r.topic==row.topic)}
     fn reply_candidate(&self,v:&Value,now:i64,me:i64)->Option<usize>{
         if now<=0||now<self.clock||v["@type"]!="updateNewMessage"{return None}let msg=&v["message"];let chat=n(&msg["chat_id"]);let sender=n(&msg["sender_id"]["user_id"]);let id=n(&msg["id"]);let date=n(&msg["date"]);
         if id<=0||sender<=0||sender==me||msg["sender_id"]["@type"]!="messageSenderUser"||msg["is_outgoing"]!=false||!msg["topic_id"].is_null()||msg["can_be_saved"]!=true||!msg["import_info"].is_null()||msg["is_from_offline"]==true||n(&msg["via_bot_user_id"])!=0||n(&msg["sender_business_bot_user_id"])!=0||!msg["guest_bot_caller_id"].is_null()||!msg["receiver_id"].is_null()||!msg["restriction_info"].is_null()||!msg["forward_info"].is_null()||!msg["self_destruct_type"].is_null()||!msg["ephemeral_content"].is_null()||msg["self_destruct_in"].as_f64().unwrap_or(0.)>0.||msg["auto_delete_in"].as_f64().unwrap_or(0.)>0.||msg["content"]["@type"]!="messageText"{return None}
         let reply=&msg["reply_to"];let target=n(&reply["message_id"]);if reply["@type"]!="messageReplyToMessage"||!reply["origin"].is_null()||n(&reply["chat_id"])!=chat||target<=0{return None}
-        self.rows.iter().position(|r|r.question&&!r.question_closed&&r.result==Outcome::Sent&&r.final_id==target&&r.chat==chat&&r.topic==0&&r.answer.is_none()&&now>=r.created&&now<r.created.saturating_add(QUESTION_TTL)&&date>=r.created&&date<=now.saturating_add(300)&&self.route_for_row(r).is_some_and(|g|g.reply&&g.until>now&&matches!(g.kind,Kind::Private(peer) if peer==sender)))
+        self.message_indices(chat,target).into_iter().find(|&i|self.rows.get(i).is_some_and(|r|r.question&&!r.question_closed&&r.result==Outcome::Sent&&r.final_id==target&&r.chat==chat&&r.topic==0&&r.answer.is_none()&&now>=r.created&&now<r.created.saturating_add(QUESTION_TTL)&&date>=r.created&&date<=now.saturating_add(300)&&self.route_for_row(r).is_some_and(|g|g.reply&&g.until>now&&matches!(g.kind,Kind::Private(peer) if peer==sender))))
     }
     pub fn accept_reply(&mut self,v:&Value,now:i64,me:i64)->bool{
         let Some(index)=self.reply_candidate(v,now,me)else{return false};
         let msg=&v["message"];
-        let Some(a)=visible_reply_text(&msg["content"]["text"])else{return false};self.rows[index].answer=Some(a);self.rows[index].answer_id=n(&msg["id"]);self.rows[index].question_closed=true;self.clock=now;true
+        let Some(a)=visible_reply_text(&msg["content"]["text"])else{return false};self.invalidate_index();self.rows[index].answer=Some(a);self.rows[index].answer_id=n(&msg["id"]);self.rows[index].question_closed=true;self.clock=now;true
     }
     /// Immutable gate before copying and encrypting a durable ledger. It
     /// recognizes only messages that can mutate a receipt and ignores normal
     /// chat edits, deletes, replies, and delivery updates.
     pub fn journal_update_relevant(&self,v:&Value,now:i64,me:i64,delivery:Option<&Delivery>)->bool{
         if v["@extra"]["op"]=="mcp_send"{
-            return v["@extra"]["txn"].as_str().is_some_and(|txn|self.rows.iter().any(|r|r.txn==txn&&r.result==Outcome::Unknown));
+            return v["@extra"]["txn"].as_str().is_some_and(|txn|self.by_txn(txn).is_some_and(|r|r.result==Outcome::Unknown));
         }
-        if let Some(d)=delivery{return self.rows.iter().any(|r|r.result==Outcome::Unknown&&d.matches(r))}
+        if let Some(d)=delivery{return self.delivery_index(d).is_some()}
         let active_question=|r:&Receipt|r.question&&(!r.question_closed||r.answer.is_some());
         let chat=n(&v["chat_id"]);
         match v["@type"].as_str(){
             Some("updateDeleteMessages") if v["from_cache"]==false=>{
                 let Some(ids)=v["message_ids"].as_array()else{return false};
-                let contains=|id:i64|id!=0&&ids.iter().any(|x|n(x)==id);
-                self.rows.iter().any(|r|r.chat==chat&&((r.result==Outcome::Unknown&&contains(r.temp))||(active_question(r)&&(r.final_id>0&&contains(r.final_id)||r.answer_id>0&&contains(r.answer_id)))))
+                ids.iter().map(n).filter(|id|*id!=0).any(|id|self.message_indices(chat,id).into_iter().any(|i|self.rows.get(i).is_some_and(|r|(r.result==Outcome::Unknown&&r.temp==id)||(active_question(r)&&(r.final_id==id||r.answer_id==id)))))
             }
             Some("updateMessageContent"|"updateMessageEdited")=>{
-                let id=n(&v["message_id"]);id>0&&self.rows.iter().any(|r|active_question(r)&&r.chat==chat&&(r.final_id==id||r.answer_id==id))
+                let id=n(&v["message_id"]);id>0&&self.message_indices(chat,id).into_iter().any(|i|self.rows.get(i).is_some_and(|r|active_question(r)&&(r.final_id==id||r.answer_id==id)))
             }
-            Some("updateChatHasProtectedContent") if v["has_protected_content"]==true=>self.rows.iter().any(|r|active_question(r)&&r.chat==chat),
-            Some("updateChatMessageAutoDeleteTime") if n(&v["message_auto_delete_time"])>0=>self.rows.iter().any(|r|active_question(r)&&r.chat==chat),
-            Some("updateChatBlockList") if !v["block_list"].is_null()=>self.rows.iter().any(|r|active_question(r)&&r.chat==chat),
+            Some("updateChatHasProtectedContent") if v["has_protected_content"]==true=>self.chat_indices(chat).into_iter().any(|i|self.rows.get(i).is_some_and(active_question)),
+            Some("updateChatMessageAutoDeleteTime") if n(&v["message_auto_delete_time"])>0=>self.chat_indices(chat).into_iter().any(|i|self.rows.get(i).is_some_and(active_question)),
+            Some("updateChatBlockList") if !v["block_list"].is_null()=>self.chat_indices(chat).into_iter().any(|i|self.rows.get(i).is_some_and(active_question)),
             Some("updateNewMessage")=>self.reply_candidate(v,now,me).is_some(),
             _=>false
         }
     }
-    pub fn journal_prune_due(&self,now:i64)->bool{now>0&&now>=self.clock&&self.rows.iter().any(|r|now>=r.created.saturating_add(RETENTION)||r.answer.is_some()&&now>=r.created.saturating_add(QUESTION_TTL))}
+    pub fn journal_prune_due(&self,now:i64)->bool{now>0&&now>=self.clock&&self.indexed().prune_at.is_some_and(|at|now>=at)}
 
 }
 #[derive(Clone,Debug)]pub struct Delivery{pub chat:i64,pub topic:Value,pub temp:i64,pub final_id:i64,pub sent:bool}
@@ -173,6 +193,15 @@ impl Early{pub fn record(&mut self,d:Delivery,txns:BTreeSet<String>){if txns.is_
         g.chat=-42;g.kind=Kind::Super(42);g.topic=92;g.topic_name="Builds".into();g.reply=false;
         let mut v=json!({"@type":"updateForumTopicInfo","info":{"chat_id":-42,"forum_topic_id":92,"name":"Builds","is_closed":false,"is_hidden":false}});
         assert!(!g.pending_invalidated(&v,false,11));v["info"]["is_closed"]=json!(true);assert!(g.pending_invalidated(&v,false,11));v["info"]["forum_topic_id"]=json!(93);assert!(!g.pending_invalidated(&v,false,11));
+    }
+
+    #[test]fn indexed_four_thousand_receipts_cold_and_warm_lookup(){
+        let mut s=store();for i in 0..MAX_KEYS{let id=i as i64+1;s.rows.push(Receipt{route:H.into(),key:format!("key-{i}"),txn:format!("{i:032x}"),payload_hash:HASH.into(),chat:22,topic:0,created:AT,checked:AT,result:Outcome::Sent,temp:id+10000,final_id:id,question:true,question_closed:false,answer:None,answer_id:0});}
+        let start=std::time::Instant::now();assert_eq!(s.find(H,"key-4095").unwrap().final_id,4096);let cold=start.elapsed();
+        let start=std::time::Instant::now();for i in 1..=10000{let id=i+20000;assert!(!s.journal_update_relevant(&json!({"@type":"updateMessageEdited","chat_id":22,"message_id":id}),AT+1,11,None));}let warm=start.elapsed();
+        assert_eq!(s.message_indices(22,4096),vec![4095]);let r=s.by_txn_mut(&format!("{:032x}",4095)).unwrap();r.final_id=50000;
+        assert!(s.message_indices(22,4096).is_empty());assert_eq!(s.message_indices(22,50000),vec![4095]);
+        eprintln!("MCP index 4096 rows: cold index {cold:?}, 10000 unrelated gates {warm:?}");s.prune(AT+RETENTION);assert!(s.find(H,"key-4095").is_none());
     }
 
 }

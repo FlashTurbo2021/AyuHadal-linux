@@ -104,7 +104,7 @@ fn run(kind:Kind,commands:Receiver<Command>,events:SyncSender<Event>)->Result<Op
     if !video{let stop=std::sync::atomic::AtomicBool::new(false);let peaks=std::thread::scope(|scope|{let (tx,rx)=std::sync::mpsc::sync_channel(1);let stop_ref=&stop;let path=&path;scope.spawn(move||{let result=crate::tgs::codec::playback_copy(path,false,true,stop_ref).ok().and_then(|pcm|crate::media_input::waveform_pcm_wav(&pcm.0));let _=tx.send(result);});loop{match rx.recv_timeout(Duration::from_millis(50)){Ok(v)=>break v,Err(mpsc::RecvTimeoutError::Disconnected)=>break None,Err(mpsc::RecvTimeoutError::Timeout)=>if matches!(commands.try_recv(),Ok(Command::Cancel)|Err(TryRecvError::Disconnected)){stop.store(true,std::sync::atomic::Ordering::Release);}}}});if stop.load(std::sync::atomic::Ordering::Acquire){return Ok(None)}info.waveform=peaks;}
     let name=temp.0.file_name().unwrap_or_default().to_string_lossy().to_string();
     let lock=crate::file_tools::LockedFile::capture_temp(&path,temp.clone())?;
-    Ok(Some(Upload{path,name,photo:true,can_photo:true,kind,info,spoiler:false,strip_metadata:false,conversion:None,temp:Some(temp),recent_lock:Some(lock),recent_digest:None}))
+    Ok(Some(Upload{path,name,photo:true,can_photo:true,kind,info,spoiler:false,strip_metadata:false,conversion:None,caption:None,temp:Some(temp),recent_lock:Some(lock),recent_digest:None}))
 }
 struct LocalPreview{player:Option<Player>,window:HWND,com:bool}
 impl Drop for LocalPreview{

@@ -44,6 +44,8 @@ struct Pixels {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
     Image(i32),
+    /// Album thumbnails fill the assigned tile without distortion.
+    Tile(i32),
     Avatar,
 }
 
@@ -261,7 +263,7 @@ mod wic {
                 None => (width, height),
                 Some(Target {
                     size,
-                    shape: Shape::Avatar,
+                    shape: Shape::Avatar | Shape::Tile(_),
                 }) => size,
                 Some(t) => fit_inside((width, height), t.size),
             };
@@ -269,7 +271,7 @@ mod wic {
             let mut source = frame.0;
             let clipper;
             let scaler;
-            if target.is_some_and(|t| t.shape == Shape::Avatar) && width * h != height * w {
+            if target.is_some_and(|t| matches!(t.shape,Shape::Avatar|Shape::Tile(_))) && width * h != height * w {
                 // IWICImagingFactory::CreateBitmapClipper, WICRect = x, y, width, height.
                 let cw = ((height * w + h / 2) / h).clamp(1, width);
                 let ch = ((width * h + w / 2) / w).clamp(1, height);
@@ -524,7 +526,7 @@ impl Worker {
                     if let Some(frame) = &mut pixels {
                         let max_radius = frame.w.min(frame.h) / 2;
                         frame.round(match key.target.shape {
-                            Shape::Image(radius) => (radius as u32).min(max_radius),
+                            Shape::Image(radius)|Shape::Tile(radius) => (radius.max(0) as u32).min(max_radius),
                             Shape::Avatar => max_radius,
                         });
                     }
@@ -556,6 +558,12 @@ impl Drop for Worker {
     }
 }
 
+// A single local resource policy applies across profile/cache swaps. This
+// is only the retry of failed local WIC previews; Telegram and explicit
+// retry_path retain their original semantics.
+static PREVIEW_RETRY_SECONDS:std::sync::atomic::AtomicU8=std::sync::atomic::AtomicU8::new(10);
+fn preview_retry_delay()->Duration{Duration::from_secs(u64::from(PREVIEW_RETRY_SECONDS.load(Ordering::Relaxed)))}
+pub(crate) fn set_preview_retry_seconds(seconds:u8)->bool{PREVIEW_RETRY_SECONDS.swap(seconds.clamp(10,30),Ordering::Relaxed)!=seconds.clamp(10,30)}
 #[derive(Default)]
 pub struct Cache {
     worker: Option<Worker>,
@@ -566,7 +574,8 @@ pub struct Cache {
     interests:Vec<(Arc<Key>,RECT)>,
 }
 impl Cache {
-    pub fn begin_paint(&mut self,area:RECT){let a=[area.left,area.top,area.right,area.bottom];self.targets.retain(|(_,r)|!crate::tgs_data::intersects([r.left,r.top,r.right,r.bottom],a));self.interests.retain(|(_,r)|!crate::tgs_data::intersects([r.left,r.top,r.right,r.bottom],a));self.blocked.retain(|r|!crate::tgs_data::intersects([r.left,r.top,r.right,r.bottom],a));self.tracking=true;}
+    pub(crate) fn bench_counts(&self)->[usize;5]{let queued=self.worker.as_ref().and_then(|w|w.requests.0.try_lock().ok().map(|q|q.jobs.len())).unwrap_or(0);[self.pending.len(),queued,self.items.len(),self.items.iter().filter(|r|r.bitmap.is_some()).count(),self.used]}
+    pub fn begin_paint(&mut self,area:RECT,dc:HDC){self.targets.retain(|(_,r)|!crate::gdi::dirty_intersects(dc,area,*r));self.interests.retain(|(_,r)|!crate::gdi::dirty_intersects(dc,area,*r));self.blocked.retain(|r|!crate::gdi::dirty_intersects(dc,area,*r));self.tracking=true;}
     pub fn end_paint(&mut self){self.prune_stale();self.tracking=false;}
     fn interest(&mut self,key:Arc<Key>,rect:RECT){
         if self.tracking&&self.interests.len()<512&&!self.interests.iter().any(|(k,r)|Arc::ptr_eq(k,&key)&&r.left==rect.left&&r.top==rect.top&&r.right==rect.right&&r.bottom==rect.bottom){
@@ -583,6 +592,10 @@ impl Cache {
     pub fn tracking(&self)->bool{self.tracking}
     pub fn clear_targets(&mut self){self.targets.clear();self.interests.clear();self.blocked.clear();}
     pub fn pause_decodes(&mut self){self.worker.take();self.pending.clear();self.clear_targets();}
+    /// A hidden/minimized window cannot display a decoded preview. Preserve
+    /// local-file retry metadata, release the decoded pixels and any retained
+    /// archive image reference. Completed files remain on disk unchanged.
+    pub(crate) fn release_hidden_pixels(&mut self){self.pause_decodes();self.items.retain(|e|e.bitmap.is_none()&&e.key.memory.is_none());self.used=0;}
     pub unsafe fn paint(
         &mut self,
         hwnd: HWND,
@@ -639,6 +652,7 @@ impl Cache {
             size,
             shape: match shape {
                 Shape::Image(r) => Shape::Image((r.max(0) as f64 * scale).round() as i32),
+                Shape::Tile(r) => Shape::Tile((r.max(0) as f64 * scale).round() as i32),
                 Shape::Avatar => Shape::Avatar,
             },
         };
@@ -654,7 +668,7 @@ impl Cache {
                 self.items.push_front(row);
                 return painted;
             }
-            if row.time.elapsed() < Duration::from_secs(10) {
+            if row.time.elapsed() < preview_retry_delay() {
                 self.items.push_front(row);
                 return false;
             }
@@ -716,8 +730,10 @@ impl Cache {
         }
         dirty
     }
+    pub(crate) fn reset_retry_notifications(&mut self){for entry in &mut self.items{if entry.bitmap.is_none(){entry.retry_notified=false;}}}
     pub fn retry_pending(&self)->bool {self.items.iter().any(|e|e.bitmap.is_none()&&!e.retry_notified)}
-    pub fn retry_due(&mut self)->bool {let mut due=false;for e in &mut self.items{if e.bitmap.is_none()&&!e.retry_notified&&e.time.elapsed()>=Duration::from_secs(10){e.retry_notified=true;due=true;}}due}
+    pub fn retry_due(&mut self)->bool {let mut due=false;for e in &mut self.items{if e.bitmap.is_none()&&!e.retry_notified&&e.time.elapsed()>=preview_retry_delay(){e.retry_notified=true;due=true;}}due}
+    pub fn retry_path(&mut self,path:&str){if path.is_empty(){return}self.items.retain(|e|e.key.path!=path||e.bitmap.is_some());}
     pub fn failed(&self, path: &str) -> bool {
         self.items
             .iter()
@@ -862,6 +878,9 @@ mod tests {
         assert_eq!((pic.w, pic.h), (10, 20));
         assert_eq!(&pic.bgra[..4], &[255, 0, 0, 255]);
         assert_eq!(&pic.bgra[pic.bgra.len() - 4..], &[0, 0, 255, 255]);
+        let tile=wic::decode(&bmp,Some(Target{size:(40,20),shape:Shape::Tile(6)})).unwrap();
+        assert_eq!((tile.w,tile.h),(40,20));
+        assert!(tile.bgra.chunks_exact(4).all(|p| p[1]>245&&p[0]<10&&p[2]<10),"album crop must fill a wide tile with the real central area");
     }
 
     #[test]
@@ -1008,4 +1027,12 @@ mod viewport_queue_tests {
   q.enqueue(0,keep.clone());q.enqueue(0,other.clone());q.enqueue(0,key(3,true));
   assert_eq!(q.prune(|k|Arc::ptr_eq(k,&keep)).len(),1);assert_eq!(q.jobs.len(),2);
  }
+}
+
+#[cfg(test)]mod hidden_pixel_tests{
+ use super::*;
+ #[test]fn hidden_drops_decoded_pixels_and_archive_refs_but_keeps_disk_retry(){unsafe{
+  let mut c=Cache::default();let target=Target{size:(32,32),shape:Shape::Avatar};let key=|path:&str,memory:Option<Arc<str>>|Arc::new(Key{path:path.into(),target,memory,attachment:None,tracked:true});let make=||Bitmap::make(Pixels{w:32,h:32,bgra:vec![255;32*32*4]}).unwrap();
+  c.items.push_back(Entry{key:key("C:/synthetic/ok",None),bitmap:Some(make()),time:Instant::now(),retry_notified:false});c.items.push_back(Entry{key:key("C:/synthetic/retry",None),bitmap:None,time:Instant::now(),retry_notified:false});c.items.push_back(Entry{key:key("dev-archive:synthetic",Some(Arc::from("A".repeat(4096)))),bitmap:Some(make()),time:Instant::now(),retry_notified:false});c.used=c.items.iter().map(Entry::bytes).sum();assert_eq!(c.used,12288);c.release_hidden_pixels();assert_eq!(c.used,0);assert_eq!(c.items.len(),1);assert!(c.failed("C:/synthetic/retry"));assert!(c.worker.is_none()&&c.pending.is_empty());
+ }}
 }

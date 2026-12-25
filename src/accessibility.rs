@@ -127,67 +127,71 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
     }
     let Ok(m)=a.model.try_borrow()else{return out};
     let Ok(ui)=a.ui.try_borrow()else{return out};
-    if a.update_button_visible(){
-        let x=if a.nav.open.get(){54}else{15};
-        add(&mut out,"update","Обновление Hadal",[x,9,(g.side-x-104).clamp(100,145),34],BUTTON,false);
+    use crate::sidebar_layout::{self as sl,RailAction};
+    for item in sl::items(g,&m,a.update_button_visible()){
+        let (key,label)=match item.action{
+            RailAction::Settings=>("settings".into(),"Настройки".into()),
+            RailAction::Folder(id)=>(format!("folder:{id}"),format!("Папка: {}",item.title)),
+            RailAction::More=>("folders".into(),"Управление папками и все папки".into()),
+            RailAction::Update=>("update".into(),"Обновление Hadal".into()),
+            RailAction::Account=>{let hidden=m.current_id().is_some_and(|id|a.invisible(id));("connection-mode".into(),format!("{} · Telegram: {}; {}",item.title,a.account_ui.connection(),if hidden{"Не помечать прочитанным"}else{"Обычное чтение"}))},
+        };
+        add(&mut out,key,label,item.rect,BUTTON,item.selected);
     }
     if a.nav.open.get(){
-        add(&mut out,"topics-back","Назад к чатам",[8,6,44,43],BUTTON,false);
-        add(&mut out,"topics-refresh","Обновить темы",[g.side-103,6,46,43],BUTTON,false);
-    }else if m.ready&&!m.bot{
-        // The visible title may be replaced by the update button, but the
-        // folder arrow and its existing action remain.
-        add(&mut out,"folders","Выбрать папку",[g.side-93,6,37,43],BUTTON,false);
+        add(&mut out,"topics-back","Назад к чатам",sl::topic_back(),BUTTON,false);
+        add(&mut out,"topics-refresh","Обновить темы",sl::topic_refresh(g),BUTTON,false);
     }
-    add(&mut out,"settings","Настройки",[g.side-56,6,44,43],BUTTON,false);
+    if !m.ready&&!m.demo{for (id,name,r) in welcome::accessible_items(g,!m.profile.is_empty(),false,a.account_ui.qr_active(),!m.bot&&!m.stream){add(&mut out,format!("welcome:{id}"),name,r,BUTTON,false);}history_epoch(None);return clipped(out,g)}
     push_native(&mut out,a,a.search,"search");
     if !m.query.is_empty()||a.nav.open.get()&&!a.nav.query.borrow().is_empty(){
-        add(&mut out,"search-clear","Очистить поиск",[g.side-72,57,50,39],BUTTON,false);
+        add(&mut out,"search-clear","Очистить поиск",sl::search_clear(g),BUTTON,false);
+    }else if !a.nav.open.get()&&m.ready&&!m.stream&&!m.demo&&!m.selected().is_some_and(|c|c.private){
+        add(&mut out,"search-commands","Открыть команды Hadal",sl::search_clear(g),BUTTON,false);
     }
     if a.nav.open.get(){
         if let Some(c)=m.selected(){
-            add(&mut out,"topic-all","Все сообщения",[8,102,g.side-16,38],ITEM,c.forum.active==0);
+            add(&mut out,"topic-all","Все сообщения",[sl::RAIL+8,102,g.side-sl::RAIL-16,38],ITEM,c.forum.active==0);
             let q=a.nav.query.borrow();
             let list=navigation::rows(c,&q);
             for (n,t) in list.iter().skip(a.nav.first.get()).enumerate(){
                 let y=TOP+n as i32*navigation::TOPIC_ROW;if y>=g.h{break}
                 let name=if m.stream{"Тема".into()}else{format!("{} — {} непрочитанных",t.name,t.unread)};
-                add(&mut out,format!("topic:{:?}:{}",m.current_id(),t.id),name,[0,y,g.side,navigation::TOPIC_ROW],ITEM,c.forum.active==t.id);
+                add(&mut out,format!("topic:{:?}:{}",m.current_id(),t.id),name,sl::chat_rect(g,y,navigation::TOPIC_ROW),ITEM,c.forum.active==t.id);
             }
             let y=TOP+(list.len().saturating_sub(a.nav.first.get())as i32)*navigation::TOPIC_ROW;
-            if c.forum.next.is_some()&&y<g.h{add(&mut out,"topics-more","Загрузить ещё темы",[8,y,g.side-16,42],BUTTON,false);}
+            if c.forum.next.is_some()&&y<g.h{add(&mut out,"topics-more","Загрузить ещё темы",[sl::RAIL+8,y,g.side-sl::RAIL-16,42],BUTTON,false);}
         }
     }else if m.find.active{
         if !m.find.pending()&&(m.find.more||m.find.failed()||m.find.tab_mode&&!m.find.tab_searched&&!m.find.tab_query.trim().is_empty()){add(&mut out,"find-more",if m.find.failed(){"Повторить поиск"}else if m.find.tab_mode&&!m.find.tab_searched&&!m.find.tab_query.trim().is_empty(){"Поиск Telegram"}else{"Ещё результаты"},[g.side-86,99,76,38],BUTTON,false);}
         for (n,r) in m.find.rows.iter().skip(m.find.first).enumerate(){
             let y=TOP+n as i32*crate::model::chat_row_height();if y>=g.h{break}
             let name=if m.stream{"Результат поиска".into()}else{format!("{} — {}",r.display_title(&m),r.detail)};
-            add(&mut out,format!("result:{}:{}:{}:{}",r.chat,r.id,r.contact,r.topic),name,[0,y,g.side,crate::model::chat_row_height()],ITEM,m.find.first+n==m.find.selected);
+            add(&mut out,format!("result:{}:{}:{}:{}",r.chat,r.id,r.contact,r.topic),name,sl::chat_rect(g,y,crate::model::chat_row_height()),ITEM,m.find.first+n==m.find.selected);
         }
     }else{
-        add(&mut out,"all","Все чаты",[12,99,47,38],ITEM,!m.only_unread);
-        let unread=m.order.iter().filter(|&&i|m.chats[i].unread>0||m.chats[i].marked||!m.stream&&m.chats[i].events.any()).count();add(&mut out,"unread",format!("Непрочитанные чаты · {unread}"),[62,99,g.side-136,38],ITEM,m.only_unread);
+        add(&mut out,"all","Все чаты",sl::filter_all(),ITEM,!m.only_unread);
+        let unread=m.unread_count();add(&mut out,"unread",format!("Непрочитанные чаты · {unread}"),sl::filter_unread(g),ITEM,m.only_unread);
         if m.ready&&!m.bot{
-            add(&mut out,"archive",if m.folders.active==-1{"Назад из архива"}else{"Архив"},[g.side-71,105,60,27],BUTTON,m.folders.active==-1);
+            add(&mut out,"archive",if m.folders.active==-1{"Назад из архива"}else{"Архив"},sl::archive(g),BUTTON,m.folders.active==-1);
         }
         for (n,i) in m.filtered().skip(m.first).enumerate(){
             let y=TOP+n as i32*crate::model::chat_row_height();if y>=g.h{break}
             let c=&m.chats[i];
             let name=if m.stream{"Чат".into()}else{format!("{} — {} непрочитанных",c.name,c.unread)};
-            add(&mut out,format!("chat:{}:{:?}:{i}",m.profile,c.real.as_ref().map(|d|d.id)),name,[0,y,g.side,crate::model::chat_row_height()],ITEM,m.active==i);
+            add(&mut out,format!("chat:{}:{:?}:{i}",m.profile,c.real.as_ref().map(|d|d.id)),name,sl::chat_rect(g,y,crate::model::chat_row_height()),ITEM,m.active==i);
         }
-        if m.ready&&!m.bot&&(m.only_unread||!m.query.is_empty())&&m.more_y(g.h)<g.h{
-            add(&mut out,"chats-more","Загрузить ещё чаты",[0,m.more_y(g.h),g.side/2,40],BUTTON,false);
-            if !m.query.is_empty(){add(&mut out,"global-search","Поиск Telegram",[g.side/2,m.more_y(g.h),g.side/2,40],BUTTON,false);}
+        if m.ready&&!m.bot&&(m.only_unread||!m.query.is_empty()||m.folders.load_state().failed())&&m.more_y(g.h)<g.h{
+            add(&mut out,"chats-more",if m.folders.load_state().failed(){"Повторить загрузку чатов"}else{"Загрузить ещё чаты"},[sl::RAIL,m.more_y(g.h),(g.side-sl::RAIL)/2,40],BUTTON,false);
+            if !m.query.is_empty(){add(&mut out,"global-search","Поиск Telegram",[(g.side+sl::RAIL)/2,m.more_y(g.h),(g.side-sl::RAIL)/2,40],BUTTON,false);}
         }
     }
     if let Some((label,_,rect))=a.transfer_header(&m){add(&mut out,"transfer-manager",label,rect,BUTTON,false);}
     if a.call_control_visible(){add(&mut out,"call","Управление звонком",[g.w-144,9,138,HEAD-16],BUTTON,false);}
     if let Some(c)=m.selected(){
-        if a.accessible_chat_profile(){add(&mut out,"profile","Профиль чата",[g.side+8,8,(g.w-g.side-184).max(20),HEAD-16],BUTTON,false);}
-        if m.ready&&!a.call_control_visible()&&!a.forum_active()&&m.selected().is_none_or(|c|c.forum.scope.is_none()){let hidden=m.current_id().is_some_and(|id|a.invisible(id));add(&mut out,"connection-mode",format!("{}Telegram: {}; {}; {}",if m.stream{String::new()}else{format!("Профиль {} · переключить профиль; ",m.profile)},a.account_ui.connection(),if m.stream{"Стрим-маска включена"}else{"Обычный режим"},if hidden{"Не помечать прочитанным"}else{"Обычное чтение"}),[g.w-118,8,108,HEAD-16],BUTTON,false);}
+        if a.accessible_chat_profile(){add(&mut out,"profile","Профиль чата",[g.side+8,8,(a.header_content_end(&m)-g.side-8).max(0),HEAD-16],BUTTON,false);}
         if !a.call_control_visible(){
-            add(&mut out,"group-menu","Действия чата",[g.w-151,16,30,40],BUTTON,false);
+            if m.ready&&!m.demo&&!m.bot{add(&mut out,"group-menu","Действия чата",[a.header_action_x(&m,33),16,30,40],BUTTON,false);}
             if c.forum.scope.is_some(){add(&mut out,"scope-back","Назад",[g.w-115,18,96,38],BUTTON,false);}
             else if a.forum_active(){add(&mut out,"topics","Темы",[g.w-115,18,96,38],BUTTON,a.nav.open.get());}
         }
@@ -233,7 +237,7 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
             for (n,(r,_)) in ui.unread_hits.iter().enumerate(){add(&mut out,format!("unread-jump:{n}:{:?}",m.current_id()),"Перейти к непрочитанному событию",*r,BUTTON,false);}
             for (n,(r,id)) in ui.article_hits.iter().enumerate(){add(&mut out,format!("article:{n}:{id}:{:?}",m.current_id()),"Открыть статью",*r,BUTTON,false);}
             for (n,(r,id)) in ui.speech_hits.iter().enumerate(){add(&mut out,format!("speech:{n}:{id}:{:?}",m.current_id()),"Расшифровка аудио",*r,BUTTON,false);}
-            for (n,(r,chat,id)) in ui.quote_hits.iter().enumerate(){add(&mut out,format!("quote:{n}:{chat}:{id}"),"Перейти к цитируемому сообщению",*r,BUTTON,false);}
+            for (n,(r,chat,id)) in ui.quote_hits.iter().enumerate(){add(&mut out,format!("quote:{n}:{chat}:{id}"),"Перейти к связанному сообщению",*r,BUTTON,false);}
             for (n,(r,_)) in ui.origin_hits.iter().enumerate(){add(&mut out,format!("origin:{n}:{:?}",m.current_id()),"Перейти к источнику пересылки",*r,BUTTON,false);}
             for (id,r) in &ui.shares{add(&mut out,format!("share:{id}:{:?}",m.current_id()),"Переслать сообщение",*r,BUTTON,false);}
             if !m.stream{
@@ -605,7 +609,7 @@ unsafe extern "system" fn state(p:A,id:Variant,out:*mut Variant)->i32{
         if key.as_ref()==Some(&n.key)||matches!(n.action,Action::Native(hwnd) if GetFocus()==hwnd){st|=4;}
         if n.role==ITEM{st|=0x00200000;}
         if n.selected{st|=if n.role==ITEM{2}else{0x10};}
-        if (*p).busy(){st|=1;}
+        if (*p).busy()||matches!(n.action,Action::Popup(i) if !crate::popup::accessible_ready((*p).hwnd,i)){st|=1;}
         if let Some(g)=(*p).geo(){if n.rect[1]+n.rect[3]<=0||n.rect[1]>=g.h{st|=0x00010000;}}
     }else{return INVALID}
     *out=Variant::int(st);OK

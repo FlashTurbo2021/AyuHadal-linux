@@ -285,27 +285,69 @@ pub(super) enum Block {
 }
 impl Block{
     pub(super) fn cache_bytes(&self)->Option<usize>{
-        let rich=|r:&Rich|->Option<usize>{
-            if !r.icons.is_empty()||!r.entities.is_empty(){return None}
+        // Count allocated nested metadata conservatively, in addition to
+        // Block and Vec slots. No cached native file/path or direct response.
+        fn value_bytes(v:&Value)->usize{match v{
+            Value::String(s)=>s.capacity(),
+            Value::Array(a)=>a.capacity().saturating_mul(std::mem::size_of::<Value>()).saturating_add(a.iter().map(value_bytes).sum::<usize>()),
+            Value::Object(o)=>o.iter().map(|(k,v)|std::mem::size_of::<Value>()+96+k.capacity()+value_bytes(v)).sum(),
+            _=>0,
+        }}
+        fn file_ok(f:&File)->bool{f.id>0&&f._temp.is_none()&&f.path.len()<=8192}
+        fn rich_bytes(r:&Rich)->Option<usize>{
+            if r.icons.iter().any(|(_,f)|!file_ok(f)){return None}
             Some(r.text.capacity().saturating_add(r.anchors.capacity()*std::mem::size_of::<String>())
-                .saturating_add(r.anchors.iter().map(|s|s.capacity()).sum::<usize>()))
-        };
+                .saturating_add(r.anchors.iter().map(|s|s.capacity()).sum::<usize>())
+                .saturating_add(r.entities.capacity()*std::mem::size_of::<Value>()).saturating_add(r.entities.iter().map(value_bytes).sum::<usize>())
+                .saturating_add(r.icons.capacity()*std::mem::size_of::<(i64,File)>()))
+        }
+        // Only a reloadable TDLib reference is cached. An item known to be
+        // available solely by its local path must get a fresh server reply.
+        fn visual_bytes(v:&Visual)->Option<usize>{
+            if !v.item.can_download||!file_ok(&v.item.file)||v.thumb.as_ref().is_some_and(|f|!file_ok(f)){return None}
+            Some(v.item.name.capacity().saturating_add(v.url.as_ref().map_or(0,|s|s.capacity())).saturating_add(rich_bytes(&v.caption)?))
+        }
         match self{
-            Self::Text{content,..}|Self::Details{content,..}=>rich(content),
+            Self::Text{content,..}|Self::Details{content,..}=>rich_bytes(content),
             Self::Link{label,url,..}=>Some(label.capacity().saturating_add(url.capacity())),
             Self::Anchor{key}=>Some(key.capacity()),
-            Self::Date{..}=>Some(0),
-            // Media references and rich entities are never retained in this
-            // optional cache; they require a fresh authorized TDLib response.
-            _=>None,
+            Self::Date{..}|Self::Map{..}=>Some(0),
+            Self::Table{table,..}=>{
+                let mut n=table.cells.capacity()*std::mem::size_of::<TableCell>();
+                for c in &table.cells{n=n.saturating_add(c.align.capacity()).saturating_add(c.valign.capacity()).saturating_add(rich_bytes(&c.rich)?);}
+                Some(n)
+            }
+            Self::Media{visual,..}=>visual_bytes(visual),
+            Self::Album{items,..}=>{let mut n=items.capacity()*std::mem::size_of::<Visual>();for v in items{n=n.saturating_add(visual_bytes(v)?);}Some(n)}
+            // External direct embeds can be signed/expiring even without
+            // an obvious query token. Never cache their source information.
+            Self::DirectEmbed{..}=>None,
+        }
+    }
+    pub(super) fn remove_file_state(&mut self){
+        fn reset(f:&mut File){crate::config::wipe(&mut f.path);f.path.clear();f.active=false;f.downloaded=0;f.uploading=false;f.uploaded=0;f._temp=None;}
+        fn rich(r:&mut Rich){for(_,f)in &mut r.icons{reset(f);}}
+        fn visual(v:&mut Visual){reset(&mut v.item.file);if let Some(f)=&mut v.thumb{reset(f)}rich(&mut v.caption);}
+        match self{
+            Self::Text{content,..}|Self::Details{content,..}=>rich(content),
+            Self::Media{visual:v,..}=>visual(v),
+            Self::Album{items,..}=>for v in items{visual(v)},
+            Self::Table{table,..}=>for c in &mut table.cells{rich(&mut c.rich)},
+            _=>{},
         }
     }
     pub(super) fn wipe_cache_text(&mut self){
-        let wipe=|s:&mut String|{unsafe{for b in s.as_bytes_mut(){std::ptr::write_volatile(b,0)}}s.clear();};
+        fn wipe(s:&mut String){crate::config::wipe(s);s.clear();}
+        fn rich(r:&mut Rich){wipe(&mut r.text);for a in &mut r.anchors{wipe(a)}for e in &mut r.entities{crate::config::clear_value(e);}for (_,f) in &mut r.icons{wipe(&mut f.path);}}
+        fn visual(v:&mut Visual){wipe(&mut v.item.name);wipe(&mut v.item.file.path);if let Some(url)=&mut v.url{wipe(url)}if let Some(thumb)=&mut v.thumb{wipe(&mut thumb.path);}rich(&mut v.caption);}
         match self{
-            Self::Text{content,..}|Self::Details{content,..}=>{wipe(&mut content.text);for a in &mut content.anchors{wipe(a)}},
+            Self::Text{content,..}|Self::Details{content,..}=>rich(content),
             Self::Link{label,url,..}=>{wipe(label);wipe(url)},
             Self::Anchor{key}=>wipe(key),
+            Self::Media{visual:v,..}=>visual(v),
+            Self::Album{items,..}=>for v in items{visual(v)},
+            Self::Table{table,..}=>for c in &mut table.cells{rich(&mut c.rich);wipe(&mut c.align);wipe(&mut c.valign);},
+            Self::DirectEmbed{embed,..}=>{wipe(&mut embed.source.host);wipe(&mut embed.source.request);rich(&mut embed.caption);},
             _=>{},
         }
     }

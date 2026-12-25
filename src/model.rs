@@ -42,6 +42,7 @@ pub struct Chat {
     pub bot_dialog: bool,
     pub blocked: bool,
     pub last_seen: i64,
+    pub server_last_message:i64,
     pub sponsored: Option<(i64, String)>,
     pub loading: bool,
     pub has_more: bool,
@@ -57,6 +58,8 @@ pub struct Chat {
     pub marked: bool,
     pub read_pending: Option<(i64, i32)>,
     pub read_error: bool,
+    pub read_retry_at: Option<std::time::Instant>,
+    pub read_failures: u8,
     pub boundary: i64,
     pub divider: Option<i64>,
     pub highlight: i64,
@@ -65,10 +68,34 @@ pub struct Chat {
 }
 
 
+impl Chat {
+    /// A closed conversation carries only the same three recent preview rows
+    /// as before. Return the large page allocation to the allocator instead
+    /// of retaining every historical capacity for the lifetime of the account.
+    pub(crate) fn retain_recent_preview(&mut self){
+        let count=self.recent.len().saturating_sub(3);
+        self.recent.drain(..count);
+        if self.recent.capacity()>6{self.recent.shrink_to_fit();}
+    }
+    pub(crate) fn insert_inactive_preview(&mut self,mut pos:usize,item:Line){
+        if self.recent.len()>=3{
+            self.has_more=true;
+            // Same result as inserting and discarding the oldest prefix.
+            let drop=self.recent.len()+1-3;
+            if pos<drop{self.recent.drain(..drop-1);if self.recent.capacity()>6{self.recent.shrink_to_fit();}return}
+            self.recent.drain(..drop);pos-=drop;
+        }
+        if self.recent.len()==self.recent.capacity(){self.recent.reserve_exact(1);}
+        self.recent.insert(pos,item);
+        if self.recent.capacity()>6{self.recent.shrink_to_fit();}
+    }
+}
+
 #[derive(Default)]
 struct ChatFilterCache {
     names: HashMap<usize, (String,String)>,
     result: Option<(String, bool, bool, std::sync::Arc<Vec<usize>>)>,
+    unread_count:Option<(bool,usize)>,revision:u64,
     #[cfg(test)] builds: usize,
     #[cfg(test)] folds: usize,
 }
@@ -98,6 +125,7 @@ pub struct Model {
     pub find: crate::find::Search,
     pub folders: crate::folders::Folders,
     pub forums: std::collections::HashSet<i64>,
+    pub(crate) sidebar_topics:crate::topics::SidebarTopics,
     pub demo: bool,
     pub profile: String,
     pub status: String,
@@ -133,6 +161,7 @@ impl Model {
             text_limits:Default::default(),
             folders: Default::default(),
             forums: Default::default(),
+            sidebar_topics:Default::default(),
             demo: true,
             profile: "Деморежим".into(),
             status: String::new(),
@@ -312,7 +341,13 @@ impl Model {
             _ => SendRights::default(),
         }
     }
-    pub(crate) fn invalidate_chat_filter(&self){self.filter_cache.borrow_mut().result=None;}
+    pub(crate) fn invalidate_chat_filter(&self){let mut c=self.filter_cache.borrow_mut();c.result=None;c.unread_count=None;c.revision=c.revision.wrapping_add(1);}
+    pub(crate) fn invalidate_unread_projection(&self){let mut c=self.filter_cache.borrow_mut();c.unread_count=None;if self.only_unread{c.result=None;c.revision=c.revision.wrapping_add(1);}}
+    pub(crate) fn filter_revision(&self)->u64{self.filter_cache.borrow().revision}
+    pub fn unread_count(&self)->usize{
+        let mut c=self.filter_cache.borrow_mut();if let Some((stream,n))=c.unread_count{if stream==self.stream{return n}}
+        let n=self.order.iter().filter(|&&i|self.chats.get(i).is_some_and(|c|c.unread>0||c.marked||!self.stream&&c.events.any())).count();c.unread_count=Some((self.stream,n));n
+    }
     pub fn filtered(&self) -> FilteredChats {
         let mut cache=self.filter_cache.borrow_mut();
         if let Some((q,unread,stream,result))=&cache.result{
@@ -354,7 +389,7 @@ impl Model {
     pub fn clamp_scroll(&mut self, height: i32) {
         let visible = ((height
             - TOP
-            - if self.ready && !self.bot && (self.only_unread || !self.query.is_empty()) {
+            - if self.ready && !self.bot && (self.only_unread || !self.query.is_empty() || self.folders.load_state().failed()) {
                 40
             } else {
                 0
@@ -468,4 +503,31 @@ fn filter_snapshot_reuses_names_and_indices() {
     m.chats[3].name="Other".into();m.invalidate_chat_filter();
     assert_eq!(m.filtered().count(),4998);
     assert_eq!(m.filter_cache.borrow().folds,10001);
+}
+
+#[cfg(test)]
+pub(crate) fn memory_test_snapshot()->(usize,usize,usize){
+    #[repr(C)]struct Counters{cb:u32,faults:u32,peak_ws:usize,ws:usize,peak_paged:usize,paged:usize,peak_nonpaged:usize,nonpaged:usize,pagefile:usize,peak_pagefile:usize,private:usize}
+    #[link(name="kernel32")]extern "system"{fn K32GetProcessMemoryInfo(process:windows_sys::Win32::Foundation::HANDLE,counters:*mut Counters,size:u32)->i32;}
+    unsafe{let mut c:Counters=std::mem::zeroed();c.cb=std::mem::size_of::<Counters>()as u32;assert_ne!(K32GetProcessMemoryInfo(windows_sys::Win32::System::Threading::GetCurrentProcess(),&mut c,std::mem::size_of::<Counters>()as u32),0);(c.ws,c.private,c.peak_pagefile)}
+}
+#[cfg(test)]mod memory_history_tests{
+    use super::*;
+    fn row(id:i64)->Line{let text=format!("Synthetic history row {id}: {}","plain message ".repeat(12));Line{data:Message{id,date:id,plain:true,text:text.clone(),..Default::default()},time:"12:34".into(),body:text}}
+    #[test]fn inactive_preview_exact_old_insertion_for_all_positions(){
+      for len in [0,1,2,3,4,7,135,180]{for at in 0..=len{let mut c=Chat{recent:(0..len).map(|id|row(id as i64*2)).collect(),..Default::default()};let item=row(at as i64*2-1);let mut expected=c.recent.clone();expected.insert(at,item.clone());let excess=expected.len().saturating_sub(3);expected.drain(..excess);c.insert_inactive_preview(at,item);assert_eq!(c.recent.iter().map(|l|l.data.id).collect::<Vec<_>>(),expected.iter().map(|l|l.data.id).collect::<Vec<_>>());assert_eq!(c.has_more,excess>0);assert!(c.recent.capacity()<=6);}}
+    }
+    fn stress(compact:bool){
+      let base=memory_test_snapshot();let mut chats=Vec::with_capacity(500);let t=std::time::Instant::now();
+      for _ in 0..500{let mut c=Chat::default();for id in 1..=135{c.recent.push(row(id));}
+          if compact{c.retain_recent_preview();}else{let count=c.recent.len().saturating_sub(3);c.recent.drain(..count);}
+          assert_eq!(c.recent.iter().map(|l|l.data.id).collect::<Vec<_>>(),vec![133,134,135]);chats.push(c);
+      }
+      let bytes=chats.iter().map(|c|c.recent.capacity()*std::mem::size_of::<Line>()).sum::<usize>();let end=memory_test_snapshot();
+      eprintln!("500 visited chats, 135 rows each, 3 retained each; compact={compact}; Line={}B; retained row buffer={}B; WS {}→{}B private {}→{}B peak commit {}B; {}ms",std::mem::size_of::<Line>(),bytes,base.0,end.0,base.1,end.1,end.2,t.elapsed().as_millis());
+      if compact{assert!(bytes<=500*6*std::mem::size_of::<Line>());}else{assert!(bytes>=500*135*std::mem::size_of::<Line>());}
+      std::hint::black_box(&chats);std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    #[test]#[ignore="isolated memory benchmark"]fn visited_chats_baseline(){stress(false);}
+    #[test]#[ignore="isolated memory benchmark"]fn visited_chats_compacted(){stress(true);}
 }

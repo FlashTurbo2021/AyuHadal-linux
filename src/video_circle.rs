@@ -1,6 +1,7 @@
 //! Media Foundation post-process for Telegram video notes. Decode each camera
 //! frame to RGB32, permanently black out pixels beyond an inset circle, then
 //! encode H.264 and mux the original AAC audio. No external executable.
+use crate::mf_lazy::{MFStartup,MFShutdown,MFCreateAttributes,MFCreateSourceReaderFromURL,MFCreateMediaType,MFCreateSinkWriterFromURL,MFCreateMemoryBuffer,MFCreateSample};
 use std::time::{Duration,Instant};
 use windows::{core::HSTRING,Win32::Media::MediaFoundation::*};
 fn error(e:windows::core::Error)->String {format!("Media Foundation {}",e.code())}
@@ -32,6 +33,7 @@ fn crop_rgb32(source:&[u8],w:usize,h:usize,stride:usize,side:usize,out:&mut[u8])
     mask_pixels(out,side,side*4)
 }
 pub fn mask(input:&str,output:&str,mut cancelled:impl FnMut()->bool)->Result<bool,String>{
+    if !crate::prerequisites::media_ready(){return Err("Для видеосообщений нужен Windows Media Feature Pack (Windows N/KN).".into())}
     unsafe{MFStartup(MF_VERSION,MFSTARTUP_FULL).map_err(error)?;}
     let _mf=Mf;
     unsafe{

@@ -21,7 +21,7 @@ impl Trial{
         format!("Пробная квота: {} из {} · до {} с{}",self.left,self.weekly,self.max_duration,reset)
     }
 }
-fn safe(msg:&Message)->bool{msg.id>0&&msg.chat_id!=0&&!msg.protected&&!msg.restricted&&!msg.failed&&!msg.pending&&msg.attachment.as_ref().is_some_and(Attachment::can_have_speech)}
+fn safe(msg:&Message)->bool{msg.id>0&&msg.chat_id!=0&&!msg.protected&&!msg.restricted&&!msg.failed&&!msg.pending&&msg.attachment.as_deref().is_some_and(Attachment::can_have_speech)}
 pub fn visible(msg:&Message,chat:&model::Chat,stream:bool,demo:bool,bot:bool)->bool{
     !stream&&!demo&&!bot&&!chat.private&&chat.real.as_ref().is_some_and(|d|d.kind!="secret")&&safe(msg)
 }

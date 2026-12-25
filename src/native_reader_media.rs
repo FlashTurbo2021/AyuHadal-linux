@@ -55,7 +55,7 @@ impl App{
             let retired=self.profile().is_some_and(|p|profiles::reader_cleanup_notice(&p,None).unwrap_or(true));
             if retired{if let Some(p)=self.profile(){let _=profiles::reader_cleanup_notice(&p,Some(false));}}
             let warn=warn||retired;
-            if warn{MessageBoxW(owner,w!("Telegram ранее не подтвердил удаление временного файла истории из своего кэша. Hadal не сохранял отдельную копию."),w!("Hadal · История"),MB_OK|MB_ICONWARNING);}
+            if warn{modal::notice(owner,"Hadal · История","Telegram ранее не подтвердил удаление временного файла истории из своего кэша. Hadal не сохранял отдельную копию.");}
         }
         let Some(profile)=self.profile().map(|p|p.id)else{return ResultAction::Close};
         if self.reader_media_state.borrow().active.is_some(){return ResultAction::Close}
@@ -189,7 +189,7 @@ impl<'a> Viewer<'a>{
             const WDA_EXCLUDEFROMCAPTURE:u32=0x11;
             let mut actual=0u32;
             if SetWindowDisplayAffinity(h,WDA_EXCLUDEFROMCAPTURE)==0||GetWindowDisplayAffinity(h,&mut actual)==0||actual!=WDA_EXCLUDEFROMCAPTURE{
-                MessageBoxW(h,w!("Windows не смог исключить это окно из захвата. Защищённая история не будет открыта."),w!("Hadal"),MB_OK|MB_ICONWARNING);EndDialog(h,0);return
+                modal::notice(h,"Hadal","Windows не смог исключить это окно из захвата. Защищённая история не будет открыта.");EndDialog(h,0);return
             }
         }
         let owner=GetWindow(h,GW_OWNER);let dpi=GetDpiForWindow(owner).max(96)as i32;
@@ -373,7 +373,7 @@ impl<'a> Viewer<'a>{
     }
 }
 unsafe extern "system" fn proc(h:HWND,msg:u32,wp:usize,lp:isize)->isize{
-    if msg==WM_INITDIALOG{SetWindowLongPtrW(h,GWLP_USERDATA,lp);(&*(lp as *const Viewer)).init(h);return 0}
+    if msg==WM_INITDIALOG{SetWindowLongPtrW(h,GWLP_USERDATA,lp);(&*(lp as *const Viewer)).init(h);if IsWindow(h)!=0{crate::visual_system::dialog_theme(h);}return 0}
     let p=GetWindowLongPtrW(h,GWLP_USERDATA)as *const Viewer;if p.is_null(){return 0}let v=&*p;
     match msg{
         WM_SIZE=>v.layout(h),

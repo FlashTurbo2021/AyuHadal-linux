@@ -1,20 +1,29 @@
 //! TDLib forum topics. Message IDs and forum topic IDs are different namespaces.
 use crate::{dialogs::Message, live::number, model::Model};
 use serde_json::{json, Value};
+#[path="sidebar_topics.rs"]mod sidebar;
+pub use sidebar::SidebarTopic;
+pub(crate) use sidebar::SidebarTopics;
+pub(crate) const SIDEBAR_TOPIC_LIMIT:usize=sidebar::LIMIT;
 
 #[derive(Default)]
 pub struct Topic {
     pub id: i32,
     pub name: String,
+    folded_name:String,
     pub unread: u32,
     pub events:crate::unread::Counts,
     pub closed: bool,
     pub pinned: bool,
     order: i64,
     epoch:u64,
-    last: i64,
+    pub(crate) last: i64,
     pub(crate) read: i64,
     pub outbox: i64,
+    sidebar_icon:sidebar::Icon,
+    sidebar_named:bool,
+    sidebar_hidden:bool,
+    sidebar_date:i64,
 }
 
 #[derive(Default)]
@@ -28,6 +37,9 @@ pub struct Forum {
     pub refresh_last:Option<std::time::Instant>,
     pub refresh_remaining:usize,
     epoch:u64,
+    sidebar_full_at:Option<std::time::Instant>,
+    sidebar_meta_at:Option<std::time::Instant>,
+    sidebar_recent:[Option<usize>;sidebar::LIMIT],
 }
 
 fn id(v: &Value) -> i32 {
@@ -58,7 +70,22 @@ pub fn history(chat: i64, topic: i32, from: i64) -> Value {
            "@extra":{"op":"history","chat":chat,"topic":topic,"from":from}})
 }
 
+impl Topic{pub(crate) fn matches_folded(&self,query:&str)->bool{query.is_empty()||self.folded_name.contains(query)}}
+
 impl Forum {
+    fn sidebar_rank(&self,i:usize)->Option<(bool,i64,i64,std::cmp::Reverse<i32>)>{let t=self.topics.get(i)?;(!t.sidebar_hidden&&t.sidebar_named&&t.order>0).then(||sidebar::rank(t.sidebar_date,t.order,t.id))}
+    fn offer_sidebar_index(&mut self,index:usize){
+        let Some(rank)=self.sidebar_rank(index)else{return};
+        if let Some(i)=self.sidebar_recent.iter().position(|v|*v==Some(index)){for k in i..sidebar::LIMIT-1{self.sidebar_recent[k]=self.sidebar_recent[k+1];}self.sidebar_recent[sidebar::LIMIT-1]=None;}
+        let place=self.sidebar_recent.iter().position(|old|old.and_then(|i|self.sidebar_rank(i)).is_none_or(|old|rank>old));
+        if let Some(i)=place{for k in (i+1..sidebar::LIMIT).rev(){self.sidebar_recent[k]=self.sidebar_recent[k-1];}self.sidebar_recent[i]=Some(index);}
+    }
+    fn rebuild_sidebar_order(&mut self){self.sidebar_recent=[None;sidebar::LIMIT];for i in 0..self.topics.len(){self.offer_sidebar_index(i);}}
+    fn sidebar_message_date(&mut self,msg:&Value){
+        if msg["topic_id"]["@type"]!="messageTopicForum"||number(&msg["id"])<=0||!msg["sending_state"].is_null(){return}
+        let date=number(&msg["date"]);if date<=0{return}
+        if let Some(i)=self.topics.iter().position(|t|t.id==id(&msg["topic_id"])){if date>self.topics[i].sidebar_date{self.topics[i].sidebar_date=date;self.offer_sidebar_index(i);}}
+    }
     pub fn accept(&self, msg: &Message) -> bool {
         if let Some(scope)=&self.scope {return scope.matches(&msg.topic,msg.id);}
         self.active == 0
@@ -96,20 +123,15 @@ impl Forum {
             });
             self.topics.last_mut().unwrap()
         };
-        let name = info["name"].as_str().unwrap_or("").trim();
-        topic.name = if !name.is_empty() {
-            name.into()
-        } else if info["is_general"] == true {
-            "Общий".into()
-        } else {
-            format!("Тема {topic_id}")
-        };
+        let name=sidebar::real_name(info);topic.sidebar_named=name.is_some();topic.sidebar_hidden=info["is_hidden"]!=false;topic.sidebar_icon=sidebar::Icon::parse(info);
+        let name=name.unwrap_or_else(||if info["is_general"]==true{"Общий".into()}else{format!("Тема {topic_id}")});
+        if topic.name!=name{topic.folded_name=name.to_lowercase();topic.name=name;}
         topic.closed = info["is_closed"] == true;
         if let Some(row) = full {
             topic.events=crate::unread::Counts::from(row);
             topic.pinned = row["is_pinned"] == true;
             topic.order = number(&row["order"]);topic.epoch=self.epoch;
-            topic.last = number(&row["last_message"]["id"]);
+            topic.last = number(&row["last_message"]["id"]);topic.sidebar_date=number(&row["last_message"]["date"]).max(0);
             topic.outbox = topic
                 .outbox
                 .max(number(&row["last_read_outbox_message_id"]));
@@ -119,7 +141,7 @@ impl Forum {
     }
     fn page(&mut self, chat: i64, v: &Value) {
         self.loading = false;
-        if v["@type"] != "forumTopics" {
+        if v["@type"] != "forumTopics" || !v["topics"].is_array() {
             return;
         }
         let offset = &v["@extra"]["offset"];
@@ -129,6 +151,7 @@ impl Forum {
             number(&offset[2]) as i32,
         );
         if previous == (0, 0, 0) {
+            self.sidebar_full_at=self.sidebar_meta_at.is_none_or(|at|self.refresh_last.is_none_or(|sent|sent>=at)).then(std::time::Instant::now);
             self.epoch=self.epoch.wrapping_add(1);
             if v["@extra"]["refresh"]==true {self.refresh_remaining=self.topics.len();}else{self.refresh_remaining=0;self.topics.retain(|t| t.id == self.active);}
         } else if self.next != Some(previous) {
@@ -149,6 +172,7 @@ impl Forum {
         );
         self.next = (!items.is_empty() && next != (0, 0, 0) && next != previous).then_some(next);
         if self.refresh_remaining>0{self.refresh_remaining=self.refresh_remaining.saturating_sub(items.len());if self.refresh_remaining==0||self.next.is_none(){self.refresh_remaining=0;self.topics.retain(|t|t.id==self.active||t.epoch==self.epoch);}}
+        self.rebuild_sidebar_order();
     }
 }
 
@@ -168,10 +192,12 @@ impl Model {
     pub fn topic_update(&mut self, v: &Value) -> bool {
         let ex = &v["@extra"];
         let chat = number(&ex["chat"]);
+        if ex["op"]=="sidebar_topics"{self.apply_sidebar_topic_preview(v,std::time::Instant::now());return true}
+        self.sidebar_topics.event(v,std::time::Instant::now());
         if ex["op"] == "topics" {
-            if let Some(f) = self.forum_mut(chat) {
-                f.page(chat, v);
-            }
+            let first=v["@type"]=="forumTopics"&&v["topics"].is_array()&&number(&ex["offset"][0])==0&&number(&ex["offset"][1])==0&&number(&ex["offset"][2])==0;
+            let valid_full=if let Some(f)=self.forum_mut(chat){f.page(chat,v);first&&f.sidebar_full_at.is_some()}else{false};
+            if valid_full{self.sidebar_topics.full_received(chat);}
             return true;
         }
         if ex["op"] == "history" {
@@ -237,8 +263,8 @@ impl Model {
                 let info = &v["info"];
                 let chat = number(&info["chat_id"]);
                 if let Some(f) = self.forum_mut(chat) {
-                    f.refresh_due=true;
-                    f.merge(chat, info, (v["@type"] == "forumTopic").then_some(v));
+                    f.refresh_due=true;if v["@type"]=="updateForumTopicInfo"{f.sidebar_meta_at=Some(std::time::Instant::now());}
+                    f.merge(chat, info, (v["@type"] == "forumTopic").then_some(v));f.rebuild_sidebar_order();
                 }
                 true
             }
@@ -263,7 +289,7 @@ impl Model {
                 let topic = &msg["topic_id"];
                 if topic["@type"] == "messageTopicForum" {
                     if let Some(f) = self.forum_mut(number(&msg["chat_id"])) {
-                        f.refresh_due=true;
+                        f.refresh_due=true;f.sidebar_message_date(msg);
                         if let Some(t) = f.topics.iter_mut().find(|t| t.id == id(topic)) {
                             let message = number(&msg["id"]);
                             if message > t.last && msg["sending_state"].is_null() {
@@ -275,6 +301,11 @@ impl Model {
                         }
                     }
                 }
+                false
+            }
+            "updateChatLastMessage"|"updateMessageSendSucceeded"=>{
+                let msg=if v["@type"]=="updateChatLastMessage"{&v["last_message"]}else{&v["message"]};
+                if let Some(f)=self.forum_mut(number(&msg["chat_id"])){f.sidebar_message_date(msg);f.refresh_due=true;}
                 false
             }
             _ => false,
