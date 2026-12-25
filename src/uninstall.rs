@@ -204,7 +204,7 @@ pub fn purge_profiles(root:&Path)->Result<String>{
   fs::write(root.join("profiles").join(format!("{id}.json")),format!(r#"{{"version":1,"id":"{id}","name":"fixture","bot":false}}"#)).unwrap();
   fs::write(root.join("keys").join(format!("{id}.dpapi")),b"fixture").unwrap();
   fs::write(root.join("sessions").join(id).join("database").join("db"),b"fixture").unwrap();
-  fs::write(root.join("targets").join(format!("{id}.targets.snippets.dpapi")),b"fixture").unwrap();fs::write(root.join("targets").join(format!("{id}.targets.aux.dpapi")),b"fixture").unwrap();
+  fs::write(root.join("targets").join(format!("{id}.targets.snippets.dpapi")),b"fixture").unwrap();fs::write(root.join("targets").join(format!("{id}.targets.aux.dpapi")),b"fixture").unwrap();fs::write(root.join("targets").join(format!("{id}.targets.aux-v2.dpapi")),b"fixture").unwrap();
   let orphan="fedcba9876543210fedcba9876543210";fs::write(root.join("targets").join(format!("{orphan}.targets.local-extras.dpapi")),b"fixture").unwrap();
   let blobs=root.join("targets").join(format!("{id}.targets.draft-blobs"));fs::create_dir(&blobs).unwrap();fs::write(blobs.join(format!("{}.snapshot.dpapi","aa".repeat(32))),b"fixture").unwrap();
   fs::write(root.join("active-profile"),id).unwrap();fs::write(root.join("settings.json"),b"keep").unwrap();fs::write(root.join("targets").join("other.txt"),b"keep").unwrap();

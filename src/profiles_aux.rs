@@ -69,4 +69,26 @@ pub(super) fn read_file(path:&Path,base:&str)->Result<Value>{
  #[test]fn aux_memory_monolithic_reference(){memory_checkpoint(true)}
  #[test]fn aux_memory_streamed(){memory_checkpoint(false)}
 
+ #[test]fn versioned_migration_keeps_original_if_old_client_writes_again(){
+  let root=work();let status=std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","profiles::aux_stream::tests::versioned_migration_child","--nocapture"]).env("LOCALAPPDATA",&root).env("HADAL_TEST_AUX_VERSION_ROOT",&root).status().unwrap();assert!(status.success());assert!(root.join("Hadal").exists());fs::remove_dir_all(root).unwrap();
+ }
+ #[test]fn versioned_migration_child(){
+  let Some(root)=std::env::var_os("HADAL_TEST_AUX_VERSION_ROOT")else{return};let root=PathBuf::from(root);assert_eq!(std::env::var_os("LOCALAPPDATA"),Some(root.clone().into_os_string()));assert!(root.parent()==Some(std::env::temp_dir().as_path())&&root.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("Hadal-aux-stream-")));
+  let p=create("Synthetic aux version",false).unwrap();let me=42;let data=json!({"dev_archive":{"scope":"all_ordinary","deleted":true,"rows":[{"chat":5,"id":7,"kind":"delete","date":100,"previous":"before","media":{"preview":crate::calls_data::b64_encode(include_bytes!("../fixtures/archive-original.png"))}}]},"file_tools":{}});
+  resume_section(&p,me,"aux",AUX_MAX_BYTES,Some(&data)).unwrap();let before=aux_location(&p,me).unwrap();assert!(before.legacy_exists&&!before.current_exists);assert_eq!(resume_aux(&p,me,None).unwrap(),data);
+  assert!(resume_aux_stream(&p,me,|w|{w.write_all(b"{broken")?;Err(io::Error::other("injected migration failure"))}).is_err());let migrated=aux_location(&p,me).unwrap();assert!(migrated.current_exists&&!migrated.legacy_exists);assert_eq!(resume_aux(&p,me,None).unwrap(),data);
+  resume_aux(&p,me,Some(&data)).unwrap();assert_eq!(resume_aux(&p,me,None).unwrap(),data);let good=fs::read(&migrated.current).unwrap();assert!(good.starts_with(MAGIC));
+  // Simulate the old reader's fail-closed rewrite, at the exact legacy pathname.
+  resume_section(&p,me,"aux",AUX_MAX_BYTES,Some(&json!({"dev_archive":{"rows":[]}}))).unwrap();let old=fs::read(&migrated.legacy).unwrap();assert_eq!(resume_aux(&p,me,None).unwrap_err(),AUX_VERSION_CONFLICT);assert_eq!(resume_aux(&p,me,Some(&json!({}))).unwrap_err(),AUX_VERSION_CONFLICT);assert_eq!(fs::read(&migrated.current).unwrap(),good);assert_eq!(fs::read(&migrated.legacy).unwrap(),old);
+ }
+ fn cold_fixture()->Value{let image=crate::calls_data::b64_encode(include_bytes!("../fixtures/archive-original.png"));let rows=(1..=112).map(|id|json!({"kind":"delete","chat":7,"id":id,"date":1700000000+id,"topic":{"forum_topic_id":3},"previous":format!("message {id}"),"media":{"kind":"photo","preview":image,"preview_rank":2,"width":384,"height":256}})).collect::<Vec<_>>();json!({"dev_archive":{"scope":"all_ordinary","deleted":true,"edited":false,"rows":rows,"candidates":[]},"file_tools":{}})}
+ #[test]fn archive_cold_load_both_envelopes_in_fresh_processes(){
+  let root=work();let base="Hadal/test/cold-load";let legacy=root.join("legacy.dpapi");let streamed=root.join("streamed.dpapi");let fixture=cold_fixture();let mut b=serde_json::to_vec(&fixture).unwrap();assert!((41*1024*1024..44*1024*1024).contains(&b.len()));let enc=dpapi(&b,base,true).unwrap();publish(&legacy,enc.bytes()).unwrap();wipe(&mut b);drop(b);drop(enc);write_file(&streamed,base,|out|serde_json::to_writer(out,&fixture).map_err(io::Error::other)).unwrap();drop(fixture);
+  for name in ["legacy.dpapi","streamed.dpapi"]{let child=std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","profiles::aux_stream::tests::archive_cold_load_child","--nocapture"]).env("HADAL_TEST_AUX_COLD_ROOT",&root).env("HADAL_TEST_AUX_COLD_NAME",name).output().unwrap();eprintln!("{}",String::from_utf8_lossy(&child.stderr));assert!(child.status.success(),"{}",String::from_utf8_lossy(&child.stdout));}fs::remove_dir_all(root).unwrap();
+ }
+ #[test]fn archive_cold_load_child(){
+  let Some(root)=std::env::var_os("HADAL_TEST_AUX_COLD_ROOT")else{return};let root=PathBuf::from(root);assert!(root.parent()==Some(std::env::temp_dir().as_path())&&root.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("Hadal-aux-stream-")));let name=std::env::var("HADAL_TEST_AUX_COLD_NAME").unwrap();assert!(matches!(name.as_str(),"legacy.dpapi"|"streamed.dpapi"));let start=crate::model::memory_test_snapshot();let timer=std::time::Instant::now();let mut v=read_file(&root.join(&name),"Hadal/test/cold-load").unwrap();let decoded=crate::model::memory_test_snapshot();let decode_ms=timer.elapsed().as_millis();let archive=crate::dev_archive::State::load_owned(std::mem::take(&mut v["dev_archive"]));drop(v);let packed=crate::model::memory_test_snapshot();eprintln!("cold_load {name}: baseline_private={} parsed_private={} parsed_peak={} settled_private={} final_peak={} decode_ms={} materialize_ms={}",start.1,decoded.1,decoded.2,packed.1,packed.2,decode_ms,timer.elapsed().as_millis().saturating_sub(decode_ms));
+  // Check byte-exact image data and the original message IDs, dates, topic and order after measuring.
+  let expected=cold_fixture();assert_eq!(archive.packet(),expected["dev_archive"]);
+ }
 }

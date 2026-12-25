@@ -79,7 +79,7 @@ fn read_session(p:&profiles::Profile,me:i64,cancel:&std::sync::atomic::AtomicBoo
  let prepared=(||{
   let check=||if cancel.load(Acquire){Err("Загрузка отменена.".to_owned())}else{Ok(())};
   check()?;let at=Instant::now();let main=profiles::resume(p,me,None);durations[0]=Some(at.elapsed());let mut data=main?;if data.is_null(){data=json!({})}else if !data.is_object(){return Err("Сохранённое состояние повреждено.".into())}
-  check()?;let at=Instant::now();let aux=profiles::resume_aux(p,me,None);durations[1]=Some(at.elapsed());
+  check()?;let at=Instant::now();let aux=profiles::resume_aux(p,me,None);durations[1]=Some(at.elapsed());if aux.as_ref().is_err_and(|e|e==profiles::AUX_VERSION_CONFLICT){return Err(profiles::AUX_VERSION_CONFLICT.into())}
   check()?;let at=Instant::now();let fence=profiles::resume_fence(p,me,None);durations[2]=Some(at.elapsed());
   let fail_closed=crate::resume_data::auxiliary_fail_closed(fence.as_ref().ok(),aux.as_ref().ok(),data["aux_separated"]==true);
   let aux_needs_write=fail_closed||!aux.as_ref().is_ok_and(Value::is_object)||data["aux_separated"]!=true;
@@ -455,18 +455,18 @@ impl App {
     pub unsafe fn restore_session(&self,p:&profiles::Profile,me:i64,retry:bool){
         if self.resume.borrow().loaded||self.session_loading(){return}
         let attempt=crate::startup_timing::resume_begin();let status=self.model.borrow().status.clone();
-        let Some(permit)=SessionReadPermit::acquire()else{self.restore_session_failed(attempt,&status);self.finish_identify(p,me,retry);return};
+        let Some(permit)=SessionReadPermit::acquire()else{self.restore_session_failed(attempt,&status,None);self.finish_identify(p,me,retry);return};
         let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));let cancelled=cancel.clone();let profile=p.clone();let hwnd=self.hwnd as isize;let(tx,rx)=std::sync::mpsc::sync_channel(1);
         let spawn=std::thread::Builder::new().name("Hadal profile restore".into()).spawn(move||{let _permit=permit;let result=read_session(&profile,me,&cancelled);if !cancelled.load(std::sync::atomic::Ordering::Acquire)&&tx.send(result).is_ok(){unsafe{PostMessageW(hwnd as HWND,SESSION_RESTORE_READY,0,0);}}});
-        if spawn.is_err(){self.restore_session_failed(attempt,&status);self.finish_identify(p,me,retry);return}
+        if spawn.is_err(){self.restore_session_failed(attempt,&status,None);self.finish_identify(p,me,retry);return}
         self.resume.borrow_mut().session_load=Some(SessionLoadJob{profile:p.clone(),me,status,retry,attempt,cancel,rx});
         {let mut m=self.model.borrow_mut();m.ready=false;m.status="Восстанавливаю локальные данные…".into();}
         self.input_visible();self.redraw();SetTimer(self.hwnd,crate::timer_ids::SESSION_RESTORE,100,None);
     }
-    unsafe fn restore_session_failed(&self,attempt:Option<crate::startup_timing::Ticket>,status:&str){
+    unsafe fn restore_session_failed(&self,attempt:Option<crate::startup_timing::Ticket>,status:&str,reason:Option<&str>){
         crate::startup_timing::resume_done(attempt,false,None,None);
         self.resume.borrow_mut().load_failed=true;{let mut m=self.model.borrow_mut();m.ready=true;m.status=status.to_owned();}
-        self.input_visible();self.alert("Не удалось открыть сохранённые данные; редактор отключён. F5 повторяет чтение.");
+        self.input_visible();self.alert(reason.unwrap_or("Не удалось открыть сохранённые данные; редактор отключён. F5 повторяет чтение."));
     }
     pub(crate) unsafe fn restore_session_tick(&self){
         let result={let r=self.resume.borrow();let Some(job)=r.session_load.as_ref()else{KillTimer(self.hwnd,crate::timer_ids::SESSION_RESTORE);return};job.rx.try_recv()};
@@ -474,8 +474,8 @@ impl App {
         let Some(job)=self.resume.borrow_mut().session_load.take()else{return};KillTimer(self.hwnd,crate::timer_ids::SESSION_RESTORE);
         if self.profile().as_ref()!=Some(&job.profile)||self.model.borrow().me!=job.me{return}
         let p=&job.profile;let me=job.me;let attempt=job.attempt;
-        let prepared=match result{Some(read)=>{for (d,span) in read.durations.into_iter().zip([crate::startup_timing::Span::Main,crate::startup_timing::Span::Aux,crate::startup_timing::Span::Fence,crate::startup_timing::Span::Bot,crate::startup_timing::Span::Prepare]){if let Some(d)=d{crate::startup_timing::finish_elapsed(attempt,span,d);}}read.prepared.ok()},None=>None};
-        let Some(mut loaded)=prepared else{self.restore_session_failed(attempt,&job.status);self.finish_identify(p,me,job.retry);self.drain();return};
+        let mut conflict=false;let prepared=match result{Some(read)=>{for (d,span) in read.durations.into_iter().zip([crate::startup_timing::Span::Main,crate::startup_timing::Span::Aux,crate::startup_timing::Span::Fence,crate::startup_timing::Span::Bot,crate::startup_timing::Span::Prepare]){if let Some(d)=d{crate::startup_timing::finish_elapsed(attempt,span,d);}}conflict=read.prepared.as_ref().is_err_and(|e|e==profiles::AUX_VERSION_CONFLICT);read.prepared.ok()},None=>None};
+        let Some(mut loaded)=prepared else{self.restore_session_failed(attempt,&job.status,conflict.then_some(profiles::AUX_VERSION_CONFLICT));self.finish_identify(p,me,job.retry);self.drain();return};
         let fail_closed=loaded.fail_closed;let startup_apply=crate::startup_timing::timer();let data=&mut loaded.data;
         let mut r=self.resume.borrow_mut();r.loaded=true;r.load_failed=false;r.aux_dirty=loaded.aux_needs_write;r.aux_critical=fail_closed;r.aux_blocked=true;r.startup_reconcile_pending=true;
         r.draft_sync=loaded.draft_sync;let policy=std::mem::take(&mut r.dev_archive.policy);r.dev_archive=loaded.archive;r.dev_archive.policy=policy;if r.dev_archive.purge_denied(){r.aux_critical=true;r.aux_blocked=true;}

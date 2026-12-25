@@ -209,6 +209,7 @@ fn publish_with(path: &Path, write: impl FnOnce(&mut File) -> std::io::Result<()
             || s.ends_with(".local-extras.dpapi")
             || s.ends_with(".snippets.dpapi")
             || s.ends_with(".aux.dpapi")
+            || s.ends_with(".aux-v2.dpapi")
             || s.ends_with(".aux-fence.dpapi")
             || s.ends_with(".notice-center.dpapi")
             || s.ends_with(".unique-local.dpapi")
@@ -939,18 +940,28 @@ fn resume_section(p:&Profile,me:i64,name:&str,max:usize,data:Option<&Value>)->Re
  let b=read_small(&path,max+65536)?;let d=dpapi(&b,&context,false)?;if d.bytes().len()>max{return Err(PROFILE_ERROR.into())}serde_json::from_slice(d.bytes()).map_err(|_|PROFILE_ERROR.into())
 }
 pub(crate) const AUX_MAX_BYTES:usize=112*1024*1024;
-// Only the large auxiliary envelope needs the streaming representation.
-// Legacy monolithic DPAPI files remain readable and are migrated on save.
+// A versioned filename prevents older clients from replacing a migrated archive
+// with an empty one after failing to read the new envelope. Atomically move the
+// original first, so a failed migration leaves one intact, readable record.
 #[path="profiles_aux.rs"]mod aux_stream;
+pub(crate) const AUX_VERSION_CONFLICT:&str="Обнаружены два формата локального архива после отката версии. Оба файла сохранены; запись заблокирована до восстановления совместимой версии архива.";
+struct AuxLocation{legacy:PathBuf,current:PathBuf,context:String,legacy_exists:bool,current_exists:bool}
+fn aux_location(p:&Profile,me:i64)->Result<AuxLocation>{
+ let(legacy,context,legacy_exists)=resume_section_location(p,me,"aux")?;
+ let(current,_,current_exists)=resume_section_location(p,me,"aux-v2")?;
+ if legacy_exists&&current_exists{return Err(AUX_VERSION_CONFLICT.into())}
+ Ok(AuxLocation{legacy,current,context,legacy_exists,current_exists})
+}
 pub(crate) fn resume_aux_stream(p:&Profile,me:i64,write:impl FnOnce(&mut dyn Write)->std::io::Result<()>)->Result<()> {
- let (path,context,_)=resume_section_location(p,me,"aux")?;aux_stream::write_file(&path,&context,write)
+ let loc=aux_location(p,me)?;
+ if loc.legacy_exists{let wide=|p:&Path|p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();if unsafe{MoveFileExW(wide(&loc.legacy).as_ptr(),wide(&loc.current).as_ptr(),MOVEFILE_WRITE_THROUGH)}==0{return Err(IO_ERROR.into())}}
+ aux_stream::write_file(&loc.current,&loc.context,write)
 }
 pub(crate) fn unique_store(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{resume_section(p,me,"unique-local",4*1024*1024,data)}
 pub(crate) fn notice_center(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{resume_section(p,me,"notice-center",128*1024,data)}
 pub fn resume_aux(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{
  if let Some(v)=data{resume_aux_stream(p,me,|out|serde_json::to_writer(out,v).map_err(std::io::Error::other))?;return Ok(Value::Null)}
- let (path,context,exists)=resume_section_location(p,me,"aux")?;if !exists{return Ok(Value::Null)}
- aux_stream::read_file(&path,&context)
+ let loc=aux_location(p,me)?;if loc.current_exists{aux_stream::read_file(&loc.current,&loc.context)}else if loc.legacy_exists{aux_stream::read_file(&loc.legacy,&loc.context)}else{Ok(Value::Null)}
 }
 pub fn resume_fence(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{resume_section(p,me,"aux-fence",8192,data)}
 fn draft_blob_dir(p:&Profile,me:i64)->Result<(PathBuf,String)>{let (old,context)=target_location(p,me,true)?;Ok((folder(old.with_extension("draft-blobs"),true)?,format!("{context}/draft-blob/v1")))}
