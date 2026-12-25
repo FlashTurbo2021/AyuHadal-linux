@@ -365,7 +365,7 @@ impl Pixels {
 // The OS decoder cannot be interrupted safely. Keep at most two decoder calls
 // alive, including timed-out calls, and let a late result drop on its own thread.
 fn bounded_decode(path: String, target: Option<Target>) -> Option<Pixels> {bounded_decode_source(path,target,None)}
-fn bounded_decode_source(path:String,target:Option<Target>,memory:Option<Arc<str>>)->Option<Pixels>{
+fn bounded_decode_source(path:String,target:Option<Target>,memory:Option<MemorySource>)->Option<Pixels>{
     static ACTIVE: AtomicUsize = AtomicUsize::new(0);
     struct Slot;
     impl Drop for Slot {
@@ -383,7 +383,7 @@ fn bounded_decode_source(path:String,target:Option<Target>,memory:Option<Arc<str
     thread::Builder::new()
         .name("Hadal WIC".into())
         .spawn(move || {
-            let decoded = if let Some(data)=memory{crate::calls_data::b64_decode(&data,crate::archive_data::MAX_IMAGE_BYTES).filter(|b|crate::archive_data::image_bytes_valid(b)).and_then(|b|wic::decode(&b,target))}else{local_bytes(&path).and_then(|b| wic::decode(&b, target))};
+            let decoded = match memory{Some(MemorySource::Text(data))=>crate::calls_data::b64_decode(&data,crate::archive_data::MAX_IMAGE_BYTES).filter(|b|crate::archive_data::image_bytes_valid(b)).and_then(|b|wic::decode(&b,target)),Some(MemorySource::Bytes(data))=>crate::archive_data::image_bytes_valid(&data).then(||wic::decode(&data,target)).flatten(),None=>local_bytes(&path).and_then(|b|wic::decode(&b,target))};
             drop(slot);
             let _ = tx.send(decoded);
         })
@@ -456,10 +456,12 @@ impl Bitmap {
     }
 }
 
+#[derive(Clone)]enum MemorySource{Text(Arc<str>),Bytes(Arc<[u8]>)}
+impl MemorySource{fn len(&self)->usize{match self{Self::Text(x)=>x.len(),Self::Bytes(x)=>x.len()}}fn same(&self,other:&Self)->bool{match(self,other){(Self::Text(a),Self::Text(b))=>Arc::ptr_eq(a,b)||a.as_ref()==b.as_ref(),(Self::Bytes(a),Self::Bytes(b))=>Arc::ptr_eq(a,b)||a.as_ref()==b.as_ref(),_=>false}}}
 struct Key {
     path: String,
     target: Target,
-    memory:Option<Arc<str>>,
+    memory:Option<MemorySource>,
     attachment:Option<std::sync::Weak<crate::file_tools::LockedFile>>,
     tracked:bool,
 }
@@ -614,17 +616,20 @@ impl Cache {
         self.paint_memory_shape(hwnd,dc,key,data,rect,Shape::Image(0))
     }
     pub unsafe fn paint_memory_shape(&mut self,hwnd:HWND,dc:HDC,key:&str,data:&str,rect:RECT,shape:Shape)->bool{
-        if data.len()>crate::archive_data::MAX_IMAGE_B64{return false}self.paint_memory_arc(hwnd,dc,key,&Arc::from(data),rect,shape)
+        if !key.starts_with("dev-archive:")||data.is_empty()||data.len()>crate::archive_data::MAX_IMAGE_B64{return false}self.paint_source(hwnd,dc,key,rect,shape,None,Some(&MemorySource::Text(Arc::from(data))),None)
     }
     /// Archive rendering shares existing immutable source bytes with the
     /// bounded decoder; it never duplicates a full image on each paint.
-    pub unsafe fn paint_memory_arc(&mut self,hwnd:HWND,dc:HDC,key:&str,data:&Arc<str>,rect:RECT,shape:Shape)->bool{
-        if !key.starts_with("dev-archive:")||data.is_empty()||data.len()>crate::archive_data::MAX_IMAGE_B64{return false}self.paint_source(hwnd,dc,key,rect,shape,None,Some(data),None)
+    pub unsafe fn paint_memory_text_arc(&mut self,hwnd:HWND,dc:HDC,key:&str,data:&Arc<str>,rect:RECT,shape:Shape)->bool{
+        if !key.starts_with("dev-archive:")||data.is_empty()||data.len()>crate::archive_data::MAX_IMAGE_B64{return false}self.paint_source(hwnd,dc,key,rect,shape,None,Some(&MemorySource::Text(data.clone())),None)
+    }
+    pub unsafe fn paint_memory_arc(&mut self,hwnd:HWND,dc:HDC,key:&str,data:&Arc<[u8]>,rect:RECT,shape:Shape)->bool{
+        if !key.starts_with("dev-archive:")||data.is_empty()||data.len()>crate::archive_data::MAX_IMAGE_BYTES{return false}self.paint_source(hwnd,dc,key,rect,shape,None,Some(&MemorySource::Bytes(data.clone())),None)
     }
     pub unsafe fn paint_locked(&mut self,hwnd:HWND,dc:HDC,path:&str,rect:RECT,shape:Shape,guard:&Arc<crate::file_tools::LockedFile>)->bool{
         self.paint_source(hwnd,dc,path,rect,shape,None,None,Some(guard))
     }
-    unsafe fn paint_source(&mut self,hwnd:HWND,dc:HDC,path:&str,rect:RECT,shape:Shape,background:Option<u32>,memory:Option<&Arc<str>>,attachment:Option<&Arc<crate::file_tools::LockedFile>>)->bool{
+    unsafe fn paint_source(&mut self,hwnd:HWND,dc:HDC,path:&str,rect:RECT,shape:Shape,background:Option<u32>,memory:Option<&MemorySource>,attachment:Option<&Arc<crate::file_tools::LockedFile>>)->bool{
         let w = rect.right.saturating_sub(rect.left);
         let h = rect.bottom.saturating_sub(rect.top);
         if hwnd.is_null()
@@ -656,7 +661,7 @@ impl Cache {
                 Shape::Avatar => Shape::Avatar,
             },
         };
-        let same=|k:&Key|k.target==target&&k.path==path&&match(k.attachment.as_ref(),attachment){(None,None)=>true,(Some(a),Some(b))=>a.ptr_eq(&Arc::downgrade(b)),_=>false}&&match(k.memory.as_ref(),memory){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b)||a.as_ref()==b.as_ref(),_=>false};
+        let same=|k:&Key|k.target==target&&k.path==path&&match(k.attachment.as_ref(),attachment){(None,None)=>true,(Some(a),Some(b))=>a.ptr_eq(&Arc::downgrade(b)),_=>false}&&match(k.memory.as_ref(),memory){(None,None)=>true,(Some(a),Some(b))=>a.same(b),_=>false};
         if let Some(i) = self.items.iter().position(|row| same(&row.key)) {
             let row = self.items.remove(i).unwrap();
             if let Some(image) = &row.bitmap {
@@ -1032,7 +1037,7 @@ mod viewport_queue_tests {
 #[cfg(test)]mod hidden_pixel_tests{
  use super::*;
  #[test]fn hidden_drops_decoded_pixels_and_archive_refs_but_keeps_disk_retry(){unsafe{
-  let mut c=Cache::default();let target=Target{size:(32,32),shape:Shape::Avatar};let key=|path:&str,memory:Option<Arc<str>>|Arc::new(Key{path:path.into(),target,memory,attachment:None,tracked:true});let make=||Bitmap::make(Pixels{w:32,h:32,bgra:vec![255;32*32*4]}).unwrap();
-  c.items.push_back(Entry{key:key("C:/synthetic/ok",None),bitmap:Some(make()),time:Instant::now(),retry_notified:false});c.items.push_back(Entry{key:key("C:/synthetic/retry",None),bitmap:None,time:Instant::now(),retry_notified:false});c.items.push_back(Entry{key:key("dev-archive:synthetic",Some(Arc::from("A".repeat(4096)))),bitmap:Some(make()),time:Instant::now(),retry_notified:false});c.used=c.items.iter().map(Entry::bytes).sum();assert_eq!(c.used,12288);c.release_hidden_pixels();assert_eq!(c.used,0);assert_eq!(c.items.len(),1);assert!(c.failed("C:/synthetic/retry"));assert!(c.worker.is_none()&&c.pending.is_empty());
+  let mut c=Cache::default();let target=Target{size:(32,32),shape:Shape::Avatar};let key=|path:&str,memory:Option<MemorySource>|Arc::new(Key{path:path.into(),target,memory,attachment:None,tracked:true});let make=||Bitmap::make(Pixels{w:32,h:32,bgra:vec![255;32*32*4]}).unwrap();
+  c.items.push_back(Entry{key:key("C:/synthetic/ok",None),bitmap:Some(make()),time:Instant::now(),retry_notified:false});c.items.push_back(Entry{key:key("C:/synthetic/retry",None),bitmap:None,time:Instant::now(),retry_notified:false});c.items.push_back(Entry{key:key("dev-archive:synthetic",Some(MemorySource::Text(Arc::from("A".repeat(4096))))),bitmap:Some(make()),time:Instant::now(),retry_notified:false});c.used=c.items.iter().map(Entry::bytes).sum();assert_eq!(c.used,12288);c.release_hidden_pixels();assert_eq!(c.used,0);assert_eq!(c.items.len(),1);assert!(c.failed("C:/synthetic/retry"));assert!(c.worker.is_none()&&c.pending.is_empty());
  }}
 }

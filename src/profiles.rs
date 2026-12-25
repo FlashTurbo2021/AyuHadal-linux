@@ -184,9 +184,12 @@ fn nonce() -> Result<String> {
 }
 
 fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_with(path, |file| file.write_all(bytes))
+}
+fn publish_with(path: &Path, write: impl FnOnce(&mut File) -> std::io::Result<()>) -> Result<()> {
     let temp = path.with_file_name(format!("{}.tmp", nonce()?));
     let mut file = File::create_new(&temp).map_err(|_| IO_ERROR)?;
-    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    let result = write(&mut file).and_then(|_| file.sync_all());
     drop(file);
     let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
     // Profile identity and database encryption keys are never replaced.
@@ -936,15 +939,19 @@ fn resume_section(p:&Profile,me:i64,name:&str,max:usize,data:Option<&Value>)->Re
  let b=read_small(&path,max+65536)?;let d=dpapi(&b,&context,false)?;if d.bytes().len()>max{return Err(PROFILE_ERROR.into())}serde_json::from_slice(d.bytes()).map_err(|_|PROFILE_ERROR.into())
 }
 pub(crate) const AUX_MAX_BYTES:usize=112*1024*1024;
-/// The already serialized profile-owned envelope has exactly the same DPAPI
-/// binding, safe path check, atomic publication and size cap as resume_aux.
-/// Its owner wipes the plaintext on every exit path.
-pub(crate) fn resume_aux_bytes(p:&Profile,me:i64,data:&[u8])->Result<()> {
- let (path,context,_)=resume_section_location(p,me,"aux")?;if data.len()>AUX_MAX_BYTES{return Err(IO_ERROR.into())}let enc=dpapi(data,&context,true)?;publish(&path,enc.bytes())
+// Only the large auxiliary envelope needs the streaming representation.
+// Legacy monolithic DPAPI files remain readable and are migrated on save.
+#[path="profiles_aux.rs"]mod aux_stream;
+pub(crate) fn resume_aux_stream(p:&Profile,me:i64,write:impl FnOnce(&mut dyn Write)->std::io::Result<()>)->Result<()> {
+ let (path,context,_)=resume_section_location(p,me,"aux")?;aux_stream::write_file(&path,&context,write)
 }
 pub(crate) fn unique_store(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{resume_section(p,me,"unique-local",4*1024*1024,data)}
 pub(crate) fn notice_center(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{resume_section(p,me,"notice-center",128*1024,data)}
-pub fn resume_aux(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{resume_section(p,me,"aux",AUX_MAX_BYTES,data)}
+pub fn resume_aux(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{
+ if let Some(v)=data{resume_aux_stream(p,me,|out|serde_json::to_writer(out,v).map_err(std::io::Error::other))?;return Ok(Value::Null)}
+ let (path,context,exists)=resume_section_location(p,me,"aux")?;if !exists{return Ok(Value::Null)}
+ aux_stream::read_file(&path,&context)
+}
 pub fn resume_fence(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{resume_section(p,me,"aux-fence",8192,data)}
 fn draft_blob_dir(p:&Profile,me:i64)->Result<(PathBuf,String)>{let (old,context)=target_location(p,me,true)?;Ok((folder(old.with_extension("draft-blobs"),true)?,format!("{context}/draft-blob/v1")))}
 pub fn draft_blob_put(p:&Profile,me:i64,bytes:&[u8])->Result<String>{

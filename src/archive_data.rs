@@ -101,6 +101,23 @@ pub fn social_face(source:&Value)->Value{
     if source["markup"]["@type"]=="replyMarkupInlineKeyboard"{for row in source["markup"]["rows"].as_array().into_iter().flatten().take(100){let labels=row.as_array().into_iter().flatten().take(32).filter_map(|button|{let label=button["text"].as_str()?.chars().take(256).collect::<String>();if label.is_empty(){return None}let kind=button["type"]["@type"].as_str().unwrap_or_default();Some(serde_json::json!({"label":label,"enabled":!matches!(kind,"inlineKeyboardButtonTypeDisabled"|"inlineKeyboardButtonTypeBuy"|"keyboardButtonTypeRequestManagedBot"|"")}))}).collect::<Vec<_>>();for part in labels.chunks(4){keys.push(part.to_vec());}}}
     serde_json::json!({"poll":face,"keys":keys})
 }
+pub(crate) fn size(v:&Value)->usize{
+ fn str_size(s:&str)->usize{2+s.len()+s.bytes().map(|b|match b{92|34|10|13|9=>1,0..=31=>5,_=>0}).sum::<usize>()}
+ match v{Value::Null=>4,Value::Bool(b)=>if *b{4}else{5},Value::Number(n)=>n.to_string().len(),Value::String(s)=>str_size(s),Value::Array(a)=>2+a.iter().map(size).sum::<usize>()+a.len().saturating_sub(1),Value::Object(o)=>2+o.iter().map(|(k,x)|str_size(k)+1+if matches!(k.as_str(),"preview"|"fallback")&&x.as_str().is_some_and(|s|s.len()>4096){x.as_str().unwrap().len()+2}else{size(x)}).sum::<usize>()+o.len().saturating_sub(1)}
+}
+/// Incoming metadata without captured payloads may repeat on every history refresh.
+/// Compare precisely, ignoring only the three local image fields in media/article.
+pub fn repeats_uncaptured_snapshot(old:&Value,new:&Value)->bool{
+ fn local(k:&str)->bool{matches!(k,"preview"|"preview_rank"|"fallback")}
+ let (Some(a),Some(b))=(old.as_object(),new.as_object())else{return false};
+ a.len()==b.len()&&a.iter().all(|(k,x)|{
+     let Some(y)=b.get(k)else{return false};if !matches!(k.as_str(),"media"|"article"){return x==y}
+     match (x.as_object(),y.as_object()){
+       (Some(o),Some(n)) if !n.keys().any(|k|local(k))=>o.iter().filter(|(k,_)|!local(k)).count()==n.len()&&n.iter().all(|(k,v)|o.get(k)==Some(v)),
+       _=>x==y,
+     }
+ })
+}
 /// Stable comparison ignores the optional cached image bytes and timestamps.
 pub fn same_visible_version(a:&Value,b:&Value)->bool{
     a["previous"]==b["previous"]&&a["format"]==b["format"]&&a["styles"]==b["styles"]&&a["media"]["id"]==b["media"]["id"]&&a["media"]["kind"]==b["media"]["kind"]&&a["media"]["name"]==b["media"]["name"]&&a["summary"]==b["summary"]&&a["card"]==b["card"]&&a["article"]["title"]==b["article"]["title"]&&a["article"]["description"]==b["article"]["description"]
@@ -109,24 +126,25 @@ pub fn same_visible_version(a:&Value,b:&Value)->bool{
 /// edit notification to a changed visible snapshot; polls/locations/checklist
 /// state updates without edit metadata are not historical edits.
 #[derive(Default)]pub struct EditTracker{
-    changes:std::collections::VecDeque<(Key,std::time::Instant,Value,Value)>,
-    notices:std::collections::VecDeque<(Key,std::time::Instant,i64)>,
+    changes:std::collections::VecDeque<(Key,std::time::Instant,Value,Value,usize)>,
+    notices:std::collections::VecDeque<(Key,std::time::Instant,i64)>,bytes:usize,
 }
 impl EditTracker{
-    fn prune(&mut self,now:std::time::Instant){let gap=std::time::Duration::from_secs(15);self.changes.retain(|(_,at,_,_)|now.saturating_duration_since(*at)<=gap);self.notices.retain(|(_,at,_)|now.saturating_duration_since(*at)<=gap);}
-    pub fn clear_key(&mut self,k:Key){self.changes.retain(|(a,_,_,_)|*a!=k);self.notices.retain(|(a,_,_)|*a!=k);}
-    pub fn retain(&mut self,mut keep:impl FnMut(Key)->bool){self.changes.retain(|(k,_,_,_)|keep(*k));self.notices.retain(|(k,_,_)|keep(*k));}
+    pub fn prune(&mut self,now:std::time::Instant){let gap=std::time::Duration::from_secs(15);let mut removed=0usize;self.changes.retain(|(_,at,_,_,n)|{let keep=now.saturating_duration_since(*at)<=gap;if !keep{removed=removed.saturating_add(*n)}keep});self.bytes=self.bytes.saturating_sub(removed);self.notices.retain(|(_,at,_)|now.saturating_duration_since(*at)<=gap);}
+    pub fn clear_key(&mut self,k:Key){self.retain(|a|a!=k);}
+    pub fn retain(&mut self,mut keep:impl FnMut(Key)->bool){let mut removed=0usize;self.changes.retain(|(k,_,_,_,n)|{let yes=keep(*k);if !yes{removed=removed.saturating_add(*n)}yes});self.bytes=self.bytes.saturating_sub(removed);self.notices.retain(|(k,_,_)|keep(*k));}
     pub fn content(&mut self,k:Key,before:Value,after:Value,now:std::time::Instant)->Option<(Value,Value,i64)>{
         self.prune(now);if same_visible_version(&before,&after){return None}
         if let Some(i)=self.notices.iter().position(|(id,_,_)|*id==k){let (_,_,date)=self.notices.remove(i)?;return Some((before,after,date))}
-        self.changes.push_back((k,now,before,after));while self.changes.len()>128||self.changes.iter().map(|(_,_,a,b)|a.to_string().len()+b.to_string().len()).sum::<usize>()>48*1024*1024{self.changes.pop_front();}None
+        let n=size(&before).saturating_add(size(&after));self.bytes=self.bytes.saturating_add(n);self.changes.push_back((k,now,before,after,n));while self.changes.len()>128||self.bytes>48*1024*1024{let Some((_,_,_,_,n))=self.changes.pop_front()else{break};self.bytes=self.bytes.saturating_sub(n);}None
     }
     pub fn metadata(&mut self,k:Key,date:i64,now:std::time::Instant)->Option<(Value,Value,i64)>{
         self.prune(now);if date<=0{return None}
-        if let Some(i)=self.changes.iter().position(|(id,_,_,_)|*id==k){let (_,_,a,b)=self.changes.remove(i)?;return Some((a,b,date))}
+        if let Some(i)=self.changes.iter().position(|(id,_,_,_,_)|*id==k){let (_,_,a,b,n)=self.changes.remove(i)?;self.bytes=self.bytes.saturating_sub(n);return Some((a,b,date))}
         self.notices.push_back((k,now,date));while self.notices.len()>128{self.notices.pop_front();}None
     }
 }
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct ChatPolicy{ordinary:bool,protected:bool,ttl:bool,group:Option<(bool,i64)>}
 #[derive(Default)]

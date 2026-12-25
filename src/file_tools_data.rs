@@ -88,13 +88,18 @@ impl State{
   let n=|i:usize|v["stats"][i].as_u64().unwrap_or(0);s.stats=Stats{sends:n(0),uploads:n(1),downloads:n(2),exports:n(3)};
   s.last_download=v["last_download"][0].as_i64().zip(v["last_download"][1].as_i64());if s.last_download.is_some_and(|(id,msg)|id==0||msg<=0||crate::secret_data::is_secret(id)){s.last_download=None;}s.permissive_offline=v["permissive_offline"]==true;s.cache_target_mib=v["cache_target_mib"].as_u64().filter(|n|matches!(n,256|1024|4096)).unwrap_or(1024)as u32;s.last_sync=v["last_sync"].as_i64().unwrap_or(0).min(now);s.transfer_history=crate::transfer_data::load(&v["transfer_history"]).into();s.prune(now);s}
  pub fn remember(&mut self,r:Recent){if self.recent.iter().any(|x|x.path.eq_ignore_ascii_case(&r.path)&&x.at>r.at){return}self.recent.retain(|x|!x.path.eq_ignore_ascii_case(&r.path));let now=r.at;self.recent.insert(0,r);self.prune(now);}
- pub fn observe(&mut self,id:i64,title:&str,read:i64,mut row:Row,now:i64){if id==0||crate::secret_data::is_secret(id)||row.id<=0||row.text.is_empty(){return}
-  if !self.chats.contains_key(&id)&&self.chats.len()>=48{if let Some((&old,_))=self.chats.iter().min_by_key(|(_,c)|c.observed){self.chats.remove(&old);}}
-  let c=self.chats.entry(id).or_default();if c.title!=title{c.title=short(title,180);}c.observed=now;c.read=read.max(c.read);c.access_at=now.max(c.access_at);row.text=short(&row.text,2000);
-  match c.rows.binary_search_by_key(&row.id,|r|r.id){Ok(i)=>c.rows[i]=row,Err(i)=>{if c.rows.len()<24{c.rows.insert(i,row)}else if i>0{c.rows.remove(0);c.rows.insert(i-1,row)}}}
-  self.last_sync=now;
+ // Refresh the durable freshness timestamp at most once per minute for the
+ // same already-observed row. Actual text/read/title changes are immediate.
+ pub fn observe(&mut self,id:i64,title:&str,read:i64,mut row:Row,now:i64)->bool{if id==0||crate::secret_data::is_secret(id)||row.id<=0||row.text.is_empty(){return false}
+   row.text=short(&row.text,2000);let title=short(title,180);
+   let needs=self.chats.get(&id).is_none_or(|c|c.title!=title||read>c.read||now<c.observed||now.saturating_sub(c.observed)>=60||match c.rows.binary_search_by_key(&row.id,|r|r.id){Ok(i)=>c.rows[i]!=row,Err(i)=>c.rows.len()<24||i>0});
+   if !needs{return false}
+   if !self.chats.contains_key(&id)&&self.chats.len()>=48{if let Some((&old,_))=self.chats.iter().min_by_key(|(_,c)|c.observed){self.chats.remove(&old);}}
+   let c=self.chats.entry(id).or_default();if c.title!=title{c.title=title;}c.observed=now;c.read=read.max(c.read);c.access_at=now.max(c.access_at);
+   match c.rows.binary_search_by_key(&row.id,|r|r.id){Ok(i)=>{if c.rows[i]!=row{c.rows[i]=row;}},Err(i)=>{if c.rows.len()<24{c.rows.insert(i,row)}else if i>0{c.rows.remove(0);c.rows.insert(i-1,row)}}}
+   self.last_sync=now;true
  }
- pub fn verify_access(&mut self,id:i64,now:i64){if self.chats.get(&id).is_some_and(|c|c.access_at!=now){if let Some(c)=self.chats.get_mut(&id){c.access_at=now;}}}
+ pub fn verify_access(&mut self,id:i64,now:i64)->bool{if self.chats.get(&id).is_some_and(|c|now<c.access_at||now.saturating_sub(c.access_at)>=60){if let Some(c)=self.chats.get_mut(&id){c.access_at=now;return true}}false}
  pub fn remove(&mut self,chat:i64,id:i64){if self.chats.get(&chat).is_some_and(|c|c.rows.iter().any(|r|r.id==id)){if let Some(c)=self.chats.get_mut(&chat){c.rows.retain(|r|r.id!=id);}}}
  pub fn propose(&self,chat:i64,name:&str)->Option<&str>{self.rules.get(&format!("chat:{chat}")).or_else(||self.rules.get(kind(name))).map(String::as_str)}
 }
@@ -158,3 +163,5 @@ mod cleanup_tests{
   assert!(deleted_storage(&json!({"@type":"storageStatistics","size":25,"count":-1})).is_none());
  }
 }
+
+#[cfg(test)]#[test]fn repeated_offline_rows_do_not_rewrite_whole_archive(){let mut d=State::default();let row=Row{id:1,date:100,out:false,text:"same".into()};assert!(d.observe(10,"chat",0,row.clone(),100));assert!(!d.observe(10,"chat",0,row.clone(),101));assert!(!d.verify_access(10,110));assert!(d.observe(10,"chat",1,row.clone(),102));assert!(d.observe(10,"chat",1,Row{text:"changed".into(),..row.clone()},103));assert!(d.verify_access(10,164));assert!(d.observe(10,"chat",1,Row{text:"changed".into(),..row},164));}

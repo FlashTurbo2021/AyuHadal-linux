@@ -51,9 +51,9 @@ pub struct Message {
     pub restricted: bool,
     pub archive_safe: bool,
     pub local_deleted: bool,
-    pub local_preview: std::sync::Arc<str>,
-    pub local_fallback: std::sync::Arc<str>,
-    pub local_article_preview: std::sync::Arc<str>,
+    pub local_preview: std::sync::Arc<[u8]>,
+    pub local_fallback: std::sync::Arc<[u8]>,
+    pub local_article_preview: std::sync::Arc<[u8]>,
     pub local_receipt: Option<bool>,
 }
 

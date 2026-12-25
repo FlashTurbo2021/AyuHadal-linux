@@ -923,6 +923,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER if wp == timer_ids::LOCAL_STATS => a.local_stats_tick(),
         WM_TIMER if wp == timer_ids::LOCAL_RECENT => a.local_recent_tick(),
         WM_TIMER if wp == timer_ids::ATTACH_PREP => a.attachment_tick(),
+        WM_TIMER if wp == timer_ids::AUX_FLUSH => {KillTimer(a.hwnd,timer_ids::AUX_FLUSH);a.persist_aux_now();}
         WM_TIMER if wp == timer_ids::CHECKPOINT => {
             a.dev_archive_verify();
             if a.resume.borrow().loaded {

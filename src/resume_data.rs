@@ -39,3 +39,13 @@ pub fn work_points_load(v:&Value)->Vec<WorkPoint>{
  v.as_array().into_iter().flatten().take(32).filter_map(|r|{let chat=r["chat"].as_i64().filter(|id|*id!=0&&!crate::secret_data::is_secret(*id))?;let topic=i32::try_from(r["topic"].as_i64()?).ok()?;let task=r["task"].as_str()?.trim();if task.is_empty()||task.chars().count()>80||task.chars().any(char::is_control){return None}let key=crate::nav_data::Key{chat,topic};let latest=r["latest"]==true;let view=if latest{crate::nav_data::View::latest(key)}else{crate::nav_data::View{key,row:r["row"].as_i64().filter(|n|*n>0)?,y:r["y"].as_i64().unwrap_or(0).clamp(-100000,100000)as i32,offset:r["offset"].as_i64().unwrap_or(0).clamp(0,2000000)as i32,latest:false}};Some(WorkPoint{view,task:task.to_owned(),at:r["at"].as_i64().filter(|n|*n>0)?,draft:r["draft"]==true})}).collect()
 }
 #[cfg(test)]mod work_tests{use super::*;#[test]fn local_work_points_metadata_only(){let p=WorkPoint{view:crate::nav_data::View::latest(crate::nav_data::Key{chat:4,topic:1}),task:"Проект".into(),at:1,draft:true};let packet=work_points_packet(&[p.clone()]);assert_eq!(work_points_load(&packet),vec![p]);assert!(packet[0]["text"].is_null());let mut invalid=packet;invalid[0]["chat"]=serde_json::json!(crate::secret_data::chat_id(42).unwrap());assert!(work_points_load(&invalid).is_empty());}}
+
+
+// Coalesce routine offline-cache/candidate refreshes. Actual deletions/edits,
+// privacy fences and explicit durable checkpoints always bypass this gate.
+#[derive(Default)]pub(crate) struct AuxWriteGate{last:Option<std::time::Instant>}
+impl AuxWriteGate{
+ pub(crate) fn delay_ms(&self,now:std::time::Instant,force:bool)->Option<u32>{if force{return None}let left=std::time::Duration::from_secs(5).saturating_sub(now.saturating_duration_since(self.last?));if left.is_zero(){None}else{Some(left.as_millis().max(1).min(u32::MAX as u128)as u32)}}
+ pub(crate) fn queued(&mut self,now:std::time::Instant){self.last=Some(now)}
+}
+#[cfg(test)]#[test]fn auxiliary_gate_blocks_only_routine_rewrites(){use std::time::{Instant,Duration};let at=Instant::now();let mut g=AuxWriteGate::default();assert_eq!(g.delay_ms(at,false),None);g.queued(at);assert_eq!(g.delay_ms(at+Duration::from_secs(2),false),Some(3000));assert_eq!(g.delay_ms(at+Duration::from_secs(2),true),None);assert_eq!(g.delay_ms(at+Duration::from_secs(5),false),None);}

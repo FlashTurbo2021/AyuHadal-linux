@@ -302,14 +302,14 @@ impl App{
    "chat"|"updateChatLastMessage"=>raw.push(&v["last_message"]),_=>{}
   }
   let raw_chat=if tag=="chat"{Some(v)}else if tag=="updateNewChat"{Some(&v["chat"])}else{None};
-  if connected&&enabled{if let Some(c)=raw_chat{let id=live::number(&c["id"]);if p.allowed(id)&&d.chats.contains_key(&id){d.verify_access(id,now);updated=true;}}}
+  if connected&&enabled{if let Some(c)=raw_chat{let id=live::number(&c["id"]);if p.allowed(id)&&d.chats.contains_key(&id){updated|=d.verify_access(id,now);}}}
   let m=self.model.borrow();let mut revoked=before!=(d.chats.len(),d.chats.values().map(|c|c.rows.len()).sum::<usize>(),d.last_download);
   for v in raw{let (chat,id)=archive_data::key(v);if p.denied(chat)||!archive_data::message_allowed(v){revoked|=d.chats.get(&chat).is_some_and(|c|c.rows.iter().any(|r|r.id==id));d.remove(chat,id);if d.last_download==Some((chat,id)){d.last_download=None;revoked=true;}continue}
    if !enabled||!connected||!p.allowed(chat){continue}
    let typ=v["content"]["@type"].as_str().unwrap_or("");let label=match typ{"messageText"=>"","messagePhoto"=>"Фото","messageVideo"=>"Видео","messageDocument"=>"Документ","messageAudio"=>"Аудио","messageAnimation"=>"Анимация","messageVoiceNote"=>"Голосовое","messageVideoNote"=>"Видеосообщение",_=>{d.remove(chat,id);continue}};
    let Some(msg)=dialogs::message(v)else{continue};let meta=m.ids.get(&chat).and_then(|&i|m.chats.get(i)).map(|c|(c.name.as_str(),c.boundary)).or_else(||raw_chat.filter(|c|live::number(&c["id"])==chat).and_then(|c|Some((c["title"].as_str()?,live::number(&c["last_read_inbox_message_id"])))));let Some((title,boundary))=meta else{continue};
    let mut t=rich::preview_message(&msg);if !label.is_empty(){let caption=&v["content"]["caption"];t=format!("{label} (только текст)\n{}",rich_semantics::masked(caption["text"].as_str().unwrap_or(""),caption));if rich::preview_sensitive(&msg){t=format!("{label} (содержание скрыто)");}}
-   if !t.is_empty(){d.observe(chat,title,boundary,Row{id,date:msg.date,out:msg.out,text:t},now);updated=true;}
+   if !t.is_empty(){updated|=d.observe(chat,title,boundary,Row{id,date:msg.date,out:msg.out,text:t},now);}
   }
   // Persist known restrictions/deletions immediately, without collecting or
   // synchronizing the draft or any other UI state.

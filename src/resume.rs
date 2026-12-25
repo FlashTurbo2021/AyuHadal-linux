@@ -29,6 +29,7 @@ pub struct Resume {
     pub load_failed:bool,
     pub aux_critical:bool,
     pub aux_dirty:bool,
+    aux_write_gate:crate::resume_data::AuxWriteGate,
     pub aux_blocked:bool,
     startup_reconcile_pending:bool,
     aux_fence_pending:Option<PendingFence>,
@@ -379,7 +380,10 @@ impl App {
         // new cache a prerequisite for saving drafts.
         if p.bot{if let Some(v)=&r.bot_legacy{state["bot"]=v.clone();}}
         let retry=r.writer.as_ref().is_some_and(|w|w.error().is_some());
-        let aux=if durable||r.dev_archive.dirty||r.aux_dirty||r.aux_critical||retry{r.file_tools.data.prune(date_ui::now());Some(crate::resume_writer::Aux{archive:r.dev_archive.snapshot_packet(),file_tools:crate::file_tools_data::Snapshot::new(&r.file_tools.data,active_transfers)})}else{None};
+        let aux_needed=durable||r.dev_archive.dirty||r.aux_dirty||r.aux_critical||retry;
+        let delay=if aux_needed{r.aux_write_gate.delay_ms(std::time::Instant::now(),durable||r.dev_archive.urgent||r.aux_critical||r.bot_revoked||retry)}else{None};
+        if let Some(ms)=delay{SetTimer(self.hwnd,crate::timer_ids::AUX_FLUSH,ms.max(50),None);}
+        let aux=if aux_needed&&delay.is_none(){KillTimer(self.hwnd,crate::timer_ids::AUX_FLUSH);r.file_tools.data.prune(date_ui::now());Some(crate::resume_writer::Aux{archive:r.dev_archive.snapshot_packet(),file_tools:crate::file_tools_data::Snapshot::new(&r.file_tools.data,active_transfers)})}else{None};
         let critical=r.aux_critical||r.bot_revoked&&had_bot||durable&&r.aux_fence_pending.is_some();
         if r.writer.is_none(){r.writer=Some(crate::resume_writer::Writer::new(p.clone(),m.me)?);}
         // Retain only temp paths referenced by the current manifest.
@@ -396,7 +400,7 @@ impl App {
     fn finish_durable_save(&self,result:&Result<(),String>,has_aux:bool,had_bot:bool,critical:bool){
         let mut r=self.resume.borrow_mut();
         if result.is_ok(){
-            if has_aux{r.dev_archive.dirty=false;r.aux_dirty=false;r.aux_critical=false;r.aux_blocked=r.startup_reconcile_pending;r.aux_fence_pending=None;r.aux_retry_at=None;r.aux_warning=None;r.aux_warned=false;}
+            if has_aux{r.dev_archive.mark_saved();r.aux_write_gate.queued(std::time::Instant::now());r.aux_dirty=false;r.aux_critical=false;r.aux_blocked=r.startup_reconcile_pending;r.aux_fence_pending=None;r.aux_retry_at=None;r.aux_warning=None;r.aux_warned=false;}
             if had_bot{r.bot.dirty=false;r.bot_revoked=false;r.bot_legacy=None;}
         }else if critical||r.aux_fence_pending.is_some(){r.aux_critical=true;r.aux_dirty=true;r.aux_blocked=true;}
     }
@@ -404,7 +408,7 @@ impl App {
         if durable{if critical{self.resume.borrow_mut().aux_blocked=true;}let result=ticket.and_then(|ticket|unsafe{self.wait_durable_checkpoint(ticket)});self.finish_durable_save(&result,has_aux,had_bot,critical);return result}
         match ticket{
             Ok(ticket)=>{
-                let mut r=self.resume.borrow_mut();if has_aux{r.dev_archive.dirty=false;r.aux_dirty=false;r.aux_critical=false;}
+                let mut r=self.resume.borrow_mut();if has_aux{r.dev_archive.mark_saved();r.aux_write_gate.queued(std::time::Instant::now());r.aux_dirty=false;r.aux_critical=false;}
                 if had_bot{r.bot.dirty=false;r.bot_revoked=false;}
                 if critical{
                     // Immediately hide affected archive/file metadata. Only a
@@ -436,6 +440,10 @@ impl App {
       if self.saving_ui.get(){return if durable{Err("Сохранение уже выполняется.".into())}else{Ok(())}}
       let Some(p)=self.profile()else{return Ok(())};let me=self.model.borrow().me;if me<=0{return Ok(())}let Ok(mut r)=self.resume.try_borrow_mut()else{return Err("Данные заняты".into())};
       if !r.loaded||!durable&&r.startup_reconcile_pending&&!r.aux_critical&&!r.bot_revoked||!durable&&(!r.dev_archive.dirty&&!r.aux_dirty&&!r.aux_critical&&!r.bot_revoked||r.aux_retry_at.is_some_and(|at|std::time::Instant::now()<at)){return Ok(())}
+      if let Some(ms)=r.aux_write_gate.delay_ms(std::time::Instant::now(),durable||r.dev_archive.urgent||r.aux_critical||r.bot_revoked||r.aux_retry_at.is_some()){
+          unsafe{SetTimer(self.hwnd,crate::timer_ids::AUX_FLUSH,ms.max(50),None);}return Ok(())
+      }
+      unsafe{KillTimer(self.hwnd,crate::timer_ids::AUX_FLUSH);}
       let aux=crate::resume_writer::Aux{archive:r.dev_archive.snapshot_packet(),file_tools:crate::file_tools_data::Snapshot::new(&r.file_tools.data,vec![])};
       let bot=if p.bot&&r.bot_loaded&&r.bot_revoked{Some(r.bot.snapshot())}else{None};let had_bot=bot.is_some();let critical=r.aux_critical||had_bot||durable&&r.aux_fence_pending.is_some();
       if r.writer.is_none(){match crate::resume_writer::Writer::new(p,me){Ok(w)=>r.writer=Some(w),Err(e)=>{if critical{r.aux_blocked=true;r.aux_retry_at=Some(std::time::Instant::now()+std::time::Duration::from_secs(5));if !r.aux_warned&&r.aux_warning.is_none(){r.aux_warning=Some(e.clone());}unsafe{SetTimer(self.hwnd,crate::timer_ids::SAVE_ACK,1000,None);}}return Err(e)}}}

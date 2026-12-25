@@ -10,9 +10,9 @@ pub struct Aux{pub archive:crate::dev_archive::ArchiveSnapshot,pub file_tools:cr
 // Only one bounded plaintext buffer is materialized; reserve in small chunks
 // to avoid doubling a large archive's capacity. On error and after DPAPI,
 // wipe all initialized plaintext before freeing it.
-#[derive(Default)]struct EncodedAux(Vec<u8>);
-impl Drop for EncodedAux{fn drop(&mut self){for b in &mut self.0{unsafe{std::ptr::write_volatile(b,0)}}}}
-impl std::io::Write for EncodedAux{
+#[cfg(test)]#[derive(Default)]struct EncodedAux(Vec<u8>);
+#[cfg(test)]impl Drop for EncodedAux{fn drop(&mut self){for b in &mut self.0{unsafe{std::ptr::write_volatile(b,0)}}}}
+#[cfg(test)]impl std::io::Write for EncodedAux{
  fn write(&mut self,bytes:&[u8])->std::io::Result<usize>{
     let next=self.0.len().checked_add(bytes.len()).filter(|n|*n<=profiles::AUX_MAX_BYTES).ok_or_else(||std::io::Error::other("Auxiliary data exceeds its size limit"))?;
     if next>self.0.capacity(){let step=if next<1024*1024{64*1024}else{1024*1024};let target=next.div_ceil(step).saturating_mul(step).min(profiles::AUX_MAX_BYTES);self.0.try_reserve_exact(target-self.0.len()).map_err(std::io::Error::other)?;}
@@ -21,14 +21,12 @@ impl std::io::Write for EncodedAux{
  fn flush(&mut self)->std::io::Result<()>{Ok(())}
 }
 impl Aux{
- fn encode(self)->Result<EncodedAux>{
-    use std::io::Write;let mut out=EncodedAux::default();let mut file_tools=self.file_tools.packet();
-    // Existing serialized row metadata gives a close upper estimate; reserve
-    // once to keep large archive plaintext from repeatedly moving and copying.
-    let hint=self.archive.byte_hint().saturating_add(crate::dev_archive::size(&file_tools)).saturating_add(128).min(profiles::AUX_MAX_BYTES);
-    let result=(||->std::io::Result<()>{out.0.try_reserve_exact(hint).map_err(std::io::Error::other)?;out.write_all(b"{\"dev_archive\":")?;self.archive.write_packet(&mut out)?;out.write_all(b",\"file_tools\":")?;serde_json::to_writer(&mut out,&file_tools).map_err(std::io::Error::other)?;out.write_all(b"}")})();
-    config::clear_value(&mut file_tools);result.map_err(|e|e.to_string())?;Ok(out)
+ fn write_packet(self,mut out:impl std::io::Write)->std::io::Result<()>{
+     let mut file_tools=self.file_tools.packet();
+     let result=(||->std::io::Result<()>{out.write_all(b"{\"dev_archive\":")?;self.archive.write_packet(&mut out)?;out.write_all(b",\"file_tools\":")?;serde_json::to_writer(&mut out,&file_tools).map_err(std::io::Error::other)?;out.write_all(b"}")})();
+     config::clear_value(&mut file_tools);result
  }
+ #[cfg(test)]fn encode(self)->Result<EncodedAux>{let mut out=EncodedAux::default();self.write_packet(&mut out).map_err(|e|e.to_string())?;Ok(out)}
 }
 #[derive(Default)]struct Job{main:Option<Main>,aux:Option<(u64,Aux)>,bot:Option<(u64,Value)>,generation:u64,acks:Vec<Ack>,#[cfg(test)] pause:Option<(mpsc::SyncSender<()>,mpsc::Receiver<()>)>}
 #[derive(Default)]struct Queue{job:Option<Job>,stop:bool,error:Option<String>,generation:u64}
@@ -103,7 +101,7 @@ fn run(p:profiles::Profile,me:i64,shared:Arc<(Mutex<Queue>,Condvar)>,fence:mpsc:
   let mut j={let(lock,cv)=&*shared;let mut q=match lock.lock(){Ok(q)=>q,Err(_)=>return};while q.job.is_none()&&!q.stop{q=match cv.wait(q){Ok(q)=>q,Err(_)=>return}}let Some(j)=q.job.take()else{return};j};
   #[cfg(test)] if let Some((entered,release))=j.pause.take(){let _=entered.send(());let _=release.recv();}
   let mut result:Result=Ok(());let mut a=None;let mut b=None;
-  if let Some((g,v))=j.aux.take(){match v.encode().and_then(|bytes|profiles::resume_aux_bytes(&p,me,&bytes.0).map_err(|e|e.to_string())){Ok(_)=>a=Some(g),Err(e)=>result=Err(e)}}
+  if let Some((g,v))=j.aux.take(){match profiles::resume_aux_stream(&p,me,|out|v.write_packet(out)).map_err(|e|e.to_string()){Ok(_)=>a=Some(g),Err(e)=>result=Err(e)}}
   if let Some((g,v))=j.bot.take(){match profiles::bot_history(&p,me,Some(&v)){Ok(_)=>b=Some(g),Err(e)=>result=Err(e.to_string())}}
   let(ack,rx)=mpsc::sync_channel(1);let complete=fence.send(Fence::Complete{generation:j.generation,aux:a,bot:b,ack}).map_err(|_|"Очередь отзыва недоступна".to_owned()).and_then(|_|rx.recv().map_err(|_|"Не подтверждена очистка защищённых локальных данных".to_owned())?);if let Err(e)=complete{result=Err(e)}
   if let Some(mut main)=j.main.take(){if b.is_some(){if let Some(o)=main.packet.as_object_mut(){o.remove("bot");}}if let Err(e)=persist_main(&p,me,main,&mut cache){result=Err(e)}}
