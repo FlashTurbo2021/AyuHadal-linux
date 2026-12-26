@@ -1,11 +1,11 @@
 //! Shared logical-pixel geometry for message painting, media hit testing,
 //! cached history rows and archived bubbles. No platform or I/O dependencies.
 pub const PAD:i32=12;
-pub const TOP:i32=10;
+pub const TOP:i32=5;
 pub const DATE_SPACE:i32=36;
 pub const UNREAD_SPACE:i32=36;
-pub const BOTTOM_SPACE:i32=12;
-const GUTTER:i32=20;
+pub const BOTTOM_SPACE:i32=6;
+pub const GUTTER:i32=20;
 const AVATAR:i32=44;
 const SHARE:i32=44;
 const MAX_MEDIA_HEIGHT:i64=920;
@@ -14,24 +14,37 @@ const MAX_MEDIA_HEIGHT:i64=920;
 pub struct Lane{pub left:i32,pub right:i32}
 impl Lane{
     pub fn new(w:i32,side:i32,requested:i32,broadcast:bool)->Self{
-        let request=if broadcast&&requested==0{590}else{requested};
+        // Only a full-width channel post needs separate outer gutters.
+        // Ordinary messages already reserve room for their controls below.
+        let request=if broadcast {
+            let width=if requested==0{590}else{requested};
+            width.min((w-side-104).max(180))
+        }else{requested};
         let (left,right)=crate::composer_geometry::axis(w,side,request);
         Self{left,right}
     }
     pub fn width(self)->i32{(self.right-self.left).max(1)}
     pub fn center(self,w:i32)->i32{self.left+(self.width()-w)/2}
+    // Align the leading edge with the header avatar on narrow windows.
+    // The opposite edge keeps its full gutter for the scrollbar.
+    fn leading(self)->i32{if self.width()<480 {12}else{GUTTER}}
     pub fn limit(self,broadcast:bool,avatar:bool,share:bool)->i32{
         if broadcast{return self.width()}
-        let room=(self.width()-GUTTER*2-if avatar{AVATAR}else{0}-if share{SHARE}else{0}).max(1);
-        // Keep ordinary conversations readable on large displays; channel
-        // width remains independently controlled by the reading preference.
-        room.min(((self.width()-GUTTER*2)*4/5).max(110)).min(640)
+        // Preserve the selection indicator, sharing target and avatar. A
+        // long paragraph can use the rest of the reading column.
+        (self.width()-self.leading()-GUTTER-if avatar{AVATAR}else{0}-if share{SHARE}else{24}).clamp(1,850)
+    }
+    // Let long text grow independently of thumbnail and mosaic surfaces.
+    // Continue using the existing preview budget outside channels.
+    pub fn media_room(self,broadcast:bool,body_room:i32)->i32{
+        if broadcast {body_room}
+        else {body_room.min((((self.width()-2*GUTTER)*4/5).clamp(110,640)-2*PAD).max(1))}
     }
     pub fn bubble(self,w:i32,service:bool,broadcast:bool,out:bool,avatar:bool)->i32{
         if service{self.center(w)}
         else if broadcast{self.left}
         else if out{self.right-GUTTER-w}
-        else{self.left+GUTTER+if avatar{AVATAR}else{0}}
+        else{self.left+self.leading()+if avatar{AVATAR}else{0}}
     }
 }
 
@@ -111,10 +124,14 @@ mod tests{
             assert!(lane.left>=side&&lane.right<=w-40);
             assert_eq!(lane.bubble(lane.limit(true,false,true),false,true,false,false),lane.left);
             let normal=Lane::new(w,side,850,false);
+            assert_eq!(normal.width(),(w-side).min(850));
             let b=normal.limit(false,true,true);
             let x=normal.bubble(b,false,false,false,true);
-            assert!(x>=normal.left+GUTTER+AVATAR&&x+b+SHARE<=normal.right-GUTTER);
+            assert!(x>=normal.left+normal.leading()+AVATAR&&x+b+SHARE<=normal.right-GUTTER);
             assert_eq!(normal.bubble(b,false,false,true,false)+b,normal.right-GUTTER);
+            assert!(normal.limit(false,false,false)+normal.leading()+GUTTER+24<=normal.width());
+            assert!(normal.media_room(false,normal.width())<=640-2*PAD);
+            assert_eq!(lane.media_room(true,lane.width()-2*PAD),lane.width()-2*PAD);
         }
     }
     #[test]fn photos_follow_width_without_distortion_or_unbounded_tall_preview(){

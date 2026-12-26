@@ -27,6 +27,8 @@ use windows_sys::{
 };
 
 pub const READY: u32 = 0x8000 + 140;
+mod viewer;
+pub(crate) use viewer::{GalleryImage, PhotoError};
 const MAX_FILE: u64 = 8 * 1024 * 1024;
 const MAX_PIXELS: u32 = 16 * 1024 * 1024;
 const MAX_COPY: u32 = 8 * 1024 * 1024;
@@ -214,6 +216,15 @@ mod wic {
     const PBGRA: GUID = GUID::from_u128(0x6fddc324_4e03_4bfe_b185_3d77768dc910);
 
     pub(super) fn decode(bytes: &[u8], target: Option<Target>) -> Option<Pixels> {
+        decode_inner(bytes,target,None,&mut (0,0),&mut PhotoError::Damaged,false)
+    }
+    pub(super) fn decode_part(bytes: &[u8], target: Option<Target>, crop:Option<[u32;4]>,
+                              source_size:&mut (u32,u32), error:&mut PhotoError) -> Option<Pixels> {
+        decode_inner(bytes,target,crop,source_size,error,true)
+    }
+    fn decode_inner(bytes: &[u8],target:Option<Target>,crop:Option<[u32;4]>,
+                    source_size:&mut (u32,u32),error:&mut PhotoError,viewer:bool)->Option<Pixels>{
+        *error = PhotoError::Codec;
         let codec = if bytes.starts_with(b"\xff\xd8\xff") {
             JPEG
         } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -223,6 +234,7 @@ mod wic {
         } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
             WEBP
         } else {
+            *error = PhotoError::Unsupported;
             return None;
         };
         unsafe {
@@ -238,6 +250,7 @@ mod wic {
             }
             let stream = Object(stream);
             let decoder = Object::instance(codec, DECODER)?;
+            *error = PhotoError::Damaged;
             // IWICBitmapDecoder::Initialize and GetFrame(0)
             let init: unsafe extern "system" fn(Raw, Raw, i32) -> i32 = decoder.slot(4);
             if init(decoder.0, stream.0, 0) < 0 {
@@ -247,9 +260,9 @@ mod wic {
             let frame = Object::make(|out| get(decoder.0, 0, out))?;
             let size: unsafe extern "system" fn(Raw, *mut u32, *mut u32) -> i32 = frame.slot(3);
             let (mut width, mut height) = (0, 0);
-            if size(frame.0, &mut width, &mut height) < 0
-                || !(1..=8192).contains(&width)
-                || !(1..=8192).contains(&height)
+            if size(frame.0, &mut width, &mut height) < 0 || width==0 || height==0 {return None}
+            *source_size = (width,height);
+            if width>8192 || height>8192
                 || width * height
                     > if target.is_some() {
                         MAX_PIXELS
@@ -257,7 +270,13 @@ mod wic {
                         MAX_COPY
                     }
             {
+                *error = PhotoError::PixelLimit(width,height);
                 return None;
+            }
+            if let Some([x,y,w,h])=crop {
+                if w==0 || h==0 || x.checked_add(w)?>width || y.checked_add(h)?>height {return None}
+                width=w;
+                height=h;
             }
             let (w, h) = match target {
                 None => (width, height),
@@ -265,13 +284,21 @@ mod wic {
                     size,
                     shape: Shape::Avatar | Shape::Tile(_),
                 }) => size,
+                Some(t) if viewer=>fit_inside((width,height),(t.size.0.min(width),t.size.1.min(height))),
                 Some(t) => fit_inside((width, height), t.size),
             };
             let factory = Object::instance(FACTORY, IFACTORY)?;
             let mut source = frame.0;
             let clipper;
             let scaler;
-            if target.is_some_and(|t| matches!(t.shape,Shape::Avatar|Shape::Tile(_))) && width * h != height * w {
+            if let Some(rect) = crop {
+                // Clip in source coordinates before scaling. A zoomed screenshot
+                // never allocates a bitmap as large as its virtual destination.
+                clipper = factory.factory_item(12)?;
+                let clip: unsafe extern "system" fn(Raw, Raw, *const u32) -> i32 = clipper.slot(8);
+                if clip(clipper.0, source, rect.as_ptr()) < 0 {return None}
+                source=clipper.0;
+            } else if target.is_some_and(|t| matches!(t.shape,Shape::Avatar|Shape::Tile(_))) && width * h != height * w {
                 // IWICImagingFactory::CreateBitmapClipper, WICRect = x, y, width, height.
                 let cw = ((height * w + h / 2) / h).clamp(1, width);
                 let ch = ((width * h + w / 2) / w).clamp(1, height);
@@ -366,6 +393,13 @@ impl Pixels {
 // alive, including timed-out calls, and let a late result drop on its own thread.
 fn bounded_decode(path: String, target: Option<Target>) -> Option<Pixels> {bounded_decode_source(path,target,None)}
 fn bounded_decode_source(path:String,target:Option<Target>,memory:Option<MemorySource>)->Option<Pixels>{
+    bounded_wic(move || match memory{
+        Some(MemorySource::Text(data))=>crate::calls_data::b64_decode(&data,crate::archive_data::MAX_IMAGE_BYTES).filter(|b|crate::archive_data::image_bytes_valid(b)).and_then(|b|wic::decode(&b,target)),
+        Some(MemorySource::Bytes(data))=>crate::archive_data::image_bytes_valid(&data).then(||wic::decode(&data,target)).flatten(),
+        None=>local_bytes(&path).and_then(|b|wic::decode(&b,target))
+    }).ok()?
+}
+fn bounded_wic<T:Send+'static>(work:impl FnOnce()->T+Send+'static)->Result<T,PhotoError>{
     static ACTIVE: AtomicUsize = AtomicUsize::new(0);
     struct Slot;
     impl Drop for Slot {
@@ -377,18 +411,18 @@ fn bounded_decode_source(path:String,target:Option<Target>,memory:Option<MemoryS
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < 2).then_some(n + 1)
         })
-        .ok()?;
+        .map_err(|_|PhotoError::Busy)?;
     let slot = Slot;
     let (tx, rx) = sync_channel(1);
     thread::Builder::new()
         .name("Hadal WIC".into())
         .spawn(move || {
-            let decoded = match memory{Some(MemorySource::Text(data))=>crate::calls_data::b64_decode(&data,crate::archive_data::MAX_IMAGE_BYTES).filter(|b|crate::archive_data::image_bytes_valid(b)).and_then(|b|wic::decode(&b,target)),Some(MemorySource::Bytes(data))=>crate::archive_data::image_bytes_valid(&data).then(||wic::decode(&data,target)).flatten(),None=>local_bytes(&path).and_then(|b|wic::decode(&b,target))};
+            let decoded = work();
             drop(slot);
             let _ = tx.send(decoded);
         })
-        .ok()?;
-    rx.recv_timeout(Duration::from_secs(2)).ok()?
+        .map_err(|_|PhotoError::Busy)?;
+    rx.recv_timeout(Duration::from_secs(2)).map_err(|_|PhotoError::Timeout)
 }
 
 struct Bitmap(HBITMAP, (u32, u32));
@@ -786,7 +820,7 @@ pub fn prepare_clipboard_image(path:&str)->Result<Vec<u8>,String>{
     )?;
     Ok(clipboard_dib(image))
 }
-pub unsafe fn publish_clipboard_image(hwnd:HWND,dib:&[u8],guard:&dyn Fn()->bool)->Result<(),String>{
+pub unsafe fn publish_clipboard_image(hwnd:HWND,dib:&[u8],expected:u32,guard:&dyn Fn()->bool)->Result<(),String>{
     const CF_DIB:u32=8;
     if hwnd.is_null()||dib.len()<size_of::<BITMAPINFOHEADER>()||dib.len()>32*1024*1024+size_of::<BITMAPINFOHEADER>()||!guard(){return Err("Изображение недоступно.".into())}
     let block = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, dib.len());
@@ -798,7 +832,11 @@ pub unsafe fn publish_clipboard_image(hwnd:HWND,dib:&[u8],guard:&dyn Fn()->bool)
         std::ptr::copy_nonoverlapping(dib.as_ptr(), dst.cast(), dib.len());
         GlobalUnlock(block);
         if guard()&&OpenClipboard(hwnd) != 0 {
-            let done = guard()&&EmptyClipboard() != 0 && guard()&&!SetClipboardData(CF_DIB, block).is_null();
+            // The sequence changes on EmptyClipboard. Compare while holding
+            // the clipboard and before clearing any data owned by another app.
+            let unchanged = windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() == expected;
+            let done = unchanged && guard() && EmptyClipboard() != 0 && guard()
+                && !SetClipboardData(CF_DIB, block).is_null();
             CloseClipboard();
             if done {
                 return Ok(());

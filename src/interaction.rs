@@ -89,6 +89,7 @@ struct Perm {
 pub struct State {
     pub reaction_sync:crate::reaction_sync::State,
     pub send_mode:crate::text_data::SendMode,
+    pub recovered_mode: Option<crate::text_data::SendMode>,
     pub scheduled_token:u64,
     pub saved_tags_token:u64,
     pub viewers:crate::message_viewers::State,
@@ -108,6 +109,7 @@ pub struct State {
     pub article_hits: Vec<([i32; 4], i64)>,
     pub speech_hits:Vec<([i32;4],i64)>,
     pub article_pending: Option<(u64, i64, i64, String, u64, String)>,
+    pub(crate) rich_pending: Option<crate::article_compose::Pending>,
     pub expanded_code:HashMap<i64,u64>,
     pub format: Value,
     pub recovery_reply:Option<crate::recovery_reply::Check>,
@@ -135,6 +137,7 @@ pub struct State {
     pub quote_revalidate:BTreeSet<(i64,i64)>,
     quick: Option<i64>,
     pub selected: BTreeSet<i64>,
+    pub selection_issues: BTreeSet<i64>,
     pub batch: Option<crate::selection::Batch>,
     pub batch_verified: HashMap<i64,crate::selection::Verified>,
     pub forward_restore: BTreeSet<i64>,
@@ -271,6 +274,7 @@ impl App {
     pub unsafe fn refresh_ui(&self) {
         self.sync_motion();
         self.input_visible();
+        self.schedule_resize();
         self.redraw();
     }
     pub unsafe fn discard_context(&self) {
@@ -291,7 +295,7 @@ impl App {
         self.hide_gallery();
     }
     pub unsafe fn dismiss(&self) -> bool {
-        if self.ui.borrow().recording.is_some(){self.record_cancel();return true}
+        if self.ui.borrow().recording.is_some(){self.record_request_close();return true}
         let mut ui = self.ui.borrow_mut();
         let mut restore = None;
         if ui.menu.take().is_some() {
@@ -307,9 +311,11 @@ impl App {
             ui.selected.extend(restore);
             ui.batch_verified.clear();
         } else if !ui.selected.is_empty() {
-            ui.selected.clear();
+            ui.selected.clear();ui.selection_issues.clear();
         } else if ui.edit.is_none() && ui.uploads.pop().is_some() {
+            self.resume.borrow_mut().attachment_removed(ui.uploads.len());
         } else if let Some(edit) = ui.edit.take() {
+            ui.editing = Value::Null;
             restore = Some(edit.draft);
         } else if ui.reply.take().is_none() {
             return false;
@@ -335,6 +341,7 @@ impl App {
         self.ui.borrow_mut().batch=None;
         let added = {
             let mut ui = self.ui.borrow_mut();
+            ui.selection_issues.remove(&id);
             if !ui.selected.remove(&id) {
                 if ui.selected.len() >= 100 {
                     drop(ui);
@@ -487,11 +494,13 @@ impl App {
             }
             if write
                 && perm.basic.edit
-                && (msg.plain || msg.attachment.as_ref().is_some_and(|a| a.editable_caption))
+                && (msg.plain || msg.article.as_ref().is_some_and(|p|p.rich.is_some()) || msg.attachment.as_ref().is_some_and(|a| a.editable_caption))
             {
                 items.push((
                     2,
-                    if msg.plain {
+                    if msg.article.as_ref().is_some_and(|p|p.rich.is_some()) {
+                        "Изменить статью…"
+                    } else if msg.plain {
                         "Изменить"
                     } else {
                         "Изменить подпись"
@@ -655,6 +664,7 @@ impl App {
                 let m=self.model.borrow();let allowed=!m.stream&&!m.demo&&!m.bot&&!msg.local_deleted&&!msg.pending&&!msg.failed&&!msg.restricted&&!msg.protected&&msg.format["conference_invite"]==true&&m.current_id()==Some(chat)&&m.selected().is_some_and(|c|!c.private);drop(m);
                 if allowed{self.open_conference_message(chat,id);}
             }
+            2 if perm.basic.edit && msg.article.as_ref().is_some_and(|p|p.rich.is_some())=>self.open_rich_message(msg.id,true),
             1 | 2 => self.compose_on(&msg, action == 2),
             3 => self.copy_messages(&ids),
             1610 => if self.model.borrow().demo{let text={let m=self.model.borrow();ids.iter().map(|id|m.row(*id).filter(|r|!r.data.protected&&!r.data.restricted&&!r.data.local_deleted).map(|r|crate::notice_data::safe_text(&crate::rich::preview_message(&r.data),320))).collect::<Option<Vec<_>>>()};if let Some(lines)=text{if let Err(e)=file_ui::clipboard(self.hwnd,&lines.join("\r\n\r\n")){self.alert(&e);}}}else{self.request_batch(&ids,crate::selection::Purpose::CopyPreview)},
@@ -719,7 +729,7 @@ impl App {
             4491=>self.work_link_selected(id),
             13 => self.prepare_forward(ids),
             14 => {
-                {let mut ui=self.ui.borrow_mut();ui.selected.clear();ui.batch=None;}
+                {let mut ui=self.ui.borrow_mut();ui.selected.clear();ui.selection_issues.clear();ui.batch=None;}
                 self.refresh_ui();
             }
             100..=105 => {
@@ -856,12 +866,13 @@ impl App {
             let mut ui = self.ui.borrow_mut();
             ui.route = None;
             ui.forward = ids;
-            ui.selected.clear();
+            ui.selected.clear();ui.selection_issues.clear();
             ui.zoom = None;
         }
         self.refresh_ui();
     }
     pub unsafe fn reconcile_ui(&self) {
+        let detached = self.gallery_detached_message();
         let m = self.model.borrow();
         let mut ui = self.ui.borrow_mut();
         let missing = |id: i64| m.row(id).is_none();
@@ -872,7 +883,7 @@ impl App {
         ui.quote_targets.retain(|i,_|!missing(*i));
         if ui
             .zoom
-            .is_some_and(|id| m.row(id).is_none_or(|r| r.data.attachment.is_none()))
+            .is_some_and(|id| Some(id) != detached && m.row(id).is_none_or(|r| r.data.attachment.is_none()))
         {
             ui.zoom = None;
         }
@@ -1008,7 +1019,7 @@ impl App {
                     }
                 } else {
                     if editing {
-                        let old = self.ui.borrow_mut().edit.take().map(|e| e.draft);
+                        let old = {let mut ui=self.ui.borrow_mut();ui.editing=Value::Null;ui.edit.take().map(|e|e.draft)};
                         if let Some(text) = old {
                             self.update_input(&accounts::wide(&text));
                         }
@@ -1140,7 +1151,7 @@ impl App {
             if let Some(i)=cells.iter().position(|r|crate::composer_geometry::contains(*r,x,y)) {
                 match 3-i {
                     0 => {
-                        {let mut ui=self.ui.borrow_mut();ui.selected.clear();ui.batch=None;}
+                        {let mut ui=self.ui.borrow_mut();ui.selected.clear();ui.selection_issues.clear();ui.batch=None;}
                         self.refresh_ui();
                     }
                     1 => self.confirm_delete(&ids, x, y),
@@ -1150,10 +1161,13 @@ impl App {
             }
             return true;
         }
+        if self.ui.borrow().recording.is_some() && x >= g.side && y >= g.h - BOTTOM - g.extra - 48 {
+            self.record_click(x, y);
+            return true;
+        }
         if self.ui.borrow().bar()
             && (g.h - BOTTOM - g.extra - 48..g.h - BOTTOM - g.extra).contains(&y)
         {
-            if self.ui.borrow().recording.is_some(){self.record_click(x);return true;}
             if !(g.axis().0..g.axis().1).contains(&x){return true}
             let combined={let ui=self.ui.borrow();ui.reply.is_some()&&!ui.uploads.is_empty()&&ui.edit.is_none()&&ui.forward.is_empty()};
             if combined{

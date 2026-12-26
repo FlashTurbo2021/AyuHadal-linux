@@ -91,6 +91,15 @@ impl App{
     }
     unsafe fn secret_open(&self,chat:i64){
         if !self.secret_allowed()||!data::is_secret(chat)||!self.secret.borrow().chats.contains_key(&chat){return}
+        if self.invisible(chat) {
+            // A secret chat's read receipts start its self-destruct timers.
+            // Never disclose a read silently or suppress those timers.
+            let profile = self.profile();
+            if !self.approve("Открыть секретный чат с отметкой о прочтении?",
+                "В секретном чате отметки Telegram запускают таймеры удаления. На время этого просмотра «Невидимка» действовать не будет.",
+                "Открыть с прочтением") || self.profile() != profile
+                || !self.secret_allowed() || !self.secret.borrow().chats.contains_key(&chat) { return; }
+        }
         let old=self.secret.borrow().win.as_ref().map(|w|w.hwnd);if let Some(h)=old{DestroyWindow(h);}
         let generation={let mut s=self.secret.borrow_mut();s.generation=s.generation.wrapping_add(1).max(1);s.generation};
         let cls=WNDCLASSW{lpfnWndProc:Some(proc),hInstance:GetModuleHandleW(null()),lpszClassName:CLASS.as_ptr(),hCursor:LoadCursorW(null_mut(),IDC_ARROW),..zeroed()};RegisterClassW(&cls);

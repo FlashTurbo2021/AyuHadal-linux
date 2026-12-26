@@ -1,0 +1,286 @@
+use super::*;
+
+#[test]
+fn settings_navigation_and_scroll_are_reversible() {
+    let g = Geo::from_pixels(1100, 700, 96);
+    let tabs = layout::header(g, false)
+        .filter(|(id, _)| SECTION_ORDER.contains(id))
+        .collect::<Vec<_>>();
+    assert_eq!(tabs.len(), SECTION_ORDER.len());
+    for (i, (id, r)) in tabs.iter().enumerate() {
+        assert_eq!(*id, SECTION_ORDER[i]);
+        assert_eq!(
+            adjacent_section(*id, 1),
+            SECTION_ORDER[(i + 1) % SECTION_ORDER.len()]
+        );
+        assert_eq!(adjacent_section(adjacent_section(*id, 1), -1), *id);
+        assert!(r[1] + r[3] <= g.h);
+    }
+    let narrow = Geo::from_pixels(710, 465, 96);
+    assert_eq!(area(narrow).0, 0);
+    assert!(layout::header(narrow, false).any(|(id, _)| id == layout::PICK_SECTION));
+    for g in [narrow, Geo::from_pixels(880, 404, 96), g] {
+        let (_, search) = layout::header(g, true).find(|(id, _)| *id == 777).unwrap();
+        assert!(search[0] + search[2] <= g.w - 152);
+    }
+    let max = 1300;
+    let (top, h) = settings_thumb(g, max, 0);
+    assert_eq!(top, START);
+    assert_eq!(settings_drag_offset(g, max, top + h / 2, h / 2), 0);
+    let (bottom, h) = settings_thumb(g, max, max);
+    assert_eq!(bottom + h, g.h - 10);
+    assert_eq!(settings_drag_offset(g, max, bottom + 1, 1), max);
+}
+
+pub(super) unsafe fn synthetic_settings() -> Box<App> {
+    let a = create().unwrap();
+    assert_eq!(IsWindowVisible(a.hwnd), 0);
+    a.model.replace(Model::login("Тестовый профиль", false, 1));
+    {
+        let mut m = a.model.borrow_mut();
+        m.ready = true;
+        m.me = 11;
+        m.handle(&serde_json::json!({"@type":"updateNewChat","chat":{"id":100,"type":{"@type":"chatTypePrivate","user_id":100},"title":"Закрытый тестовый диалог","positions":[{"list":{"@type":"chatListMain"},"order":"95"}]}}));
+        m.sort_live();
+        m.active = m.ids[&100];
+        assert_eq!(m.current_id(), Some(100));
+    }
+    a.panel
+        .autostart
+        .replace(Some(Ok(crate::autostart::Mode::Off)));
+    a
+}
+
+#[test]
+fn settings_use_identical_paint_hit_and_accessibility_rects() {
+    unsafe {
+        let a = synthetic_settings();
+        let original = a.fonts.replace(Fonts::new(96));
+        for dpi in [96, 120, 144, 168, 192] {
+            for percent in crate::visual_data::TEXT_SCALES {
+                crate::visual_system::set_text_scale(percent);
+                a.preferences.set(Settings {
+                    text_scale: percent,
+                    wallpaper: 1,
+                    ..Default::default()
+                });
+                a.fonts.replace(Fonts::new(dpi));
+                for (w, h) in [(355, 232), (710, 465), (880, 440), (1100, 725)] {
+                    let g = Geo::from_pixels(scale(w, dpi), scale(h, dpi), dpi);
+                    a.geo.set(g);
+                    for tab in [LOOK, 3] {
+                        a.panel.tab.set(tab);
+                        let max = a.settings_scroll_max();
+                        let all = a
+                            .settings_layout(true)
+                            .rows()
+                            .filter_map(|(r, bounds)| (r.id != 0).then_some((r.id, bounds)))
+                            .collect::<Vec<_>>();
+                        for (id, [x, y, w, h]) in all {
+                            let off = y.min(max);
+                            a.panel.offset.set(off as usize);
+                            let left = area(g).1 + x;
+                            let top = START + y - off;
+                            let visible = (top + h).min(g.h - 10) - top;
+                            let rect = [left, top, w, visible];
+                            let accessible = a
+                                .accessible_settings()
+                                .into_iter()
+                                .find(|r| r.0 == id)
+                                .unwrap();
+                            assert_eq!(accessible.2, rect);
+                            for (xx, yy) in [
+                                (left, top),
+                                (left + w - 1, top + visible - 1),
+                                (left + w / 2, top + visible / 2),
+                            ] {
+                                assert_eq!(
+                                    a.settings_hit(xx, yy),
+                                    id,
+                                    "tab {tab} / {percent}% / {dpi} dpi"
+                                );
+                            }
+                            assert_ne!(a.settings_hit(left + w, top), id);
+                            assert_ne!(a.settings_hit(left, top + visible), id);
+                        }
+                    }
+                }
+            }
+        }
+        crate::visual_system::set_text_scale(100);
+        a.fonts.replace(original);
+        assert_ne!(DestroyWindow(a.hwnd), 0);
+    }
+}
+
+#[test]
+fn settings_do_not_expose_masked_profiles_routes_or_chat_names() {
+    unsafe {
+        let a = synthetic_settings();
+        a.panel.list.borrow_mut().push(Profile {
+            id: "fixture".into(),
+            name: "Тайное имя".into(),
+            bot: false,
+        });
+        let mut store = crate::mcp_scope::Store::default();
+        store.grants.push(crate::mcp_scope::Route {
+            handle: "fixture".into(),
+            alias: "Тайный псевдоним".into(),
+            integration: "Тайная программа".into(),
+            chat: 123456,
+            kind: crate::mcp_scope::Kind::Super(12),
+            topic: 654321,
+            topic_name: "Тайная тема".into(),
+            chat_name: "Тайный чат".into(),
+            reply: false,
+            until: crate::date_ui::now() + 2400,
+            hash: String::new(),
+        });
+        let mut grant = store.grants[0].clone();
+        let caption = a.mcp_route_caption(&grant);
+        assert!(caption.contains("Тайная тема"));
+        assert!(caption.contains("№654321"));
+        assert!(caption.contains("в течение суток"));
+        assert!(caption.contains(&crate::date_ui::local_date_time(grant.until)));
+        grant.topic = 0;
+        grant.topic_name.clear();
+        grant.until = crate::date_ui::now() - 60;
+        let caption = a.mcp_route_caption(&grant);
+        assert!(caption.contains("Без темы"));
+        assert!(caption.contains("Срок истёк"));
+        assert!(!caption.contains("тема 0"));
+        a.mcp_scope.borrow_mut().store = Some(store);
+        for tab in [ACCOUNTS, ASTRA, 3] {
+            a.panel.tab.set(tab);
+            a.model.borrow_mut().stream = false;
+            assert!(a
+                .settings_layout(true)
+                .rows()
+                .any(|(r, _)| r.label.contains("Тайн") || r.detail.contains("Закрытый")));
+            a.model.borrow_mut().stream = true;
+            let visible = a.accessible_settings();
+            if tab == ASTRA {
+                assert!(visible.iter().any(|r| r.0 == 700));
+                assert!(visible.iter().any(|r| r.0 == 603));
+            }
+            if tab == ACCOUNTS {
+                assert!(visible.iter().any(|r| r.0 == 1000));
+            }
+            let list = format!("{visible:?} {:?}", a.settings_search_entries());
+            for hidden in ["Тайн", "Закрытый", "123456", "654321"] {
+                assert!(!list.contains(hidden));
+                assert!(!a
+                    .settings_layout(false)
+                    .rows()
+                    .any(|(r, _)| r.label.contains(hidden) || r.detail.contains(hidden)));
+            }
+        }
+        a.model.borrow_mut().stream = false;
+        let entries = a.settings_search_entries();
+        for (id, term) in [
+            (455, "клавиши"),
+            (505, "клавиши"),
+            (810, "восстановить"),
+            (811, "фильтр"),
+        ] {
+            assert!(entries.iter().any(|(_, i, text, detail)| *i == id
+                && crate::nav_data::score(text, detail, term).is_some()));
+        }
+        assert!(a.chat_settings_entries().iter().any(|(id, _)| *id == 810));
+        assert!(a.chat_settings_entries().iter().any(|(id, _)| *id == 811));
+        assert_ne!(DestroyWindow(a.hwnd), 0);
+    }
+}
+
+#[test]
+fn settings_native_selectors_cancel_and_render_offscreen() {
+    unsafe {
+        let a = synthetic_settings();
+        let original = a.preferences.get();
+        let dpi = GetDpiForWindow(a.hwnd).max(96) as i32;
+        let resize = |w: i32, h: i32| {
+            let mut r = RECT {
+                left: 0,
+                top: 0,
+                right: scale(w, dpi),
+                bottom: scale(h, dpi),
+            };
+            AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, dpi as u32);
+            SetWindowPos(
+                a.hwnd,
+                null_mut(),
+                0,
+                0,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+            );
+            a.relayout();
+        };
+        let draw = |tab: usize, name: &str| {
+            a.panel.tab.set(tab);
+            a.panel.offset.set(0);
+            a.panel.hot.set(0);
+            a.redraw();
+            crate::check::frame(&a, name);
+        };
+        resize(710, 465);
+        let s = Settings {
+            theme: 1,
+            text_scale: 130,
+            sidebar_width: 329,
+            wallpaper: 1,
+            ..Default::default()
+        };
+        a.preferences.set(s);
+        a.update_fonts();
+        crate::visual_system::refresh(s.theme);
+        draw(3, "settings-data-130");
+        draw(NOTICES, "settings-loading-130");
+        assert!(a
+            .settings_rows_for(NOTICES)
+            .iter()
+            .any(|r| r.label.starts_with("Загружаем")));
+        a.resume.borrow_mut().load_failed = true;
+        assert!(a.settings_rows_for(NOTICES).iter().any(|r| r.id == 477));
+        a.resume.borrow_mut().load_failed = false;
+        a.resume.borrow_mut().loaded = true;
+        draw(NOTICES, "settings-notifications-130");
+        draw(LOOK, "settings-look-130");
+        for id in appearance::SELECTORS {
+            let rect = a.settings_layout(true).target(id).unwrap();
+            a.panel
+                .offset
+                .set(rect[1].min(a.settings_scroll_max()) as usize);
+            popup::choose_for_test(0);
+            a.settings_click(id);
+            assert_eq!(a.preferences.get(), s);
+            assert!(!a.busy.get());
+        }
+        a.redraw();
+        crate::check::frame(&a, "settings-width-130");
+        popup::choose_for_test(5);
+        a.settings_click(layout::PICK_SECTION);
+        assert_eq!(a.panel.tab.get(), 5);
+        resize(1100, 725);
+        a.preferences.set(Settings {
+            text_scale: 100,
+            ..s
+        });
+        a.update_fonts();
+        draw(LOOK, "settings-look-wide");
+        draw(3, "settings-data-wide");
+        draw(5, "settings-about-wide");
+        a.preferences.set(Settings {
+            theme: 2,
+            ..a.preferences.get()
+        });
+        crate::visual_system::refresh(2);
+        draw(LOOK, "settings-look-light");
+        draw(3, "settings-data-light");
+        crate::visual_system::refresh(original.theme);
+        crate::visual_system::set_text_scale(original.text_scale);
+        assert_eq!(IsWindowVisible(a.hwnd), 0);
+        assert_ne!(DestroyWindow(a.hwnd), 0);
+    }
+}

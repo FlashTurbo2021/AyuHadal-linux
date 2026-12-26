@@ -111,6 +111,7 @@ impl App {
         editor_end(self.editor);
     }
     pub unsafe fn pick_file(&self) {
+        if self.article_mode(){self.alert("Локальные файлы отправляются отдельно от статьи.");return}
         if self.resume.borrow().load_failed||self.busy.get() || !self.model.borrow().can_write() {
             return;
         }
@@ -139,6 +140,23 @@ impl App {
     }
     pub fn prepare_upload(&self,path:String,temp:Option<std::sync::Arc<paste::Temporary>>)->Result<Upload,String>{prepare_upload_worker(path,temp,UploadCaps::from_model(&self.model.borrow()))}
     pub unsafe fn submit(&self) {
+        use crate::text_data::SendMode;
+        if self.locked.get() || self.busy.get() { return }
+        let recovered = {
+            let ui = self.ui.borrow();
+            ui.recovered_mode.filter(|_| ui.edit.is_none() && ui.send_mode == SendMode::Normal)
+        };
+        if let Some(original) = recovered {
+            let Some(mode) = self.choose_recovered_mode(original) else { return };
+            self.ui.borrow_mut().send_mode = mode;
+            self.submit_composition();
+            self.ui.borrow_mut().send_mode = SendMode::Normal;
+        } else {
+            self.submit_composition();
+        }
+    }
+
+    unsafe fn submit_composition(&self) {
         if !self.attachment_wait(){return}
         if self.resume.borrow().load_failed{return}if self.resume.borrow().restoring_files(){self.alert("Идёт восстановление вложений. Дождись результата.");return}if self.resume.borrow().missing_count()>0{self.alert("Есть недоступные сохранённые вложения. Сначала восстанови или явно удали их в меню вложений.");return}
         if self.locked.get() || self.busy.get()
@@ -149,7 +167,8 @@ impl App {
             return;
         }
         let body = get_text(self.editor);
-        if body.trim()=="/snippet"&&self.ui.borrow().edit.is_none(){self.snippet_menu(true);return}
+        let article=self.article_mode();
+        if !article&&body.trim()=="/snippet"&&self.ui.borrow().edit.is_none(){self.snippet_menu(true);return}
 
         let (edit, uploads, reply) = {
             let ui = self.ui.borrow();
@@ -193,7 +212,9 @@ impl App {
         if !self.validate_reply_quote(){return;}
         let caption=!uploads.is_empty()||edit.as_ref().is_some_and(|e|e.caption);
         let limit=if caption{self.text_limits().caption}else{self.text_limits().text};
-        if body.encode_utf16().count()>limit{
+        if article&&caption{self.alert("Статья отправляется отдельно от вложений.");return}
+        if article&&demo{self.alert("Для публикации статьи нужен подключённый профиль Telegram.");return}
+        if !article&&body.encode_utf16().count()>limit{
             if edit.is_some(){self.alert(&format!("Редактирование нельзя разрезать на несколько сообщений. Сократи до {limit} единиц UTF-16."));return}
             if self.long_submit(chat,&body,&uploads,reply){return;}
         }
@@ -216,7 +237,17 @@ impl App {
                 }
                 drop(m);
                 self.dismiss();
-            } else if self.send(self.edit_request(chat, e.id, &body, e.caption)) {
+                return;
+            }
+            let mut request=self.edit_request(chat,e.id,&body,e.caption);
+            if article{
+                let input=self.article_input(&body,&self.ui.borrow().editing);
+                match input{
+                    Ok(content)=>request["input_message_content"]=content,
+                    Err(error)=>{self.alert(&error);return}
+                }
+            }
+            if self.send(request) {
                 if let Some(editor) = self.ui.borrow_mut().edit.as_mut() {
                     editor.sending = true;
                 }
@@ -300,6 +331,7 @@ impl App {
             ui.reply = None;
             ui.format = serde_json::Value::Null;
             ui.split_files = false;
+            ui.recovered_mode = None;
             ui.uploads.clear();
         }
         self.update_input(&wide(""));
@@ -354,24 +386,29 @@ impl App {
             .into(),
         )];
         if ui.uploads.len()>1||ui.uploads.iter().any(|f|f.caption.is_some()){items.insert(0,(3,"Порядок и подписи вложений…".into()));}
+        if self.gallery_has_draft_photos(&ui.uploads) { items.push((4, "Посмотреть фотографии…".into())); }
+        if self.resume.borrow().missing_count() != 0 { items.insert(0, (5, "Недоступные вложения…".into())); }
         if ui.uploads.iter().any(|f|f.recent_lock.is_none()){items.push((2,"Проверить восстановленные вложения…".into()));}
         for (i,file) in ui.uploads.iter().enumerate(){
             let name=file.name.chars().take(24).collect::<String>();
-            items.push((10+8*i,format!("Удалить · {name}")));
+            if file.recent_lock.as_ref().is_none_or(|guard| guard.failed()) {
+                items.push((18+9*i, format!("Проверить или заменить · {name}")));
+            }
+            items.push((10+9*i,format!("Удалить · {name}")));
             if file.can_photo{
-                items.push((11+8*i,format!("{} · {name}",if file.photo{"Оригинал без изменений / EXIF"}else{file.kind.label()})));
+                items.push((11+9*i,format!("{} · {name}",if file.photo{"Оригинал без изменений / EXIF"}else{file.kind.label()})));
             }
             if file.actual_kind().spoiler(){
-                items.push((12+8*i,format!("{} · {name}",if file.spoiler{"Убрать спойлер"}else{"Скрыть спойлером"})));
+                items.push((12+9*i,format!("{} · {name}",if file.spoiler{"Убрать спойлер"}else{"Скрыть спойлером"})));
             }
             if file.recent_lock.is_some() && crate::media_input::video_demuxer(&file.path).is_some() && self.model.borrow().can_media(crate::media_input::Kind::Video) && file.temp.is_none(){
                 for (offset,q) in [(14,crate::media_input::VideoQuality::Compact),(15,crate::media_input::VideoQuality::Balanced),(16,crate::media_input::VideoQuality::High)]{
-                    items.push((offset+8*i,format!("{} MP4 · {}p · {name}",if file.conversion==Some(q){"✓"}else{"Подготовить"},q.key())));
+                    items.push((offset+9*i,format!("{} MP4 · {}p · {name}",if file.conversion==Some(q){"✓"}else{"Подготовить"},q.key())));
                 }
-                if file.conversion.is_some(){items.push((17+8*i,format!("Вернуть исходный файл · {name}")));}
+                if file.conversion.is_some(){items.push((17+9*i,format!("Вернуть исходный файл · {name}")));}
             }
             if matches!(Path::new(&file.path).extension().and_then(|s|s.to_str()).map(str::to_ascii_lowercase).as_deref(),Some("jpg"|"jpeg"|"png")){
-                items.push((13+8*i,format!("{} · {name}",if file.strip_metadata{"Оставить EXIF/текстовые метаданные"}else{"Удалить EXIF/текст (поворот может измениться)"})));
+                items.push((13+9*i,format!("{} · {name}",if file.strip_metadata{"Оставить EXIF/текстовые метаданные"}else{"Удалить EXIF/текст (поворот может измениться)"})));
             }
         }
         drop(ui);
@@ -384,14 +421,17 @@ impl App {
         if ui.uploads.len()!=originals.len()||ui.uploads.iter().zip(&originals).any(|(a,b)|!a.same_configuration(b)){return}
         if n == 2 {drop(ui);self.verify_restored_attachments();return;}
         if n == 3 {drop(ui);self.album_editor();return;}
+        if n == 4 {drop(ui);self.gallery_preview_draft();return;}
+        if n == 5 {drop(ui);self.missing_draft_menu();return;}
         if n == 1 {
             ui.split_files = !ui.split_files;
         }
         if n>=10{
-            let i=(n-10)/8;
+            let i=(n-10)/9;
             if i<ui.uploads.len(){
-                match (n-10)%8{
-                    0=>{ui.uploads.remove(i);}
+                match (n-10)%9{
+                    0=>{ui.uploads.remove(i);self.resume.borrow_mut().attachment_removed(i);}
+                    8=>{drop(ui);self.existing_draft_menu(i);return;}
                     1=>{
                         let f=&mut ui.uploads[i];
                         let target=if f.photo{crate::media_input::Kind::Document}else{f.kind};
@@ -400,7 +440,7 @@ impl App {
                     2=>{let f=&mut ui.uploads[i];if f.actual_kind().spoiler(){f.spoiler=!f.spoiler;}}
                     3=>{let f=&mut ui.uploads[i];f.strip_metadata=!f.strip_metadata;}
                     4..=6=>{
-                        let f=&mut ui.uploads[i];let q=match (n-10)%8{4=>crate::media_input::VideoQuality::Compact,5=>crate::media_input::VideoQuality::Balanced,_=>crate::media_input::VideoQuality::High};
+                        let f=&mut ui.uploads[i];let q=match (n-10)%9{4=>crate::media_input::VideoQuality::Compact,5=>crate::media_input::VideoQuality::Balanced,_=>crate::media_input::VideoQuality::High};
                         if f.recent_lock.is_some()&&f.temp.is_none()&&crate::media_input::video_demuxer(&f.path).is_some()&&self.model.borrow().can_media(crate::media_input::Kind::Video){f.conversion=Some(q);f.photo=false;f.strip_metadata=false;}
                     }
                     7=>{let f=&mut ui.uploads[i];f.conversion=None;f.photo=false;f.spoiler=false;}

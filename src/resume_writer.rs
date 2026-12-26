@@ -29,7 +29,10 @@ impl Aux{
  #[cfg(test)]fn encode(self)->Result<EncodedAux>{let mut out=EncodedAux::default();self.write_packet(&mut out).map_err(|e|e.to_string())?;Ok(out)}
 }
 #[derive(Default)]struct Job{main:Option<Main>,aux:Option<(u64,Aux)>,bot:Option<(u64,Value)>,generation:u64,acks:Vec<Ack>,#[cfg(test)] pause:Option<(mpsc::SyncSender<()>,mpsc::Receiver<()>)>}
-#[derive(Default)]struct Queue{job:Option<Job>,stop:bool,error:Option<String>,generation:u64}
+#[derive(Default)]struct Queue{
+    job:Option<Job>,stop:bool,error:Option<String>,generation:u64,
+    #[cfg(test)] writes:[u32;2],
+}
 enum Fence{Stop,Mark{generation:u64,aux:bool,bot:bool,ack:Ack},Complete{generation:u64,aux:Option<u64>,bot:Option<u64>,ack:Ack}}
 pub struct Writer{shared:Arc<(Mutex<Queue>,Condvar)>,thread:Option<thread::JoinHandle<()>>,fence:Option<mpsc::Sender<Fence>>,fence_thread:Option<thread::JoinHandle<()>>}
 #[derive(Clone)]pub struct Handle{shared:Arc<(Mutex<Queue>,Condvar)>,fence:mpsc::Sender<Fence>}
@@ -38,6 +41,9 @@ pub struct Writer{shared:Arc<(Mutex<Queue>,Condvar)>,thread:Option<thread::JoinH
 /// former before exposing its sanitized in-memory state.
 pub struct Ticket{fence:Option<mpsc::Receiver<Result>>,bulk:Option<mpsc::Receiver<Result>>}
 impl Ticket{
+ pub fn take_bulk(&mut self) -> Option<Self> {
+     self.bulk.take().map(|bulk| Self { fence: None, bulk: Some(bulk) })
+ }
  pub fn poll(&mut self)->Option<Result>{
   for slot in [&mut self.fence,&mut self.bulk]{if let Some(rx)=slot.as_ref(){match rx.try_recv(){Ok(r)=>{*slot=None;if r.is_err(){return Some(r)}},Err(mpsc::TryRecvError::Empty)=>return None,Err(mpsc::TryRecvError::Disconnected)=>return Some(Err("Поток сохранения завершился без подтверждения.".into()))}}}Some(Ok(()))
  }
@@ -101,6 +107,11 @@ fn run(p:profiles::Profile,me:i64,shared:Arc<(Mutex<Queue>,Condvar)>,fence:mpsc:
   let mut j={let(lock,cv)=&*shared;let mut q=match lock.lock(){Ok(q)=>q,Err(_)=>return};while q.job.is_none()&&!q.stop{q=match cv.wait(q){Ok(q)=>q,Err(_)=>return}}let Some(j)=q.job.take()else{return};j};
   #[cfg(test)] if let Some((entered,release))=j.pause.take(){let _=entered.send(());let _=release.recv();}
   let mut result:Result=Ok(());let mut a=None;let mut b=None;
+  #[cfg(test)]
+  if let Ok(mut q) = shared.0.lock() {
+      q.writes[0] += u32::from(j.main.is_some());
+      q.writes[1] += u32::from(j.aux.is_some());
+  }
   if let Some((g,v))=j.aux.take(){match profiles::resume_aux_stream(&p,me,|out|v.write_packet(out)).map_err(|e|e.to_string()){Ok(_)=>a=Some(g),Err(e)=>result=Err(e)}}
   if let Some((g,v))=j.bot.take(){match profiles::bot_history(&p,me,Some(&v)){Ok(_)=>b=Some(g),Err(e)=>result=Err(e.to_string())}}
   let(ack,rx)=mpsc::sync_channel(1);let complete=fence.send(Fence::Complete{generation:j.generation,aux:a,bot:b,ack}).map_err(|_|"Очередь отзыва недоступна".to_owned()).and_then(|_|rx.recv().map_err(|_|"Не подтверждена очистка защищённых локальных данных".to_owned())?);if let Err(e)=complete{result=Err(e)}
@@ -187,3 +198,7 @@ pub fn test_writer_commit(p:&profiles::Profile){
  #[test]#[ignore="isolated memory benchmark"]fn archive_baseline(){stress(false);}
  #[test]#[ignore="isolated memory benchmark"]fn archive_streamed(){stress(true);}
 }
+
+#[cfg(test)]
+#[path="check/writer.rs"]
+mod writer_bench;

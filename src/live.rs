@@ -46,8 +46,12 @@ pub fn time(ts: i64) -> String {
         .unwrap_or_default()
 }
 pub fn initials(s: &str) -> String {
-    s.split_whitespace()
-        .filter_map(|s| s.chars().next())
+    use unicode_segmentation::UnicodeSegmentation;
+    s.split(|c: char| c.is_whitespace() || c == '·')
+        .filter_map(|word| word.graphemes(true).find(|g| {
+            g.chars().any(|c| c.is_alphanumeric() || matches!(c as u32,
+                0x1f000..=0x1faff | 0x2600..=0x27bf | 0xfe0f | 0x20e3))
+        }))
         .take(2)
         .collect::<String>()
         .to_uppercase()
@@ -149,6 +153,9 @@ impl Model {
         c.events=incoming_events;
         c.marked = v["is_marked_as_unread"] == true;
         c.boundary = number(&v["last_read_inbox_message_id"]);
+        if c.forum.active == 0 {
+            c.last_seen = c.last_seen.max(c.boundary);
+        }
         c.tag = time(d.date);
         d.preview = crate::notice::preview(d.id, &d.preview);
         c.real = Some(d);

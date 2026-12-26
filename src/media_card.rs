@@ -67,17 +67,22 @@ impl Card{
     }
     pub unsafe fn draw(&self,p:&Pen,[x,y,w,h]:[i32;4],bg:u32,stream:bool){
         let t=view::theme();
-        p.pill(x,y,w,h,9,t.field,bg);
+        p.pill(x,y,w,h,12,t.base,bg);
         let (glyph,title,detail)=match self{
             Self::Contact{name,..}=>("\u{e77b}",if stream{"Контакт скрыт"}else{name},"Посмотреть контакт"),
             Self::Location{title,..}=>("\u{e707}",if stream{"Геопозиция скрыта"}else{title},"Открыть карту ↗"),
             Self::Info(c)=>(c.glyph,if stream{c.kind}else{c.title.as_str()},c.summary.as_str()),
             Self::Archived{glyph,title,detail}=>(glyph.as_str(),title.as_str(),detail.as_str()),
         };
-        p.pill(x+8,y+12,44,44,22,t.accent,t.field);
-        p.text(x+8,y+12,44,44,glyph,ICON,t.base,DT_CENTER);
+        p.pill(x+8,y+12,44,44,22,t.picked,t.base);
+        p.text(x+8,y+12,44,44,glyph,ICON,t.accent,DT_CENTER);
         p.text(x+62,y+8,w-70,25,title,BOLD,t.ink,DT_LEFT);
-        p.text(x+62,y+34,w-70,24,if stream{"Режим трансляции"}else{detail},SUB,t.secondary,DT_LEFT);
+        let detail=match self {
+            _ if stream=>"Режим трансляции",
+            Self::Archived{..} if matches!(detail,"Посмотреть контакт"|"Открыть карту ↗")=>"Локальная копия",
+            _=>detail,
+        };
+        p.text(x+62,y+34,w-70,24,detail,SUB,t.secondary,DT_LEFT);
     }
 }
 impl App{
@@ -130,18 +135,10 @@ impl App{
         if !self.send(json!({"@type":"getMe","@extra":{"op":"own_contact","chat":chat,"topic":topic,"me":me}})){self.alert("Telegram недоступен.");}
     }
     pub unsafe fn share_static_location(&self){
-        let (chat,title,permitted)={let m=self.model.borrow();(m.current_id(),m.selected().map(|c|c.name.clone()).unwrap_or_default(),m.may_send(m.active))};
-        let Some(chat)=chat.filter(|_|permitted)else{return};
+        let Some(chat)=self.model.borrow().current_id() else{return};
         let topic=self.current_topic();
-        self.busy.set(true);
-        let text=modal::prompt(self.hwnd,"Статичная геопозиция","Введи широту, долготу через запятую (например 55.7558, 37.6173). GPS и слежение не включаются.",false,80);
-        self.busy.set(false);
-        let Some(text)=text else{return};
-        let value=text.split_once(',').and_then(|(a,b)|coord(a.trim().parse().ok()?,b.trim().parse().ok()?));
-        let Some((lat,lon))=value else{self.alert("Некорректные координаты.");return};
-        if self.approve("Поделиться координатами",&format!("{title}\n{:.6}, {:.6}\nОтправить один статичный снимок?",lat as f64/1e6,lon as f64/1e6),"Отправить"){
-            self.send_card(chat,topic,json!({"@type":"inputMessageLocation","location":location_value(lat,lon)}));
-        }
+        let Some((lat,lon))=self.confirmed_coordinates(chat,topic,None) else{return};
+        self.send_card(chat,topic,json!({"@type":"inputMessageLocation","location":location_value(lat,lon)}));
     }
     pub unsafe fn card_event(&self,v:&Value)->bool{
         let extra=&v["@extra"];

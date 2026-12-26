@@ -29,14 +29,17 @@ fn topic_matches(msg:&Value,topic:i32)->bool{
     topic==0 || msg["topic_id"].is_null() ||
         msg["topic_id"]["@type"]=="messageTopicForum" && number(&msg["topic_id"]["forum_topic_id"])==i64::from(topic)
 }
+pub fn verified_row(row: &Value, chat: i64, topic: i32, id: i64) -> bool {
+    row["@type"] == "message" && number(&row["chat_id"]) == chat && number(&row["id"]) == id
+        && row["sending_state"].is_null() && topic_matches(row, topic)
+}
 /// getMessages preserves request order and uses null for missing messages.
 pub fn verified_rows<'a>(v:&'a Value,chat:i64,topic:i32,ids:&[i64])->Option<&'a [Value]>{
     if v["@type"]!="messages"{return None}
     let rows=v["messages"].as_array()?;
     if rows.len()!=ids.len(){return None}
     for (row,&id) in rows.iter().zip(ids){
-        if row["@type"]!="message" || number(&row["chat_id"])!=chat || number(&row["id"])!=id
-            || !row["sending_state"].is_null() || !topic_matches(row,topic){return None;}
+        if !verified_row(row,chat,topic,id) { return None; }
     }
     Some(rows)
 }

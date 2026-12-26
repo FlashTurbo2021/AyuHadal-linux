@@ -3,6 +3,73 @@
 //! palette values; the final raster boundary resolves them for this mode.
 use std::cell::Cell;
 use windows_sys::Win32::{Foundation::*,Graphics::Gdi::*,UI::WindowsAndMessaging::*};
+/// Dark RGB values double as semantic keys. Keep the two schemes paired:
+/// raster caches and native controls see the resolved RGB only at draw time.
+pub(crate) mod tone {
+    pub const WALL: u32 = 0x101318;
+    pub const RAIL: u32 = 0x14171c;
+    pub const BASE: u32 = 0x191c20;
+    pub const BUBBLE: u32 = 0x252a31;
+    pub const FIELD: u32 = 0x292e35;
+    pub const HOVER: u32 = 0x333a44;
+    pub const LINE: u32 = 0x3a4049;
+    pub const OWN: u32 = 0x213d5b;
+    pub const PICKED: u32 = 0x2b405a;
+    pub const INK: u32 = 0xe5e8ee;
+    pub const SECONDARY: u32 = 0xc3c8d1;
+    pub const SOFT: u32 = 0xaeb8c5;
+    pub const ACCENT: u32 = 0xa8c8ff;
+    pub const ON_ACCENT: u32 = 0x062e59;
+    pub const DANGER: u32 = 0xffb4ab;
+    pub const ON_DANGER: u32 = 0x601410;
+    pub const DANGER_CONTAINER: u32 = 0x532c2d;
+    pub const MENU: u32 = 0x22272e;
+    pub const OUTLINE: u32 = 0x4a515b;
+
+    pub(super) fn light(c: u32) -> u32 {
+        match c {
+            WALL => 0xeff3f9,
+            RAIL => 0xe9eff7,
+            BASE => 0xf9faff,
+            BUBBLE => 0xffffff,
+            FIELD => 0xe8edf5,
+            HOVER => 0xdfe6f0,
+            LINE => 0xd3dae5,
+            OWN => 0xd9e9ff,
+            PICKED => 0xcfe3ff,
+            INK => 0x181c22,
+            SECONDARY => 0x3e4856,
+            SOFT => 0x4f5c6e,
+            ACCENT | 0x83c5ff | 0x78b9ff => 0x124f94,
+            ON_ACCENT | ON_DANGER => 0xffffff,
+            DANGER | 0xff9292 | 0xf38f8f => 0xa42422,
+            DANGER_CONTAINER => 0xffdad6,
+            MENU => 0xf5f8ff,
+            OUTLINE => 0xc3ccd9,
+            // Author colours and their muted avatar containers.
+            0xff8989 => 0x9b282e,
+            0xffaf65 | 0xf5c479 => 0x88420a,
+            0xc0a1ff => 0x6139a1,
+        0x71dca6 | 0x71cf9a | 0x3cba82 => 0x10623e,
+            0x64dbe0 => 0x065c66,
+            0x79baff => 0x1e5191,
+            0xff86bf => 0x943564,
+            0x304866 => 0xbdd8fc,
+            0x344f45 => 0xb9e3ce,
+            0x4b4267 => 0xdacefa,
+            0x5c4039 => 0xf6d0bb,
+            0x594054 => 0xf2cfe7,
+            0x2f4f59 => 0xbbe3eb,
+            0x4e5040 => 0xdce5bb,
+            0x404969 => 0xcbd6fa,
+            // Legacy neutral shades and procedural gradients.
+            _ => {
+                let l = (((c >> 16) & 255) * 54 + ((c >> 8) & 255) * 183 + (c & 255) * 19) / 256;
+                (255 - l) * 0x010101
+            }
+        }
+    }
+}
 #[derive(Clone,Copy,PartialEq,Eq)] enum Palette{Dark,Light,Contrast(u32,u32)}
 thread_local!{
     static PALETTE:Cell<Palette>=const{Cell::new(Palette::Dark)};
@@ -35,13 +102,13 @@ pub unsafe fn refresh(choice:u8){
 pub fn wallpaper_allowed()->bool{PALETTE.with(|v|v.get()==Palette::Dark)}
 pub fn high_contrast()->bool{PALETTE.with(|v|matches!(v.get(),Palette::Contrast(..)))}
 pub fn motion_enabled(preference:bool)->bool{preference&&SYSTEM_MOTION.with(Cell::get)}
+/// Preserve user-chosen RGB in either scheme. High contrast still takes precedence.
+pub fn fixed_rgb(rgb: u32) -> u32 { (rgb & 0x00ff_ffff) | 0x0100_0000 }
 pub fn resolve(c:u32)->u32{
     PALETTE.with(|p|match p.get(){
+        Palette::Dark | Palette::Light if c >> 24 == 1 => c & 0x00ff_ffff,
         Palette::Dark=>c,
-        Palette::Light=>{
-            let l=(((c>>16)&255)*54+((c>>8)&255)*183+(c&255)*19)/256;
-            (255-l)*0x010101
-        }
+        Palette::Light=>tone::light(c),
         Palette::Contrast(bg,ink)=>{
             let l=(((c>>16)&255)*54+((c>>8)&255)*183+(c&255)*19)/256;
             if l>=96{ink}else{bg}
@@ -51,18 +118,35 @@ pub fn resolve(c:u32)->u32{
 
 pub fn text_scale()->u16{TEXT_SCALE.with(Cell::get)}
 pub fn set_text_scale(scale:u16){TEXT_SCALE.with(|s|s.set(if crate::visual_data::TEXT_SCALES.contains(&scale){scale}else{100}));}
-pub fn on_accent(accent:u32)->u32{if crate::visual_data::contrast_candidate(resolve(accent),resolve(0x101010),resolve(0xffffff)){0x101010}else{0xffffff}}
+pub fn on_accent(accent: u32) -> u32 {
+    match accent {
+        tone::ACCENT => tone::ON_ACCENT,
+        tone::DANGER => tone::ON_DANGER,
+        _ if crate::visual_data::contrast_candidate(resolve(accent),resolve(0),resolve(0xffffff)) => 0,
+        _ => 0xffffff,
+    }
+}
 pub unsafe fn refresh_current(){refresh(CHOICE.with(Cell::get));}
-#[link(name="uxtheme")]extern "system"{fn SetWindowTheme(hwnd:HWND,sub:*const u16,ids:*const u16)->i32;}
+use windows_sys::Win32::UI::Controls::SetWindowTheme;
 pub unsafe fn native_theme(hwnd:HWND){if hwnd.is_null(){return}let class=if high_contrast(){std::ptr::null()}else if wallpaper_allowed(){windows_sys::core::w!("DarkMode_Explorer")}else{windows_sys::core::w!("Explorer")};let _=SetWindowTheme(hwnd,class,std::ptr::null());}
 
 pub fn set_compact_density(compact:bool){COMPACT_DENSITY.with(|v|v.set(compact));}
 pub fn compact_density()->bool{COMPACT_DENSITY.with(Cell::get)}
-pub fn chat_row_height()->i32{if compact_density(){62}else{70}}
-pub fn history_gap(same_sender:bool)->i32{match (compact_density(),same_sender){(true,true)=>3,(true,false)=>8,(false,true)=>4,(false,false)=>12}}
+pub fn chat_row_height() -> i32 {
+    let base = if compact_density() { 46 } else { 56 };
+    if text_scale() >= 125 { base + 6 } else { base }
+}
+pub fn history_gap(same_sender: bool) -> i32 {
+    match (compact_density(), same_sender) {
+        (true, true) => 2,
+        (true, false) => 4,
+        (false, true) => 3,
+        (false, false) => 6,
+    }
+}
 #[test]fn compact_density_geometry_preserves_readable_rows(){
-    set_compact_density(false);assert_eq!(chat_row_height(),70);assert_eq!(history_gap(false),12);
-    set_compact_density(true);assert_eq!(chat_row_height(),62);assert_eq!(history_gap(true),3);assert_eq!(history_gap(false),8);
+    set_compact_density(false);assert_eq!(chat_row_height(),if text_scale()>=125 {62} else {56});assert_eq!((history_gap(true),history_gap(false)),(3,6));
+    set_compact_density(true);assert_eq!(chat_row_height(),if text_scale()>=125 {52} else {46});assert_eq!((history_gap(true),history_gap(false)),(2,4));
     set_compact_density(false);
 }
 
@@ -73,25 +157,141 @@ struct DialogTheme{bg:Cell<HBRUSH>,field:Cell<HBRUSH>,font:Cell<HFONT>}
 impl Drop for DialogTheme{fn drop(&mut self){unsafe{
     for obj in [self.bg.get(),self.field.get(),self.font.get() as HBRUSH]{if !obj.is_null(){DeleteObject(obj);}}
 }}}
-unsafe fn dialog_colors(hwnd:HWND,d:&DialogTheme){
-    use windows_sys::Win32::Graphics::Dwm::*;
-    let set=|attr:i32,value:u32|{let _=DwmSetWindowAttribute(hwnd,attr as u32,(&value as *const u32).cast(),4);};
-    set(DWMWA_USE_IMMERSIVE_DARK_MODE,wallpaper_allowed()as u32);set(DWMWA_CAPTION_COLOR,if high_contrast(){0xffffffff}else{crate::gdi::rgb(0x191919)});set(DWMWA_TEXT_COLOR,if high_contrast(){0xffffffff}else{crate::gdi::rgb(0xf3f3f3)});
-    for (brush,c) in [(&d.bg,0x191919),(&d.field,0x292929)]{let b=CreateSolidBrush(crate::gdi::rgb(c));if !b.is_null(){let old=brush.replace(b);if !old.is_null(){DeleteObject(old);}}}
+
+unsafe fn dialog_font(dpi: i32) -> HFONT {
+    let size = ((14*i32::from(text_scale())+50)/100).max(12);
+    CreateFontW(-crate::gdi::scale(size,dpi),0,0,0,400,0,0,0,DEFAULT_CHARSET as u32,
+        0,0,CLEARTYPE_QUALITY as u32,0,crate::gdi::text_face())
 }
-unsafe fn standard_button(hwnd:HWND)->bool{let style=GetWindowLongPtrW(hwnd,GWL_STYLE)as u32;matches!(style&BS_TYPEMASK as u32,v if v==BS_PUSHBUTTON as u32||v==BS_DEFPUSHBUTTON as u32)&&style&(BS_ICON|BS_BITMAP)as u32==0}
-unsafe fn paint_dialog_button(hwnd:HWND,dc:HDC){
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus,IsWindowEnabled};
-    let mut r:RECT=std::mem::zeroed();GetClientRect(hwnd,&mut r);
-    let enabled=IsWindowEnabled(hwnd)!=0;let state=SendMessageW(hwnd,BM_GETSTATE,0,0)as u32;let pressed=state&BST_PUSHED!=0;let default=(GetWindowLongPtrW(hwnd,GWL_STYLE)as u32&BS_TYPEMASK as u32)==BS_DEFPUSHBUTTON as u32;
-    let hot=state&windows_sys::Win32::UI::Controls::BST_HOT!=0;let surface=if pressed{0x515151}else if default{if hot{0xf2f2f2}else{0xe0e0e0}}else if hot{0x454545}else{0x353535};let color=if !enabled{GetSysColor(COLOR_GRAYTEXT)}else if default&&!pressed{crate::gdi::rgb(on_accent(surface))}else{crate::gdi::rgb(0xf2f2f2)};
-    let saved=SaveDC(dc);SetDCBrushColor(dc,crate::gdi::rgb(surface));FillRect(dc,&r,GetStockObject(DC_BRUSH));SetDCBrushColor(dc,if high_contrast(){GetSysColor(COLOR_WINDOWTEXT)}else{crate::gdi::rgb(if default{0xd0d0d0}else{0x888888})});FrameRect(dc,&r,GetStockObject(DC_BRUSH));
-    SetBkMode(dc,TRANSPARENT as i32);SetTextColor(dc,color);
-    let font=SendMessageW(hwnd,WM_GETFONT,0,0)as HFONT;if !font.is_null(){SelectObject(dc,font);}else{SelectObject(dc,GetStockObject(DEFAULT_GUI_FONT));}
-    let mut text=[0u16;257];let len=GetWindowTextW(hwnd,text.as_mut_ptr(),text.len()as i32);
-    InflateRect(&mut r,-4,-2);let _=DrawTextW(dc,text.as_ptr(),len,&mut r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
-    if GetFocus()==hwnd{DrawFocusRect(dc,&r);}
-    RestoreDC(dc,saved);
+
+unsafe extern "system" fn replace_dialog_font(control: HWND, lp: isize) -> BOOL {
+    let [old, new] = *(lp as *const [HFONT;2]);
+    // Explicit fonts assigned by the form itself retain their own DPI policy.
+    if SendMessageW(control,WM_GETFONT,0,0) as HFONT == old {
+        SendMessageW(control,WM_SETFONT,new as usize,1);
+    }
+    1
+}
+pub(crate) unsafe fn dialog_caption(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Dwm::*;
+    let set = |attr: i32, value: u32| {
+        let _ = DwmSetWindowAttribute(hwnd, attr as u32, (&value as *const u32).cast(), 4);
+    };
+    let color = |c| if high_contrast() { 0xffffffff } else { crate::gdi::rgb(c) };
+    set(DWMWA_USE_IMMERSIVE_DARK_MODE, wallpaper_allowed() as u32);
+    set(DWMWA_CAPTION_COLOR, color(tone::BASE));
+    set(DWMWA_TEXT_COLOR, color(tone::INK));
+    set(DWMWA_BORDER_COLOR, color(tone::LINE));
+}
+
+unsafe fn dialog_colors(hwnd: HWND, d: &DialogTheme) {
+    dialog_caption(hwnd);
+    for (brush, c) in [(&d.bg, tone::BASE), (&d.field, tone::FIELD)] {
+        let b = CreateSolidBrush(crate::gdi::rgb(c));
+        if !b.is_null() {
+            let old = brush.replace(b);
+            if !old.is_null() { DeleteObject(old); }
+        }
+    }
+}
+
+unsafe fn standard_button(hwnd: HWND) -> bool {
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+    matches!(style & BS_TYPEMASK as u32, v if v == BS_PUSHBUTTON as u32 || v == BS_DEFPUSHBUTTON as u32)
+        && style & (BS_ICON | BS_BITMAP) as u32 == 0
+}
+
+const DANGER_PROP: *const u16 = windows_sys::core::w!("Hadal.DialogDanger");
+
+/// The caller owns the wording and semantics. Colour is only an additional cue.
+pub(crate) unsafe fn dialog_danger(control: HWND, enabled: bool) {
+    if control.is_null() { return }
+    if enabled { SetPropW(control, DANGER_PROP, 1usize as HANDLE); }
+    else { RemovePropW(control, DANGER_PROP); }
+    InvalidateRect(control, std::ptr::null(), 0);
+}
+
+#[derive(Default)]
+pub(crate) struct ButtonStyle {
+    pub primary: bool,
+    pub danger: bool,
+    pub disabled: bool,
+    pub hot: bool,
+    pub pressed: bool,
+    pub focused: bool,
+}
+
+impl ButtonStyle {
+    fn colors(&self) -> (u32, u32) {
+        use tone::*;
+        if self.disabled { return (FIELD, SOFT) }
+        match (self.danger, self.primary, self.pressed, self.hot) {
+            (true, true, true, _) => (DANGER_CONTAINER, DANGER),
+            (true, true, _, _) | (true, false, true, _) => (DANGER, ON_DANGER),
+            (true, false, _, _) => (DANGER_CONTAINER, DANGER),
+            (false, true, true, _) => (PICKED, ACCENT),
+            (false, true, _, true) => (INK, ON_ACCENT),
+            (false, true, _, _) => (ACCENT, ON_ACCENT),
+            (false, false, true, _) => (PICKED, ACCENT),
+            (false, false, _, true) => (HOVER, ACCENT),
+            (false, false, _, _) => (FIELD, INK),
+        }
+    }
+
+    /// Keep a full-size native hit area, including the transparent corners.
+    pub(crate) unsafe fn paint(&self, dc: HDC, rect: RECT, dpi: i32) {
+        use crate::gdi::{focused_button, rgb, rounded, scale};
+        let (surface, ink) = self.colors();
+        let radius = (rect.bottom - rect.top) / 2;
+        if self.focused && !high_contrast() {
+            let edge = if self.primary && !self.pressed { tone::INK }
+                else if self.danger { tone::DANGER } else { tone::ACCENT };
+            focused_button(dc, rect, surface, edge, scale(2,dpi));
+        } else {
+            rounded(dc, rect, radius, surface, tone::BASE);
+            if self.focused {
+                let mut r = rect;
+                let inset = scale(3, dpi);
+                InflateRect(&mut r, -inset, -inset);
+                DrawFocusRect(dc, &r);
+            }
+        }
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, if self.disabled && high_contrast() { GetSysColor(COLOR_GRAYTEXT) } else { rgb(ink) });
+    }
+}
+
+unsafe fn paint_dialog_button(hwnd: HWND, dc: HDC) {
+    use windows_sys::Win32::UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled}};
+    let mut r: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut r);
+    let state = SendMessageW(hwnd, BM_GETSTATE, 0, 0) as u32;
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+    let saved = SaveDC(dc);
+    if saved == 0 { return }
+    ButtonStyle {
+        primary: style & BS_TYPEMASK as u32 == BS_DEFPUSHBUTTON as u32,
+        danger: !GetPropW(hwnd, DANGER_PROP).is_null(),
+        disabled: IsWindowEnabled(hwnd) == 0,
+        pressed: state & BST_PUSHED != 0,
+        hot: state & windows_sys::Win32::UI::Controls::BST_HOT != 0,
+        focused: GetFocus() == hwnd,
+    }.paint(dc, r, dpi);
+    let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+    SelectObject(dc, if font.is_null() { GetStockObject(DEFAULT_GUI_FONT) } else { font });
+    let mut text = [0u16; 257];
+    let len = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
+    InflateRect(&mut r, -crate::gdi::scale(6, dpi), 0);
+    let multiline = style & BS_MULTILINE as u32 != 0;
+    let flags = if multiline {
+        let mut measured = r;
+        DrawTextW(dc, text.as_ptr(), len, &mut measured, DT_CALCRECT | DT_WORDBREAK);
+        r.top += ((r.bottom - measured.bottom) / 2).max(0);
+        DT_WORDBREAK
+    } else { DT_SINGLELINE | DT_VCENTER };
+    DrawTextW(dc, text.as_ptr(), len, &mut r, DT_CENTER | DT_END_ELLIPSIS | flags);
+    RestoreDC(dc, saved);
 }
 unsafe extern "system" fn dialog_button_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize,id:usize,_:usize)->isize{
     use windows_sys::Win32::UI::Shell::{DefSubclassProc,RemoveWindowSubclass};
@@ -124,11 +324,32 @@ unsafe extern "system" fn dialog_theme_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize,
     match msg{
         WM_CTLCOLORDLG=>d.bg.get()as isize,
         WM_CTLCOLORSTATIC|WM_CTLCOLORBTN|WM_CTLCOLOREDIT|WM_CTLCOLORLISTBOX=>{
-            let mut class=[0u16;16];let n=GetClassNameW(lp as HWND,class.as_mut_ptr(),class.len()as i32);
-            let name=String::from_utf16_lossy(&class[..n.max(0)as usize]).to_ascii_lowercase();
-            let field=matches!(msg,WM_CTLCOLOREDIT|WM_CTLCOLORLISTBOX)||name=="edit";
-            SetTextColor(wp as HDC,if windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(lp as HWND)==0{GetSysColor(COLOR_GRAYTEXT)}else{crate::gdi::rgb(0xf3f3f3)});
-            SetBkColor(wp as HDC,crate::gdi::rgb(if field{0x292929}else{0x191919}));if field{d.field.get()as isize}else{d.bg.get()as isize}
+            let control = lp as HWND;
+            let mut class = [0u16; 8];
+            let field = matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX)
+                || msg == WM_CTLCOLORSTATIC && GetClassNameW(control, class.as_mut_ptr(), class.len() as i32) == 4
+                    && class[..4].iter().zip(b"edit").all(|(c, b)| *c | 32 == u16::from(*b));
+            let disabled = windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(control) == 0;
+            let color = if disabled {
+                if high_contrast() { GetSysColor(COLOR_GRAYTEXT) } else { crate::gdi::rgb(tone::SOFT) }
+            } else if msg == WM_CTLCOLORSTATIC && !GetPropW(control, DANGER_PROP).is_null() {
+                crate::gdi::rgb(tone::DANGER)
+            } else { crate::gdi::rgb(tone::INK) };
+            SetTextColor(wp as HDC, color);
+            SetBkColor(wp as HDC,crate::gdi::rgb(if field { tone::FIELD } else { tone::BASE }));
+            if field { d.field.get() as isize } else { d.bg.get() as isize }
+        }
+        WM_DPICHANGED => {
+            let font = dialog_font(((wp & 0xffff) as i32).max(96));
+            if !font.is_null() {
+                let old = d.font.replace(font);
+                if !old.is_null() {
+                    let pair = [old,font];
+                    EnumChildWindows(hwnd,Some(replace_dialog_font),pair.as_ptr() as isize);
+                    DeleteObject(old);
+                }
+            }
+            DefSubclassProc(hwnd,msg,wp,lp)
         }
         WM_THEMECHANGED|WM_SETTINGCHANGE|WM_SYSCOLORCHANGE=>{refresh_current();dialog_colors(hwnd,d);RedrawWindow(hwnd,std::ptr::null(),std::ptr::null_mut(),RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN);DefSubclassProc(hwnd,msg,wp,lp)}
         WM_NCDESTROY=>{RemoveWindowSubclass(hwnd,Some(dialog_theme_proc),id);let result=DefSubclassProc(hwnd,msg,wp,lp);drop(Box::from_raw(data as *mut DialogTheme));result}
@@ -140,7 +361,7 @@ pub(crate) unsafe fn dialog_theme(hwnd:HWND){
     if hwnd.is_null(){return}
     let mut existing=0;if GetWindowSubclass(hwnd,Some(dialog_theme_proc),0x48414444,&mut existing)!=0{return}
     let dpi=GetDpiForWindow(hwnd).max(96)as i32;
-    let font=CreateFontW(-crate::gdi::scale(((14*i32::from(text_scale())+50)/100).max(12),dpi),0,0,0,400,0,0,0,DEFAULT_CHARSET as u32,0,0,0,0,crate::gdi::text_face());
+    let font=dialog_font(dpi);
     let d=Box::new(DialogTheme{bg:Cell::new(std::ptr::null_mut()),field:Cell::new(std::ptr::null_mut()),font:Cell::new(font)});
     dialog_colors(hwnd,&d);
     if d.bg.get().is_null()||d.field.get().is_null(){return}
@@ -161,10 +382,122 @@ pub(crate) unsafe fn dialog_theme(hwnd:HWND){
             dialog_theme(h);
             assert_eq!(IsWindowVisible(h),0);
             let dc=GetDC(h);let brush=SendMessageW(h,WM_CTLCOLOREDIT,dc as usize,e as isize)as HBRUSH;assert!(!brush.is_null());let mut lb:LOGBRUSH=std::mem::zeroed();assert_ne!(GetObjectW(brush,std::mem::size_of::<LOGBRUSH>()as i32,(&mut lb as *mut LOGBRUSH).cast()),0);
-            assert_eq!(lb.lbColor,crate::gdi::rgb(0x292929));assert_eq!(GetTextColor(dc),crate::gdi::rgb(0xf3f3f3));
+            assert_eq!(lb.lbColor,crate::gdi::rgb(tone::FIELD));assert_eq!(GetTextColor(dc),crate::gdi::rgb(tone::INK));
+            let label=CreateWindowExW(0,windows_sys::core::w!("STATIC"),windows_sys::core::w!("Ошибка"),WS_CHILD,8,72,160,20,h,3 as HMENU,instance,std::ptr::null());
+            assert!(!label.is_null());
+            for enabled in [true,false] {
+                dialog_danger(label,enabled);
+                SendMessageW(h,WM_CTLCOLORSTATIC,dc as usize,label as isize);
+                assert_eq!(GetTextColor(dc),crate::gdi::rgb(if enabled { tone::DANGER } else { tone::INK }));
+            }
+            let custom = GetStockObject(DEFAULT_GUI_FONT);
+            SendMessageW(label,WM_SETFONT,custom as usize,0);
+            let bounds = RECT {left:0,top:0,right:360,bottom:180};
+            SendMessageW(h,WM_DPICHANGED,144*0x10001,(&bounds as *const RECT) as isize);
+            let resized = SendMessageW(e,WM_GETFONT,0,0) as HFONT;
+            let mut description: LOGFONTW = std::mem::zeroed();
+            assert_ne!(GetObjectW(resized,size_of::<LOGFONTW>() as i32,(&mut description as *mut LOGFONTW).cast()),0);
+            assert_eq!(description.lfHeight,-crate::gdi::scale((14*i32::from(text_scale())+50)/100,144));
+            assert_eq!(SendMessageW(label,WM_GETFONT,0,0) as HFONT,custom);
             assert_eq!(GetWindowLongPtrW(b,GWL_STYLE)as u32&BS_TYPEMASK as u32,BS_DEFPUSHBUTTON as u32);
             ReleaseDC(h,dc);DestroyWindow(h);
         }
         PALETTE.with(|c|c.set(Palette::Dark));
+    }
+}
+
+#[test]
+fn theme_contrast_on_surfaces_and_button_states() {
+    use crate::visual_data::contrast;
+    use tone::*;
+    let before = PALETTE.with(Cell::get);
+    for palette in [Palette::Dark, Palette::Light, Palette::Contrast(0,0xffff00), Palette::Contrast(0xffffff,0)] {
+        PALETTE.with(|c| c.set(palette));
+        let check = |fg, bg| {
+            let ratio = contrast(resolve(fg), resolve(bg));
+            assert!(ratio >= 4.5, "{fg:06x} over {bg:06x}, contrast {ratio:.2}");
+            ratio
+        };
+        let mut minimum = 21f64;
+        for bg in [BASE, RAIL, WALL, BUBBLE, FIELD, PICKED, OWN, MENU, HOVER] {
+            for fg in [INK, SECONDARY, SOFT, ACCENT, DANGER, 0x83c5ff] {
+                minimum = minimum.min(check(fg, bg));
+            }
+        }
+        for color in [0x304866,0x344f45,0x4b4267,0x5c4039,0x594054,0x2f4f59,0x4e5040,0x404969] {
+            check(INK,color);
+        }
+        for fg in [0xff8989,0xffaf65,0xc0a1ff,0x71dca6,0x64dbe0,0x79baff,0xff86bf] {
+            for bg in [BUBBLE, OWN] { check(fg, bg); }
+        }
+        for i in 0..32 {
+            let style = ButtonStyle {
+                primary: i&1 != 0, danger: i&2 != 0, disabled: i&4 != 0,
+                hot: i&8 != 0, pressed: i&16 != 0, focused: false,
+            };
+            let (bg, fg) = style.colors();
+            check(fg, bg);
+        }
+        for color in [0,0x343434,0x808080,0xf5c479,0xffffff] {
+            let fixed = fixed_rgb(color);
+            if !high_contrast() { assert_eq!(resolve(fixed), color); }
+            check(on_accent(fixed),fixed);
+        }
+        eprintln!("surface #{:06x}, minimum {minimum:.2}:1, primary {:.2}:1", resolve(BASE), check(ON_ACCENT, ACCENT));
+    }
+    PALETTE.with(|c| c.set(before));
+}
+
+#[test]
+fn pill_pixels_mirror_and_blend_resolved_colors_at_native_dpi() {
+    unsafe {
+        let before = PALETTE.with(Cell::get);
+        let screen = GetDC(std::ptr::null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = 256;
+        info.bmiHeader.biHeight = -144;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(screen,&info,DIB_RGB_COLORS,&mut bits,std::ptr::null_mut(),0);
+        assert!(!dc.is_null() && !bitmap.is_null() && !bits.is_null());
+        let old = SelectObject(dc,bitmap);
+        for palette in [Palette::Dark,Palette::Light] {
+            PALETTE.with(|c| c.set(palette));
+            let fill = resolve(tone::ACCENT);
+            let bg = resolve(tone::BASE);
+            for dpi in [96,120,144,192] {
+                let g = crate::gdi::Geo::from_pixels(256,144,dpi);
+                let r = g.rect(2,2,118,48);
+                crate::gdi::rounded(dc,r,g.s(24),tone::ACCENT,tone::BASE);
+                GdiFlush();
+                let px = |x:i32,y:i32| *bits.cast::<u32>().add((y*256+x) as usize)&0x00ff_ffff;
+                let mut mixed = 0;
+                for y in 0..g.s(24) {
+                    for x in 0..g.s(24) {
+                        let c = px(r.left+x,r.top+y);
+                        assert_eq!(c,px(r.right-1-x,r.top+y));
+                        assert_eq!(c,px(r.left+x,r.bottom-1-y));
+                        assert_eq!(c,px(r.right-1-x,r.bottom-1-y));
+                        if c != fill && c != bg { mixed += 1; }
+                        for shift in [0,8,16] {
+                            let a = (fill>>shift)&255;
+                            let b = (bg>>shift)&255;
+                            assert!((a.min(b)..=a.max(b)).contains(&((c>>shift)&255)));
+                        }
+                    }
+                }
+                assert!(mixed > 0);
+                assert_eq!(px(r.left,r.top),bg);
+                assert_eq!(px((r.left+r.right)/2,r.top),fill);
+            }
+        }
+        SelectObject(dc,old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        ReleaseDC(std::ptr::null_mut(),screen);
+        PALETTE.with(|c| c.set(before));
     }
 }

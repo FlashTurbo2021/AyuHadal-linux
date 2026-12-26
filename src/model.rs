@@ -1,11 +1,11 @@
 use crate::demo::CHATS;
 use crate::dialogs::{Dialog, Message, SendRights};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 pub const MAX_LOCAL: usize = 100;
-pub const TOP: i32 = 144;
+pub const TOP: i32 = 120;
 pub fn chat_row_height()->i32{crate::visual_system::chat_row_height()}
-pub const HEAD: i32 = 74;
+pub const HEAD: i32 = 56;
 pub const BOTTOM: i32 = crate::composer_geometry::HEIGHT;
 
 pub const NONE: usize = usize::MAX;
@@ -48,8 +48,6 @@ pub struct Chat {
     pub has_more: bool,
     pub tag: String,
     pub draft: String,
-    pub failed: VecDeque<String>,
-    pub failed_uploads: VecDeque<crate::receipts::FailedUpload>,
     pub photo: Option<crate::media::File>,
     pub accent: Option<u64>,
     pub outbox: i64,
@@ -379,9 +377,9 @@ impl Model {
     }
 
     pub fn more_y(&self, height: i32) -> i32 {
-        let visible = ((height - TOP - 40) / chat_row_height()).max(1) as usize;
-        if self.filtered().count() <= self.first + visible {
-            height - 40
+        let visible = ((height - TOP - crate::sidebar_layout::footer_height(self)) / chat_row_height()).max(1) as usize;
+        if self.folders.load_state().failed() || self.filtered().count() <= self.first + visible {
+            height - crate::sidebar_layout::footer_height(self)
         } else {
             height
         }
@@ -390,7 +388,7 @@ impl Model {
         let visible = ((height
             - TOP
             - if self.ready && !self.bot && (self.only_unread || !self.query.is_empty() || self.folders.load_state().failed()) {
-                40
+                crate::sidebar_layout::footer_height(self)
             } else {
                 0
             })

@@ -23,22 +23,29 @@ struct ScreenShare{serial:u64,stop:Arc<AtomicBool>,guard:Option<calls_worker::sc
 impl Drop for ScreenShare{fn drop(&mut self){self.stop.store(true,Ordering::Release);}}
 impl ScreenShare{fn new(serial:u64,guard:Option<calls_worker::screen::PrivacyGuard>)->Self{Self{serial,stop:Arc::new(AtomicBool::new(false)),guard,active:false,stopping:false,native_done:false,td_pending:false,td_joined:false,td_ending:false,since:Instant::now(),seen_participant:false}}fn finished(&self)->bool{self.stopping&&self.native_done&&!self.td_pending&&!self.td_joined&&!self.td_ending}}
 fn share_payload(payload:&str)->Option<i32>{if payload.is_empty()||payload.len()>65536{return None}let v=serde_json::from_str::<Value>(payload).ok()?;let ssrc=i32::try_from(v["ssrc"].as_i64()?).ok()?;(ssrc!=0&&v["ufrag"].as_str().is_some_and(|x|!x.is_empty())&&v["pwd"].as_str().is_some_and(|x|!x.is_empty())).then_some(ssrc)}
-struct Active{profile:profiles::Profile,token:u64,target:Target,phase:Phase,since:Instant,connected:Option<Instant>,worker:Option<Worker>,muted:bool,camera:bool,devices:Selection,device_pending:Option<u64>,share:Option<ScreenShare>,note:String,request_sent:bool,end_sent:bool,retry_allowed:bool,ring:Instant}
+struct Active{profile:profiles::Profile,token:u64,target:Target,phase:Phase,since:Instant,connected:Option<Instant>,worker:Option<Worker>,muted:bool,camera:bool,devices:Selection,device_ui:devices_ui::Devices,share:Option<ScreenShare>,note:String,request_sent:bool,end_sent:bool,retry_allowed:bool,ring:Instant}
 impl Active{
     fn phase(&mut self,p:Phase){self.phase=p;self.since=Instant::now();}
-    fn new(profile:profiles::Profile,target:Target,phase:Phase)->Self{let group=matches!(target,Target::Room(_));Self{profile,token:NEXT.fetch_add(1,Ordering::Relaxed),target,phase,since:Instant::now(),connected:None,worker:None,muted:group,camera:false,devices:Selection::default(),device_pending:None,share:None,note:String::new(),request_sent:false,end_sent:false,retry_allowed:true,ring:Instant::now()-Duration::from_secs(4)}}
+    fn new(profile:profiles::Profile,target:Target,phase:Phase)->Self{let group=matches!(target,Target::Room(_));Self{profile,token:NEXT.fetch_add(1,Ordering::Relaxed),target,phase,since:Instant::now(),connected:None,worker:None,muted:group,camera:false,devices:Selection::default(),device_ui:devices_ui::Devices::default(),share:None,note:String::new(),request_sent:false,end_sent:false,retry_allowed:true,ring:Instant::now()-Duration::from_secs(4)}}
     fn label(&self)->&'static str{match self.phase{Phase::Incoming=>if matches!(&self.target,Target::Peer(p) if p.video){"Входящий видеозвонок"}else{"Входящий звонок"},Phase::Checking|Phase::Preparing=>"Подготовка звонка…",Phase::Joining=>"Вхожу в комнату…",Phase::Ringing=>"Ожидаем ответа…",Phase::Exchanging=>"Проверяю ключи…",Phase::Connecting=>"Медиасоединение…",Phase::Connected=>if matches!(&self.target,Target::Room(r) if r.conference.is_some()){"E2E-конференция"}else if matches!(&self.target,Target::Room(r) if r.mode>=2||r.live_story){"Трансляция · зритель"}else if matches!(self.target,Target::Room(_)){"Голосовая комната"}else if matches!(&self.target,Target::Peer(p) if p.video){if self.camera{"Видеозвонок"}else{"Видеозвонок · без камеры"}}else{"Голосовой звонок"},Phase::Ending=>"Завершаю…"}}
     fn retry(&self)->Retry{match &self.target{Target::Peer(p)=>Retry::Peer(p.user,p.video),Target::Room(r)=>if let Some(c)=&r.conference{Retry::Conference(c.input.clone().or_else(||data::conference_slug(&c.invite).map(|_|json!({"@type":"inputGroupCallLink","link":c.invite}))))}else if !r.invite_username.is_empty(){Retry::RoomLink(r.invite_username.clone(),r.invite_hash.clone())}else if r.live_story{Retry::LiveStory(r.chat,r.id.unwrap_or(0),r.story_id,r.story_protected)}else{Retry::Room(r.chat)}}}
     fn share_allowed(&self)->bool{self.phase==Phase::Connected&&self.worker.is_some()&&match &self.target{Target::Peer(_)=>true,Target::Room(r)=>r.can_video()&&r.id.is_some()&&r.info["is_joined"]==true}}
     fn group(&self)->bool{matches!(self.target,Target::Room(_))}
     fn current(&self,p:&profiles::Profile)->bool{self.profile==*p}
 }
-const CALL_TITLE:usize=100;const CALL_STATUS:usize=101;const CALL_DETAIL:usize=102;const CALL_PARTICIPANTS_LABEL:usize=103;const CALL_PARTICIPANTS:usize=104;
-#[derive(Default)]struct CallUi{font:HFONT,title_font:HFONT,dpi:i32,scale:u16,last_sync:Option<Instant>,participants:Vec<(i64,String)>,selected:Option<i64>}
-impl Drop for CallUi{fn drop(&mut self){unsafe{if !self.font.is_null(){DeleteObject(self.font);}if !self.title_font.is_null(){DeleteObject(self.title_font);}}}}
+const CALL_TITLE:usize=100;const CALL_STATUS:usize=101;const CALL_DETAIL:usize=102;const CALL_PARTICIPANTS_LABEL:usize=103;const CALL_PARTICIPANTS:usize=104;const CALL_CODE:usize=105;
+#[derive(Default)]
+struct CallUi {
+    fonts:Option<Fonts>,dpi:i32,scale:u16,palette:Option<(u32,u32)>,
+    layout:ui_data::Layout,last_sync:Option<Instant>,
+    participants:Vec<surface::Participant>,selected:Option<i64>,badges:[String;3],
+    thumbnails:Vec<(calls_worker::FrameKey,std::sync::Weak<data::VideoFrame>)>,
+}
 #[derive(Clone,Debug,PartialEq,Eq)]struct CallButton{id:usize,label:&'static str,enabled:bool}
 #[path="calls_ui_data.rs"]mod ui_data;
-use ui_data::{button_rects,call_header_height};
+#[path="calls_devices_ui.rs"]mod devices_ui;
+#[path="calls_surface.rs"]mod surface;
+use ui_data::button_rects;
 struct DeviceJob{stop:Arc<AtomicBool>,rx:mpsc::Receiver<Result<DeviceResult,String>>,thread:std::thread::JoinHandle<()>}
 enum DeviceResult{Catalog(Catalog),Test(String)}
 struct DeferredConferenceLeave{profile:profiles::Profile,id:i32,last:Instant,attempts:u8}
@@ -65,6 +72,7 @@ impl App{
     }
     pub unsafe fn open_group_call(&self,chat:i64){if !self.call_allowed(){return}let Some(p)=self.profile()else{return};let mut s=self.calls.borrow_mut();if s.call.is_some()||s.job.is_some()||!s.worker_available(){drop(s);self.alert("Сначала заверши текущий звонок или проверку устройств.");return}let v=Active::new(p,Target::Room(Room::new(chat)),Phase::Checking);if !self.call_request(&v,"chat",json!({"@type":"getChat","chat_id":chat})){drop(s);self.alert("Не удалось получить сведения о комнате.");return}if let Some((mut target,_))=s.last.take(){target.wipe();}s.call=Some(v);drop(s);self.show_call_window(false);self.call_timer();}
     pub unsafe fn open_live_story(&self,chat:i64,id:i32,story:i32,protected:bool){
+        if !self.story_consent(chat){return}
         if !self.call_allowed()||id<=0||story<=0{return}let Some(profile)=self.profile()else{return};let mut s=self.calls.borrow_mut();if s.call.is_some()||s.job.is_some()||!s.worker_available(){drop(s);self.alert("Сначала заверши текущий звонок.");return}let mut room=Room::new(chat);room.id=Some(id);room.live_story=true;room.story_id=story;room.story_protected=protected;let v=Active::new(profile,Target::Room(room),Phase::Checking);if !self.call_request(&v,"story",json!({"@type":"getStory","story_poster_chat_id":chat,"story_id":story,"only_local":false})){drop(s);self.alert("Не удалось получить прямой эфир.");return}if let Some((mut target,_))=s.last.take(){target.wipe();}s.call=Some(v);drop(s);self.show_call_window(false);self.call_timer();
     }
     pub unsafe fn open_group_call_link(&self,link:&Value)->bool{
@@ -86,27 +94,40 @@ impl App{
     }
     fn call_prepare(&self,token:u64)->bool{if !self.call_allowed(){return false}let Some(p)=self.profile()else{return false};let mut s=self.calls.borrow_mut();if !s.worker_available(){return false}let Some(v)=s.call.as_mut().filter(|v|v.token==token&&v.current(&p))else{return false};if !matches!(v.phase,Phase::Incoming|Phase::Checking){return false}let (id,mode)=match &v.target{Target::Peer(p)=>(p.user,Mode::Private{outgoing:p.outgoing,video:p.video}),Target::Room(r)=>if r.conference.is_some(){(v.token as i64,Mode::Conference)}else{(i64::from(r.id.unwrap_or(0)),Mode::Group)}};if id==0{return false}let Some(w)=Worker::spawn(id,mode)else{return false};v.worker=Some(w);v.phase(Phase::Preparing);drop(s);self.call_timer();true}
     unsafe fn call_approve(&self,title:&str,detail:&str,button:&str)->bool{let window=self.calls.borrow().window;let owner=if window.is_null(){self.hwnd}else{window};let old=self.busy.replace(true);let accepted=modal::confirm(owner,title,detail,button);self.busy.set(old||self.locked.get());accepted&&!self.locked.get()}
-    unsafe fn popup_call(&self,items:&[(usize,String)])->usize{let g=self.geo.get();let old=self.busy.replace(true);let call=self.calls.borrow().window;let owner=if call.is_null(){self.hwnd}else{call};let mut boxrect:RECT=zeroed();GetClientRect(owner,&mut boxrect);let n=popup::show(owner,items,((boxrect.right-260)/2).max(20),((boxrect.bottom-400)/4).max(20));let _=g;self.busy.set(old||self.locked.get());if self.locked.get(){0}else{n}}
-    unsafe fn choose_devices(&self,c:&Catalog,initial:&Selection,video:bool,group:bool,receive_only:bool)->Option<Selection>{let mut selection=c.select(initial);if receive_only{selection.camera=None;}if c.speakers.is_empty()||(!group&&c.microphones.is_empty()){self.alert("Не найдены необходимые медиаустройства Windows.");return None}loop{let name=|x:&Option<calls_worker::DeviceInfo>|x.as_ref().map(|d|d.name.as_str()).unwrap_or("Не выбрано").to_owned();let items=vec![(1,format!("Микрофон · {}",name(&selection.microphone))),(2,format!("Динамики · {}",name(&selection.speaker))),(3,format!("Камера · {}",name(&selection.camera))),(4,if receive_only&&selection.camera.is_none(){"Принять без камеры".into()}else{"Продолжить с этими устройствами".into()})];match self.popup_call(&items){0=>return None,4=>{if c.contains(&selection,video,group){return Some(selection)}self.alert("Выбери необходимые устройства.");},id@1..=3=>{let (rows,field)=match id{1=>(&c.microphones,&mut selection.microphone),2=>(&c.speakers,&mut selection.speaker),_=>(&c.cameras,&mut selection.camera)};let mut options=rows.iter().enumerate().map(|(i,d)|(3000+i,format!("{} {}",if field.as_ref().is_some_and(|a|a.meta==d.meta){"✓"}else{""},d.name))).collect::<Vec<_>>();if id==3||id==1&&group{options.push((9,"Не использовать".into()));}let n=self.popup_call(&options);if n==9{*field=None;}else if let Some(d)=n.checked_sub(3000).and_then(|i|rows.get(i)){*field=Some(d.clone());}},_=>{}}}}
-    pub unsafe fn call_devices(&self){if !self.call_allowed(){return}if self.calls.borrow().call.is_none(){self.hide_call_window();}let mut s=self.calls.borrow_mut();if s.call.is_some()||s.job.is_some()||!s.worker_available(){drop(s);self.alert("Устройства меняются до начала звонка.");return}let stop=Arc::new(AtomicBool::new(false));let (tx,rx)=mpsc::channel();let thread=std::thread::spawn(move||{let _=tx.send(calls_worker::catalog().map(DeviceResult::Catalog).map_err(str::to_owned));});s.job=Some(DeviceJob{stop,rx,thread});drop(s);self.call_timer();}
-    unsafe fn runtime_devices(&self){
-        if !self.call_allowed(){return}let mut s=self.calls.borrow_mut();let Some(a)=s.call.as_mut()else{return};if a.phase!=Phase::Connected||a.device_pending.is_some(){return}
-        let serial=NEXT.fetch_add(1,Ordering::Relaxed);if a.worker.as_ref().is_some_and(|w|w.send(Command::RuntimeDevices(serial))){a.device_pending=Some(serial);a.note="Проверяю доступные устройства…".into();}else{a.note="Не удалось запросить список устройств.".into();}
+    unsafe fn popup_call(&self,items:&[(usize,String)])->usize{
+        let old=self.busy.replace(true);
+        let call=self.calls.borrow().window;
+        let owner=if call.is_null(){self.hwnd}else{call};
+        let area=client(owner);
+        let dpi=GetDpiForWindow(owner).max(96) as i32;
+        let left=((area.right-scale(320,dpi))/2).max(scale(16,dpi));
+        let top=((area.bottom-scale(320,dpi))/3).max(scale(16,dpi));
+        let n=popup::show(owner,items,left,top);
+        self.busy.set(old||self.locked.get());
+        if self.locked.get(){0}else{n}
     }
-    unsafe fn runtime_device_choice(&self,serial:u64,catalog:Catalog){
-        if !self.call_allowed(){return}let (token,devices,receive_only)={let s=self.calls.borrow();let Some(a)=s.call.as_ref()else{return};if a.phase!=Phase::Connected||a.device_pending!=Some(serial){return}
-        (a.token,a.devices.clone(),matches!(&a.target,Target::Room(r) if r.mode>=2||r.live_story))};
-        let mut kinds=vec![(2,DeviceKind::Speaker,"Динамики")];if !receive_only{kinds.insert(0,(1,DeviceKind::Microphone,"Микрофон"));kinds.push((3,DeviceKind::Camera,"Камера"));}
-        let items=kinds.iter().map(|(id,kind,label)|(*id,format!("{} · {}",label,devices.chosen(*kind).map(|d|notice_data::safe_text(&d.name,100)).unwrap_or_else(||"Не выбрано".into())))).collect::<Vec<_>>();
-        let choice=self.popup_call(&items);let mut selected=None;
-        if let Some((_,kind,_))=kinds.into_iter().find(|(id,_,_)|*id==choice){
-            if self.call_token(token)&&self.call_allowed()&&self.calls.borrow().call.as_ref().is_some_and(|a|a.device_pending==Some(serial)&&a.phase==Phase::Connected){
-                let rows=catalog.devices(kind);let options=rows.iter().enumerate().map(|(i,d)|(3000+i,format!("{}{}",if devices.chosen(kind).is_some_and(|old|old.meta==d.meta){"✓ "}else{""},notice_data::safe_text(&d.name,100)))).collect::<Vec<_>>();
-                if !options.is_empty(){let n=self.popup_call(&options);selected=n.checked_sub(3000).and_then(|i|rows.get(i)).cloned().map(|d|(kind,d));}
+    unsafe fn choose_devices(&self,c:&Catalog,initial:&Selection,video:bool,group:bool,receive_only:bool)->Option<Selection>{let mut selection=c.select(initial);if receive_only{selection.camera=None;}if c.speakers.is_empty()||(!group&&c.microphones.is_empty()){self.alert("Не найдены необходимые медиаустройства Windows.");return None}loop{let name=|x:&Option<calls_worker::DeviceInfo>|x.as_ref().map(|d|d.name.as_str()).unwrap_or("Не выбрано").to_owned();let items=vec![(1,format!("Микрофон · {}",name(&selection.microphone))),(2,format!("Динамики · {}",name(&selection.speaker))),(3,format!("Камера · {}",name(&selection.camera))),(4,if receive_only&&selection.camera.is_none(){"Принять без камеры".into()}else{"Продолжить с этими устройствами".into()})];match self.popup_call(&items){0=>return None,4=>{if c.contains(&selection,video,group){return Some(selection)}self.alert("Выбери необходимые устройства.");},id@1..=3=>{let (rows,field)=match id{1=>(&c.microphones,&mut selection.microphone),2=>(&c.speakers,&mut selection.speaker),_=>(&c.cameras,&mut selection.camera)};let mut options=rows.iter().enumerate().map(|(i,d)|(3000+i,format!("{} {}",if field.as_ref().is_some_and(|a|a.meta==d.meta){"✓"}else{""},d.name))).collect::<Vec<_>>();if id==3||id==1&&group{options.push((9,"Не использовать".into()));}let n=self.popup_call(&options);if n==9{*field=None;}else if let Some(d)=n.checked_sub(3000).and_then(|i|rows.get(i)){*field=Some(d.clone());}},_=>{}}}}
+    pub unsafe fn call_devices(&self){
+        if !self.call_allowed(){return}
+        let current=self.calls.borrow().call.as_ref().map(|a|(a.token,a.phase));
+        if let Some((token,phase))=current{
+            self.show_call_window(false);
+            if self.call_token(token){
+                if phase==Phase::Connected{self.runtime_devices();self.call_timer();}
+                else{self.alert("Выбор устройств доступен во время разговора и до начала звонка.");}
             }
+            return
         }
-        if !self.call_allowed(){return}let profile=self.profile();let mut s=self.calls.borrow_mut();let Some(a)=s.call.as_mut().filter(|a|a.token==token&&a.device_pending==Some(serial)&&a.phase==Phase::Connected&&profile.as_ref()==Some(&a.profile))else{return};
-        if let Some((kind,device))=selected{if a.worker.as_ref().is_some_and(|w|w.send(Command::SwitchDevice(serial,kind,device))){a.note="Переключаю устройство…".into();return}a.note="Медиасеанс недоступен.".into();}else{a.note.clear();}a.device_pending=None;
+        self.hide_call_window();
+        let mut s=self.calls.borrow_mut();
+        if s.call.is_some()||s.job.is_some()||!s.worker_available(){
+            drop(s);self.alert("Дождись завершения предыдущей операции с устройствами.");return
+        }
+        let stop=Arc::new(AtomicBool::new(false));
+        let (tx,rx)=mpsc::channel();
+        let thread=std::thread::spawn(move||{let _=tx.send(calls_worker::catalog().map(DeviceResult::Catalog).map_err(str::to_owned));});
+        s.job=Some(DeviceJob{stop,rx,thread});
+        drop(s);self.call_timer();
     }
     unsafe fn share_toggle(&self){
         if !self.call_allowed(){return}
@@ -116,7 +137,7 @@ impl App{
         let rows=calls_worker::screen::catalog();if rows.is_empty(){self.alert("Нет доступных источников Windows.");return}
         let items=rows.iter().enumerate().map(|(i,r)|(3000+i,r.label())).collect::<Vec<_>>();let choice=self.popup_call(&items);let Some(source)=choice.checked_sub(3000).and_then(|i|rows.get(i)).cloned()else{return};
         if !self.call_token(token)||!self.call_allowed()||!source.valid(){return}
-        if !self.call_approve("Начать демонстрацию?",&format!("{} станет виден участникам этого вызова. Передаются только кадры выбранного источника, без звука системы. В личном звонке камера выключится. Остановить можно кнопкой «Стоп экран».",source.label()),"Показать экран"){return}
+        if !self.call_approve("Начать демонстрацию?",&format!("{} станет виден участникам этого вызова. Передаются только кадры выбранного источника, без звука системы. В личном звонке камера выключится. Остановить можно кнопкой «Остановить показ».",source.label()),"Показать экран"){return}
         if !self.call_token(token)||!self.call_allowed()||!source.valid(){return}
         let guard=if source.monitor(){match calls_worker::screen::PrivacyGuard::new(){Ok(g)=>Some(g),Err(_)=>{self.alert("Windows не подтвердила исключение окон Hadal из захвата.");return}}}else{None};
         let serial=NEXT.fetch_add(1,Ordering::Relaxed);let mut s=self.calls.borrow_mut();let Some(a)=s.call.as_mut().filter(|a|a.token==token&&a.share_allowed()&&a.share.is_none())else{return};let share=ScreenShare::new(serial,guard);
@@ -229,8 +250,8 @@ impl App{
     unsafe fn active_button(&self,id:usize){
         if !self.call_allowed(){return}let (token,phase,video,group,muted,camera)={let s=self.calls.borrow();let Some(a)=s.call.as_ref()else{if id==8{let retry=s.last.as_ref().map(|(t,_)|t.clone());drop(s);if let Some(t)=retry{match t{Retry::Peer(p,v)=>self.start_peer_call(p,v),Retry::Room(c)=>self.open_group_call(c),Retry::RoomLink(user,hash)=>{self.open_group_call_link(&json!({"@type":"internalLinkTypeVideoChat","chat_username":user,"invite_hash":hash}));},Retry::LiveStory(c,id,story,protected)=>self.open_live_story(c,id,story,protected),Retry::Conference(input)=>self.start_conference(input)}}}else if id==4{drop(s);self.hide_call_window();}return};(a.token,a.phase,matches!(&a.target,Target::Peer(p) if p.video),a.group(),a.muted,a.camera)};
         match id{1 if phase==Phase::Incoming=>{if self.call_approve("Принять звонок?",if video{"Микрофон включится после соединения. Камера необязательна: можно принимать видео, не передавая своё."}else{"Микрофон включится только после подтверждения соединения."},"Принять")&&self.call_token(token){if !self.call_prepare(token){self.call_fail("Не удалось подготовить звонок.");}}},
-            2 if phase==Phase::Connected=>{let mut s=self.calls.borrow_mut();let Some(a)=s.call.as_mut()else{return};let want=!muted;if !want&&a.devices.microphone.is_none(){drop(s);self.alert("Микрофон не выбран. Для передачи голоса войди с выбранным устройством.");return}if let Target::Room(r)=&mut a.target{if r.mute_pending.is_some(){return}if !want&&!r.can_unmute(){drop(s);self.alert("Нет права включить микрофон в этой комнате.");return}let req=json!({"@type":"toggleGroupCallParticipantIsMuted","group_call_id":r.id,"participant_id":r.identity,"is_muted":want});r.mute_pending=Some(want);if want{a.muted=true;if let Some(w)=&a.worker{let _=w.send(Command::Mute(true));}}if !self.call_request(a,"mute",req){if let Target::Room(r)=&mut a.target{r.mute_pending=None;}}}else if let Some(w)=&a.worker{let _=w.send(Command::Mute(want));}},
-            3 if phase==Phase::Connected=>{if !camera&&!self.call_approve("Включить камеру?","Выбранная камера станет видна участникам текущего вызова. Файлы и записи не создаются.","Включить"){return}if !self.call_token(token){return}let mut s=self.calls.borrow_mut();let Some(a)=s.call.as_mut()else{return};let on=!camera;if on&&a.devices.camera.is_none(){drop(s);self.alert("Камера не была выбрана. Перезапусти вызов и выбери устройство.");return}if let Target::Room(r)=&mut a.target{if r.camera_pending.is_some(){return}if on&&!r.can_video(){drop(s);self.alert("Нет права передавать видео в этой комнате.");return}let req=json!({"@type":"toggleGroupCallIsMyVideoEnabled","group_call_id":r.id,"is_my_video_enabled":on});r.camera_pending=Some(on);if !on{a.camera=false;if let Some(w)=&a.worker{let _=w.send(Command::Camera(false));}}if !self.call_request(a,"camera",req){if let Target::Room(r)=&mut a.target{r.camera_pending=None;}}}else if let Some(w)=&a.worker{let _=w.send(Command::Camera(on));}},
+            2 if phase==Phase::Connected=>{let mut s=self.calls.borrow_mut();let Some(a)=s.call.as_mut()else{return};let want=!muted;if !want&&a.devices.microphone.is_none(){drop(s);self.alert("Выбери микрофон в меню «Устройства».");return}if let Target::Room(r)=&mut a.target{if r.mute_pending.is_some(){return}if !want&&!r.can_unmute(){drop(s);self.alert("Нет права включить микрофон в этой комнате.");return}let req=json!({"@type":"toggleGroupCallParticipantIsMuted","group_call_id":r.id,"participant_id":r.identity,"is_muted":want});r.mute_pending=Some(want);if want{a.muted=true;if let Some(w)=&a.worker{let _=w.send(Command::Mute(true));}}if !self.call_request(a,"mute",req){if let Target::Room(r)=&mut a.target{r.mute_pending=None;}}}else if let Some(w)=&a.worker{a.device_ui.mic_pending=w.send(Command::Mute(want));}},
+            3 if phase==Phase::Connected=>{if !camera&&!self.call_approve("Включить камеру?","Выбранная камера станет видна участникам текущего вызова. Файлы и записи не создаются.","Включить"){return}if !self.call_token(token){return}let mut s=self.calls.borrow_mut();let Some(a)=s.call.as_mut()else{return};if a.phase!=Phase::Connected||a.camera!=camera||a.input_reason(DeviceKind::Camera).is_some(){return}let on=!camera;if on&&a.devices.camera.is_none(){drop(s);self.alert("Выбери камеру в меню «Устройства».");return}if let Target::Room(r)=&mut a.target{if r.camera_pending.is_some(){return}if on&&!r.can_video(){drop(s);self.alert("Нет права передавать видео в этой комнате.");return}let req=json!({"@type":"toggleGroupCallIsMyVideoEnabled","group_call_id":r.id,"is_my_video_enabled":on});r.camera_pending=Some(on);if !on{a.camera=false;if let Some(w)=&a.worker{let _=w.send(Command::Camera(false));}}if !self.call_request(a,"camera",req){if let Target::Room(r)=&mut a.target{r.camera_pending=None;}}}else if let Some(w)=&a.worker{a.device_ui.camera_pending=w.send(Command::Camera(on));}},
             9 if phase==Phase::Connected=>self.share_toggle(),7 if phase==Phase::Connected=>self.runtime_devices(),4=>self.call_end(false),6 if group&&phase==Phase::Connected=>{
                 let (invite,owned,call_id)={let s=self.calls.borrow();let Some(a)=s.call.as_ref()else{return};let Target::Room(r)=&a.target else{return};let Some(c)=&r.conference else{return};(c.invite.clone(),r.info["is_owned"]==true,r.id)};
                 let mut options=vec![];if !invite.is_empty(){options.push((1,"Скопировать ссылку приглашения".into()));}if owned{options.push((2,"Завершить конференцию для всех".into()));}options.push((3,"Закрыть".into()));let chosen=self.popup_call(&options);if !self.call_token(token){return}if chosen==1&&!invite.is_empty(){if file_ui::clipboard(self.hwnd,&invite).is_ok(){self.alert("Ссылка приглашения скопирована.");}}else if chosen==2&&owned{if self.call_approve("Завершить для всех?","Все участники покинут эту конференцию.","Завершить")&&self.call_token(token){let mut s=self.calls.borrow_mut();if let Some(a)=s.call.as_mut(){let allowed=matches!(&a.target,Target::Room(r) if r.id==call_id&&r.info["is_owned"]==true&&r.conference.is_some());if allowed&&self.call_request(a,"conference_end",json!({"@type":"endGroupCall","group_call_id":call_id})){a.phase(Phase::Ending);s.retire();}}}}
@@ -243,22 +264,24 @@ impl App{
         {let mut s=self.calls.borrow_mut();if let Some(a)=s.call.as_mut(){let allowed=a.share_allowed();if let Some(tx)=a.share.as_mut(){let privacy=tx.guard.as_mut().is_none_or(|g|g.refresh().is_ok());if !allowed||!privacy{Self::request_share_stop(a);}if a.share.as_ref().is_some_and(|x|x.stopping&&x.since.elapsed()>Duration::from_secs(30)){drop(s);self.call_fail("Истекло время остановки демонстрации; звонок завершён.");return;}if !self.share_end_request(a){drop(s);self.call_fail("Не удалось остановить демонстрацию в Telegram; звонок завершён.");return}if a.share.as_ref().is_some_and(ScreenShare::finished){a.share.take();}}}}
         let job_result={let s=self.calls.borrow();s.job.as_ref().and_then(|j|match j.rx.try_recv(){Ok(r)=>Some(r),Err(mpsc::TryRecvError::Disconnected)=>Some(Err("Проверка устройств прервана.".into())),_=>None})};if let Some(result)=job_result{changed=true;if let Some(j)=self.calls.borrow_mut().job.take(){let _=j.thread.join();}if self.call_allowed(){match result{Ok(DeviceResult::Catalog(c))=>self.device_menu(c),Ok(DeviceResult::Test(text))|Err(text)=>self.alert(&text)}}}
         loop{let event={let s=self.calls.borrow();s.call.as_ref().and_then(|a|a.worker.as_ref()).map(|w|w.events.try_recv())};let event=match event{Some(Ok(e))=>e,Some(Err(mpsc::TryRecvError::Disconnected))=>{self.call_fail("Медиасеанс остановлен.");return},_=>break};
-            changed=true;if let Event::Catalog(c)=event{let (token,video,group,old)={let s=self.calls.borrow();let Some(a)=s.call.as_ref()else{return};(a.token,matches!(&a.target,Target::Peer(p) if p.video),a.group(),s.selection.clone())};let incoming=self.calls.borrow().call.as_ref().is_some_and(|a|matches!(&a.target,Target::Peer(p) if !p.outgoing&&p.video));let selected=self.choose_devices(&c,&old,video,group,incoming);if !self.call_token(token){return}let Some(selected)=selected else{self.call_end(false);return};let mut s=self.calls.borrow_mut();s.selection=selected.clone();let a=s.call.as_mut().unwrap();a.devices=selected.clone();if a.worker.as_ref().is_none_or(|w|!w.send(Command::Select(selected))){drop(s);self.call_fail("Медиасеанс недоступен.");return}a.since=Instant::now();continue}
+            changed=true;if let Event::Catalog(c)=event{let (token,video,group,old)={let s=self.calls.borrow();let Some(a)=s.call.as_ref()else{return};(a.token,matches!(&a.target,Target::Peer(p) if p.video),a.group(),s.selection.clone())};let incoming=self.calls.borrow().call.as_ref().is_some_and(|a|matches!(&a.target,Target::Peer(p) if !p.outgoing&&p.video));let selected=self.choose_devices(&c,&old,video,group,incoming);if !self.call_token(token){return}let Some(selected)=selected else{self.call_end(false);return};let mut s=self.calls.borrow_mut();s.selection=selected.clone();let a=s.call.as_mut().unwrap();a.device_ui.observe(&c,&selected);a.devices=selected.clone();if a.worker.as_ref().is_none_or(|w|!w.send(Command::Select(selected))){drop(s);self.call_fail("Медиасеанс недоступен.");return}a.since=Instant::now();continue}
             if let Event::RuntimeCatalog(serial,c)=event{self.runtime_device_choice(serial,c);continue}
-            let mut s=self.calls.borrow_mut();let Some(a)=s.call.as_mut()else{return};match event{
-                Event::DeviceChanged(serial,devices)=>{if a.device_pending==Some(serial)&&a.phase==Phase::Connected{a.device_pending=None;a.devices=devices.clone();a.note="Устройство выбрано. Состояние микрофона и камеры сохранено.".into();s.selection=devices;}},
-                Event::DeviceError(serial,reason)=>{if a.device_pending==Some(serial){a.device_pending=None;a.note=reason.into();}},
+            let mut s=self.calls.borrow_mut();let Some(a)=s.call.as_mut()else{return};
+            let applied=a.apply_indicators(&event);
+            match event{
+                Event::DeviceChanged(_,devices) if applied=>s.selection=devices,
                 Event::Prepared(protocol)=>{let Target::Peer(p)=&a.target else{continue};if a.phase!=Phase::Preparing{continue}let req=if p.outgoing{json!({"@type":"createCall","user_id":p.user,"protocol":protocol,"is_video":p.video})}else{json!({"@type":"acceptCall","call_id":p.id,"protocol":protocol})};let outgoing=p.outgoing;a.camera=p.video&&a.devices.camera.is_some();if !self.call_request(a,if outgoing{"create"}else{"accept"},req){drop(s);self.call_fail("Не удалось отправить звонок.");return}a.request_sent=true;a.phase(if outgoing{Phase::Ringing}else{Phase::Exchanging});},
                 Event::GroupPrepared(payload)=>{let Target::Room(r)=&a.target else{continue};if a.phase!=Phase::Preparing{continue}let Some(join)=data::group_join_payload(&payload,true,false)else{drop(s);self.call_fail("Не удалось подготовить параметры видеочата.");return};let (op,req)=if let Some(c)=&r.conference{if let Some(input)=&c.input{("conference_join",json!({"@type":"joinGroupCall","input_group_call":input,"join_parameters":join}))}else{("conference_create",json!({"@type":"createGroupCall","join_parameters":join}))}}else if r.live_story{("join",json!({"@type":"joinLiveStory","group_call_id":r.id,"join_parameters":join}))}else{("join",json!({"@type":"joinVideoChat","group_call_id":r.id,"participant_id":r.identity,"join_parameters":join,"invite_hash":r.invite_hash}))};if !self.call_request(a,op,req){drop(s);self.call_fail("Не удалось отправить вход в комнату.");return}a.request_sent=true;if let Target::Room(r)=&mut a.target{r.join_pending=true;}a.phase(Phase::Joining);},
                 Event::Signal(sig)=>{let Target::Peer(p)=&a.target else{continue};let Some(id)=p.id else{drop(s);self.call_fail("Нет идентификатора звонка.");return};if !self.call_request(a,"signal",json!({"@type":"sendCallSignalingData","call_id":id,"data":data::b64_encode(&sig)})){drop(s);self.call_fail("Не удалось передать сигнал.");return}},
                 Event::Connected=>if a.phase==Phase::Connecting||a.phase==Phase::Connected{let authorized=match &mut a.target{Target::Room(r)=>if let Some(c)=&mut r.conference{c.media_connected=true;c.ready()}else{true},_=>true};if authorized{if a.connected.is_none(){a.connected=Some(Instant::now());}a.note.clear();a.phase(Phase::Connected);}else{a.note="RTC подключён; ожидаем подтверждение списка E2E-участников.".into();}},
                 Event::PlaybackStarted=>if a.phase==Phase::Connected{if let Target::Room(r)=&mut a.target{if r.live_story&&!r.story_open&&self.send(json!({"@type":"openStory","story_poster_chat_id":r.chat,"story_id":r.story_id,"@extra":{"op":"room_story_open"}})){r.story_open=true;}}},
-                Event::Muted(muted)=>a.muted=muted,
-                Event::Camera(on)=>{a.camera=on;if on{a.note.clear();}if !on{if let Target::Room(r)=&mut a.target{if r.info["is_my_video_enabled"]==true&&r.camera_pending.is_none(){let req=json!({"@type":"toggleGroupCallIsMyVideoEnabled","group_call_id":r.id,"is_my_video_enabled":false});self.call_request(a,"camera",req);}}}},
-                Event::CameraError(msg)=>{a.camera=false;a.note=msg.to_owned();if let Target::Room(r)=&mut a.target{if r.info["is_my_video_enabled"]==true{let req=json!({"@type":"toggleGroupCallIsMyVideoEnabled","group_call_id":r.id,"is_my_video_enabled":false});r.camera_pending=Some(false);self.call_request(a,"camera",req);}}drop(s);},
+                Event::Camera(on)=>{if !on{if let Target::Room(r)=&mut a.target{if r.info["is_my_video_enabled"]==true&&r.camera_pending.is_none(){let req=json!({"@type":"toggleGroupCallIsMyVideoEnabled","group_call_id":r.id,"is_my_video_enabled":false});self.call_request(a,"camera",req);}}}},
+                Event::CameraError(_)=>{if let Target::Room(r)=&mut a.target{if r.info["is_my_video_enabled"]==true{let req=json!({"@type":"toggleGroupCallIsMyVideoEnabled","group_call_id":r.id,"is_my_video_enabled":false});r.camera_pending=Some(false);self.call_request(a,"camera",req);}}drop(s);},
                 Event::SharePrepared(serial,payload)=>{if a.share.as_ref().is_some_and(|x|x.serial==serial&&!x.stopping)&&a.share_allowed(){let id=if let Target::Room(r)=&a.target{r.id}else{None};if let (Some(id),Some(ssrc))=(id,share_payload(&payload)){if self.room_request(a,"share_start",json!({"@type":"startGroupCallScreenSharing","group_call_id":id,"audio_source_id":ssrc,"payload":payload}),serial){a.share.as_mut().unwrap().td_pending=true;}else{Self::request_share_stop(a);}}else{Self::request_share_stop(a);}}else{Self::request_share_stop(a);}},
-                Event::ShareActive(serial)=>{if let Some(x)=a.share.as_mut().filter(|s|s.serial==serial&&!s.stopping){x.active=true;a.note="Идёт демонстрация выбранного источника".into();}},
-                Event::ShareStopped(serial,error)=>{if let Some(x)=a.share.as_mut().filter(|s|s.serial==serial){x.stopping=true;x.active=false;x.native_done=true;x.stop.store(true,Ordering::Release);x.guard.take();a.note=error.unwrap_or("Демонстрация остановлена.").into();if !self.share_end_request(a){drop(s);self.call_fail("Не удалось остановить демонстрацию в Telegram; звонок завершён.");return}if a.share.as_ref().is_some_and(ScreenShare::finished){a.share.take();}}},
+                Event::ShareStopped(..) if applied=>{
+                    if !self.share_end_request(a){drop(s);self.call_fail("Не удалось остановить демонстрацию в Telegram; звонок завершён.");return}
+                    if a.share.as_ref().is_some_and(ScreenShare::finished){a.share.take();}
+                },
                 Event::Failed(msg)=>{drop(s);self.call_fail(msg);return},Event::GroupMode(mode)=>{if let Target::Room(r)=&mut a.target{r.mode=mode;r.sources_dirty=true;}},
                 Event::Participants=>{if let Target::Room(r)=&mut a.target{if !r.live_story&&r.loaded_at.elapsed()>Duration::from_secs(1)&&r.info["loaded_all_participants"]!=true{r.loaded_at=Instant::now();let id=r.id;self.call_request(a,"participants",json!({"@type":"loadGroupCallParticipants","group_call_id":id,"limit":100}));}}},
                 Event::VideoSources(entries)=>{if let Target::Room(r)=&mut a.target{r.video_sources=entries;}},
@@ -272,28 +295,44 @@ impl App{
         // profile, bounded to 5 requests. Keep blocking a new conference until
         // server confirms leave, or the profile is disconnected/reset.
         {let mut s=self.calls.borrow_mut();if let Some(profile)=self.profile(){for (&token,x) in s.abandoned_leaves.iter_mut(){if x.profile==profile&&x.attempts<5&&x.last.elapsed()>=Duration::from_secs(5){x.last=Instant::now();if self.send(json!({"@type":"leaveGroupCall","group_call_id":x.id,"@extra":{"op":"room_call","action":"discard","token":token,"profile":profile.id,"group":x.id}})){x.attempts+=1;}}}}}
-        let s=self.calls.borrow();let window=s.window;if let Some(w)=s.call.as_ref().and_then(|a|a.worker.as_ref()){w.frames.preview_screen(!window.is_null()&&IsWindowVisible(window)!=0&&IsIconic(window)==0);}let pending=s.call.is_some()||s.job.is_some()||s.abandoned_leaves.values().any(|x|x.attempts<5);drop(s);if !window.is_null(){let due=self.calls.try_borrow().is_ok_and(|s|s.ui.last_sync.is_none_or(|t|t.elapsed()>=Duration::from_secs(1)));if changed||due{self.sync_call_controls(window);}InvalidateRect(window,null(),0);}if !pending{KillTimer(self.hwnd,timer_ids::CALLS);}if changed{self.redraw();}
+        let s=self.calls.borrow();let window=s.window;if let Some(w)=s.call.as_ref().and_then(|a|a.worker.as_ref()){w.frames.preview_screen(!window.is_null()&&IsWindowVisible(window)!=0&&IsIconic(window)==0);}let pending=s.call.is_some()||s.job.is_some()||s.abandoned_leaves.values().any(|x|x.attempts<5);drop(s);if !window.is_null(){self.update_call_window(window,changed);}if !pending{KillTimer(self.hwnd,timer_ids::CALLS);}if changed{self.redraw();}
     }
     pub fn call_control_visible(&self)->bool{!self.locked.get()&&self.model.try_borrow().is_ok_and(|m|!m.stream)&&self.calls.borrow().call.is_some()}
     pub fn call_control_hit(&self,x:i32,y:i32)->bool{let g=self.geo.get();self.call_control_visible()&&(g.w-144..g.w-6).contains(&x)&&(9..HEAD-7).contains(&y)}
-    pub unsafe fn draw_call_control(&self,p:&Pen){if !self.call_control_visible(){return}let g=p.g;let t=view::theme();let s=self.calls.borrow();let Some(v)=s.call.as_ref()else{return};let accent=if v.phase==Phase::Incoming{0x3cba82}else{t.accent};p.pill(g.w-144,9,138,HEAD-16,12,t.field,t.base);p.text(g.w-140,10,30,HEAD-18,"\u{e717}",ICON,accent,DT_CENTER);p.text(g.w-110,9,100,HEAD-16,v.label(),SUB,t.ink,DT_CENTER);}
+    pub unsafe fn draw_call_control(&self,p:&Pen){
+        if !self.call_control_visible(){return}
+        let g=p.g;let t=view::theme();let s=self.calls.borrow();let Some(v)=s.call.as_ref()else{return};
+        let incoming=v.phase==Phase::Incoming;
+        let (bg,ink)=if incoming{(t.accent,t.on_accent)}else{(t.picked,t.accent)};
+        let title=if incoming{"Входящий"}else if v.share.as_ref().is_some_and(|x|x.active){"Мой экран"}else if v.phase==Phase::Ending{"Выход…"}else{"К звонку"};
+        p.pill(g.w-144,9,138,HEAD-16,(HEAD-16)/2,bg,t.base);
+        p.text(g.w-140,10,30,HEAD-18,"\u{e717}",ICON,ink,DT_CENTER);
+        p.text(g.w-112,9,98,HEAD-16,title,BOLD,ink,DT_CENTER);
+    }
     pub unsafe fn call_menu(&self){if !self.call_allowed(){return}if self.calls.borrow().call.is_some(){self.show_call_window(false);return}let items=vec![(1,"Создать зашифрованную конференцию".into()),(2,"Войти в конференцию по ссылке".into()),(3,"Журнал звонков".into())];match self.popup_call(&items){3=>self.call_log_open(),1=>self.start_conference(None),2=>{let old=self.busy.replace(true);let link=modal::prompt(self.hwnd,"Войти в E2E-конференцию","Ссылка Telegram t.me/call/…",false,1024);self.busy.set(old||self.locked.get());if let Some(mut link)=link{let parsed=data::conference_slug(link.trim()).map(|slug|format!("https://t.me/call/{slug}"));config::wipe(&mut link);if let Some(mut link)=parsed{let ok=self.group_link_native(&link);config::wipe(&mut link);if !ok{self.alert("Не удалось проверить приглашение Telegram.");}}else{self.alert("Введи ссылку Telegram на отдельную конференцию.");}}},_=>{}}}
-    unsafe fn show_call_window(&self,incoming:bool){if self.locked.get(){return}let (w,protected)={let s=self.calls.borrow();(s.window,s.call.as_ref().is_some_and(|a|matches!(&a.target,Target::Room(r) if r.story_protected)))};if !w.is_null()&&IsWindow(w)!=0{if protected&&!self.protect_call_window(w,true){self.hide_call_window();self.call_end(true);self.alert("Windows не смогла защитить окно этого эфира.");return}if !protected&&!self.calls.borrow().call.as_ref().is_some_and(|a|a.share.as_ref().is_some_and(|x|x.guard.is_some())){SetWindowDisplayAffinity(w,WDA_NONE);}ShowWindow(w,if incoming{SW_SHOWNOACTIVATE}else{SW_SHOW});if !incoming{SetForegroundWindow(w);self.focus_call_control(w);}return}let inst=GetModuleHandleW(null());let cls=w!("HadalCallNative");let wc=WNDCLASSW{lpfnWndProc:Some(call_proc),hInstance:inst,lpszClassName:cls,hCursor:LoadCursorW(null_mut(),IDC_ARROW),..zeroed()};RegisterClassW(&wc);let h=CreateWindowExW(WS_EX_TOOLWINDOW,cls,w!("Hadal · Звонок"),WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,scale(860,GetDpiForWindow(self.hwnd).max(96)as i32),scale(635,GetDpiForWindow(self.hwnd).max(96)as i32),self.hwnd,null_mut(),inst,(self as *const App).cast());if h.is_null(){self.alert("Не удалось открыть окно звонка.");return}self.calls.borrow_mut().window=h;if !self.create_call_controls(h){self.hide_call_window();self.call_end(true);self.alert("Не удалось создать доступные элементы окна звонка.");return}if protected&&!self.protect_call_window(h,true){self.hide_call_window();self.call_end(true);self.alert("Windows не смогла защитить окно этого эфира.");return}self.sync_call_controls(h);ShowWindow(h,if incoming{SW_SHOWNOACTIVATE}else{SW_SHOW});if !incoming{SetForegroundWindow(h);self.focus_call_control(h);}}
+    unsafe fn show_call_window(&self,incoming:bool){if self.locked.get(){return}let (w,protected)={let s=self.calls.borrow();(s.window,s.call.as_ref().is_some_and(|a|matches!(&a.target,Target::Room(r) if r.story_protected)))};if !w.is_null()&&IsWindow(w)!=0{if protected&&!self.protect_call_window(w,true){self.hide_call_window();self.call_end(true);self.alert("Windows не смогла защитить окно этого эфира.");return}if !protected&&!self.calls.borrow().call.as_ref().is_some_and(|a|a.share.as_ref().is_some_and(|x|x.guard.is_some())){SetWindowDisplayAffinity(w,WDA_NONE);}self.sync_call_controls(w);InvalidateRect(w,null(),0);ShowWindow(w,if incoming{SW_SHOWNOACTIVATE}else{SW_SHOW});if !incoming{SetForegroundWindow(w);self.focus_call_control(w);}return}let inst=GetModuleHandleW(null());let cls=w!("HadalCallNative");let wc=WNDCLASSW{lpfnWndProc:Some(call_proc),hInstance:inst,lpszClassName:cls,hCursor:LoadCursorW(null_mut(),IDC_ARROW),..zeroed()};RegisterClassW(&wc);let h=CreateWindowExW(WS_EX_TOOLWINDOW,cls,w!("Hadal · Звонок"),WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,scale(860,GetDpiForWindow(self.hwnd).max(96)as i32),scale(635,GetDpiForWindow(self.hwnd).max(96)as i32),self.hwnd,null_mut(),inst,(self as *const App).cast());if h.is_null(){self.alert("Не удалось открыть окно звонка.");return}self.calls.borrow_mut().window=h;if !self.create_call_controls(h){self.hide_call_window();self.call_end(true);self.alert("Не удалось создать доступные элементы окна звонка.");return}if protected&&!self.protect_call_window(h,true){self.hide_call_window();self.call_end(true);self.alert("Windows не смогла защитить окно этого эфира.");return}self.sync_call_controls(h);ShowWindow(h,if incoming{SW_SHOWNOACTIVATE}else{SW_SHOW});if !incoming{SetForegroundWindow(h);self.focus_call_control(h);}}
     unsafe fn hide_call_window(&self){let h=self.calls.borrow().window;if !h.is_null()&&IsWindow(h)!=0{DestroyWindow(h);}}
     fn call_buttons(&self)->Vec<CallButton>{
         let Ok(s)=self.calls.try_borrow()else{return vec![]};let mut buttons=vec![];let mut add=|id,label,enabled|buttons.push(CallButton{id,label,enabled});
         if let Some(a)=s.call.as_ref(){
             if a.phase==Phase::Incoming{add(1,"Принять",true);}
             if a.phase==Phase::Connected{
-                if !matches!(&a.target,Target::Room(r) if r.mode>=2||r.live_story){
-                    let mic=a.muted&&a.devices.microphone.is_some()&&match &a.target{Target::Room(r)=>r.can_unmute()&&r.mute_pending.is_none(),_=>true}||!a.muted&&match &a.target{Target::Room(r)=>r.mute_pending.is_none(),_=>true};
-                    let cam=if a.camera{true}else{a.devices.camera.is_some()&&match &a.target{Target::Room(r)=>r.can_video(),Target::Peer(_)=>a.share.is_none()}}&&match &a.target{Target::Room(r)=>r.camera_pending.is_none(),_=>true};
-                    add(2,if a.muted{"Включить микрофон"}else{"Выключить микрофон"},mic);add(3,if a.camera{"Выключить камеру"}else{"Включить камеру"},cam);
+                if !a.receive_only(){
+                    let mic=a.input_reason(DeviceKind::Microphone);
+                    let camera=a.input_reason(DeviceKind::Camera);
+                    add(2,mic.unwrap_or(if a.muted{"Включить микрофон"}else{"Выключить микрофон"}),mic.is_none());
+                    add(3,camera.unwrap_or(if a.camera{"Выключить камеру"}else{"Включить камеру"}),camera.is_none());
                 }
+                if a.share_allowed()||a.share.is_some(){add(9,if a.share.as_ref().is_some_and(|x|x.stopping){"Остановка показа…"}else if a.share.is_some(){"Остановить показ"}else{"Показать экран"},!a.share.as_ref().is_some_and(|x|x.stopping));}
+                let device_label=match a.device_ui.pending {
+                    Some(devices_ui::Request::Switch(..))=>"Смена устройства…",
+                    Some(devices_ui::Request::Catalog(..))=>"Проверка устройств…",
+                    None if a.needs_input()=>"Выбрать устройство",
+                    None=>"Устройства",
+                };
+                add(7,device_label,a.device_ui.pending.is_none());
                 if matches!(&a.target,Target::Room(r) if !r.live_story){add(5,"Обновить участников",true);}
                 if matches!(&a.target,Target::Room(r) if r.conference.is_some()){add(6,"Ссылка и действия",true);}
-                if a.share_allowed()||a.share.is_some(){add(9,if a.share.as_ref().is_some_and(|x|x.stopping){"Останавливаю экран…"}else if a.share.is_some(){"Стоп экран"}else{"Показать экран"},!a.share.as_ref().is_some_and(|x|x.stopping));}
-                add(7,if a.device_pending.is_some(){"Устройства…"}else{"Устройства"},a.device_pending.is_none());
             }
             if a.phase!=Phase::Ending{add(4,if a.phase==Phase::Incoming{"Отклонить"}else{"Завершить звонок"},true);}else{add(10,"Скрыть",true);}
         }else{if let Some((target,_))=&s.last{add(8,if matches!(target,Retry::Conference(None)){"Новая конференция"}else{"Повторить"},true);}add(4,"Закрыть",true);}
@@ -302,9 +341,16 @@ impl App{
     unsafe fn create_call_controls(&self,hwnd:HWND)->bool{
         use windows_sys::Win32::UI::Shell::SetWindowSubclass;
         let instance=GetModuleHandleW(null());
-        for id in 1..=10usize{let h=CreateWindowExW(0,w!("BUTTON"),null(),WS_CHILD|WS_TABSTOP|BS_PUSHBUTTON as u32|BS_MULTILINE as u32,0,0,0,0,hwnd,id as HMENU,instance,null());if h.is_null(){return false}if SetWindowSubclass(h,Some(call_child_proc),1,0)==0{return false}}
-        for id in [CALL_TITLE,CALL_STATUS,CALL_DETAIL,CALL_PARTICIPANTS_LABEL]{let h=CreateWindowExW(0,w!("STATIC"),null(),WS_CHILD|0x0001|0x0080|0x4000,0,0,0,0,hwnd,id as HMENU,instance,null());if h.is_null(){return false}}
-        let list=CreateWindowExW(0,w!("LISTBOX"),null(),WS_CHILD|WS_TABSTOP|WS_VSCROLL|WS_BORDER|LBS_NOTIFY as u32|LBS_NOINTEGRALHEIGHT as u32,0,0,0,0,hwnd,CALL_PARTICIPANTS as HMENU,instance,null());
+        for id in 1..=10usize{
+            let style=if matches!(id,1|8){BS_DEFPUSHBUTTON}else{BS_PUSHBUTTON};
+            let h=CreateWindowExW(0,w!("BUTTON"),null(),WS_CHILD|WS_TABSTOP|style as u32|BS_MULTILINE as u32,0,0,0,0,hwnd,id as HMENU,instance,null());
+            if h.is_null()||SetWindowSubclass(h,Some(call_child_proc),1,0)==0{return false}
+        }
+        for id in [CALL_TITLE,CALL_STATUS,CALL_CODE,CALL_DETAIL,CALL_PARTICIPANTS_LABEL]{
+            let h=CreateWindowExW(0,w!("STATIC"),null(),WS_CHILD|0x0001|0x0080|0x4000,0,0,0,0,hwnd,id as HMENU,instance,null());
+            if h.is_null()||SetWindowSubclass(h,Some(surface::label_proc),1,0)==0{return false}
+        }
+        let list=CreateWindowExW(0,w!("LISTBOX"),w!("Участники"),WS_CHILD|WS_TABSTOP|WS_VSCROLL|(LBS_NOTIFY|LBS_NOINTEGRALHEIGHT|LBS_OWNERDRAWFIXED|LBS_HASSTRINGS) as u32,0,0,0,0,hwnd,CALL_PARTICIPANTS as HMENU,instance,null());
         if list.is_null()||SetWindowSubclass(list,Some(call_child_proc),1,0)==0{return false}
         crate::visual_system::dialog_theme(hwnd);true
     }
@@ -318,33 +364,59 @@ impl App{
     unsafe fn focus_call_control(&self,hwnd:HWND){let focus=GetFocus();if focus.is_null()||GetParent(focus)!=hwnd{self.focus_next_call_control(hwnd,null_mut(),false);}}
     unsafe fn sync_call_controls(&self,hwnd:HWND){
         if hwnd.is_null()||IsWindow(hwnd)==0{return}let mut bounds=zeroed();GetClientRect(hwnd,&mut bounds);let dpi=GetDpiForWindow(hwnd).max(96)as i32;let g=Geo::from_pixels(bounds.right,bounds.bottom,dpi);
-        let allowed=self.call_allowed();let buttons=if allowed{self.call_buttons()}else{vec![]};let scale_value=crate::visual_system::text_scale();let (footer,rects)=button_rects(g.w,g.h,buttons.len(),scale_value);let header=call_header_height(scale_value);
-        let (title,status,detail,participant_label,participants,selected,has_room)={
+        let allowed=self.call_allowed();let buttons=if allowed{self.call_buttons()}else{vec![]};let scale_value=crate::visual_system::text_scale();let (footer,rects)=button_rects(g.w,g.h,buttons.len(),scale_value);
+        let (title,status,code,detail,participant_label,participants,selected,has_room)={
             let Ok(s)=self.calls.try_borrow()else{return};
-            if !allowed{("Звонок".into(),"Устройства отключаются…".into(),String::new(),String::new(),Vec::new(),None,false)}
+            if !allowed{("Звонок".into(),"Устройства отключаются…".into(),String::new(),String::new(),String::new(),Vec::new(),None,false)}
             else if let Some(a)=s.call.as_ref(){
                 let name=match &a.target{Target::Peer(p)=>self.call_name(p.user),Target::Room(r)=>if r.conference.is_some(){"Защищённая конференция".into()}else{self.call_name(r.chat)}};
-                let time=a.connected.map(|t|{let n=t.elapsed().as_secs();format!(" · {:02}:{:02}",n/60,n%60)}).unwrap_or_default();
-                let status=format!("{}{}{}{}",a.label(),time,if a.muted{" · микрофон выкл."}else{""},if a.share.as_ref().is_some_and(|x|x.active){" · экран передаётся"}else if a.share.is_some(){" · демонстрация…"}else{""});
+                let status=a.status_line();
                 let fingerprint=match &a.target{Target::Peer(p)=>p.emojis.join(" "),Target::Room(r)=>r.conference.as_ref().map(|c|if c.emojis.len()==4{format!("Сверь код · {} (поколение {})",c.emojis.join(" "),c.generation)}else{"Код сверки E2E ещё не получен".into()}).unwrap_or_default()};
-                let detail=if a.note.is_empty(){fingerprint}else if fingerprint.is_empty(){a.note.clone()}else{format!("{} · {}",a.note,fingerprint)};
+                let detail=a.detail_line();
                 if let Target::Room(r)=&a.target{if !r.live_story{
-                    let count=r.conference.as_ref().map_or_else(||r.info["participant_count"].as_i64().unwrap_or(0),|c|c.members.len() as i64);let mut rows=vec![(0,"Все участники".into())];
-                    for (owner,p) in room_rows(r){let label=format!("{}{}{}",if owner<=0{format!("Участник {owner}")}else{notice_data::safe_text(&self.call_name(owner),120)},if p.is_some_and(|p|p["is_current_user"]==true)||r.conference.as_ref().is_some_and(|c|c.me==owner){" (ты)"}else{""},if p.is_some_and(|p|p["is_speaking"]==true){" · говорит"}else if p.is_some_and(|p|p["is_muted_for_all_users"]==true){" · микрофон выключен"}else{""});rows.push((owner,label));}
-                    let selected=r.focus_owner.filter(|id|rows.iter().any(|(owner,_)|owner==id)).or(Some(0));(notice_data::safe_text(&name,140),status,detail,format!("Участники · {count}"),rows,selected,true)
-                }else{(name,status,detail,String::new(),vec![],None,false)}}else{(name,status,detail,String::new(),vec![],None,false)}
-            }else{("Звонок".into(),s.last.as_ref().map(|(_,m)|m.clone()).unwrap_or("Звонок завершён.".into()),String::new(),String::new(),vec![],None,false)}
+                    let count=r.conference.as_ref().map_or_else(||r.info["participant_count"].as_i64().unwrap_or(0),|c|c.members.len() as i64);
+                    let mut rows=vec![surface::Participant{id:0,name:"Все участники".into(),voice:surface::Voice::Idle}];
+                    for (id,p) in room_rows(r){
+                        let mut name=if id<=0{format!("Участник {id}")}else{notice_data::safe_text(&self.call_name(id),120)};
+                        if p.is_some_and(|p|p["is_current_user"]==true)||r.conference.as_ref().is_some_and(|c|c.me==id){name.push_str(" (ты)");}
+                        let voice=if p.is_some_and(|p|p["is_speaking"]==true){surface::Voice::Speaking}
+                            else if p.is_some_and(|p|p["is_muted_for_all_users"]==true){surface::Voice::Muted}
+                            else{surface::Voice::Idle};
+                        rows.push(surface::Participant{id,name,voice});
+                    }
+                    let selected=r.focus_owner.filter(|id|rows.iter().any(|row|row.id==*id)).or(Some(0));
+                    (notice_data::safe_text(&name,140),status,fingerprint,detail,format!("Участники · {count}"),rows,selected,true)
+                }else{(name,status,fingerprint,detail,String::new(),vec![],None,false)}}else{(name,status,fingerprint,detail,String::new(),vec![],None,false)}
+            }else{("Звонок".into(),s.last.as_ref().map(|(_,m)|m.clone()).unwrap_or("Звонок завершён.".into()),String::new(),String::new(),String::new(),vec![],None,false)}
         };
         let Ok(mut s)=self.calls.try_borrow_mut()else{return};let ui=&mut s.ui;ui.last_sync=Some(Instant::now());
-        if ui.font.is_null()||ui.dpi!=dpi||ui.scale!=scale_value{
-            let new=CreateFontW(-scale((14*i32::from(scale_value)/100).max(12),dpi),0,0,0,400,0,0,0,DEFAULT_CHARSET as u32,0,0,0,0,crate::gdi::text_face());
-            let heading=CreateFontW(-scale((17*i32::from(scale_value)/100).max(15),dpi),0,0,0,600,0,0,0,DEFAULT_CHARSET as u32,0,0,0,0,crate::gdi::text_face());
-            if !new.is_null()&&!heading.is_null(){for id in (1..=10).chain([CALL_TITLE,CALL_STATUS,CALL_DETAIL,CALL_PARTICIPANTS_LABEL,CALL_PARTICIPANTS]){let h=GetDlgItem(hwnd,id as i32);if !h.is_null(){SendMessageW(h,WM_SETFONT,if id==CALL_TITLE{heading as usize}else{new as usize},1);}}if !ui.font.is_null(){DeleteObject(ui.font);}if !ui.title_font.is_null(){DeleteObject(ui.title_font);}ui.font=new;ui.title_font=heading;ui.dpi=dpi;ui.scale=scale_value;}
-            else{if !new.is_null(){DeleteObject(new);}if !heading.is_null(){DeleteObject(heading);}}
+        let layout=ui_data::Layout::new(g.w,footer,scale_value,!code.is_empty(),!detail.is_empty(),has_room);
+        if layout!=ui.layout {ui.layout=layout;InvalidateRect(hwnd,null(),0);}
+        let palette=surface::palette_key();
+        let refresh=ui.palette.replace(palette).is_some_and(|old|old!=palette);
+        if ui.fonts.is_none()||ui.dpi!=dpi||ui.scale!=scale_value{
+            let fonts=Fonts::new(dpi);
+            if !fonts.0.iter().any(|f|f.is_null()){
+                for id in (1..=10).chain([CALL_TITLE,CALL_STATUS,CALL_CODE,CALL_DETAIL,CALL_PARTICIPANTS_LABEL,CALL_PARTICIPANTS]){
+                    let h=GetDlgItem(hwnd,id as i32);
+                    let index=match id{CALL_TITLE=>TITLE,1..=10|CALL_PARTICIPANTS_LABEL=>BOLD,_=>SUB};
+                    if !h.is_null(){SendMessageW(h,WM_SETFONT,fonts.0[index] as usize,0);InvalidateRect(h,null(),0);}
+                }
+                ui.fonts=Some(fonts);ui.dpi=dpi;ui.scale=scale_value;
+            }
         }
+        let old_focus=GetFocus();
         let place=|id:usize,r:[i32;4],visible:bool,text:Option<&str>,enabled:bool|{
             let h=GetDlgItem(hwnd,id as i32);if h.is_null(){return}
-            if let Some(text)=text{let mut old=[0u16;1024];let len=GetWindowTextW(h,old.as_mut_ptr(),old.len()as i32);if len<0||String::from_utf16_lossy(&old[..len.max(0)as usize])!=text{SetWindowTextW(h,accounts::wide(text).as_ptr());}}
+            if let Some(text)=text{
+                if surface::set_text(h,text) {
+                    if id==4{visual_system::dialog_danger(h,matches!(text,"Отклонить"|"Завершить звонок"));}
+                    if id==9{
+                        let style=if text=="Остановить показ"{BS_DEFPUSHBUTTON}else{BS_PUSHBUTTON};
+                        SendMessageW(h,BM_SETSTYLE,(style|BS_MULTILINE)as usize,1);
+                    }
+                }
+            }
             if windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(h)!=(enabled as i32){EnableWindow(h,enabled as i32);}
             let was=GetWindowLongPtrW(h,GWL_STYLE)as u32&WS_VISIBLE!=0;
             if visible{let r=g.rect(r[0],r[1],r[2].max(1),r[3].max(1));let mut before:RECT=zeroed();GetWindowRect(h,&mut before);let mut pos=POINT{x:before.left,y:before.top};ScreenToClient(hwnd,&mut pos);
@@ -353,50 +425,53 @@ impl App{
             if was!=visible{ShowWindow(h,if visible{SW_SHOWNOACTIVATE}else{SW_HIDE});}
         };
         for id in 1..=10usize{if let Some((i,b))=buttons.iter().enumerate().find(|(_,b)|b.id==id){place(id,rects[i],true,Some(b.label),b.enabled);}else{place(id,[0,0,0,0],false,None,false);}}
-        place(CALL_TITLE,[12,8,g.w-24,header/3],true,Some(&title),true);place(CALL_STATUS,[12,8+header/3,g.w-24,header/3],true,Some(&status),true);
-        place(CALL_DETAIL,[12,8+2*header/3,g.w-24,header/3],!detail.is_empty(),Some(&detail),true);
-        let side=240.min(g.w/3);place(CALL_PARTICIPANTS_LABEL,[g.w-side-10,header+12,side,28],has_room,Some(&participant_label),true);
-        place(CALL_PARTICIPANTS,[g.w-side-10,header+40,side,(footer-header-48).max(1)],has_room,None,has_room);
+        place(CALL_TITLE,layout.title,true,Some(&title),true);
+        place(CALL_STATUS,layout.status,true,Some(&status),true);
+        place(CALL_CODE,layout.code,!code.is_empty(),Some(&code),true);
+        place(CALL_DETAIL,layout.note,!detail.is_empty(),Some(&detail),true);
+        place(CALL_PARTICIPANTS_LABEL,layout.participants,has_room,Some(&participant_label),true);
+        place(CALL_PARTICIPANTS,layout.list,has_room,None,has_room);
         let list=GetDlgItem(hwnd,CALL_PARTICIPANTS as i32);
-        if !list.is_null()&&ui.participants!=participants{
-            let top=SendMessageW(list,LB_GETTOPINDEX,0,0).max(0)as usize;let old_top=ui.participants.get(top).map(|p|p.0);SendMessageW(list,WM_SETREDRAW,0,0);SendMessageW(list,LB_RESETCONTENT,0,0);
-            let mut inserted=true;for (owner,label) in &participants{let row=SendMessageW(list,LB_ADDSTRING,0,accounts::wide(label).as_ptr()as isize);if row>=0{SendMessageW(list,LB_SETITEMDATA,row as usize,*owner as isize);}else{inserted=false;break}}if !inserted{SendMessageW(list,LB_RESETCONTENT,0,0);}
-            if let Some(old)=old_top.and_then(|id|participants.iter().position(|p|p.0==id)){SendMessageW(list,LB_SETTOPINDEX,old,0);}
-            ui.participants=if inserted{participants}else{vec![]};ui.selected=None;SendMessageW(list,WM_SETREDRAW,1,0);InvalidateRect(list,null(),0);
+        if !list.is_null()&&has_room{
+            let height=g.s((28*i32::from(scale_value)/100+8).min(layout.list[3]).max(24));
+            if SendMessageW(list,LB_GETITEMHEIGHT,0,0)!=height as isize{
+                SendMessageW(list,LB_SETITEMHEIGHT,0,height as isize);
+            }
         }
-        if !list.is_null()&&ui.selected!=selected{let row=selected.and_then(|id|ui.participants.iter().position(|p|p.0==id));SendMessageW(list,LB_SETCURSEL,row.unwrap_or(usize::MAX),0);ui.selected=selected;}
+        if !list.is_null()&&ui.participants!=participants{
+            let top=SendMessageW(list,LB_GETTOPINDEX,0,0).max(0)as usize;
+            let old_top=ui.participants.get(top).map(|p|p.id);
+            // WM_SETREDRAW(TRUE) adds WS_VISIBLE. Leave hidden lists hidden
+            // when the room closes, the profile locks or a peer call starts.
+            if has_room{SendMessageW(list,WM_SETREDRAW,0,0);}
+            SendMessageW(list,LB_RESETCONTENT,0,0);
+            let mut inserted=true;
+            for participant in &participants{
+                let label=participant.label();
+                let row=SendMessageW(list,LB_ADDSTRING,0,accounts::wide(&label).as_ptr()as isize);
+                if row<0{inserted=false;break}
+                SendMessageW(list,LB_SETITEMDATA,row as usize,participant.voice as isize);
+            }
+            if !inserted{SendMessageW(list,LB_RESETCONTENT,0,0);}
+            if let Some(old)=old_top.and_then(|id|participants.iter().position(|p|p.id==id)){SendMessageW(list,LB_SETTOPINDEX,old,0);}
+            ui.badges=std::array::from_fn(|i|participants.get(i+1).map(|p|live::initials(&p.name)).unwrap_or_default());
+            ui.participants=if inserted{participants}else{vec![]};ui.selected=None;
+            if has_room{SendMessageW(list,WM_SETREDRAW,1,0);InvalidateRect(list,null(),0);}
+        }
+        if !list.is_null()&&ui.selected!=selected{let row=selected.and_then(|id|ui.participants.iter().position(|p|p.id==id));SendMessageW(list,LB_SETCURSEL,row.unwrap_or(usize::MAX),0);ui.selected=selected;}
         drop(s);
-        let focused=GetFocus();if !focused.is_null()&&GetParent(focused)==hwnd&&(IsWindowVisible(focused)==0||windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(focused)==0){self.focus_next_call_control(hwnd,focused,false);}
+        if refresh{SendMessageW(hwnd,WM_THEMECHANGED,0,0);}
+        if !old_focus.is_null()&&GetParent(old_focus)==hwnd&&(IsWindowVisible(old_focus)==0||IsWindowEnabled(old_focus)==0){
+            let focused=GetFocus();
+            if focused.is_null()||focused==old_focus||focused==hwnd{self.focus_next_call_control(hwnd,old_focus,false);}
+        }
     }
     unsafe fn participant_select(&self,hwnd:HWND){
         let list=GetDlgItem(hwnd,CALL_PARTICIPANTS as i32);if list.is_null(){return}let row=SendMessageW(list,LB_GETCURSEL,0,0);if row<0{return}
-        let mut s=self.calls.borrow_mut();let Some(owner)=s.ui.participants.get(row as usize).map(|p|p.0)else{return};let Some(a)=s.call.as_mut()else{return};let Target::Room(r)=&mut a.target else{return};
+        let mut s=self.calls.borrow_mut();let Some(owner)=s.ui.participants.get(row as usize).map(|p|p.id)else{return};let Some(a)=s.call.as_mut()else{return};let Target::Room(r)=&mut a.target else{return};
         if owner!=0&&!room_rows(r).iter().any(|(id,_)|*id==owner){return}
         r.focus_owner=(owner!=0).then_some(owner);r.sources_dirty=true;s.ui.selected=Some(owner);drop(s);self.call_timer();
     }
-    unsafe fn render_call(&self,hwnd:HWND,dc:HDC){
-        let mut bounds:RECT=zeroed();GetClientRect(hwnd,&mut bounds);let dpi=GetDpiForWindow(hwnd).max(96)as i32;let g=Geo::from_pixels(bounds.right,bounds.bottom,dpi);let w=g.w;let h=g.h;
-        let theme=view::theme();let brush=GetStockObject(DC_BRUSH)as HBRUSH;SetDCBrushColor(dc,rgb(theme.base));FillRect(dc,&bounds,brush);
-        if !self.call_allowed(){return}
-        let (footer,_)=button_rects(w,h,self.call_buttons().len(),crate::visual_system::text_scale());let header=call_header_height(crate::visual_system::text_scale());
-        let px=|r:RECT|g.rect(r.left,r.top,r.right-r.left,r.bottom-r.top);let fill=|r:RECT,color:u32|{SetDCBrushColor(dc,color);FillRect(dc,&px(r),brush);};let saved=SaveDC(dc);SetBkMode(dc,TRANSPARENT as i32);
-        let primary=self.fonts.borrow();let alternate=(self.geo.get().dpi!=dpi).then(||Fonts::new(dpi));let font=alternate.as_ref().unwrap_or(&primary);
-        let text=|s:&str,r:RECT,f:usize,flags:u32|{let mut r=px(r);SelectObject(dc,font.0[f]);SetTextColor(dc,0x00ffffff);let v=accounts::wide(s);DrawTextW(dc,v.as_ptr(),-1,&mut r,flags|DT_NOPREFIX);};
-        let s=self.calls.borrow();if let Some(a)=s.call.as_ref(){
-            let mut area=RECT{left:12,top:header+12,right:w-12,bottom:footer-10};
-            if matches!(&a.target,Target::Room(r) if !r.live_story){area.right=w-240.min(w/3)-20;}
-            if area.bottom<=area.top||area.right<=area.left{RestoreDC(dc,saved);return}
-            let frames=a.worker.as_ref().map(|w|w.frames.snapshot()).unwrap_or_default();let mut remote=frames.iter().filter(|(k,_)|!k.local).take(8).collect::<Vec<_>>();
-            if let Target::Room(r)=&a.target{if let Some(c)=&r.conference{remote.retain(|(key,_)|r.video_sources.iter().any(|(owner,_,ssrc)|i64::from(*ssrc)==key.ssrc&&c.members.contains(owner)));}if let Some(focus)=r.focus_owner{let wanted=r.video_sources.iter().filter(|(id,_,_)|*id==focus).map(|(_,_,ssrc)|i64::from(*ssrc)).collect::<Vec<_>>();let selected=remote.iter().copied().filter(|(k,_)|wanted.contains(&k.ssrc)).collect::<Vec<_>>();if !selected.is_empty(){remote=selected;}}}
-            let local=frames.iter().find(|(k,_)|k.local&&k.screen).or_else(||frames.iter().find(|(k,_)|k.local));fill(area,0);
-            if remote.is_empty(){let info=if a.phase==Phase::Incoming{"Камера и микрофон выключены до принятия"}else if a.phase==Phase::Connected{if a.group(){"Ожидание видеопотоков участников"}else{"Голосовое соединение / ожидание удалённого видео"}}else{"Устанавливаем защищённое соединение"};text(info,area,BODY,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);}
-            else{let cols=if remote.len()==1{1}else if remote.len()<=4{2}else{3};let rows=remote.len().div_ceil(cols);let cw=(area.right-area.left)/cols as i32;let ch=(area.bottom-area.top)/rows as i32;
-                for (i,(k,f)) in remote.iter().enumerate(){let x=area.left+(i%cols)as i32*cw;let y=area.top+(i/cols)as i32*ch;draw_frame(dc,f,px(RECT{left:x+2,top:y+2,right:x+cw-2,bottom:y+ch-2}));if let Target::Room(r)=&a.target{if let Some((id,_,_))=r.video_sources.iter().find(|(_,_,ssrc)|i64::from(*ssrc)==k.ssrc){let label=RECT{left:x+4,top:y+3,right:x+cw-4,bottom:(y+23).min(y+ch)};fill(label,0);text(&self.call_name(*id),label,SUB,DT_SINGLELINE|DT_END_ELLIPSIS);}}}}
-            if let Some((key,f))=local{let rw=((area.right-area.left)/4).clamp(80,200).min((area.right-area.left-16).max(1));let rh=(rw*3/4).min((area.bottom-area.top-16).max(1));let r=RECT{left:area.right-rw-7,top:area.bottom-rh-7,right:area.right-7,bottom:area.bottom-7};draw_frame(dc,f,px(r));let label=RECT{left:r.left,top:r.top,right:r.right,bottom:(r.top+22).min(r.bottom)};fill(label,0);text(if key.screen{"Твой экран"}else{"Ты"},label,SUB,DT_SINGLELINE|DT_CENTER);}
-        }
-        RestoreDC(dc,saved);
-    }
-
 }
 fn room_rows(r:&Room)->Vec<(i64,Option<&Value>)>{let mut rows=if let Some(c)=&r.conference{c.members.iter().map(|id|(*id,r.participants.get(id))).collect::<Vec<_>>()}else{r.participants.iter().map(|(id,p)|(*id,Some(p))).collect::<Vec<_>>()};rows.sort_by(|(_,a),(_,b)|b.and_then(|p|p["order"].as_str()).unwrap_or("").cmp(a.and_then(|p|p["order"].as_str()).unwrap_or("")));rows}
 unsafe fn draw_frame(dc:HDC,f:&data::VideoFrame,r:RECT){let w=r.right-r.left;let h=r.bottom-r.top;if w<=0||h<=0||f.width==0||f.height==0{return}let (dw,dh)=if i64::from(w)*i64::from(f.height)>i64::from(h)*i64::from(f.width){((i64::from(h)*i64::from(f.width)/i64::from(f.height))as i32,h)}else{(w,(i64::from(w)*i64::from(f.height)/i64::from(f.width))as i32)};let info=BITMAPINFO{bmiHeader:BITMAPINFOHEADER{biSize:std::mem::size_of::<BITMAPINFOHEADER>()as u32,biWidth:f.width as i32,biHeight:-(f.height as i32),biPlanes:1,biBitCount:32,biCompression:BI_RGB,..zeroed()},..zeroed()};SetStretchBltMode(dc,HALFTONE);StretchDIBits(dc,r.left+(w-dw)/2,r.top+(h-dh)/2,dw,dh,0,0,f.width as i32,f.height as i32,f.pixels.as_ptr().cast(),&info,DIB_RGB_COLORS,SRCCOPY);}
@@ -404,6 +479,7 @@ unsafe extern "system" fn call_child_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,
     use windows_sys::Win32::UI::Shell::{DefSubclassProc,RemoveWindowSubclass};
     let parent=GetParent(hwnd);
     match msg{
+        WM_KEYDOWN if matches!(wp as u16,0x4d|0x56|0x44)&&GetDlgCtrlID(hwnd)!=CALL_PARTICIPANTS as i32&&lp&(1<<30)==0&&GetKeyState(VK_CONTROL as i32)>=0=>SendMessageW(parent,msg,wp,lp),
         WM_KEYDOWN if wp as u16==VK_TAB=>{let backwards=windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(VK_SHIFT as i32)<0;if let Some(app)=(GetWindowLongPtrW(parent,GWLP_USERDATA)as *const App).as_ref(){app.focus_next_call_control(parent,hwnd,backwards);}0},
         WM_KEYDOWN if wp as u16==VK_ESCAPE=>{ShowWindow(parent,SW_HIDE);0},
         WM_CHAR if matches!(wp as u16,9|13|27)=>0,
@@ -417,6 +493,8 @@ unsafe extern "system" fn call_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
  let ptr=GetWindowLongPtrW(hwnd,GWLP_USERDATA)as *const App;let Some(app)=ptr.as_ref()else{return DefWindowProcW(hwnd,msg,wp,lp)};
  match msg{
     WM_PAINT=>{let mut p:PAINTSTRUCT=zeroed();let dc=BeginPaint(hwnd,&mut p);app.render_call(hwnd,dc);EndPaint(hwnd,&p);0},
+    WM_PRINTCLIENT=>{app.render_call(hwnd,wp as HDC);0},
+    WM_DRAWITEM=>surface::draw_participant(app,lp),
     WM_ERASEBKGND=>1,
     WM_GETMINMAXINFO=>{let m=&mut*(lp as *mut MINMAXINFO);let d=GetDpiForWindow(hwnd).max(96)as i32;m.ptMinTrackSize=POINT{x:scale(515,d),y:scale(470,d)};0},
     WM_SIZE=>{if app.calls.try_borrow().is_ok_and(|s|s.window==hwnd){app.sync_call_controls(hwnd);}InvalidateRect(hwnd,null(),0);0},
@@ -436,6 +514,7 @@ unsafe extern "system" fn call_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
 
 #[cfg(test)]mod screen_share_tests{use super::*;#[test]fn presentation_payload_exact_ssrc(){assert_eq!(share_payload(r#"{"ufrag":"a","pwd":"b","ssrc":-1}"#),Some(-1));assert_eq!(share_payload(r#"{"ufrag":"a","pwd":"b","ssrc":4294967295}"#),None);assert_eq!(share_payload(r#"{"ssrc":1}"#),None);}#[test]fn stopped_before_late_reply_is_not_finished(){let mut x=ScreenShare::new(1,None);x.stopping=true;x.native_done=true;x.td_pending=true;assert!(!x.finished());x.td_pending=false;x.td_joined=true;assert!(!x.finished());x.td_ending=true;assert!(!x.finished());x.td_ending=false;x.td_joined=false;assert!(x.finished());}}
 
+#[cfg(test)]#[path="calls_window_tests.rs"]mod window_tests;
 #[cfg(test)]mod call_ui_tests{
  use super::*;
  #[test]
@@ -445,16 +524,17 @@ unsafe extern "system" fn call_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
     let (session,_commands,_events)=crate::network::memory_session();let profile=session.profile.clone();app.session.replace(Some(session));
     {let mut m=app.model.borrow_mut();m.ready=true;m.connected=true;m.me=101;m.bot=false;m.demo=false;m.stream=false;m.users.insert(202,"Участник 202".into());}
     let mut room=Room::new(-42);room.id=Some(7);room.mode=1;room.info=json!({"is_joined":true,"can_enable_video":true,"participant_count":1});room.participants.insert(202,json!({"participant_id":{"@type":"messageSenderUser","user_id":202},"order":"1","is_speaking":true}));
-    let mut a=Active::new(profile,Target::Room(room),Phase::Connected);a.device_pending=Some(3);a.share=Some(ScreenShare::new(4,None));app.calls.borrow_mut().call=Some(a);
+    let mut a=Active::new(profile,Target::Room(room),Phase::Connected);a.device_ui.pending=Some(devices_ui::Request::Catalog(3,None));a.share=Some(ScreenShare::new(4,None));app.calls.borrow_mut().call=Some(a);
     let inst=GetModuleHandleW(null());let cls=w!("HadalCallNativeTest");let wc=WNDCLASSW{lpfnWndProc:Some(call_proc),hInstance:inst,lpszClassName:cls,..zeroed()};assert_ne!(RegisterClassW(&wc),0);
     let hwnd=CreateWindowExW(WS_EX_TOOLWINDOW,cls,w!("Hadal · тест"),WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,0,0,640,520,app.hwnd,null_mut(),inst,(&*app as *const App).cast());assert!(!hwnd.is_null());assert_eq!(IsWindowVisible(hwnd),0);app.calls.borrow_mut().window=hwnd;assert!(app.create_call_controls(hwnd));app.sync_call_controls(hwnd);
     let label=|id:usize|{let h=GetDlgItem(hwnd,id as i32);let mut buf=[0u16;128];let n=GetWindowTextW(h,buf.as_mut_ptr(),buf.len()as i32);String::from_utf16_lossy(&buf[..n.max(0)as usize])};
-    let button=GetDlgItem(hwnd,9);let mut cls_buf=[0u16;32];let n=GetClassNameW(button,cls_buf.as_mut_ptr(),32);assert_eq!(String::from_utf16_lossy(&cls_buf[..n as usize]).to_ascii_lowercase(),"button");assert_eq!(label(9),"Стоп экран");assert_ne!(GetWindowLongPtrW(button,GWL_STYLE)as u32&WS_TABSTOP,0);assert_eq!(windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(GetDlgItem(hwnd,7)),0);
+    let button=GetDlgItem(hwnd,9);let mut cls_buf=[0u16;32];let n=GetClassNameW(button,cls_buf.as_mut_ptr(),32);assert_eq!(String::from_utf16_lossy(&cls_buf[..n as usize]).to_ascii_lowercase(),"button");assert_eq!(label(9),"Остановить показ");assert_ne!(GetWindowLongPtrW(button,GWL_STYLE)as u32&WS_TABSTOP,0);assert_eq!(windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(GetDlgItem(hwnd,7)),0);
     let list=GetDlgItem(hwnd,CALL_PARTICIPANTS as i32);assert_eq!(SendMessageW(list,LB_GETCOUNT,0,0),2);SendMessageW(list,LB_SETCURSEL,1,0);SendMessageW(hwnd,WM_COMMAND,CALL_PARTICIPANTS|((LBN_SELCHANGE as usize)<<16),list as isize);
     assert!(matches!(&app.calls.borrow().call.as_ref().unwrap().target,Target::Room(r) if r.focus_owner==Some(202)));assert_eq!(IsWindowVisible(hwnd),0);
     let dc=GetDC(hwnd);let mem=CreateCompatibleDC(dc);let rc=client(hwnd);let bm=CreateCompatibleBitmap(dc,rc.right,rc.bottom);let old=SelectObject(mem,bm);
     for choice in [1,2]{crate::visual_system::refresh(choice);app.render_call(hwnd,mem);assert_eq!(GetPixel(mem,1,1),rgb(view::theme().base));}
     SelectObject(mem,old);DeleteObject(bm);DeleteDC(mem);ReleaseDC(hwnd,dc);crate::visual_system::refresh_current();
+    window_tests::verify(&app,hwnd);
     // No StartCapture, device allocation, network or foreground activation.
     assert_ne!(DestroyWindow(hwnd),0);app.calls.borrow_mut().call=None;assert_ne!(DestroyWindow(app.hwnd),0);
  }}

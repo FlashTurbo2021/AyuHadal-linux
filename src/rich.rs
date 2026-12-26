@@ -120,7 +120,14 @@ impl App {
             row(21,"Вырезать · Ctrl+X",selected),row(22,"Копировать · Ctrl+C",selected),
             row(24,"Вставить · Ctrl+V",true),row(23,"Удалить",selected),row(26,"Выделить всё · Ctrl+A",true),
             row(0,"",false),row(27,"Вставить как код…",true),row(28,"Сниппеты…",true),row(29,"Помощь с выделенным текстом…",selected)];
-        let quick=if selected{
+        let article=self.article_mode();
+        if self.markdown_available() {
+            rows.push(row(31,if article{"Открыть статью · Markdown…"}else{"Статья · Markdown…"},true));
+        }
+        if article&&self.ui.borrow().edit.is_none()&&!self.ui.borrow().format[crate::rich_message::KEEP].is_array(){
+            rows.push(row(32,"Вернуть обычный текст",true));
+        }
+        let quick=if selected&&!article{
             let (_,styles)=self.style_rows(100);
             let quick=[(101,"B"),(102,"I"),(103,"U"),(105,"S"),(104,"••")].into_iter().filter_map(|(id,glyph)|
                 styles.iter().find(|r|r.id==id&&r.enabled).map(|r|(id,glyph,r.label.clone(),r.checked))).collect::<Vec<_>>();
@@ -134,7 +141,7 @@ impl App {
         self.busy.set(was_busy||self.locked.get());
         if n==0||self.locked.get()||self.profile()!=profile||self.model.borrow().current_id()!=chat||self.current_topic_target()!=topic||get_text(self.editor)!=text||!self.show_editor()||editor_art::is_composing(){return}
         SetFocus(self.editor);SendMessageW(self.editor,EM_SETSEL,a as usize,b as isize);
-        match n {20=>{SendMessageW(self.editor,WM_UNDO,0,0);},21=>{SendMessageW(self.editor,WM_CUT,0,0);},22=>{SendMessageW(self.editor,WM_COPY,0,0);},23=>{SendMessageW(self.editor,WM_CLEAR,0,0);},24=>{SendMessageW(self.editor,WM_PASTE,0,0);},26=>{SendMessageW(self.editor,EM_SETSEL,0,-1);},27=>self.paste_as_code(),28=>self.snippet_menu(false),29=>self.work_help_selection(),30=>self.format_menu(),101..=112=>self.format_choice(n-100),_=>{}}
+        match n {20=>{SendMessageW(self.editor,WM_UNDO,0,0);},21=>{SendMessageW(self.editor,WM_CUT,0,0);},22=>{SendMessageW(self.editor,WM_COPY,0,0);},23=>{SendMessageW(self.editor,WM_CLEAR,0,0);},24=>{SendMessageW(self.editor,WM_PASTE,0,0);},26=>{SendMessageW(self.editor,EM_SETSEL,0,-1);},27=>self.paste_as_code(),28=>self.snippet_menu(false),29=>self.work_help_selection(),30=>self.format_menu(),31=>self.open_markdown_editor(),32=>self.plain_draft(),101..=112=>self.format_choice(n-100),_=>{}}
         InvalidateRect(self.editor,null(),0);
     }
     pub(crate) unsafe fn normalized_style_selection(&self)->(String,std::ops::Range<usize>){
@@ -186,6 +193,7 @@ impl App {
         (text,rows)
     }
     pub unsafe fn format_menu(&self) {
+        if self.article_mode(){self.open_markdown_editor();return}
         if self.locked.get()||!self.show_editor()||editor_art::is_composing(){return}
         let (text,rows)=self.style_rows(0);
         let (mut a,mut b)=(0u32,0u32);
@@ -202,6 +210,7 @@ impl App {
         }
     }
     pub unsafe fn format_choice(&self,choice:usize) {
+        if self.article_mode(){self.open_markdown_editor();return}
         if editor_art::is_composing(){return}
         let (text,range)=self.normalized_style_selection();
         if range.is_empty(){return}

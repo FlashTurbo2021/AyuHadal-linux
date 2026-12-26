@@ -29,6 +29,7 @@ impl<W:Write> Write for Encoder<'_,W>{
 struct Decoder<R:Read>{input:R,base:String,nonce:[u8;16],ordinal:u64,total:usize,short:bool,done:bool,plain:Option<ProtectedBuffer>,pos:usize,cipher:Vec<u8>}
 impl<R:Read> Decoder<R>{
  fn new(mut input:R,base:&str)->io::Result<Self>{let mut nonce=[0u8;16];input.read_exact(&mut nonce)?;Ok(Self{input,base:base.to_owned(),nonce,ordinal:0,total:0,short:false,done:false,plain:None,pos:0,cipher:vec![]})}
+ #[cold]
  fn next(&mut self)->io::Result<()>{
     self.plain.take();self.pos=0;let mut h=[0u8;5];self.input.read_exact(&mut h)?;let kind=h[0];let len=u32::from_le_bytes(h[1..].try_into().unwrap())as usize;
     if kind>1||len==0||len>CHUNK+EXTRA||self.ordinal as usize>=MAX_RECORDS{return Err(invalid())}
@@ -38,7 +39,26 @@ impl<R:Read> Decoder<R>{
     self.short=n<CHUNK;self.total+=n;self.ordinal+=1;self.plain=Some(plain);Ok(())
  }
 }
-impl<R:Read> Read for Decoder<R>{fn read(&mut self,dst:&mut [u8])->io::Result<usize>{if dst.is_empty()||self.done{return Ok(0)}if self.plain.as_ref().is_none_or(|b|self.pos==b.bytes().len()){self.next()?;}if self.done{return Ok(0)}let b=self.plain.as_ref().ok_or_else(invalid)?.bytes();let n=(b.len()-self.pos).min(dst.len());dst[..n].copy_from_slice(&b[self.pos..self.pos+n]);self.pos+=n;Ok(n)}}
+impl<R:Read> Read for Decoder<R>{
+ #[inline]
+ fn read(&mut self,dst:&mut [u8])->io::Result<usize>{
+    if dst.is_empty() || self.done{return Ok(0)}
+    if self.plain.as_ref().is_none_or(|b|self.pos==b.bytes().len()){self.next()?;}
+    if self.done{return Ok(0)}
+    let b=self.plain.as_ref().ok_or_else(invalid)?.bytes();
+    // serde_json reads single bytes on the hot path. Keep the existing DPAPI
+    // block as the only read buffer and never allocate a second archive.
+    if dst.len()==1 {
+        dst[0]=b[self.pos];
+        self.pos+=1;
+        return Ok(1)
+    }
+    let n=(b.len()-self.pos).min(dst.len());
+    dst[..n].copy_from_slice(&b[self.pos..self.pos+n]);
+    self.pos+=n;
+    Ok(n)
+ }
+}
 pub(super) fn write_file(path:&Path,base:&str,write:impl FnOnce(&mut dyn Write)->io::Result<()>)->Result<()>{publish_with(path,|file|{let mut writer=Encoder::new(file,base)?;write(&mut writer)?;writer.finish()})}
 pub(super) fn read_file(path:&Path,base:&str)->Result<Value>{
  let mut file=OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).map_err(|_|PROFILE_ERROR)?;let meta=file.metadata().map_err(|_|PROFILE_ERROR)?;

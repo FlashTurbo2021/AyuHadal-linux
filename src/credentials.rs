@@ -1,35 +1,25 @@
-//! Per-user, non-roaming app credentials for Windows. No secret in arguments or logs.
+//! Official packages carry one app identity. Source builds can provision a local one.
+#[path = "app_record.rs"]
+mod record;
+#[cfg(not(hadal_identity))]
+#[path = "app_vault.rs"]
+mod vault;
+#[cfg(any(test, hadal_identity))]
+#[path = "identity_cipher.rs"]
+mod cipher;
+pub const BUNDLED: bool = cfg!(hadal_identity);
 use std::{
     fs::File,
     io::{IsTerminal, Read},
     os::windows::io::{AsRawHandle, BorrowedHandle},
-    ptr::{null, null_mut},
-    sync::atomic::{compiler_fence, Ordering},
+    ptr::null,
 };
 use windows_sys::{
     core::w,
     Win32::{Foundation::*, Security::Credentials::*, System::Threading::CreateMutexW},
 };
 
-const TARGET: *const u16 = w!("Hadal/TelegramApi/v1");
-const LEGACY: *const u16 = w!("Ferrum/TelegramApi/v1");
-const MAX_LEN: usize = 10 + 1 + 32;
-
-fn wipe(bytes: &mut [u8]) {
-    for b in bytes {
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-
-// Keep the bytes in one fixed allocation, including during moves and error returns.
-struct Secret(Box<[u8; MAX_LEN + 3]>);
-
-impl Drop for Secret {
-    fn drop(&mut self) {
-        wipe(&mut self.0[..]);
-    }
-}
+use record::{Secret, MAX_LEN, TARGET};
 
 pub struct Credentials {
     pub api_id: i32,
@@ -63,36 +53,22 @@ fn validate(bytes: &[u8]) -> Result<i32, u32> {
 }
 
 pub fn read() -> Result<Credentials, u32> {
-    let mut raw = null_mut();
-    let mut data = Secret(Box::new([0; MAX_LEN + 3]));
-    let len;
-    unsafe {
-        if CredReadW(TARGET, CRED_TYPE_GENERIC, 0, &mut raw) == 0
-            && (GetLastError() != ERROR_NOT_FOUND
-                || CredReadW(LEGACY, CRED_TYPE_GENERIC, 0, &mut raw) == 0)
-        {
-            return Err(GetLastError());
-        }
-        let entry = &*raw;
-        len = entry.CredentialBlobSize as usize;
-        if !entry.CredentialBlob.is_null() && len != 0 {
-            let bytes = std::slice::from_raw_parts_mut(entry.CredentialBlob, len);
-            if len <= MAX_LEN {
-                data.0[..len].copy_from_slice(bytes);
-            }
-            wipe(bytes);
-        }
-        CredFree(raw.cast());
-    }
-    if len > MAX_LEN {
-        return Err(ERROR_INVALID_DATA);
-    }
+    #[cfg(hadal_identity)]
+    let (data, len) = {
+        let key = include_bytes!(concat!(env!("OUT_DIR"), "/app.key"));
+        let sealed = include_bytes!(concat!(env!("OUT_DIR"), "/app.bin"));
+        let (data, len) = cipher::open(key,sealed).ok_or(ERROR_INVALID_DATA)?;
+        if !cipher::approved(&data.0[..len]) { return Err(ERROR_INVALID_DATA); }
+        (data, len)
+    };
+    #[cfg(not(hadal_identity))]
+    let (data, len) = vault::local()?;
     let api_id = validate(&data.0[..len])?;
     Ok(Credentials { api_id, data, len })
 }
 
 pub fn exists() -> bool {
-    read().is_ok()
+    BUNDLED || read().is_ok()
 }
 
 struct ProvisionLock(HANDLE);
@@ -106,6 +82,7 @@ impl Drop for ProvisionLock {
 /// One ASCII record on redirected stdin, optionally followed by LF or CRLF, then EOF.
 /// A preexisting or unreadable record is never replaced by this provisioning path.
 pub fn provision_from_stdin() -> Result<(), u32> {
+    if BUNDLED { return Err(ERROR_ALREADY_EXISTS); }
     let stdin = std::io::stdin();
     let raw = stdin.as_raw_handle();
     if raw.is_null() || raw == INVALID_HANDLE_VALUE || stdin.is_terminal() {
@@ -139,6 +116,7 @@ pub fn provision_from_stdin() -> Result<(), u32> {
 /// GUI provisioning uses the same validated fixed-size secret and create-only
 /// credential store as stdin provisioning. Contents are never command arguments.
 pub fn provision_pair(id:&str, hash:&str)->Result<(),u32>{
+    if BUNDLED { return Err(ERROR_ALREADY_EXISTS); }
     let id=id.trim();
     let hash=hash.trim();
     let n=id.len().checked_add(1).and_then(|n|n.checked_add(hash.len())).ok_or(ERROR_INVALID_DATA)?;
@@ -193,6 +171,15 @@ fn save_record(line:&mut Secret,n:usize)->Result<(),u32>{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(hadal_identity)]
+    fn publisher_build_uses_one_read_only_application() {
+        let a = read().unwrap();
+        let b = read().unwrap();
+        assert!(a.api_id > 0 && a.api_id == b.api_id && a.api_hash() == b.api_hash());
+        assert_eq!(provision_pair("1", &"ab".repeat(16)), Err(ERROR_ALREADY_EXISTS));
+    }
 
     #[test]
     fn validates_synthetic_records_without_access_to_the_windows_store() {

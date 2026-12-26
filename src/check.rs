@@ -17,12 +17,15 @@ unsafe fn gdi_count() -> u32 {
     GetGuiResources(-1isize as HANDLE, 0)
 }
 
-unsafe fn frame(a: &App, name: &str) {
+pub(crate) unsafe fn frame(a: &App, name: &str) {
     eprintln!("fixture frame: {name}");
     offscreen(a, |dc, w, h| {
         let Some(dir) = std::env::var_os("HADAL_TEST_FRAMES") else {
             return;
         };
+        if name == "Hadal-Folder-Icons" {
+            popup::draw_folders_for_test(dc,a.geo.get().dpi);
+        }
         if name == "Hadal-Menu" {
             popup::draw_for_test(dc, a.geo.get().dpi, 766, 175);
         }
@@ -155,14 +158,18 @@ fn win32_scenario() {
         a.reset_model("", false, true);
         frame(&a, "waves");
         SetWindowTextW(a.editor, w!("Текст до настроек"));
-        let g = a.geo.get();
         a.click(crate::sidebar_layout::RAIL/2,28);
         assert!(a.panel.open() && !a.show_editor());
         frame(&a, "Hadal-Settings");
-        a.click(80, 86 + 3 * 46 + 12);
+        let open_section = |id| {
+            let [x, y, w, h] = a.accessible_settings().into_iter()
+                .find(|row| row.0 == id).expect("visible section").2;
+            a.click(x + w / 2, y + h / 2);
+        };
+        open_section(3);
         assert_eq!(a.panel.tab.get(),3);
         frame(&a, "Hadal-Downloads");
-        a.click(80, 86 + 5 * 46 + 12);
+        open_section(5);
         assert_eq!(a.panel.tab.get(),5);
         frame(&a, "Hadal-About");
         a.key(VK_ESCAPE, a.hwnd);
@@ -318,6 +325,9 @@ fn win32_scenario() {
     }
 }
 
+#[path = "check/build3.rs"]
+mod build3;
+
 // Render a short preview only if the optional export path is provided.
 // The first two frames exercise the incremental painting path even on CI.
 unsafe fn check_motion(a: &App) {
@@ -441,6 +451,7 @@ unsafe fn check_motion(a: &App) {
 #[ignore = "manual pre-authentication test with isolated storage"]
 fn preauth_profiles() {
     use std::time::{Duration, Instant};
+    HEADLESS_TEST.with(|v| v.set(true));
     let isolated = std::env::var_os("HADAL_TEST_DIR").expect("isolated test directory");
     let test_root = std::path::PathBuf::from(&isolated);
     assert!(test_root.is_absolute() && !test_root.exists());
@@ -1054,21 +1065,21 @@ unsafe fn navigation_scenario(a: &App) {
         .send(json!({"@type":"forumTopics","topics":rows,"@extra":list["@extra"]}))
         .unwrap();
     drain_fixture(a);
-    a.click(crate::sidebar_layout::RAIL+32, TOP+navigation::TOPIC_ROW+10);
+    a.click(crate::sidebar_layout::RAIL+32, TOP+navigation::topic_row_height()+10);
     let get = commands
         .try_iter()
         .find(|q| q["@type"] == "getForumTopicHistory")
         .unwrap();
     assert_eq!(get["forum_topic_id"], 2);
     a.update_input(&accounts::wide("Черновик темы"));
-    a.click(crate::sidebar_layout::RAIL+30, TOP+2*navigation::TOPIC_ROW+15);
+    a.click(crate::sidebar_layout::RAIL+30, TOP+2*navigation::topic_row_height()+15);
     assert_eq!(a.current_topic(), 3);
     assert!(get_text(a.editor).is_empty());
     let stale = commands
         .try_iter()
         .find(|q| q["@type"] == "getForumTopicHistory")
         .unwrap();
-    a.click(crate::sidebar_layout::RAIL+32, TOP+navigation::TOPIC_ROW+10);
+    a.click(crate::sidebar_layout::RAIL+32, TOP+navigation::topic_row_height()+10);
     assert_eq!(get_text(a.editor), "Черновик темы");
     let requests=commands.try_iter().collect::<Vec<_>>();
     let get=requests.iter().find(|q|q["@type"]=="getForumTopicHistory").unwrap();
@@ -1457,7 +1468,7 @@ fn native_channel_owner_and_member_profile_cards(){
             assert_eq!(m.folders.unread_chats(-1),Some(5));
         }
         a.account_event(&serde_json::json!({"@type":"updateConnectionState","state":{"@type":"connectionStateReady"}}));
-        a.relayout();frame(&a,"account-rail-online");
+        a.relayout();frame(&a,"account-rail-online");frame(&a,"Hadal-Folder-Icons");
         let g=a.geo.get();let [x,y,w,_]=crate::sidebar_layout::account(g);let dot_x=x+(w-30)/2+28;
         offscreen(&a,|dc,_,_|{assert_eq!(GetPixel(dc,g.s(dot_x),g.s(y+32)),rgb(0x71cf9a),"online rail dot is painted with actual connection state");});
         // Clicking the real rail and archive row changes the real Model list,

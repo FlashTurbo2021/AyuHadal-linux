@@ -21,6 +21,35 @@ fn clipped([x,y,w,h]:Rect,bottom:i32)->Option<Rect>{
     (w>0&&end>top).then_some([x,top,w,end-top])
 }
 fn label(v:&Value)->String{let s=data::text(&v["text"]);crate::rich_layout::masked(s,v)}
+
+// A modal guard may run on every keystroke. Recheck one exact cell without
+// materializing (and cloning) all the other rows in the bot's keyboard.
+fn matches_reply_button(markup:&Value,b:&data::Button) -> bool {
+    if data::tag(markup)!="replyMarkupShowKeyboard" || b.row>=100 || b.col>=32 || b.label.is_empty() {
+        return false;
+    }
+    let cell = &markup["rows"][b.row][b.col];
+    cell["text"].as_str()==Some(b.label.as_str()) && cell["type"]==b.kind &&
+        b.label.encode_utf16().take(4097).count()<=4096
+}
+#[test]
+fn manual_location_request_stays_bound_to_the_same_keyboard_cell() {
+    let markup = json!({"@type":"replyMarkupShowKeyboard","rows":[[],[
+        {"text":"Текст","type":{"@type":"keyboardButtonTypeText"}},
+        {"text":"Точка","type":{"@type":"keyboardButtonTypeRequestLocation"}}
+    ]]});
+    let b = data::button(&markup,false,1,1).unwrap();
+    assert!(matches_reply_button(&markup,&b));
+    for (field,new_value) in [("text",json!("Другая")),("type",json!({"@type":"keyboardButtonTypeText"}))] {
+        let mut updated = markup.clone();
+        updated["rows"][1][1][field] = new_value;
+        assert!(!matches_reply_button(&updated,&b));
+    }
+    let mut moved=markup.clone();
+    moved["rows"][1].as_array_mut().unwrap().remove(0);
+    assert!(!matches_reply_button(&moved,&b));
+    assert!(!matches_reply_button(&Value::Null,&b));
+}
 #[derive(Clone,Debug)]
 pub enum Action {
     Inline(data::Button), PollOption(i32,String), PollSubmit, PollReset, PollExplanation, PollVoters,
@@ -150,7 +179,7 @@ mod inline_grid{
         let hwnd=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,class,w!("Результаты inline-бота"),WS_POPUP,anchor.x,anchor.y,1,1,app.hwnd,null_mut(),instance,null());if hwnd.is_null(){return 0}
         let dpi=GetDpiForWindow(hwnd).max(96)as i32;let margin=scale(5,dpi);let w=((work.right-work.left-2*margin)*96/dpi).min(476);let maxh=((work.bottom-work.top-2*margin)*96/dpi).min(500);if w<170||maxh<120{DestroyWindow(hwnd);return 0}
         let layout=build(&pages.borrow(),w);if layout.slots.is_empty(){DestroyWindow(hwnd);return 0}
-        let h=maxh.min(if pages.borrow().next.is_some(){maxh}else{layout.full.max(72)});let g=Geo{w,h,dpi,side:0,extra:0,channel_width:0};let menu=Menu{app,session,pages,g,fonts:Fonts::new(dpi),layout:RefCell::new(layout),scroll:Cell::new(0),hot:Cell::new(NONE),closed:Cell::new(false)};
+        let h=maxh.min(if pages.borrow().next.is_some(){maxh}else{layout.full.max(72)});let g=Geo{w,h,dpi,side:0,extra:0,channel_width:0,counter:0};let menu=Menu{app,session,pages,g,fonts:Fonts::new(dpi),layout:RefCell::new(layout),scroll:Cell::new(0),hot:Cell::new(NONE),closed:Cell::new(false)};
         let width=g.s(w);let height=g.s(h);let left=anchor.x.clamp(work.left+margin,(work.right-margin-width).max(work.left+margin));let top=(anchor.y-height-g.s(5)).clamp(work.top+margin,(work.bottom-margin-height).max(work.top+margin));
         let d=g.s(18);let region=CreateRoundRectRgn(0,0,width+1,height+1,d,d);if !region.is_null()&&SetWindowRgn(hwnd,region,0)==0{DeleteObject(region);}
         SetWindowLongPtrW(hwnd,GWLP_USERDATA,(&menu as *const Menu)as isize);
@@ -720,8 +749,41 @@ impl App {
             self.social_message(chat,id).and_then(|m|data::button(&m.format["markup"],true,b.row,b.col)).as_ref()==Some(b)
         }else if self.social_current(chat,0){
             let m=self.model.borrow();
-            m.selected().filter(|c|c.reply_keyboard_id==id).and_then(|c|data::button(&c.reply_keyboard,false,b.row,b.col)).as_ref()==Some(b)
+            m.selected().is_some_and(|c|c.reply_keyboard_id==id && matches_reply_button(&c.reply_keyboard,b))
         }else{false}
+    }
+    /// Manual location sharing has no dependency on the Windows location
+    /// provider. The visible button (if any) and the destination must survive
+    /// both dialogs. Only the exact coordinates in the review may be used.
+    pub(crate) unsafe fn confirmed_coordinates(&self, chat:i64, topic:i32, button:Option<(i64,&data::Button)>) -> Option<(i32,i32)> {
+        let epoch = self.account_ui.session_epoch();
+        let sender = self.model.borrow().selected()?.reply_keyboard_sender;
+        let allowed = || {
+            if self.locked.get() || self.account_ui.session_epoch() != epoch || self.current_topic() != topic {
+                return false;
+            }
+            let m = self.model.borrow();
+            m.ready && !m.demo && !m.stream && m.current_id() == Some(chat) && m.may_send(m.active) &&
+                button.is_none_or(|(id,b)| !m.bot && sender > 0 && m.selected().is_some_and(|c|
+                    c.reply_keyboard_sender == sender && c.reply_keyboard_id == id && matches_reply_button(&c.reply_keyboard,b)))
+        };
+        if self.busy.get() || !allowed() { return None; }
+        self.busy.set(true);
+        let point = accounts::coordinate_fields(self.hwnd,&allowed);
+        self.busy.set(self.locked.get());
+        let (lat,lon) = point?;
+        if !allowed() { return None; }
+        let title = self.model.borrow().selected().map(|c| notice_data::safe_text(&c.name,80))?;
+        let title = if title.trim().is_empty() { format!("Чат {chat}") } else { title };
+        let heading = if button.is_some() { "Передать координаты боту?" } else { "Поделиться координатами?" };
+        let bot = if button.is_some() { format!("\nID бота · {sender}") } else { String::new() };
+        let mut detail = format!("Получатель · {title}{bot}\n\nШирота   {:.6}°\nДолгота   {:.6}°\n\nБудет отправлена одна точка без обновлений.",
+            lat as f64/1e6,lon as f64/1e6);
+        self.busy.set(true);
+        let approved = modal::guarded_confirm(self.hwnd,heading,&detail,"Отправить",&allowed);
+        self.busy.set(self.locked.get());
+        config::wipe(&mut detail);
+        (approved && allowed()).then_some((lat,lon))
     }
     unsafe fn social_button(&self,chat:i64,msg:&Message,b:&data::Button,inline:bool){
         if self.model.borrow().bot||data::disabled(b)||!self.button_current(chat,msg.id,b,inline){return}
@@ -803,14 +865,10 @@ impl App {
                 }
             }
             "keyboardButtonTypeRequestLocation"=>{
-                if let Some(input)=self.social_prompt("Поделиться геопозицией","Введи широту и долготу через пробел (например, 55.75 37.61). Твою текущую геопозицию Hadal не определяет.",false,100){
-                    let pair=input.split_whitespace().map(str::parse::<f64>).collect::<Result<Vec<_>,_>>();
-                    if let Ok(p)=pair{if p.len()==2&&(-90.0..=90.0).contains(&p[0])&&(-180.0..=180.0).contains(&p[1]){
-                        if self.button_current(chat,id,b,false)&&self.approve("Передать координаты боту?",&format!("{} {}",p[0],p[1]),"Отправить")&&self.button_current(chat,id,b,false){
-                            self.social_send_content(chat,json!({"@type":"inputMessageLocation","location":{"@type":"location","latitude":p[0],"longitude":p[1],"horizontal_accuracy":0.0}}),None,false);
-                        }return
-                    }}
-                    self.alert("Некорректные координаты.");
+                if let Some((lat,lon)) = self.confirmed_coordinates(chat,self.current_topic(),Some((id,b))) {
+                    self.social_send_content(chat,json!({"@type":"inputMessageLocation","location":{
+                        "@type":"location","latitude":lat as f64/1e6,"longitude":lon as f64/1e6,"horizontal_accuracy":0.0
+                    }}),None,false);
                 }
             }
             "keyboardButtonTypeRequestUsers"|"keyboardButtonTypeRequestChat"=>self.share_to_bot(chat,id,b),
@@ -869,9 +927,15 @@ impl App {
     }
     unsafe fn social_web_app(&self,chat:i64,bot:i64,url:&str,inline:bool,id:i64,label:&str){
         if self.open_mini_link(url){return}
-        if bot<=0||!url.starts_with("https://")||!data::safe_url(url){self.alert("Недопустимое веб-приложение.");return}
+        let Some(origin) = crate::fix_data::mini_origin(url).filter(|_| bot>0 && data::safe_url(url)) else {
+            self.alert("Недопустимый адрес мини-приложения.");
+            return;
+        };
+        let epoch=self.account_ui.session_epoch();
         let topic=self.current_topic();
-        if !self.approve("Открыть веб-приложение бота?",&format!("{url}\nПриложение откроется во встроенном окне Hadal."),"Открыть")||!self.social_current(chat,0)||self.current_topic()!=topic{return}
+        let details=format!("ID бота · {bot}\nСайт · {origin}\n\nМини-приложение откроется в отдельном окне Hadal.");
+        if !self.social_current(chat,0) || !self.approve("Открыть мини-приложение?",&details,"Открыть") ||
+            self.account_ui.session_epoch()!=epoch || !self.social_current(chat,0) || self.current_topic()!=topic {return}
         let expected=if inline{"inlineKeyboardButtonTypeWebApp"}else{"keyboardButtonTypeWebApp"};
         let valid=if id==0{self.model.borrow().selected().is_some_and(|c|c.peer_user==bot)}else if inline{
             self.social_message(chat,id).is_some_and(|m|m.sender==bot&&data::buttons(&m.format["markup"],true).iter().flatten().any(|b|data::tag(&b.kind)==expected&&data::text(&b.kind["url"])==url&&b.label==label))
@@ -892,7 +956,6 @@ impl App {
     unsafe fn social_send(&self,chat:i64,mut q:Value,reply:Option<i64>,clear:bool)->bool{
         if !self.social_current(chat,0)||!self.model.borrow().can_write(){return false}
         if !self.send_mode_valid(){self.alert("Время запланированной отправки прошло.");return false}
-        self.apply_send_mode(&mut q);
         if !self.validate_reply_quote(){return false}
         let target=match self.composition_target(chat,reply){Ok(t)=>t,Err(e)=>{self.alert(&e);return false}};
         let mut book=self.book.borrow_mut();
@@ -900,6 +963,7 @@ impl App {
         let seq=match book.allocate(chat,None,recovery){Ok(n)=>n,Err(e)=>{drop(book);self.alert(&e);return false}};
         book.set_topic(seq,self.current_topic());drop(book);
         q["@extra"]=json!({"op":"send","seq":seq,"chat":chat,"sticker":recovery.is_empty()});
+        self.apply_send_mode(&mut q);
         self.bind_topic(&mut q);if let Some(id)=reply{self.bind_reply(&mut q,id);self.book.borrow_mut().reply(seq,id);}
         q["topic_id"]=target.clone();{let mut book=self.book.borrow_mut();if let Some(payload)=q.as_object_mut().and_then(|m|m.remove("_hadal_inline_recovery")){let mut fmt=self.ui.borrow().format.clone();fmt["_hadal_remote"]=payload;book.format(seq,fmt);}book.destination(seq,chat,self.current_topic(),&target);}
         if !self.send(q){self.book.borrow_mut().cancel(seq);self.alert("Telegram недоступен.");return false}

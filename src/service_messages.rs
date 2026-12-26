@@ -165,7 +165,7 @@ pub fn describe(v:&Value)->Option<Special>{
         "messageStakeDice"=>rare("Игровое сообщение со ставкой"),
         "messageStory"=>rare("История Telegram"),
         "messageWidget"=>rare("Интерактивный виджет · безопасный просмотр недоступен"),
-        "messageRichMessage"=>rare("Расширенное сообщение Telegram"),
+        "messageRichMessage"=>return None,
         "messagePaidMedia"=>rare("Платное медиавложение"),
         "messageInvoice"=>rare("Счёт Telegram"),
         "messagePaymentSuccessful"|"messagePaymentSuccessfulBot"=>svc("Платёж выполнен"),

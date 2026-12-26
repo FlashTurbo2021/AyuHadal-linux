@@ -6,7 +6,7 @@ use std::collections::HashMap;
 pub const OPEN: u32 = WM_APP + 191;
 pub const TIMER: usize = crate::timer_ids::NOTICE;
 
-pub use crate::notice_data::{auth,Prefs};
+pub use crate::notice_data::Prefs;
 pub fn preview(chat:i64,text:&str)->String{
     crate::preview_privacy::redact(chat,0,text,text).chars().take(100).collect()
 }
@@ -27,12 +27,99 @@ impl Face {
         Self{background:Some(token),test:false,chat:0,topic:Topic::Main,quiet:false,target:Target{chat:0,message:0,topic:Topic::Main},generic:true,call:0,count,title,sender:String::new(),body:"Новое событие в другом аккаунте".into(),details:false,keys:vec![]}
     }
 }
+
+#[cfg(test)]
+mod quick_reply_tests {
+    use super::*;
+
+    fn pending(profile: String, topic: Topic) -> QuickReply {
+        QuickReply {
+            token: 11,
+            profile,
+            me: 71,
+            target: Target { chat: 91, message: 10007, topic },
+            phase: 1,
+            until: Instant::now()+Duration::from_secs(30),
+            text: Some("Ответ 👩‍💻\nещё строка".into()),
+            title: "Тест".into(),
+            chat_kind: String::new(),
+            allowed: true,
+        }
+    }
+
+    #[test]
+    fn exact_route_keeps_reply_topic_and_whole_text() {
+        let q = pending("one".into(), Topic::Forum(17));
+        let v = q.recovery().unwrap();
+        assert_eq!(v["text"], "Ответ 👩‍💻\nещё строка");
+        assert_eq!(v["topic"],17);
+        assert_eq!(v["reply"],10007);
+        let route = &v["format"]["_hadal_send_route"];
+        assert_eq!(route["display"],17);
+        assert_eq!(route["target"]["forum_topic_id"],17);
+        let thread = pending("one".into(), Topic::Thread(50001)).recovery().unwrap();
+        assert_eq!(thread["format"]["_hadal_send_route"]["target"]["message_thread_id"],50001);
+        assert!(pending("one".into(),Topic::Saved(22)).recovery().is_none());
+    }
+
+    #[test]
+    #[ignore="explicit hidden native session, no Telegram or clipboard access"]
+    fn lock_parks_a_confirmed_reply_once_in_its_own_profile_without_sending() {
+        unsafe {
+            let _apartment = accessibility::Apartment::new();
+            let _graphics = rich_layout::ThreadGraphics;
+            let a = crate::create().unwrap();
+            let (mut session, commands, _events) = network::memory_session();
+            session.profile.bot = false;
+            let profile = session.profile.id.clone();
+            a.session.replace(Some(session));
+            a.resume.borrow_mut().loaded = true;
+            a.model.borrow_mut().me = 71;
+            let event = json!({"@type":"chat","id":91,"type":{"@type":"chatTypePrivate"},
+                "has_protected_content":false,"message_auto_delete_time":0});
+            a.banner.rules.borrow_mut().event(&event, Instant::now());
+            a.banner.quick_reply.replace(Some(pending(profile.clone(), Topic::Main)));
+            assert!(a.quick_reply_snapshot().unwrap()["failed"].is_null());
+            a.locked.set(true);
+            a.interrupt_quick_reply();
+            a.interrupt_quick_reply();
+            a.banner.quick_reply.replace(Some(pending("different".into(), Topic::Main)));
+            a.interrupt_quick_reply();
+            a.banner.rules.borrow_mut().event(&json!({"@type":"updateChatHasProtectedContent",
+                "chat_id":91,"has_protected_content":true}),Instant::now());
+            a.banner.quick_reply.replace(Some(pending(profile, Topic::Main)));
+            a.interrupt_quick_reply();
+            assert!(a.quick_reply_snapshot().is_none());
+            assert_eq!(a.resume.borrow().recover.len(),1);
+            assert_eq!(a.resume.borrow().recover[0]["failed"],true);
+            assert!(a.resume.borrow().quick_unseen);
+            assert!(!commands.try_iter().any(|q|q["@type"]=="sendMessage"));
+            a.session.take();
+            DestroyWindow(a.hwnd);
+        }
+    }
+}
 struct PaintData{owner:HWND,token:usize,face:Face,fonts:Fonts}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]struct Placement{rect:[i32;4],dpi:i32,theme:(u32,u32),text_scale:u16}
 struct Window{hwnd:HWND,data:Box<PaintData>,placement:Placement}
 struct SoundRequest{token:u64,group:i64,id:i64,sound:i64,file:i64,until:Instant,job:Option<crate::tgs::codec::PlaybackJob>}
-struct QuickReply{token:u64,profile:String,target:Target,phase:u8,until:Instant,text:Option<String>,title:String,chat_kind:String,allowed:bool}
+struct QuickReply{token:u64,profile:String,me:i64,target:Target,phase:u8,until:Instant,text:Option<String>,title:String,chat_kind:String,allowed:bool}
 impl Drop for QuickReply{fn drop(&mut self){if let Some(mut text)=self.text.take(){config::wipe(&mut text);}}}
+impl QuickReply {
+    fn recovery(&self) -> Option<Value> {
+        let t = self.target;
+        let (display,target) = match t.topic {
+            Topic::Main => (0,Value::Null),
+            Topic::Forum(id) => (id,json!({"@type":"messageTopicForum","forum_topic_id":id})),
+            Topic::Thread(id) => (0,json!({"@type":"messageTopicThread","message_thread_id":id})),
+            Topic::Saved(_) => return None,
+        };
+        let text = self.text.as_ref()?;
+        Some(json!({"chat":t.chat,"topic":display,"text":text,"reply":t.message,
+            "quick_unseen":true,"failed":true,"format":{"text":text,"entities":[],
+            "_hadal_send_route":{"chat":t.chat,"display":display,"target":target}}}))
+    }
+}
 struct NativeRow{token:String,profile:String,entry:Entry,created:Instant,expires:Instant,details:bool}
 struct PlayingSound{_temp:std::sync::Arc<crate::paste::Temporary>,group:i64,id:i64,until:Instant}
 #[derive(Clone)]struct Route{token:u64,profile:String,target:Target,phase:u8,at:Instant}
@@ -52,7 +139,13 @@ fn bump(v:&Cell<u64>){v.set(v.get().saturating_add(1));}
 }
 fn pending_ttl()->Duration{Duration::from_secs(60)}
 impl Entry{fn metadata(&self)->Self{Self{group:self.group,id:self.id,target:self.target,settings_chat:self.settings_chat,server_preview:false,sensitive:self.sensitive,silent:self.silent,popup:false,generic:self.generic,sound_id:if self.call>0{self.sound_id}else{0},native:false,call:self.call,missed:self.missed,sender:0,sender_chat:false,body:String::new(),at:self.at}}}
-fn local_minute()->u16{unsafe{let mut time: SYSTEMTIME=zeroed();GetLocalTime(&mut time);time.wHour.saturating_mul(60).saturating_add(time.wMinute)}}
+fn local_minute() -> u16 {
+    unsafe {
+        let mut t: SYSTEMTIME = zeroed();
+        GetLocalTime(&mut t);
+        crate::notice_data::week_minute(t.wDayOfWeek, t.wHour, t.wMinute)
+    }
+}
 impl Banner{fn next(&self)->u64{let n=self.serial.get().wrapping_add(1).max(1);self.serial.set(n);n}}
 const BUTTON_OPEN:i32=811;
 const BUTTON_CLOSE:i32=812;
@@ -81,7 +174,7 @@ unsafe fn banner_button(owner:HWND,id:i32,text:&str,r:RECT)->HWND{
     if !button.is_null(){SetWindowSubclass(button,Some(banner_button_proc),1,0);}
     button
 }
-unsafe extern "system" fn banner_button_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize,id:usize,data:usize)->isize{
+unsafe extern "system" fn banner_button_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize,id:usize,_data:usize)->isize{
     match msg{
         WM_GETDLGCODE=>DLGC_WANTALLKEYS as isize,
         WM_KEYDOWN=>{let parent=GetParent(hwnd);match wp as u16{
@@ -104,7 +197,7 @@ unsafe extern "system" fn banner_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize,id:usi
         },
         WM_RBUTTONUP|WM_LBUTTONUP=>{PostMessageW(v.owner,if msg==WM_RBUTTONUP{DISMISS}else{OPEN},v.token,0);0},
         WM_PAINT=>{
-            let mut ps:PAINTSTRUCT=zeroed();let dc=BeginPaint(hwnd,&mut ps);let r=client(hwnd);let dpi=GetDpiForWindow(hwnd).max(96)as i32;let s=|x|scale(x,dpi);let face=&v.face;let fonts=&v.fonts;let b=banner_layout(r.right,r.bottom,dpi,crate::visual_system::text_scale());
+            let mut ps:PAINTSTRUCT=zeroed();let dc=BeginPaint(hwnd,&mut ps);let r=client(hwnd);let dpi=GetDpiForWindow(hwnd).max(96)as i32;let face=&v.face;let fonts=&v.fonts;let b=banner_layout(r.right,r.bottom,dpi,crate::visual_system::text_scale());
             SetDCBrushColor(dc,rgb(0x232323));FillRect(dc,&r,GetStockObject(DC_BRUSH));SetDCBrushColor(dc,rgb(if crate::visual_system::high_contrast(){0xffffff}else{0x3f3f3f}));FrameRect(dc,&r,GetStockObject(DC_BRUSH));
             SetBkMode(dc,TRANSPARENT as i32);let old=SelectObject(dc,fonts.0[SUB]);let draw=|text:&str,mut area:RECT,font:usize,color:u32,flags:u32|{SelectObject(dc,fonts.0[font]);SetTextColor(dc,rgb(color));let text:Vec<u16>=text.encode_utf16().collect();if !text.is_empty()&&area.right>area.left&&area.bottom>area.top{DrawTextW(dc,text.as_ptr(),text.len()as i32,&mut area,flags|DT_NOPREFIX);}};
             let header=if face.count>1{format!("Hadal · {} сообщений",face.count)}else{"Hadal · Уведомление".into()};draw(&header,b.header,SUB,0xcacaca,DT_SINGLELINE|DT_END_ELLIPSIS|DT_VCENTER);
@@ -142,7 +235,7 @@ impl App {
         if !m.bot&&m.ready{self.send(json!({"@type":"setOption","name":"notification_group_count_max","value":{"@type":"optionValueInteger","value":if on{10}else{0}}}));}
         if on&&r.notices.system{let registered=std::env::current_exe().ok().is_some_and(|exe|crate::toast_shell::register(&exe).is_ok());if registered&&!self.banner.native_registered.replace(true){crate::toast_native::clear();}else if !registered{self.banner.native_registered.set(false);}}
         self.banner.tray.notice_enabled.set(r.loaded&&!m.bot&&m.ready&&r.notices.grouped_tray&&self.profile().is_some());drop(m);drop(r);if discard_center&&!self.banner.center.borrow().rows.is_empty(){self.banner.center.borrow_mut().rows.clear();self.banner.center_dirty.set(true);self.notice_center_save();}if on{for scope in notice_data::Scope::ALL{self.send(notice_data::scope_request(scope));}}
-        if stream{self.audio_stop();self.gallery_reconcile();self.transfer_cancel_exports();self.file_tip_hide();}
+        if stream{self.audio_stop();self.gallery_reconcile();self.transfer_cancel_exports();self.file_tip_hide();self.settings_tip_hide();}
         if on{self.center_restore();if !self.banner.native_rows.borrow().is_empty()||self.banner.center.borrow().rows.values().any(|r|r.restore)&&(self.banner.center_snapshot.borrow().is_some()||self.banner.center_until.get().is_some_and(|t|t>Instant::now())){SetTimer(self.hwnd,TIMER,1000,None);}}
         self.background_sync();self.tray_sync();self.tray_refresh(true);
     }
@@ -230,15 +323,35 @@ impl App {
         self.notice_destroy_windows();
         self.notice_timer();
     }
-    unsafe fn notice_quiet_menu(&self){let Some(profile)=self.notice_pref_profile()else{return};let current=self.resume.borrow().notices.quiet;let g=self.geo.get();let rows=vec![(1,"Настроить интервал (ЧЧ:ММ–ЧЧ:ММ)".into()),(2,"Отключить тихие часы".into())];self.busy.set(true);let action=popup::show(self.hwnd,&rows,g.s(g.side+20),g.s(HEAD+60));self.busy.set(self.locked.get());if self.notice_pref_profile().as_ref()!=Some(&profile){return}
-        let quiet=match action{1=>{let hint=format!("По локальному времени Windows. Введи, например, 22:00-07:00. Сейчас: {}",current.map(|q|q.display()).unwrap_or_else(||"выключены".into()));self.busy.set(true);let text=modal::prompt(self.hwnd,"Тихие часы",&hint,false,24);self.busy.set(self.locked.get());let Some(text)=text else{return};let Some(q)=notice_data::QuietHours::parse(&text)else{self.alert("Нужны два разных времени ЧЧ:ММ-ЧЧ:ММ (00:00–23:59).");return};Some(q)},2=>None,_=>return};if self.notice_pref_profile().as_ref()!=Some(&profile){return}let old=self.resume.borrow().notices.clone();self.resume.borrow_mut().notices.quiet=quiet;self.notice_commit_prefs(old);
+    unsafe fn notice_quiet_menu(&self){
+        let Some(profile)=self.notice_pref_profile()else{return};
+        if self.busy.replace(true){return}
+        let old=self.resume.borrow().notices.clone();
+        let choice=self.notice_quiet_dialog(&profile,old.quiet);
+        self.busy.set(self.locked.get());
+        let Some(quiet)=choice else{return};
+        if self.notice_pref_profile().as_ref()!=Some(&profile)||self.resume.borrow().notices!=old||quiet==old.quiet{return}
+        self.resume.borrow_mut().notices.quiet=quiet;
+        self.notice_commit_prefs(old);
     }
-    unsafe fn notice_selected_menu(&self){let Some(profile)=self.notice_pref_profile()else{return};if self.model.borrow().stream{self.alert("Для выбора чатов отключи режим стрима. Список не покажу, пока имена скрыты.");return}let prefs=self.resume.borrow().notices.clone();let mut chats={let m=self.model.borrow();m.chats.iter().filter_map(|c|{let d=c.real.as_ref()?;(!crate::secret_data::is_secret(d.id)&&d.id!=0&&d.kind!="saved").then(||(d.id,notice_data::safe_text(&c.name,70)))}).collect::<Vec<_>>()};for id in prefs.selected(){if !chats.iter().any(|(chat,_)|*chat==id){chats.push((id,format!("Не загружен · {id}")));}}chats.sort_by(|a,b|prefs.chosen(b.0).cmp(&prefs.chosen(a.0)).then_with(||a.1.to_lowercase().cmp(&b.1.to_lowercase())).then(a.0.cmp(&b.0)));chats.dedup_by_key(|c|c.0);
-        if chats.is_empty(){self.alert("Пока нет загруженных чатов. Отметить чат можно и через его меню «Уведомления».");return}let items=chats.iter().enumerate().map(|(i,(chat,name))|(10000+i,format!("{} {}",if prefs.chosen(*chat){"✓"}else{"＋"},name))).collect::<Vec<_>>();let g=self.geo.get();self.busy.set(true);let choice=popup::show(self.hwnd,&items,g.s(g.side+20),g.s(HEAD+60));self.busy.set(self.locked.get());if self.notice_pref_profile().as_ref()!=Some(&profile)||self.model.borrow().stream{return}if let Some((chat,_))=choice.checked_sub(10000).and_then(|i|chats.get(i)){self.notice_pref(4,Some(*chat));}
+    unsafe fn notice_selected_menu(&self){
+        let Some(profile)=self.notice_pref_profile()else{return};
+        let old=self.resume.borrow().notices.clone();
+        if self.model.borrow().stream||old.stream{
+            self.alert("Чтобы выбрать чаты, отключи режим стрима. Сейчас имена скрыты.");
+            return
+        }
+        if self.busy.replace(true){return}
+        let choice=self.notice_chats_dialog(&profile,&old);
+        self.busy.set(self.locked.get());
+        let Some(prefs)=choice else{return};
+        if self.notice_pref_profile().as_ref()!=Some(&profile)||self.model.borrow().stream||self.resume.borrow().notices!=old||prefs==old{return}
+        self.resume.borrow_mut().notices=prefs;
+        self.notice_commit_prefs(old);
     }
     pub unsafe fn notice_menu(&self,chat:i64,x:i32,y:i32){let Some(profile)=self.notice_pref_profile()else{return};if chat==0||crate::secret_data::is_secret(chat){return}let prefs=self.resume.borrow().notices.clone();let mode=prefs.mode(chat);let mut items=["Обычные","Тихие · только в окне","Отключены"].iter().enumerate().map(|(i,name)|(i+1,format!("{}{}",if i==mode as usize{"✓ "}else{""},name))).collect::<Vec<_>>();items.push((0,String::new()));items.push((4,if prefs.chosen(chat){"✓ Выбран · убрать из списка".into()}else{"Добавить в выбранные чаты".into()}));let g=self.geo.get();self.busy.set(true);let n=popup::show(self.hwnd,&items,g.s(x),g.s(y));self.busy.set(self.locked.get());if self.notice_pref_profile().as_ref()==Some(&profile){self.notice_pref(n,Some(chat));}}
     unsafe fn notice_destroy_windows(&self){let olds=self.banner.windows.replace(vec![]);for Window{hwnd,data:_data,..} in olds{if IsWindow(hwnd)!=0{DestroyWindow(hwnd);}}}
-    pub unsafe fn hide_notice(&self){self.center_before_hide();self.banner.quick_reply.borrow_mut().take();self.notice_sound_stop();self.notice_system_clear();KillTimer(self.hwnd,TIMER);self.banner.pending.borrow_mut().clear();self.banner.shown.borrow_mut().clear();self.banner.tray_rows.borrow_mut().clear();self.banner.tray_clear_before.set(None);self.banner.tray_cleared.borrow_mut().clear();self.banner.requests.borrow_mut().clear();self.banner.route.replace(None);self.notice_destroy_windows();self.tray_refresh(false);}
+    pub unsafe fn hide_notice(&self){self.center_before_hide();self.interrupt_quick_reply();self.notice_sound_stop();self.notice_system_clear();KillTimer(self.hwnd,TIMER);self.banner.pending.borrow_mut().clear();self.banner.shown.borrow_mut().clear();self.banner.tray_rows.borrow_mut().clear();self.banner.tray_clear_before.set(None);self.banner.tray_cleared.borrow_mut().clear();self.banner.requests.borrow_mut().clear();self.banner.route.replace(None);self.notice_destroy_windows();self.tray_refresh(false);}
     /// OS session lock is independent of the optional local PIN. Never leave
     /// preview windows or a notification activation pending while Windows is locked.
     pub unsafe fn notice_session_lock(&self,locked:bool){self.banner.session_locked.set(locked);self.hide_notice();self.sync_notices();self.tray_refresh(true);}
@@ -442,7 +555,7 @@ impl App {
         let row={let mut rows=self.banner.native_rows.borrow_mut();let Some(i)=rows.iter().position(|row|row.token==token)else{return false};rows.remove(i)};
         crate::toast_native::remove(&row.token);self.center_drop((row.entry.group,row.entry.id));self.notice_center_save();
         if self.profile().is_none_or(|p|p.id!=row.profile)||Instant::now()>=row.expires||row.entry.generic||row.entry.sensitive||row.entry.call>0||row.entry.target.message<=0||matches!(row.entry.target.topic,Topic::Saved(_))||!self.banner.rules.borrow().access(row.entry.target.chat){return false}
-        let token=self.banner.next();let target=row.entry.target;let reply=QuickReply{token,profile:row.profile,target,phase:0,until:Instant::now()+Duration::from_secs(30),text:None,title:String::new(),chat_kind:String::new(),allowed:false};
+        let token=self.banner.next();let target=row.entry.target;let reply=QuickReply{token,profile:row.profile,me:self.model.borrow().me,target,phase:0,until:Instant::now()+Duration::from_secs(30),text:None,title:String::new(),chat_kind:String::new(),allowed:false};
         self.banner.quick_reply.replace(Some(reply));SetTimer(self.hwnd,TIMER,300,None);self.quick_reply_request(0,json!({"@type":"getMessage","chat_id":target.chat,"message_id":target.message}));true
     }
     unsafe fn quick_reply_request(&self,phase:u8,mut request:Value){
@@ -451,13 +564,16 @@ impl App {
         if !self.send(request){let q=self.banner.quick_reply.borrow_mut().take();if let Some(mut q)=q{self.quick_reply_cancel_text(&mut q,"Очередь Telegram недоступна.");}}
     }
     fn quick_reply_valid(&self,q:&QuickReply)->bool{
-        self.notice_allowed()&&self.resume.borrow().notices.quick_reply&&!self.locked.get()&&self.profile().is_some_and(|p|p.id==q.profile)&&self.banner.rules.borrow().access(q.target.chat)&&!self.resume.borrow().load_failed&&Instant::now()<q.until
+        self.notice_allowed()&&self.resume.borrow().notices.quick_reply&&!self.locked.get()&&q.me==self.model.borrow().me&&self.profile().is_some_and(|p|p.id==q.profile)&&self.banner.rules.borrow().access(q.target.chat)&&!self.resume.borrow().load_failed&&Instant::now()<q.until
     }
     pub(crate) unsafe fn notice_quick_reply_event(&self,v:&Value)->bool{
         let ex=&v["@extra"];if ex["op"]!="notice_quick_reply"{return false}
         let Some(mut q)=self.banner.quick_reply.borrow_mut().take()else{return true};
         if ex["token"].as_u64()!=Some(q.token)||ex["phase"].as_u64()!=Some(u64::from(q.phase)){self.banner.quick_reply.replace(Some(q));return true}
-        if !self.quick_reply_valid(&q){return true}
+        if !self.quick_reply_valid(&q) {
+            self.park_quick_reply(&q);
+            return true;
+        }
         let t=q.target;let ty=v["@type"].as_str().unwrap_or("");
         let next=match q.phase{
             0 if ty=="message"&&t.matches(v)=>Some((1,json!({"@type":"getMessageProperties","chat_id":t.chat,"message_id":t.message}))),
@@ -494,6 +610,7 @@ impl App {
             let Some(mut body)=body.filter(|s|!s.trim().is_empty())else{return true};
             if self.locked.get()||self.profile().is_none_or(|p|p.id!=q.profile)||!self.approve("Отправить быстрый ответ?",&format!("Получатель: {}\n\n{}",q.title,body),"Отправить"){config::wipe(&mut body);return true}
             q.text=Some(body);q.token=self.banner.next();q.until=Instant::now()+Duration::from_secs(30);self.banner.quick_reply.replace(Some(q));
+            let _=self.checkpoint_later();
             self.quick_reply_request(0,json!({"@type":"getMessage","chat_id":t.chat,"message_id":t.message}));return true
         }
         let topic=match t.topic{Topic::Main=>Value::Null,Topic::Forum(id)=>json!({"@type":"messageTopicForum","forum_topic_id":id}),Topic::Thread(id)=>json!({"@type":"messageTopicThread","message_thread_id":id}),Topic::Saved(_)=>return true};
@@ -502,16 +619,68 @@ impl App {
         if body.encode_utf16().count()>self.text_limits().text{self.quick_reply_cancel_text(&mut q,"Текст превышает лимит Telegram.");return true}
         let allocated=self.book.borrow_mut().allocate(t.chat,None,body);let seq=match allocated{Ok(seq)=>seq,Err(_)=>{self.quick_reply_cancel_text(&mut q,"Очередь сообщений переполнена.");return true}};
         let mut req=network::text_request(t.chat,body,seq);req["topic_id"]=topic.clone();req["reply_to"]=crate::actions::reply(t.message);
-        self.book.borrow_mut().reply(seq,t.message);self.book.borrow_mut().destination(seq,t.chat,0,&topic);
+        self.book.borrow_mut().reply(seq,t.message);let display=if let Topic::Forum(id)=t.topic{id}else{0};
+        self.book.borrow_mut().destination(seq,t.chat,display,&topic);
         if !self.send(req){self.book.borrow_mut().cancel(seq);self.quick_reply_cancel_text(&mut q,"Telegram не принял запрос.");}
+        else { let _=self.checkpoint_later(); }
         true
     }
-    unsafe fn quick_reply_cancel_text(&self,q:&mut QuickReply,why:&str){
-        if let Some(body)=q.text.take(){
-            let mut body=body;
-            if !self.locked.get()&&self.approve("Ответ не отправлен",&format!("{why}\nСкопировать введённый текст?"),"Скопировать"){let _=file_ui::clipboard(self.hwnd,&body);}
-            config::wipe(&mut body);
-        }else if !self.locked.get(){self.alert(why);}
+    unsafe fn quick_reply_cancel_text(&self,q:&mut QuickReply,why:&str) {
+        let Some(body)=q.text.as_deref() else {
+            if !self.locked.get() && !self.busy.get() { self.alert(why); }
+            return;
+        };
+        let mut prompt = format!("{why}\nСкопировать текст? При отмене он останется в очереди восстановления, если доступ к чату сохранён.");
+        while self.quick_reply_storage_allowed(q) && !self.locked.get()
+            && !self.banner.session_locked.get() && !self.busy.get() && !self.model.borrow().stream
+        {
+            if !self.approve("Ответ не отправлен",&prompt,"Скопировать") { break; }
+            if !self.quick_reply_storage_allowed(q) || self.banner.session_locked.get()
+                || self.locked.get() || self.model.borrow().stream { break; }
+            if file_ui::clipboard(self.hwnd,body).is_ok() {
+                let _ = self.checkpoint_later();
+                return;
+            }
+            prompt = "Буфер обмена недоступен. Повторить копирование? При отмене текст останется в очереди восстановления.".into();
+        }
+        self.park_quick_reply(q);
+    }
+
+    fn quick_reply_storage_allowed(&self, q: &QuickReply) -> bool {
+        q.text.is_some() && self.profile().is_some_and(|p| p.id == q.profile && !p.bot)
+            && self.model.borrow().me == q.me && q.me > 0
+            && self.resume.borrow().loaded && !self.resume.borrow().load_failed
+            && !crate::secret_data::is_secret(q.target.chat)
+            && self.banner.rules.borrow().access(q.target.chat)
+            && !self.resume.borrow().dev_archive.policy.access_revoked(q.target.chat)
+    }
+
+    unsafe fn park_quick_reply(&self, q: &QuickReply) {
+        if !self.quick_reply_storage_allowed(q) { return; }
+        let Some(v) = q.recovery() else { return };
+        let mut r = self.resume.borrow_mut();
+        r.recover.push(v);
+        r.quick_unseen = true;
+        drop(r);
+        self.redraw();
+        // Wait until the current notification/lock handler has released its borrows.
+        SetTimer(self.hwnd, crate::timer_ids::QUICK_SAVE, 100, None);
+    }
+
+    pub(crate) unsafe fn interrupt_quick_reply(&self) {
+        let interrupted = self.banner.quick_reply.borrow_mut().take();
+        if let Some(q) = interrupted { self.park_quick_reply(&q); }
+    }
+
+    pub(crate) fn quick_reply_snapshot(&self) -> Option<Value> {
+        let slot = self.banner.quick_reply.borrow();
+        let reply = slot.as_ref()?;
+        if !self.quick_reply_storage_allowed(reply) { return None; }
+        let mut row = reply.recovery()?;
+        // A crash could fall between submitting to TDLib and the next disk write.
+        row["failed"] = Value::Null;
+        row["quick_unseen"] = Value::Null;
+        Some(row)
     }
     pub(crate) unsafe fn open_system_notice(&self,token:&str)->bool{
         if self.background_open(token){return true}

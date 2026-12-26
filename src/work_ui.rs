@@ -33,7 +33,71 @@ impl App{
     }
     pub unsafe fn work_prune_routes(&self){let Some((p,me))=self.mcp_ready()else{return};let at=now();let expired={let s=self.mcp_scope.borrow();let Some(store)=s.store.as_ref()else{return};if at<store.clock||at<=0{None}else{Some(store.grants.iter().filter(|g|at>=g.until).map(|g|g.handle.clone()).collect::<Vec<_>>())}};let Some(expired)=expired else{self.alert("Часы Windows отстают; разрешения не меняются.");return};if expired.is_empty(){self.alert("Истёкших разрешений нет.");return}if !modal::confirm(self.hwnd,"Освободить места для маршрутов",&format!("Отозвать {} истёкших разрешений? Ключи операций и журнал доставок сохранятся на полный срок.",expired.len()),"Очистить"){return}if self.mcp_ready().is_none_or(|(q,id)|q!=p||id!=me){return}let Some(mut next)=self.mcp_scope.borrow().store.clone()else{return};let now=now();if now<next.clock{return}for r in expired{if next.grants.iter().any(|g|g.handle==r&&now>=g.until){next.revoke(&r)}}if let Err(e)=self.mcp_save(&p,next){self.alert(&e)}InvalidateRect(self.hwnd,null(),0);}
 
-    pub unsafe fn work_journal(&self){if self.model.borrow().stream{return}let Some((p,me))=self.mcp_ready()else{return};let Some(filter)=modal::prompt(self.hwnd,"Журнал уведомлений MCP","Фильтр по ключу, маршруту или ID задачи. Пустое поле = все записи.",false,80)else{return};let filter=filter.to_lowercase();let mut offset=0usize;loop{if self.mcp_ready().is_none_or(|(q,id)|q!=p||id!=me){return}let at=now();let lines={let s=self.mcp_scope.borrow();let Some(store)=s.store.as_ref()else{return};let events=store.work.records.iter().map(|r|((&r.route,&r.key),r)).collect::<std::collections::BTreeMap<_,_>>();let mut rows=store.rows.iter().rev().filter_map(|r|{let g=store.route_for_row(r);let alias=g.map(|g|g.alias.as_str()).unwrap_or("Отозван");let event=events.get(&(&r.route,&r.key)).copied();let tasks=event.map(|e|e.entries.iter().map(|t|format!("{} [{}]",t.task,t.state.label())).collect::<Vec<_>>().join(", ")).unwrap_or_default();if !filter.is_empty()&&!format!("{} {} {} {}",r.key,alias,r.route,tasks).to_lowercase().contains(&filter){return None}let state=match r.result{scope::Outcome::Sent=>"Доставлено Telegram",scope::Outcome::Failed=>"Отказ/ошибка",scope::Outcome::Unknown if s.live.contains(&r.txn)&&r.temp==0=>"В очереди",scope::Outcome::Unknown if s.live.contains(&r.txn)=>"Ожидает подтверждения",_=>"Неизвестно; не повторять"};let access=if at<store.clock{"Часы отстают"}else if g.is_none(){"Отозван"}else if g.is_some_and(|g|at>=g.until){"Истёк"}else{"Действует"};Some(format!("{} · {} · {}\n{} · {} · {}\n{}",alias,r.key,state,r.route,access, format!("создан {} · проверен {}",date_ui::local_date_time(r.created),date_ui::local_date_time(r.checked)),tasks))}).skip(offset).take(13).collect::<Vec<_>>();let more=rows.len()>12;if more{rows.pop();} (rows,more)};let (rows,more)=lines;if rows.is_empty(){self.alert("Нет записей по заданному фильтру.");return}let body=format!("Профиль: {} · записей {}–{}\nСостояние локально сверено сейчас: {}\n\n{}",p.name,offset+1,offset+rows.len(),date_ui::local_date_time(at),rows.join("\n\n"));if !more{self.alert(&body);return}if !modal::guarded_confirm(self.hwnd,"Журнал уведомлений",&body,"Следующая страница",&||self.mcp_ready().is_some_and(|(q,id)|q==p&&id==me)){return}offset+=12;}}
+    pub unsafe fn work_journal(&self) {
+        const PAGE: usize=12;
+        let Some((profile,me))=self.mcp_ready() else {return};
+        let guard=|| !self.model.borrow().stream && self.mcp_ready().is_some_and(|(p,id)|p==profile&&id==me);
+        if !guard(){return}
+        let Some(filter)=modal::prompt(self.hwnd,"Журнал уведомлений MCP",
+            "Фильтр по ключу, маршруту или ID задачи. Оставь поле пустым для всех записей.",false,80)
+            .map(|s|s.trim().to_lowercase()) else {return};
+        if !guard(){return}
+        // Freeze the ordered transaction IDs only. New arrivals cannot move
+        // earlier pages, and status is always read from the current journal.
+        let ids={
+            let s=self.mcp_scope.borrow();
+            let Some(store)=s.store.as_ref() else {return};
+            let tasks=store.work.records.iter().map(|r|((&r.route,&r.key),r))
+                .collect::<std::collections::BTreeMap<_,_>>();
+            store.rows.iter().rev().filter(|row| {
+                filter.is_empty() || row.key.to_lowercase().contains(&filter)
+                    || row.route.contains(&filter)
+                    || store.route_for_row(row).is_some_and(|g|g.alias.to_lowercase().contains(&filter))
+                    || tasks.get(&(&row.route,&row.key)).is_some_and(|e|e.entries.iter()
+                        .any(|t|t.task.to_lowercase().contains(&filter)||t.state.label().to_lowercase().contains(&filter)))
+            }).map(|row|row.txn.clone()).collect::<Vec<_>>()
+        };
+        if ids.is_empty(){self.alert("Нет записей по заданному фильтру.");return}
+        let mut start=0usize;
+        while guard() {
+            let at=now();
+            let end=(start+PAGE).min(ids.len());
+            let lines={
+                let s=self.mcp_scope.borrow();
+                let Some(store)=s.store.as_ref() else {return};
+                let events=store.work.records.iter().map(|r|((&r.route,&r.key),r))
+                    .collect::<std::collections::BTreeMap<_,_>>();
+                ids[start..end].iter().map(|txn| {
+                    let Some(r)=store.by_txn(txn) else {return "Срок хранения записи истёк.".to_owned()};
+                    let grant=store.route_for_row(r);
+                    let alias=grant.map(|g|g.alias.as_str()).unwrap_or("Отозван");
+                    let tasks=events.get(&(&r.route,&r.key)).map(|e|e.entries.iter()
+                        .map(|t|format!("{} [{}]",t.task,t.state.label())).collect::<Vec<_>>().join(", "))
+                        .unwrap_or_default();
+                    let state=match r.result {
+                        scope::Outcome::Sent=>"Отправка подтверждена Telegram",
+                        scope::Outcome::Failed=>"Отказ или ошибка",
+                        scope::Outcome::Unknown if s.live.contains(&r.txn)&&r.temp==0=>"В очереди",
+                        scope::Outcome::Unknown if s.live.contains(&r.txn)=>"Ожидает подтверждения",
+                        _=>"Результат неизвестен. Не повторять",
+                    };
+                    let access=if at<store.clock{"Часы отстают"}else if grant.is_none(){"Отозван"}
+                        else if grant.is_some_and(|g|at>=g.until){"Истёк"}else{"Действует"};
+                    let created=date_ui::local_date_time(r.created);
+                    let checked=date_ui::local_date_time(r.checked);
+                    format!("{alias} · {} · {state}\n{} · {access}\nСоздан {created} · проверен {checked}\n{tasks}",r.key,r.route)
+                }).collect::<Vec<_>>()
+            };
+            let title=format!("Журнал MCP · {}–{} из {}",start+1,end,ids.len());
+            let filter_name=if filter.is_empty(){"Все записи"}else{&filter};
+            let body=format!("{} · {filter_name} · {}\n\n{}",profile.name,date_ui::local_date_time(at),lines.join("\n\n"));
+            match modal::journal_page(self.hwnd,&title,&body,start>0,end<ids.len(),&guard) {
+                modal::Page::Previous=>start=start.saturating_sub(PAGE),
+                modal::Page::Next if end<ids.len()=>start=end,
+                _=>return,
+            }
+        }
+    }
 
     fn work_message_chat(&self,chat:i64,topic:i32)->bool{if self.locked.get()||self.current_topic()!=topic{return false}let m=self.model.borrow();m.current_id()==Some(chat)&&self.local_extras_allowed(&m,chat)&&!m.stream&&!m.demo&&m.selected().is_some_and(|c|!c.private&&c.forum.scope.is_none())&&!crate::secret_data::is_secret(chat)}
     fn help_chat(&self,chat:i64,topic:i32)->bool{self.work_message_chat(chat,topic)&&self.model.borrow().can_write()}

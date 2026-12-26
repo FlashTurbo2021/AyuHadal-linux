@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[path="../../src/sensitive.rs"]
+mod config;
 mod paste {
     #[derive(Debug, PartialEq, Eq)]
     pub struct Temporary;
@@ -7,6 +9,9 @@ mod paste {
 mod media;
 #[path="../../src/articles/data.rs"]
 mod article_data;
+#[cfg(test)]
+#[path="../../src/rich_message.rs"]
+mod rich_message;
 mod live {
     pub fn number(v: &serde_json::Value) -> i64 {
         v.as_i64().or_else(|| v.as_str()?.parse().ok()).unwrap_or_default()

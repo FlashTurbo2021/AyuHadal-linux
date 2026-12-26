@@ -37,7 +37,14 @@ fn edit(v: &Value) -> Result<Value, &'static str> {
     let obj = f.as_object_mut().ok_or(bad)?;
     obj.remove("@extra");
     obj.remove("@client_id");
-    if let Some(title) = e["title"].as_str().filter(|s| !s.trim().is_empty()) {
+    if let Some(icon)=e.get("icon") {
+        f["icon"]=if icon.is_null() {
+            Value::Null
+        } else {
+            let name=icon.as_str().filter(|s|crate::folder_icons::NAMES.contains(s)).ok_or(bad)?;
+            json!({"@type":"chatFolderIcon","name":name})
+        };
+    } else if let Some(title) = e["title"].as_str().filter(|s| !s.trim().is_empty()) {
         f["name"] = name(title);
     } else if chat != 0 {
         let mut left = false;
@@ -130,6 +137,25 @@ impl App {
             self.folder_send(me, create(&text, chat));
         }
     }
+    pub(crate) unsafe fn choose_folder_icon(&self,folder:i32) {
+        let Some(me)=self.folder_account() else {return};
+        let profile=self.profile();
+        let current={
+            let m=self.model.borrow();
+            if folder<=0 || m.stream || m.folders.active!=folder || m.folders.editing {return}
+            m.folders.icon_name(folder).map(str::to_owned)
+        };
+        let g=self.geo.get();
+        let was=self.busy.replace(true);
+        let picked=popup::folder_icon(self,current.as_deref(),g.s(crate::sidebar_layout::RAIL),g.s(HEAD));
+        self.busy.set(was||self.locked.get());
+        let Some(icon)=picked else{return};
+        if self.folder_account()!=Some(me)||self.profile()!=profile || self.model.borrow().stream
+            || self.model.borrow().folders.active!=folder || icon==current.as_deref() {return}
+        self.folder_send(me,json!({"@type":"getChatFolder","chat_folder_id":folder,
+            "@extra":{"op":GET,"id":folder,"icon":icon}}));
+    }
+
     pub unsafe fn rename_folder(&self, folder: i32) {
         let Some(me) = self.folder_account() else {
             return;
@@ -415,6 +441,21 @@ mod tests {
         assert_eq!(req["folder"]["excluded_chat_ids"], json!([-3, -100]));
         assert_eq!(req["folder"]["include_groups"], true);
         assert!(req["folder"].get("@extra").is_none());
+    }
+    #[test]
+    fn icon_edit_preserves_server_rules_and_resets_to_automatic(){
+        for icon in crate::folder_icons::NAMES.into_iter().map(Some).chain([None]){
+            let mut f=create("Проекты",-100)["folder"].clone();
+            f["pinned_chat_ids"]=json!([-2]);
+            f["color_id"]=json!(4);
+            f["include_bots"]=json!(true);
+            let mut expected=f.clone();
+            expected["icon"]=icon.map_or(Value::Null,|name|json!({"@type":"chatFolderIcon","name":name}));
+            f["@extra"]=json!({"id":8,"icon":icon});
+            assert_eq!(edit(&f).unwrap()["folder"],expected);
+            f["@extra"]["icon"]=json!("unsupported");
+            assert!(edit(&f).is_err());
+        }
     }
     #[test]
     fn rename_changes_only_name() {

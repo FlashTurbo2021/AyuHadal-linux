@@ -2,7 +2,7 @@
 //! Bounded preflight runs before GDI+; no GIF decoder on history paint.
 use std::{io::{Read,Seek,SeekFrom},time::{Duration,Instant}};
 use windows::{core::Interface,Win32::{Graphics::{Gdi::HDC,GdiPlus::*},System::Com::IStream}};
-#[link(name="shlwapi")]extern "system"{fn SHCreateMemStream(data:*const u8,len:u32)->*mut std::ffi::c_void;}
+use windows_sys::Win32::UI::Shell::SHCreateMemStream;
 use windows_sys::Win32::Foundation::RECT;
 fn skip<R:Read+Seek>(r:&mut R,n:u64,end:u64)->Option<()>{
     let at=r.stream_position().ok()?.checked_add(n)?;
@@ -82,6 +82,19 @@ impl GifPlayer{
         std::result::Result::Ok(gif)
     }
     pub fn playing(&self)->bool{self.playing}
+    pub(crate) fn frames(&self)->(u32,u32){(self.at,self.frames)}
+    pub(crate) fn delay(&self)->u32 {
+        self.next.saturating_duration_since(Instant::now()).as_millis().clamp(10,30_000) as u32
+    }
+    pub(crate) fn seek(&mut self,position:u32)->bool{
+        let frame=position.min(self.frames-1);
+        if unsafe{GdipImageSelectActiveFrame(self.image,&FrameDimensionTime,frame)}!=Ok{return false}
+        self.finished=false;
+        self.completed=0;
+        self.at=frame;
+        self.next=Instant::now()+Duration::from_millis(self.delays[frame as usize] as u64);
+        true
+    }
     pub fn toggle(&mut self){if self.frames<=1{return}if self.finished{if unsafe{GdipImageSelectActiveFrame(self.image,&FrameDimensionTime,0)}!=Ok{return}self.at=0;self.completed=0;self.finished=false;}self.playing=!self.playing;self.next=Instant::now()+Duration::from_millis(self.delays[self.at as usize] as u64);}
     pub unsafe fn tick(&mut self)->bool{
         if !self.playing||self.frames<=1||Instant::now()<self.next{return false}
@@ -92,6 +105,12 @@ impl GifPlayer{
     pub unsafe fn draw(&self,dc:windows_sys::Win32::Graphics::Gdi::HDC,r:RECT)->bool{
         let mut g=std::ptr::null_mut();
         if GdipCreateFromHDC(HDC(dc.cast()),&mut g)!=Ok||g.is_null(){return false}
+        if (r.right-r.left)>self.width as i32*2 || (r.bottom-r.top)>self.height as i32*2{
+            // Tiny animations are pixel art. Sampling at pixel centres keeps
+            // GDI+ from blending the outermost pixels with transparent black.
+            GdipSetInterpolationMode(g,InterpolationModeNearestNeighbor);
+            GdipSetPixelOffsetMode(g,PixelOffsetModeHalf);
+        }
         let result=GdipDrawImageRectI(g,self.image,r.left,r.top,r.right-r.left,r.bottom-r.top)==Ok;
         GdipDeleteGraphics(g);result
     }

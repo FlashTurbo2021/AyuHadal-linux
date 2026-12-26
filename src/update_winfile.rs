@@ -16,12 +16,7 @@ pub fn sha256(reader:&mut impl Read)->Result<[u8;32],String>{
     let mut result=[0u8;32];
     if unsafe{BCryptFinishHash(h.0,result.as_mut_ptr(),32,0)}<0{Err("Не удалось завершить SHA-256".into())}else{Ok(result)}
 }
-#[link(name="version")]
-extern "system"{
-    fn GetFileVersionInfoSizeW(file:*const u16,handle:*mut u32)->u32;
-    fn GetFileVersionInfoW(file:*const u16,handle:u32,len:u32,data:*mut std::ffi::c_void)->i32;
-    fn VerQueryValueW(data:*const std::ffi::c_void,sub:*const u16,value:*mut *mut std::ffi::c_void,len:*mut u32)->i32;
-}
+use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 fn version_blob(path:&Path)->Result<Vec<u8>,String>{
     let path=wide(path);let mut h=0;
     let size=unsafe{GetFileVersionInfoSizeW(path.as_ptr(),&mut h)};

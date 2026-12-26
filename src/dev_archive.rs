@@ -7,6 +7,9 @@ use std::sync::{mpsc,atomic::{AtomicBool,Ordering}};
 use std::{cell::RefCell,sync::Arc};
 use crate::archive_data::{self,Key,Policy};
 #[path="archive_record.rs"]mod packed;use packed::Record;
+#[path="archive_retention.rs"]mod retention;
+#[path="archive_ui.rs"]mod journal;
+use retention::Scope;
 const MAX_ROWS:usize=8192;
 const MAX_OBSERVED:usize=16384;
 // The ordinary resume envelope caps plaintext at 128 MiB. Keep archived
@@ -14,7 +17,7 @@ const MAX_OBSERVED:usize=16384;
 // of headroom for drafts/account data; an original bitmap may use up to 8 MiB.
 const MAX_BYTES:usize=48*1024*1024;
 #[derive(Default)]
-pub struct State{pub deleted:bool,pub edited:bool,rows:VecDeque<Arc<Record>>,rows_bytes:usize,row_base:u64,row_meta:VecDeque<(usize,u8)>,row_ranks:[BTreeSet<u64>;3],row_lookup:BTreeMap<Key,BTreeSet<u64>>,row_chats:BTreeMap<i64,usize>,row_reply:BTreeMap<Key,BTreeSet<u64>>,candidate_reply:BTreeMap<Key,BTreeSet<Key>>,edits:archive_data::EditTracker,observed:BTreeMap<Key,(u64,Arc<Record>)>,clock:u64,bytes:usize,pub policy:Policy,pub dirty:bool,pub urgent:bool,verify_at:BTreeMap<i64,std::time::Instant>,last_verify:Option<std::time::Instant>,deferred:VecDeque<(std::time::Instant,Value)>,revision:u64,ghost_versions:BTreeMap<i64,u64>,ghost_counts:BTreeMap<i64,usize>,ghost_cross:BTreeMap<i64,BTreeMap<i64,usize>>,ghost_clock:u64,ghost_index:RefCell<GhostIndex>,ghost_cursor:RefCell<BTreeMap<(i64,i32),(i64,i64)>>,candidate_meta:BTreeMap<Key,(usize,u8)>,candidate_age:BTreeSet<(u64,Key)>,candidate_rank:[BTreeSet<(u64,Key)>;3],file_index:BTreeMap<i64,BTreeSet<Key>>,capture:Option<CaptureLane>,capture_backlog:BTreeMap<i64,CaptureRequest>,capture_pending:BTreeSet<i64>}
+pub struct State{scope:Scope,next_expiry:i64,pub deleted:bool,pub edited:bool,rows:VecDeque<Arc<Record>>,rows_bytes:usize,row_base:u64,row_meta:VecDeque<(usize,u8)>,row_ranks:[BTreeSet<u64>;3],row_lookup:BTreeMap<Key,BTreeSet<u64>>,row_chats:BTreeMap<i64,usize>,row_reply:BTreeMap<Key,BTreeSet<u64>>,candidate_reply:BTreeMap<Key,BTreeSet<Key>>,edits:archive_data::EditTracker,observed:BTreeMap<Key,(u64,Arc<Record>)>,clock:u64,bytes:usize,pub policy:Policy,pub dirty:bool,pub urgent:bool,verify_at:BTreeMap<i64,std::time::Instant>,last_verify:Option<std::time::Instant>,deferred:VecDeque<(std::time::Instant,Value)>,revision:u64,ghost_versions:BTreeMap<i64,u64>,ghost_counts:BTreeMap<i64,usize>,ghost_cross:BTreeMap<i64,BTreeMap<i64,usize>>,ghost_clock:u64,ghost_index:RefCell<GhostIndex>,ghost_cursor:RefCell<BTreeMap<(i64,i32),(i64,i64)>>,candidate_meta:BTreeMap<Key,(usize,u8)>,candidate_age:BTreeSet<(u64,Key)>,candidate_rank:[BTreeSet<(u64,Key)>;3],file_index:BTreeMap<i64,BTreeSet<Key>>,capture:Option<CaptureLane>,capture_backlog:BTreeMap<i64,CaptureRequest>,capture_pending:BTreeSet<i64>}
 /// Exact active-chat projection: unrelated archives and unrelated policy
 /// metadata cannot discard an already measured active history. Cross-chat
 /// quote authorization remains explicit, not represented by a global epoch.
@@ -24,14 +27,30 @@ pub struct Projection{generation:u64,allowed:bool,cross:Vec<(i64,bool)>}
 // row lookup already groups archived records by chat and message identity.
 #[derive(Default)]struct GhostIndex{scope:Option<(i64,i32,u64)>,rows:BTreeMap<(i64,i64),Arc<Record>>,by_id:BTreeMap<i64,(i64,i64)>}
 #[derive(Default)]pub struct GhostSlice{pub lines:Vec<model::Line>,pub range:Option<((i64,i64),(i64,i64))>,pub older:bool,pub newer:bool}
-pub struct ArchiveSnapshot{deleted:bool,edited:bool,rows:Vec<Arc<Record>>,candidates:Vec<(Key,u64,Arc<Record>)>,byte_hint:usize}
+pub struct ArchiveSnapshot{scope:Scope,deleted:bool,edited:bool,rows:Vec<Arc<Record>>,candidates:Vec<(Key,u64,Arc<Record>)>,byte_hint:usize}
 impl ArchiveSnapshot{
     pub(crate) fn byte_hint(&self)->usize{self.byte_hint}
-    #[cfg(test)] pub fn packet(&self)->Value{json!({"scope":"all_ordinary","deleted":self.deleted,"edited":self.edited,"rows":self.rows.iter().map(|r|r.value()).collect::<Vec<_>>(),"candidates":self.candidates.iter().map(|(k,n,v)|json!({"chat":k.0,"id":k.1,"order":n,"data":v.value()})).collect::<Vec<_>>()})}
+    #[cfg(test)]
+    pub fn packet(&self) -> Value {
+        let mut v = self.scope.packet();
+        v["deleted"] = json!(self.deleted);
+        v["edited"] = json!(self.edited);
+        v["rows"] = Value::Array(self.rows.iter().map(|r| r.value()).collect());
+        v["candidates"] = Value::Array(self.candidates.iter().map(|(k,n,v)|json!({
+            "chat":k.0,"id":k.1,"order":n,"data":v.value()
+        })).collect());
+        v
+    }
     /// Serialize the exact existing schema without cloning every immutable
     /// row or its possibly large encoded image strings into an intermediate DOM.
     pub(crate) fn write_packet(&self,out:&mut impl std::io::Write)->std::io::Result<()>{
-        write!(out,"{{\"scope\":\"all_ordinary\",\"deleted\":{},\"edited\":{},\"rows\":[",self.deleted,self.edited)?;
+        let mut prefs = self.scope.packet();
+        prefs["deleted"] = json!(self.deleted);
+        prefs["edited"] = json!(self.edited);
+        let mut prefix = serde_json::to_vec(&prefs).map_err(std::io::Error::other)?;
+        prefix.pop(); // append the two arrays directly to this JSON object
+        out.write_all(&prefix)?;
+        out.write_all(b",\"rows\":[")?;
         for (i,row) in self.rows.iter().enumerate(){if i!=0{out.write_all(b",")?;}row.write_json(out)?;}
         out.write_all(b"],\"candidates\":[")?;
         for (i,(k,n,row)) in self.candidates.iter().enumerate(){if i!=0{out.write_all(b",")?;}write!(out,"{{\"chat\":{},\"id\":{},\"order\":{},\"data\":",k.0,k.1,n)?;row.write_json(out)?;out.write_all(b"}")?;}
@@ -49,22 +68,28 @@ fn image_refs(row:&Value)->BTreeSet<i64>{let mut ids=BTreeSet::new();for field i
 fn reply_source(row:&Value,chat:i64)->Option<Key>{let id=live::number(&row["reply"]["id"]);if id<=0{return None}let src=live::number(&row["reply"]["chat"]);Some((if src==0{chat}else{src},id))}
 fn neutral_reply(v:&mut Value){if v["reply"].is_object(){v["reply"]["quote"]=json!("");v["reply"]["sender"]=json!(0);v["reply"]["name"]=json!("");v["reply"]["label"]=json!("Исходное сообщение недоступно");}}
 impl State{
-    pub fn snapshot_packet(&self)->ArchiveSnapshot{ArchiveSnapshot{deleted:self.deleted,edited:self.edited,byte_hint:self.rows_bytes.saturating_add(if self.deleted||self.edited{self.bytes}else{0}).saturating_add(self.observed.len().saturating_mul(100)).saturating_add(1024),rows:self.rows.iter().cloned().collect(),candidates:if self.deleted||self.edited{self.observed.iter().map(|(&k,(n,v))|(k,*n,v.clone())).collect()}else{vec![]}}}
+    pub fn snapshot_packet(&self)->ArchiveSnapshot{ArchiveSnapshot{scope:self.scope.clone(),deleted:self.deleted,edited:self.edited,byte_hint:self.rows_bytes.saturating_add(if self.deleted||self.edited{self.bytes}else{0}).saturating_add(self.observed.len().saturating_mul(100)).saturating_add(1024),rows:self.rows.iter().cloned().collect(),candidates:if self.deleted||self.edited{self.observed.iter().map(|(&k,(n,v))|(k,*n,v.clone())).collect()}else{vec![]}}}
     #[cfg(test)] pub fn packet(&self)->Value{self.snapshot_packet().packet()}
     #[cfg(test)] pub fn load(v:&Value)->Self{Self::load_owned(v.clone())}
     pub fn load_owned(mut v:Value)->Self{
         if !v.is_object(){config::clear_value(&mut v);return Self::default()}
         // A per-chat opt-in from build.12 must not silently enable account-wide recording.
-        let global=v["scope"]=="all_ordinary";
-        let mut s=Self{deleted:global&&v["deleted"]==true,edited:global&&v["edited"]==true,..Default::default()};
+        let mut s=Self::preferences_only(&v);
         let take_rows=|v:&mut Value|match std::mem::take(v){Value::Array(a)=>a,mut other=>{config::clear_value(&mut other);Vec::new()}};
         let mut rows=take_rows(&mut v["rows"]);
         let skip=rows.len().saturating_sub(MAX_ROWS);for mut row in rows.drain(..skip){config::clear_value(&mut row);}
         for mut row in rows{if row.is_object()&&live::number(&row["chat"])!=0&&!crate::secret_data::is_secret(live::number(&row["chat"])){let key=Self::row_key(&row);s.push_row(Arc::new(Record::new(row,key)));}else{config::clear_value(&mut row);}}
         s.trim_rows(MAX_BYTES);
-        if global&&(s.deleted||s.edited){let mut raw=take_rows(&mut v["candidates"]);raw.sort_by_key(|v|v["order"].as_u64().unwrap_or_default());let skip=raw.len().saturating_sub(MAX_OBSERVED);for mut entry in raw.drain(..skip){config::clear_value(&mut entry);}
-            for mut entry in raw{if !entry.is_object(){config::clear_value(&mut entry);continue}let k=(live::number(&entry["chat"]),live::number(&entry["id"]));let mut data=std::mem::take(&mut entry["data"]);if k.0!=0&&k.1>0&&(!data["previous"].as_str().unwrap_or_default().is_empty()||data["media"].is_object()||data["summary"].as_str().is_some_and(|t|!t.is_empty()))&&data["previous"].as_str().unwrap_or_default().len()<=32768&&!crate::secret_data::is_secret(k.0){s.observe(k,data);}else{config::clear_value(&mut data);}config::clear_value(&mut entry);}}
-        config::clear_value(&mut v);s.dirty=false;s.urgent=false;s.changed_rows();s
+        if s.deleted||s.edited{let mut raw=take_rows(&mut v["candidates"]);raw.sort_by_key(|v|v["order"].as_u64().unwrap_or_default());let skip=raw.len().saturating_sub(MAX_OBSERVED);for mut entry in raw.drain(..skip){config::clear_value(&mut entry);}
+            for mut entry in raw{if !entry.is_object(){config::clear_value(&mut entry);continue}let k=(live::number(&entry["chat"]),live::number(&entry["id"]));let mut data=std::mem::take(&mut entry["data"]);if k.0!=0&&k.1>0&&(!data["previous"].as_str().unwrap_or_default().is_empty()||data["media"].is_object()||data["summary"].as_str().is_some_and(|t|!t.is_empty()))&&data["previous"].as_str().unwrap_or_default().len()<=32768&&!crate::secret_data::is_secret(k.0){s.store_candidate(k,data);}else{config::clear_value(&mut data);}config::clear_value(&mut entry);}}
+        config::clear_value(&mut v);
+        s.dirty=false;
+        s.urgent=false;
+        s.changed_rows();
+        if s.scope.selected.is_some() || s.scope.days > 0 {
+            s.reconcile(None,date_ui::now());
+        }
+        s
     }
     // Reverse provenance indexes cover all saved nested quote references,
     // including references in a different chat. Restricted source text is
@@ -95,7 +120,7 @@ impl State{
     }
     pub fn projection(&self,chat:i64)->Projection{let Some(&generation)=self.ghost_versions.get(&chat)else{return Projection::default()};Projection{generation,allowed:self.policy.allowed(chat),cross:self.ghost_cross.get(&chat).into_iter().flat_map(|x|x.keys()).map(|id|(*id,self.policy.allowed(*id))).collect()}}
 
-    fn push_row(&mut self,row:Arc<Record>){let bytes=row.bytes;let rank=row.rank;let seq=self.row_base+self.rows.len() as u64;self.row_meta.push_back((bytes,rank));self.row_ranks[rank as usize].insert(seq);let key=row.key;self.row_lookup.entry(key).or_default().insert(seq);*self.row_chats.entry(key.0).or_default()+=1;if let Some(src)=row.reply{self.row_reply.entry(src).or_default().insert(seq);}self.rows_bytes+=bytes;self.link_ghost(&row);self.rows.push_back(row);}
+    fn push_row(&mut self,row:Arc<Record>){self.track_expiry(row.retained_at);let bytes=row.bytes;let rank=row.rank;let seq=self.row_base+self.rows.len() as u64;self.row_meta.push_back((bytes,rank));self.row_ranks[rank as usize].insert(seq);let key=row.key;self.row_lookup.entry(key).or_default().insert(seq);*self.row_chats.entry(key.0).or_default()+=1;if let Some(src)=row.reply{self.row_reply.entry(src).or_default().insert(seq);}self.rows_bytes+=bytes;self.link_ghost(&row);self.rows.push_back(row);}
     fn rebuild_rows(&mut self){let rows=std::mem::take(&mut self.rows);let old_versions=std::mem::take(&mut self.ghost_versions);let old_counts=std::mem::take(&mut self.ghost_counts);self.ghost_cross.clear();self.rows_bytes=0;self.row_meta.clear();self.row_base=0;self.row_lookup.clear();self.row_chats.clear();self.row_reply.clear();for r in &mut self.row_ranks{r.clear();}for row in rows{self.push_row(row);}for (&chat,&count) in &self.ghost_counts{if old_counts.get(&chat)==Some(&count){if let Some(&v)=old_versions.get(&chat){self.ghost_versions.insert(chat,v);}}}}
     fn pop_row(&mut self)->bool{let Some(row)=self.rows.pop_front()else{return false};let (bytes,rank)=self.row_meta.pop_front().expect("archive row index");let seq=self.row_base;self.row_base+=1;self.rows_bytes=self.rows_bytes.saturating_sub(bytes);self.row_ranks[rank as usize].remove(&seq);let key=row.key;if let Some(src)=row.reply{if let Some(ids)=self.row_reply.get_mut(&src){ids.remove(&seq);if ids.is_empty(){self.row_reply.remove(&src);}}}if let Some(ids)=self.row_lookup.get_mut(&key){ids.remove(&seq);if ids.is_empty(){self.row_lookup.remove(&key);}}if let Some(n)=self.row_chats.get_mut(&key.0){*n=n.saturating_sub(1);if *n==0{self.row_chats.remove(&key.0);}}self.unlink_ghost(&row);true}
     fn replace_row(&mut self,at:usize,v:Value){let (old,rank)=self.row_meta[at];let key=self.rows[at].key;let row=Arc::new(Record::new(v,key));let bytes=row.bytes;let next=row.rank;let ghost=row.delete;self.rows[at]=row;let seq=self.row_base+at as u64;self.row_meta[at]=(bytes,next);self.row_ranks[rank as usize].remove(&seq);self.row_ranks[next as usize].insert(seq);self.rows_bytes=self.rows_bytes.saturating_sub(old).saturating_add(bytes);if ghost{self.mark_ghost(key.0);}}
@@ -117,7 +142,15 @@ impl State{
       }
     }
     fn touch_candidate(&mut self,k:Key){if let Some((n,v))=self.observed.get_mut(&k){let rank=self.candidate_meta.get(&k).map_or(0,|x|x.1);self.candidate_age.remove(&(*n,k));self.candidate_rank[rank as usize].remove(&(*n,k));self.clock=self.clock.wrapping_add(1);*n=self.clock;self.candidate_age.insert((*n,k));self.candidate_rank[rank as usize].insert((*n,k));let _=v;}}
-    fn observe(&mut self,k:Key,mut v:Value){if let Some((_,old))=self.observed.get(&k){if old.repeats(&v){self.touch_candidate(k);return}let old_value=old.value();archive_data::merge_image(&old_value["media"],&mut v["media"]);archive_data::merge_image(&old_value["article"],&mut v["article"]);if old_value==v{self.touch_candidate(k);return}}self.forget(k);self.clock=self.clock.wrapping_add(1);let n=self.clock;let v=Arc::new(Record::new(v,k));self.link_candidate(k,n,&v);self.observed.insert(k,(n,v));self.trim_candidates(MAX_BYTES);self.dirty=true;}
+    fn observe(&mut self,k:Key,mut v:Value){
+        if !self.scope.includes(k.0) { return; }
+        if self.scope.days > 0 {
+            let time=self.observed.get(&k).map(|(_,old)|old.retained_at).unwrap_or_else(date_ui::now);
+            v["captured_at"]=json!(time);
+        }
+        self.store_candidate(k,v);
+    }
+    fn store_candidate(&mut self,k:Key,mut v:Value){if let Some((_,old))=self.observed.get(&k){if old.repeats(&v){self.touch_candidate(k);return}let old_value=old.value();archive_data::merge_image(&old_value["media"],&mut v["media"]);archive_data::merge_image(&old_value["article"],&mut v["article"]);if old_value==v{self.touch_candidate(k);return}}self.forget(k);self.clock=self.clock.wrapping_add(1);let n=self.clock;let v=Arc::new(Record::new(v,k));self.track_expiry(v.retained_at);self.link_candidate(k,n,&v);self.observed.insert(k,(n,v));self.trim_candidates(MAX_BYTES);self.dirty=true;}
     pub fn mark_saved(&mut self){self.dirty=false;self.urgent=false;}
 
     pub fn pause_capture(&mut self){self.capture.take();self.capture_backlog.clear();self.capture_pending.clear();self.deferred.clear();self.edits=Default::default();}
@@ -133,9 +166,19 @@ impl State{
             if let Some(at)=pick{let mut row=self.rows[at].value();let mut changed=false;for field in ["media","article"]{changed|=archive_data::accept_image(&mut row[field],file,&image);}if changed{self.replace_row(at,row);self.trim_rows(MAX_BYTES);self.changed_rows();self.dirty=true;self.urgent=true;}}continue};if *n!=generation&&!old.files.contains(&file){continue}let mut row=old.value();let mut changed=false;for field in ["media","article"]{changed|=archive_data::accept_image(&mut row[field],file,&image);}if changed{self.observe(k,row);self.dirty=true;}}}
       self.feed_capture();
     }
-    fn add(&mut self,entry:Value){let key=Self::row_key(&entry);if self.rows.back().is_some_and(|r|r.key==key&&r.same_value(&entry)){return}if entry["kind"]=="delete"&&self.row_lookup.get(&key).is_some_and(|seqs|seqs.iter().rev().any(|seq|self.rows[(seq-self.row_base)as usize].delete)){return}self.push_row(Arc::new(Record::new(entry,key)));self.trim_rows(MAX_BYTES);self.dirty=true;self.urgent=true;self.changed_rows();}
-    fn add_edit(&mut self,k:Key,before:Value,after:Value,date:i64){if !self.edited||!self.policy.allowed(k.0){return}let mut entry=before;let changed=entry["styles"]!=after["styles"];entry["chat"]=json!(k.0);entry["id"]=json!(k.1);entry["observed"]=json!(crate::date_ui::now());entry["edit_date"]=json!(date);entry["kind"]=json!("edit");entry["new"]=after["previous"].clone();entry["styles_changed"]=json!(changed);self.add(entry);}
-    pub fn deleted_entry(&self,chat:i64,id:i64)->Option<Value>{if !self.policy.allowed(chat){return None}self.row_lookup.get(&(chat,id))?.iter().rev().map(|seq|&self.rows[(seq-self.row_base)as usize]).find(|r|r.delete).map(|r|r.value())}
+    #[cfg(test)]
+    pub(crate) fn add_fixture(&mut self, entry:Value) { self.add(entry); }
+    fn add(&mut self,entry:Value){let key=Self::row_key(&entry);if !self.scope.includes(key.0){return}if self.rows.back().is_some_and(|r|r.key==key&&r.same_value(&entry)){return}if entry["kind"]=="delete"&&self.row_lookup.get(&key).is_some_and(|seqs|seqs.iter().rev().any(|seq|self.rows[(seq-self.row_base)as usize].delete)){return}self.push_row(Arc::new(Record::new(entry,key)));self.trim_rows(MAX_BYTES);self.dirty=true;self.urgent=true;self.changed_rows();}
+    fn add_edit(&mut self,k:Key,before:Value,after:Value,date:i64){if !self.edited||!self.policy.allowed(k.0){return}let mut entry=before;let changed=entry["styles"]!=after["styles"];entry["chat"]=json!(k.0);entry["id"]=json!(k.1);entry["observed"]=json!(crate::date_ui::now());entry["edit_date"]=json!(date);entry["kind"]=json!("edit");entry["new"]=after["previous"].clone();entry["new_format"]=after["format"].clone();entry["styles_changed"]=json!(changed);self.add(entry);}
+    fn deleted_record(&self,chat:i64,id:i64)->Option<&Arc<Record>> {
+        if !self.policy.allowed(chat){return None}
+        self.row_lookup.get(&(chat,id))?.iter().rev().map(|seq|&self.rows[(seq-self.row_base)as usize]).find(|r|r.delete)
+    }
+    pub fn deleted_entry(&self,chat:i64,id:i64)->Option<Value>{self.deleted_record(chat,id).map(|r|r.value())}
+    fn contains_record(&self, r: &Arc<Record>) -> bool {
+        self.scope.includes(r.key.0) && self.policy.allowed(r.key.0) && self.scope.retained(r.retained_at,date_ui::now())
+            && self.row_lookup.get(&r.key).is_some_and(|ids|ids.iter().any(|seq| Arc::ptr_eq(r, &self.rows[(seq-self.row_base) as usize])))
+    }
     fn edit_records(&self,chat:i64,id:i64)->Vec<Arc<Record>>{if !self.policy.allowed(chat){return vec![]}self.row_lookup.get(&(chat,id)).into_iter().flatten().map(|seq|&self.rows[(seq-self.row_base)as usize]).filter(|r|r.edit).cloned().collect()}
     #[cfg(test)]pub fn edit_versions(&self,chat:i64,id:i64)->Vec<Value>{self.edit_records(chat,id).iter().map(|r|r.value()).collect()}
     pub fn revision(&self)->u64{self.revision}
@@ -204,7 +247,11 @@ fn restore_ghost(v:&Value,me:i64,refs:(Arc<[u8]>,Arc<[u8]>,Arc<[u8]>))->Option<d
     let chat=live::number(&v["chat"]);let id=live::number(&v["id"]);let sender=live::number(&v["sender"]);if id<=0||chat==0||crate::secret_data::is_secret(chat){return None}
     let previous=v["previous"].as_str().unwrap_or_default();let summary=v["summary"].as_str().unwrap_or(previous);let text=if !previous.is_empty(){previous}else{summary};let data=&v["media"];
     let attachment=if data.is_object(){let kind=data["kind"].as_str().unwrap_or("").to_owned();if kind.is_empty(){None}else{Some(media::Attachment{kind,file:media::File{size:live::number(&data["size"]).max(0),..Default::default()},name:data["name"].as_str().unwrap_or("").to_owned(),width:live::number(&data["width"]).clamp(0,10000)as i32,height:live::number(&data["height"]).clamp(0,10000)as i32,duration:live::number(&data["duration"]).clamp(0,i32::MAX as i64)as i32,caption:previous.to_owned(),sticker_webp:data["sticker_webp"]==true,sticker_tgs:data["sticker_tgs"]==true,sticker_webm:data["sticker_webm"]==true,spoiler:data["spoiler"]==true,..Default::default()})}}else{None};
-    let format=if v["format"].is_object(){v["format"].clone()}else{json!({"text":text})};let reply=v["reply"].is_object().then(||actions::Reply{id:live::number(&v["reply"]["id"]),chat:live::number(&v["reply"]["chat"]),quote:v["reply"]["quote"].as_str().unwrap_or_default().to_owned(),sender:live::number(&v["reply"]["sender"]),name:v["reply"]["name"].as_str().unwrap_or_default().to_owned(),label:v["reply"]["label"].as_str().unwrap_or_default().to_owned(),thumb:None});let reactions:Vec<(String,i64,bool)>=serde_json::from_value(v["reactions"].clone()).unwrap_or_default();
+    let mut format=if v["format"].is_object(){v["format"].clone()}else{json!({"text":text})};
+    if let Some(at) = v["observed"].as_i64().filter(|v| *v > 0) {
+        format["archive_observed"] = json!(at);
+    }
+    let reply=v["reply"].is_object().then(||actions::Reply{id:live::number(&v["reply"]["id"]),chat:live::number(&v["reply"]["chat"]),quote:v["reply"]["quote"].as_str().unwrap_or_default().to_owned(),sender:live::number(&v["reply"]["sender"]),name:v["reply"]["name"].as_str().unwrap_or_default().to_owned(),label:v["reply"]["label"].as_str().unwrap_or_default().to_owned(),thumb:None});let reactions:Vec<(String,i64,bool)>=serde_json::from_value(v["reactions"].clone()).unwrap_or_default();
     let stored_article=&v["article"];let article=stored_article.is_object().then(||crate::articles::Preview{site:stored_article["site"].as_str().unwrap_or_default().to_owned(),title:stored_article["title"].as_str().unwrap_or_default().to_owned(),description:stored_article["description"].as_str().unwrap_or_default().to_owned(),above:stored_article["above"]==true,instant:stored_article["instant"]==true,..Default::default()});
     let stored_special=&v["special"];let special=stored_special.is_object().then(||crate::service_messages::Special{label:stored_special["label"].as_str().unwrap_or_default().to_owned(),detail:stored_special["detail"].as_str().unwrap_or_default().to_owned(),actors:stored_special["actors"].as_array().into_iter().flatten().map(live::number).filter(|x|*x>0).take(8).collect(),service:stored_special["service"]==true,fallback:stored_special["fallback"]==true,target:0});
     let card=crate::media_card::Card::from_archive(&v["card"]);
@@ -215,8 +262,12 @@ impl App{
     /// Actual completed, locally authorized file only. A file's displayed
     /// identifier/path is not persisted; the snapshot contains encoded pixels.
     fn archive_image_jobs(&self,s:&mut State,msg:&dialogs::Message){let files=self.files.borrow();let mut found=vec![];if let Some(a)=&msg.attachment{if !a.spoiler{found.push(&a.file);if let Some(f)=&a.thumb{found.push(f);}}}if let Some(f)=msg.article.as_ref().and_then(|v|v.thumb.as_ref()){found.push(f);}for file in found{if !files.secret_excluded(file.id){let path=files.latest(file).path.clone();s.queue_capture(self.hwnd as usize,file.id,path);}}}
-    fn archive_snapshot(&self,msg:&dialogs::Message,old:Option<&Value>,policy:&Policy)->Option<Value>{
-        let mut row=snapshot(msg)?;if reply_source(&row,msg.chat_id).is_some_and(|(chat,_)|!policy.allowed(chat)){neutral_reply(&mut row);}
+    fn archive_snapshot(&self,msg:&dialogs::Message,old:Option<&Value>,s:&State)->Option<Value>{
+        if !s.scope.includes(msg.chat_id) { return None; }
+        let mut row=snapshot(msg)?;
+        if reply_source(&row,msg.chat_id).is_some_and(|(chat,_)| !s.scope.includes(chat) || !s.policy.allowed(chat)) {
+            neutral_reply(&mut row);
+        }
         if let Some(old)=old{archive_data::merge_image(&old["media"],&mut row["media"]);archive_data::merge_image(&old["article"],&mut row["article"]);}
 
         if msg.out&&!msg.channel_post{let m=self.model.borrow();if let Some(c)=m.ids.get(&msg.chat_id).and_then(|idx|m.chats.get(*idx)){if c.real.as_ref().is_some_and(|d|matches!(d.kind.as_str(),"private"|"group")){let topic=live::number(&msg.topic["forum_topic_id"]) as i32;let read=if topic==0{c.outbox}else{c.forum.topics.iter().find(|t|t.id==topic).map_or(0,|t|t.outbox)};row["receipt"]=json!(read>=msg.id);}}}
@@ -227,6 +278,7 @@ impl App{
     /// restart, never request their histories just to recover removed content.
     pub fn archive_capture_poll(&self){let m=self.model.borrow();let mut r=self.resume.borrow_mut();let s=&mut r.dev_archive;if self.locked.get()||m.stream||m.bot||!m.ready{ s.pause_capture();return }let chat=m.current_id().unwrap_or(0);drop(m);let files=self.files.borrow();let before=s.projection(chat);s.drain_capture(|file|files.secret_excluded(file));let redraw=s.projection(chat)!=before;drop(files);drop(r);if redraw{unsafe{let m=self.model.borrow();InvalidateRect(self.hwnd,&self.history_region(&m),0);}}}
     pub fn dev_archive_verify(&self){
+        self.archive_retention_tick();
         let m=self.model.borrow();if !m.ready||!m.connected||m.bot||m.stream{ return }drop(m);
         let now=std::time::Instant::now();let requests={let mut r=self.resume.borrow_mut();if !r.loaded{return}let s=&mut r.dev_archive;s.edits.prune(now);if s.last_verify.is_some_and(|t|t.elapsed()<std::time::Duration::from_secs(2)){return}s.last_verify=Some(now);
             s.deferred.retain(|(at,_)|at.elapsed()<std::time::Duration::from_secs(60));let keys=s.row_chats.keys().copied().chain(s.deferred.iter().map(|(_,v)|live::number(&v["chat_id"]))).collect::<std::collections::BTreeSet<_>>();
@@ -264,7 +316,9 @@ impl App{
             "updateChatLastMessage"=>incoming.push(&v["last_message"]),
             _=>{}
         }
-        for raw in incoming{let k=archive_data::key(raw);if !s.policy.allowed(k.0){
+        for raw in incoming{let k=archive_data::key(raw);
+            if !s.scope.includes(k.0) { continue; }
+            if !s.policy.allowed(k.0){
             if s.policy.denied(k.0){if s.purge_message(k){self.files.borrow_mut().pictures.clear_archive();r.aux_critical=true;}}
             else if archive_data::message_allowed(raw)&&size(raw)<=32768{
                 // Chat/group membership updates may arrive after an ordinary
@@ -274,8 +328,9 @@ impl App{
                 while s.deferred.len()>128||s.deferred.iter().map(|(_,v)|size(v)).sum::<usize>()>512*1024{s.deferred.pop_front();}
             }
             continue
-        }if !archive_data::message_allowed(raw){if k.0!=0&&k.1>0&&raw["sending_state"].is_null(){if s.purge_message(k){self.files.borrow_mut().pictures.clear_archive();r.aux_critical=true;}}else{s.forget(k);}continue}if let Some(msg)=dialogs::message(raw){if let Some(row)=self.archive_snapshot(&msg,None,&s.policy){s.observe(k,row);self.archive_image_jobs(s,&msg);}}}
+        }if !archive_data::message_allowed(raw){if k.0!=0&&k.1>0&&raw["sending_state"].is_null(){if s.purge_message(k){self.files.borrow_mut().pictures.clear_archive();r.aux_critical=true;}}else{s.forget(k);}continue}if let Some(msg)=dialogs::message(raw){if let Some(row)=self.archive_snapshot(&msg,None,s){s.observe(k,row);self.archive_image_jobs(s,&msg);}}}
         let chat=live::number(&v["chat_id"]);
+        if !s.scope.includes(chat){return}
         if matches!(typ,"updateMessageContent"|"updateMessageEdited"|"updateDeleteMessages")&&!s.policy.allowed(chat)&&!s.policy.denied(chat){
             let known_key=|id:i64|s.observed.contains_key(&(chat,id))||s.deferred.iter().any(|(_,raw)|raw["@type"]=="message"&&archive_data::key(raw)==(chat,id));
             let known=if matches!(typ,"updateMessageContent"|"updateMessageEdited"){known_key(live::number(&v["message_id"]))}else{v["is_permanent"]==true&&v["from_cache"]!=true&&v["message_ids"].as_array().into_iter().flatten().any(|id|known_key(live::number(id)))};
@@ -291,7 +346,7 @@ impl App{
             let ids=if !deleted{vec![live::number(&v["message_id"])]}else{v["message_ids"].as_array().into_iter().flatten().map(live::number).collect()};
             for id in ids{let k=(chat,id);if id<=0{continue}
                 let model_msg=m.ids.get(&chat).and_then(|i|m.chats.get(*i)).and_then(|c|c.recent.iter().find(|l|l.data.id==id)).map(|l|&l.data);
-                let stored=s.observed.get(&k).map(|(_,old)|old.value());let cached=model_msg.and_then(|msg|self.archive_snapshot(msg,stored.as_ref(),&s.policy));
+                let stored=s.observed.get(&k).map(|(_,old)|old.value());let cached=model_msg.and_then(|msg|self.archive_snapshot(msg,stored.as_ref(),s));
                 if model_msg.is_some()&&cached.is_none(){if s.purge_message(k){self.files.borrow_mut().pictures.clear_archive();r.aux_critical=true;}continue}
                 let Some(mut old)=stored.or_else(||cached.clone())else{continue};
                 if let Some(cached)=cached{if deleted{old=cached;}else{archive_data::merge_image(&cached["media"],&mut old["media"]);archive_data::merge_image(&cached["article"],&mut old["article"]);}}
@@ -300,7 +355,7 @@ impl App{
                 // Reparse exactly the new content with original identity, scope and
                 // access eligibility; never reconstruct missing media or old text.
                 let sender=if old["sender_is_chat"]==true{json!({"@type":"messageSenderChat","chat_id":old["sender"]})}else{json!({"@type":"messageSenderUser","user_id":old["sender"]})};let raw=json!({"@type":"message","chat_id":chat,"id":id,"sender_id":sender,"date":old["date"],"author_signature":old["signature"],"sender_tag":old["sender_tag"],"forward_info":old["forwarded"],"is_outgoing":old["out"],"is_channel_post":old["channel_post"],"topic_id":old["topic"],"media_album_id":old["album"],"can_be_saved":true,"content":content});
-                let Some(mut after)=dialogs::message(&raw).as_ref().and_then(|msg|self.archive_snapshot(msg,Some(&old),&s.policy))else{continue};after["reply"]=old["reply"].clone();after["reactions"]=old["reactions"].clone();after["edited"]=json!(true);after["pinned"]=old["pinned"].clone();after["views"]=old["views"].clone();archive_data::merge_image(&old["media"],&mut after["media"]);archive_data::merge_image(&old["article"],&mut after["article"]);
+                let Some(mut after)=dialogs::message(&raw).as_ref().and_then(|msg|self.archive_snapshot(msg,Some(&old),s))else{continue};after["reply"]=old["reply"].clone();after["reactions"]=old["reactions"].clone();after["edited"]=json!(true);after["pinned"]=old["pinned"].clone();after["views"]=old["views"].clone();archive_data::merge_image(&old["media"],&mut after["media"]);archive_data::merge_image(&old["article"],&mut after["article"]);
                 if s.edited{if let Some((before,next,date))=s.edits.content(k,old,after.clone(),std::time::Instant::now()){s.add_edit(k,before,next,date);}}
                 s.observe(k,after);
             }
@@ -324,16 +379,18 @@ impl App{
     fn archive_preview_fallback(row:&Value)->Option<&str>{row["media"]["fallback"].as_str().filter(|s|!s.is_empty()&&s.len()<=archive_data::MAX_IMAGE_B64&&row["media"]["spoiler"]!=true)}
     pub unsafe fn archive_deleted_context(&self,chat:i64,id:i64,x:i32,y:i32){
         let profile=self.profile();if !self.archive_context_valid(&profile,chat){return}
-        let Some(row)=self.resume.borrow().dev_archive.deleted_entry(chat,id)else{return};
+        let Some(record)=self.resume.borrow().dev_archive.deleted_record(chat,id).cloned()else{return};
         let mut items=vec![(1,"Удалённое сообщение · локальная копия".into())];
         if self.archive_has_edits(chat,id){items.push((2,"История редактирования".into()));}
         let g=self.geo.get();self.busy.set(true);let n=popup::show(self.hwnd,&items,g.s(x),g.s(y));self.busy.set(self.locked.get());
         if !self.archive_context_valid(&profile,chat){return}
         if n==2{self.show_archive_versions(chat,id);}
         else if n==1{
+            let guard=||self.archive_context_valid(&profile,chat)&&self.resume.borrow().dev_archive.contains_record(&record);
+            if !guard(){return}
+            let row=record.value();
             let text=Self::archive_preview_text(&row);
             let fmt=if row["format"].is_object(){row["format"].clone()}else{json!({"text":text})};
-            let guard=||self.archive_context_valid(&profile,chat)&&self.resume.borrow().dev_archive.deleted_entry(chat,id).is_some();
             self.busy.set(true);modal::rich_preview(self.hwnd,"Удалённое сообщение",&text,&fmt,Self::archive_preview_image(&row),Self::archive_preview_fallback(&row),&guard);self.busy.set(self.locked.get());
         }
     }
@@ -354,46 +411,16 @@ impl App{
             let g=self.geo.get();self.busy.set(true);let n=popup::show(self.hwnd,&items,g.s(g.side+40),g.s(HEAD+20));self.busy.set(self.locked.get());
             if n==0||!self.archive_context_valid(&profile,chat){return}
             if n==1{page=page.saturating_sub(1);continue}if n==2{page+=1;continue}
-            let Some(r)=n.checked_sub(10000).and_then(|i|rows.get(i))else{return};let r=r.value();
+            let Some(record)=n.checked_sub(10000).and_then(|i|rows.get(i))else{return};
+            let guard=||self.archive_context_valid(&profile,chat) && self.resume.borrow().dev_archive.contains_record(record);
+            if !guard(){continue}
+            let r=record.value();
             let text=Self::archive_preview_text(&r);
             let fmt=if r["format"].is_object(){r["format"].clone()}else{json!({"text":text})};
-            let guard=||self.archive_context_valid(&profile,chat)&&self.archive_has_edits(chat,id);
             self.busy.set(true);modal::rich_preview(self.hwnd,"Предыдущая версия сообщения",&text,&fmt,Self::archive_preview_image(&r),Self::archive_preview_fallback(&r),&guard);self.busy.set(self.locked.get());
         }
     }
-    unsafe fn dev_journal(&self){
-        self.dev_archive_verify();
-        let mut page=0usize;let profile=self.profile();
-        loop{
-            if self.locked.get()||self.profile()!=profile{return}
-            let records={let r=self.resume.borrow();if r.aux_blocked{return}let s=&r.dev_archive;s.rows.iter().rev().filter(|v|s.policy.allowed(v.key.0)).cloned().collect::<Vec<_>>()};
-            if records.is_empty(){self.alert("Журнал пуст или доступ к чату ещё не проверен.");return}
-            let count=records.len();page=page.min((count-1)/18);let mut items=Vec::new();
-            for (i,v) in records.iter().enumerate().skip(page*18).take(18){let chat=v.key.0;let name={let m=self.model.borrow();m.ids.get(&chat).and_then(|i|m.chats.get(*i)).map(|c|c.name.clone()).unwrap_or_else(||chat.to_string())};
-                let kind=if v.delete{"Удалено"}else{"Изменено"};items.push((10000+i,format!("{} · {}",kind,name.chars().take(24).collect::<String>())));}
-            if page>0{items.push((1,"← Новее".into()));}if (page+1)*18<count{items.push((2,"Старее →".into()));}
-            let g=self.geo.get();self.busy.set(true);let n=popup::show(self.hwnd,&items,g.s(g.side+40),g.s(HEAD+20));self.busy.set(self.locked.get());
-            if self.locked.get()||self.profile()!=profile{return}
-            match n{0=>return,1=>{page=page.saturating_sub(1);},2=>{page+=1;},_=>{if let Some(v)=n.checked_sub(10000).and_then(|i|records.get(i)){let chat=v.key.0;if !self.resume.borrow().dev_archive.policy.allowed(chat){continue}let v=v.value();let text=format!("{} · чат {} · сообщение {}\n\n{}{}",if v["kind"]=="delete"{"Удаление"}else if v["styles_changed"]==true{"Изменение текста/форматирования"}else{"Предыдущая версия"},chat,v["id"],v["previous"].as_str().unwrap_or(""),v["new"].as_str().map(|x|format!("\n\n→ {x}")).unwrap_or_default());self.busy.set(true);modal::confirm(self.hwnd,"Dev · локальная версия",&text,"Закрыть");self.busy.set(self.locked.get());}}}
-        }
-    }
-    pub unsafe fn dev_settings(&self){
-        let m=self.model.borrow();if m.stream||m.bot||!m.ready{drop(m);self.alert("Dev-журнал доступен после входа в обычный аккаунт.");return}drop(m);
-        let (d,e,deleted_n,edited_n)={let r=self.resume.borrow();let s=&r.dev_archive;let allowed=|v:&&Arc<Record>|s.policy.allowed(v.key.0);(s.deleted,s.edited,s.rows.iter().filter(allowed).filter(|v|v.delete).count(),s.rows.iter().filter(allowed).filter(|v|v.edit).count())};
-        let items=vec![(1,format!("{} · Удалённые · все чаты",if d{"✓"}else{"○"})),(2,format!("{} · Правки · все чаты",if e{"✓"}else{"○"})),(3,format!("Журнал: удалено {deleted_n}, правки {edited_n}")),(4,"Отключить сбор".into()),(5,"Очистить журнал".into()),(6,"Локальный предпросмотр бота…".into())];
-        let g=self.geo.get();self.busy.set(true);let n=popup::show(self.hwnd,&items,g.s(g.side+40),g.s(HEAD+20));self.busy.set(self.locked.get());
-        if self.locked.get()||n==0{return}
-        if n==3{self.dev_journal();return;}if n==6{self.bot_fixture_preview();return;}
-        if n==5&&!self.approve("Очистить Dev-журнал?","Локальные диагностические записи будут удалены без восстановления.","Очистить"){return}
-        if ((n==1&&!d)||(n==2&&!e)) && !self.approve("Включить локальную диагностику для всего аккаунта?","Включается для всех доступных обычных чатов. Только уже полученные обычные сообщения; защищённые, секретные и исчезающие сообщения исключены. Журнал зашифрован и ограничен 8192 событиями/48 МиБ; кандидаты до 16384/48 МиБ. Сохраняются также полученные оригиналы фото до 8 МиБ (или доступная миниатюра), без скачивания удалённых файлов. При заполнении сначала освобождаются старые изображения, затем сами записи. Используйте только с согласия участников теста. Ничего не отправляется из журнала в Telegram.","Включить"){return}
-        {let mut r=self.resume.borrow_mut();let s=&mut r.dev_archive;match n{1=>s.deleted=!s.deleted,2=>s.edited=!s.edited,4=>{s.deleted=false;s.edited=false;},5=>{s.rows.clear();s.rebuild_rows();s.changed_rows();s.clear_observed();},_=>{}}if !s.deleted&&!s.edited{s.clear_observed();}s.dirty=true;s.urgent=true;}
-        if matches!(n,1|2){let m=self.model.borrow();let mut r=self.resume.borrow_mut();let s=&mut r.dev_archive;if s.deleted||s.edited{for c in &m.chats{for l in &c.recent{let k=(l.data.chat_id,l.data.id);if s.policy.allowed(k.0)&&!s.observed.contains_key(&k){if let Some(row)=self.archive_snapshot(&l.data,None,&s.policy){s.observe(k,row);self.archive_image_jobs(s,&l.data);}}}}}}
-        if n==5{self.files.borrow_mut().pictures.clear_archive();self.resume.borrow_mut().aux_critical=true;}
-        if let Err(e)=self.persist_aux_durable(){self.alert(&e);}
-        self.redraw();
-    }
 }
-
 #[cfg(test)]
 mod tests{
     use super::*;

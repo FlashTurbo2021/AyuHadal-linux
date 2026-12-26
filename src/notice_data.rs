@@ -101,15 +101,16 @@ pub fn stack(rows:&[(Target,bool)],limit:usize)->Vec<(usize,usize)>{let mut grou
 pub fn details_allowed(local:bool,server:bool,rule:bool,sensitive:bool)->bool{local&&server&&rule&&!sensitive}
 pub fn auth(chat:i64,text:&str)->bool{crate::preview_privacy::sensitive(chat,0,text)}
 
-/// Daily local-time interval, with explicit distinction for overnight ranges.
-/// Equal endpoints are rejected (off is represented by None, not 24 hours).
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct QuietHours{pub start:u16,pub end:u16}
-impl QuietHours{
-    pub fn new(start:u16,end:u16)->Option<Self>{(start<1440&&end<1440&&start!=end).then_some(Self{start,end})}
-    pub fn parse(s:&str)->Option<Self>{let (a,b)=s.split_once('-').or_else(||s.split_once('–')).or_else(||s.split_once('—'))?;fn minute(x:&str)->Option<u16>{let (h,m)=x.trim().split_once(':')?;if h.is_empty()||m.len()!=2||h.len()>2||!h.bytes().chain(m.bytes()).all(|v|v.is_ascii_digit()){return None}let h=h.parse::<u16>().ok()?;let m=m.parse::<u16>().ok()?;(h<24&&m<60).then_some(h*60+m)}Self::new(minute(a)?,minute(b)?)}
-    pub fn active(self,minute:u16)->bool{if minute>=1440{return true}if self.start<self.end{(self.start..self.end).contains(&minute)}else{minute>=self.start||minute<self.end}}
-    pub fn display(self)->String{format!("{:02}:{:02}–{:02}:{:02}",self.start/60,self.start%60,self.end/60,self.end%60)}
+/// Windows numbers Sunday as zero. Preferences start the week on Monday.
+/// A bad clock fails closed and cannot enable a scheduled notification.
+pub fn week_minute(weekday:u16,hour:u16,minute:u16)->u16{
+    if weekday>=7 || hour>=24 || minute>=60 {return u16::MAX}
+    ((weekday+6)%7)*1440+hour*60+minute
 }
+
+#[path = "notice_data/schedule.rs"]
+pub(crate) mod schedule;
+pub use schedule::QuietHours;
 /// Zero means no automatic expiry. The setting controls Hadal's own
 /// popup, not the Windows notification-center history.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -125,7 +126,7 @@ impl PopupTime {
     }
     pub fn alive(self,age:Duration)->bool{self.remaining(age).is_none_or(|left|!left.is_zero())}
 }
-const FILTER_LIMIT:usize=4096;
+pub(crate) const FILTER_LIMIT:usize=4096;
 fn valid_chat(id:i64)->bool{id!=0&&!crate::secret_data::is_secret(id)}
 /// Profile-local settings, serialized only inside the existing encrypted
 /// Resume. No chat names/text or event content are persisted here.
@@ -139,15 +140,20 @@ impl Prefs{
     pub fn parse(v:&Value)->Self{
         let modes=v["modes"].as_object().into_iter().flatten().filter_map(|(id,n)|{let id=id.parse::<i64>().ok()?;let mode=u8::try_from(n.as_u64()?).ok()?;(valid_chat(id)&&mode<=2).then_some((id,mode))}).take(FILTER_LIMIT).collect();
         let selected=v["selected"].as_array().into_iter().flatten().map(n).filter(|id|valid_chat(*id)).take(FILTER_LIMIT).collect();
-        let quiet=v["quiet"]["start"].as_u64().zip(v["quiet"]["end"].as_u64()).and_then(|(a,b)|QuietHours::new(u16::try_from(a).ok()?,u16::try_from(b).ok()?));
+        let quiet=QuietHours::read(&v["quiet"]);
         Self{enabled:v["enabled"].as_bool().unwrap_or(v["enabled"].is_null())&&(v["quiet"].is_null()||quiet.is_some()),stream:v["stream"]==true,content:v["content"]==true,quiet,only_selected:v["only_selected"]==true,grouped_tray:v["grouped_tray"]==true,signal:v["signal"]==true,system:v["system"].as_bool().unwrap_or(v["system"].is_null()),quick_reply:v["quick_reply"]==true,diagnostic:v["diagnostic"]==true,popup_time:v["popup_seconds"].as_u64().and_then(|n|u16::try_from(n).ok()).and_then(PopupTime::from_seconds).unwrap_or_default(),modes,selected}
     }
-    pub fn value(&self)->Value{json!({"enabled":self.enabled,"stream":self.stream,"content":self.content,"modes":self.modes,"quiet":self.quiet.map(|q|json!({"start":q.start,"end":q.end})),"only_selected":self.only_selected,"selected":self.selected,"grouped_tray":self.grouped_tray,"signal":self.signal,"system":self.system,"quick_reply":self.quick_reply,"diagnostic":self.diagnostic,"popup_seconds":self.popup_time.seconds()})}
+    pub fn value(&self)->Value{json!({"enabled":self.enabled,"stream":self.stream,"content":self.content,"modes":self.modes,"quiet":self.quiet.map(QuietHours::value),"only_selected":self.only_selected,"selected":self.selected,"grouped_tray":self.grouped_tray,"signal":self.signal,"system":self.system,"quick_reply":self.quick_reply,"diagnostic":self.diagnostic,"popup_seconds":self.popup_time.seconds()})}
     pub fn signal_for(&self,chat:i64,server_silent:bool,minute:u16,foreground:bool)->bool{self.signal&&self.delivery(chat,server_silent,minute,foreground).popup==Some(false)}
     pub fn mode(&self,chat:i64)->u8{self.modes.get(&chat).copied().unwrap_or_default()}
     pub fn set_mode(&mut self,chat:i64,mode:u8)->bool{if !valid_chat(chat)||mode>2{return false}if mode==0{self.modes.remove(&chat);return true}if !self.modes.contains_key(&chat)&&self.modes.len()>=FILTER_LIMIT{return false}self.modes.insert(chat,mode);true}
     pub fn chosen(&self,chat:i64)->bool{self.selected.contains(&chat)}
     pub fn selected(&self)->impl Iterator<Item=i64>+'_ {self.selected.iter().copied()}
+    pub(crate) fn set_selected(&mut self,ids:BTreeSet<i64>)->bool{
+        if ids.len()>FILTER_LIMIT || !ids.iter().copied().all(valid_chat){return false}
+        self.selected=ids;
+        true
+    }
     pub fn count(&self)->usize{self.selected.len()}
     pub fn toggle(&mut self,chat:i64)->bool{if !valid_chat(chat){return false}if self.selected.remove(&chat){return true}if self.selected.len()>=FILTER_LIMIT{return false}self.selected.insert(chat);true}
     pub fn active(&self)->bool{self.enabled||self.grouped_tray}

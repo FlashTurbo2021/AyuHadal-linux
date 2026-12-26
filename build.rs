@@ -1,8 +1,11 @@
 //! Embed native icons and a DPI manifest with only the bundled Rust toolchain.
 //! The small COFF writer is for AMD64, the target of this prototype.
 use std::{env, fs, path::PathBuf};
+#[cfg(windows)]
+#[path = "tools/app_identity.rs"]
+mod app_identity;
 
-const BUILD: u16 = 2;
+const BUILD: u16 = 3;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -227,6 +230,19 @@ fn resources() -> (Vec<u8>, Vec<usize>) {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(hadal_identity)");
+    println!("cargo:rerun-if-env-changed=HADAL_PACK_APPLICATION");
+    if let Some(mode) = env::var_os("HADAL_PACK_APPLICATION") {
+        assert!(mode == "1", "Use build.ps1 -HadalIdentity for publisher builds");
+        #[cfg(not(windows))]
+        panic!("Publishing a shared app identity requires Windows");
+        #[cfg(windows)]
+        {
+            let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+            app_identity::prepare(&out).expect("Publisher identity failed");
+            println!("cargo:rustc-cfg=hadal_identity");
+        }
+    }
     println!("cargo:rerun-if-changed=build.rs");
     for path in ["src","native","assets","licenses","tools","vendor","README.md","LICENSE","Cargo.toml","Cargo.lock",".git/HEAD",".git/index"]{if std::path::Path::new(path).exists(){println!("cargo:rerun-if-changed={path}");}}
     if let Ok(o)=std::process::Command::new("git").args(["rev-parse","--git-path","HEAD"]).output(){if o.status.success(){println!("cargo:rerun-if-changed={}",String::from_utf8_lossy(&o.stdout).trim())}}

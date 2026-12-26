@@ -51,7 +51,7 @@ impl App{
         };
         if self.locked.get()||self.busy.get()||editor_art::is_composing(){return Some(false)}
         if self.picker_open()&&!matches!(action,Action::Emoji|Action::Lock|Action::Stream){return Some(false)}
-        if self.panel.open()&&!matches!(action,Action::Settings|Action::Accounts|Action::Appearance|Action::Astra|Action::Lock|Action::Stream|Action::NoticeActions){return Some(false)}
+        if self.panel.open()&&!matches!(action,Action::Settings|Action::Accounts|Action::Appearance|Action::Astra|Action::Lock|Action::Stream|Action::NoticeActions|Action::ShortcutHelp){return Some(false)}
         if self.contact_is_open()&&!matches!(action,Action::Settings|Action::Lock|Action::Stream|Action::NoticeActions){return Some(false)}
         if self.ui.borrow().zoom.is_some()&&!matches!(action,Action::Lock|Action::Stream){return Some(false)}
         if context==Context::Editor&&matches!(action,Action::Send|Action::Newline|Action::PasteCode|Action::Snippets|Action::Bold|Action::Italic|Action::Underline|Action::Spoiler|Action::Strike|Action::Mono|Action::Code|Action::Quote|Action::Link|Action::Date|Action::ClearStyle|Action::FormatMenu|Action::Social|Action::Inline|Action::Preview)&&!self.show_editor(){return Some(false)}
@@ -81,6 +81,7 @@ impl App{
             Action::Calls=>self.call_menu(),
             Action::Emoji=>if self.show_editor(){self.picker_toggle()},
             Action::Attach=>if self.show_editor(){self.pick_file()},
+            Action::Article=>if self.markdown_available(){self.open_markdown_editor()},
             Action::RestoreFailed=>self.restore_failed(),
             Action::Record=>if self.show_editor(){self.record_start(crate::media_input::Kind::Voice)},
             Action::Refresh=>{let retry=self.model.borrow().selected().is_some_and(|c|c.retry.is_some());if retry{self.retry_page();self.redraw()}else{self.refresh()}},
@@ -108,7 +109,7 @@ impl App{
             Action::PasteCode=>self.paste_as_code(),
             Action::Snippets=>self.snippet_menu(false),
             Action::ReplyFocused=>{if let Some(id)=crate::accessibility::focused_message(self){self.quick_reply_begin(id);}},
-            Action::ShortcutHelp=>self.shortcut_settings(),
+            Action::ShortcutHelp=>self.shortcut_help(),
             Action::NoticeActions=>self.notice_action_menu(),
             Action::Send=>self.local_send(),
             Action::Newline=>{
@@ -127,9 +128,30 @@ impl App{
     unsafe fn shortcut_prompt(&self,title:&str,hint:&str,max:usize)->Option<String>{
         let old=self.busy.replace(true);let result=modal::prompt(self.hwnd,title,hint,false,max);self.busy.set(old||self.locked.get());if self.locked.get(){None}else{result}
     }
+    fn shortcut_help_entries(&self)->Vec<(usize,String)>{
+        let current=self.preferences.get();
+        let mut rows=vec![(1,"Настроить сочетания…".to_owned()),(0,String::new())];
+        for spec in data::SPECS {
+            let key=data::name(current.hotkeys.chord(spec.action,current.ctrl_enter));
+            rows.push((3000+spec.action as usize,format!("{}  ·  {key}",spec.label)));
+        }
+        rows
+    }
+    pub(crate) unsafe fn shortcut_help(&self){
+        if self.locked.get() || self.busy.get(){return}
+        match self.shortcut_popup(&self.shortcut_help_entries()) {
+            1=>self.shortcut_settings(),
+            n if n>=3000=>if let Some(spec)=data::SPECS.get(n-3000){
+                self.shortcut_editor(spec.id.to_owned());
+            },
+            _=>{}
+        }
+    }
     pub unsafe fn shortcut_settings(&self){
+        self.shortcut_editor(String::new());
+    }
+    unsafe fn shortcut_editor(&self,mut query:String){
         if self.locked.get(){return}
-        let mut query=String::new();
         loop {
             let current=self.preferences.get();
             let mut entries=vec![(1,"Найти команду или сочетание…".into()),(2,"Сбросить все сочетания…".into())];
@@ -176,6 +198,11 @@ pub unsafe fn verify_dispatch(a:&App){
     next.hotkeys.0[Action::Bold as usize]=CTRL|SHIFT|b'B' as u16;
     next.hotkeys.validate(next.ctrl_enter).unwrap();
     a.preferences.set(next);
+    let rows=a.shortcut_help_entries();
+    assert_eq!(rows.len(),data::SPECS.len()+2);
+    assert_eq!(rows[0].1,"Настроить сочетания…");
+    assert!(rows.iter().any(|(id,name)|*id==3000+Action::Newline as usize&&name.ends_with("Ctrl+Shift+Enter")));
+    assert!(rows.iter().any(|(id,name)|*id==3000+Action::Bold as usize&&name.ends_with("Ctrl+Shift+B")));
     // The real dispatcher recognizes the new chord and suppresses the old
     // RichEdit behavior without generating any send or opening any session.
     assert_eq!(a.shortcut_dispatch(SHIFT|VK_RETURN,a.editor),Some(true));

@@ -99,7 +99,8 @@ pub(super) unsafe fn run(path:&Path,scenario:&str,mode:&str,width:i32,height:i32
    let got=!search.is_null()&&GetWindowRect(search,&mut r)!=0;if got{p.x=(r.left+r.right)/2;p.y=r.bottom+g.s(75);ScreenToClient(app.hwnd,&mut p);}
    got&&wheel(&app,p.x,p.y,if i<events/2{-120}else{120})&&until(t+Duration::from_secs(3),||app.bench_picker_offset()!=picker0&&counters().render>counters0.render)
   }else{
-   wheel(&app,g.s(g.side+40),g.s(HEAD+110),if (if mixed_memory{i%100<50}else{i<events/2}){120}else{-120})&&until(t+Duration::from_secs(3),||app.scroll.get()!=before&&counters().history_paint>counters0.history_paint)
+   let up = if mixed_memory {i%100<50} else {i<events/2};
+   wheel(&app,g.s(g.side+40),g.s(HEAD+110),if up {120}else{-120})&&until(t+Duration::from_secs(3),||app.scroll.get()!=before&&counters().history_paint>counters0.history_paint)
   };
   if ok{samples.push(t.elapsed().as_secs_f64()*1000.)}else{timeouts+=1;}
   if scenario=="mixed-composer"&&i%2==1{exact&=get_text_native(app.editor).replace("\r\n","\n").replace('\r',"\n")==draft&&app.ui.borrow().format==fmt;}

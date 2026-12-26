@@ -447,7 +447,7 @@ impl SecretBytes{pub(crate) fn take(mut self)->Vec<u8>{std::mem::take(&mut self.
 /// authorize this exact Telegram file id from getMessage; this function has
 /// no download or export capability of its own.
 pub(crate) fn secret_bytes(path:&str,max:u64)->Option<SecretBytes>{
-    let file=lock_local(Path::new(path),max)?;let mut f=&file._file;let len=f.metadata().ok()?.len();let mut b=SecretBytes(Vec::new());b.0.try_reserve_exact(len as usize).ok()?;
+    let file=lock_local(Path::new(path),max)?;let f=&file._file;let len=f.metadata().ok()?.len();let mut b=SecretBytes(Vec::new());b.0.try_reserve_exact(len as usize).ok()?;
     if f.take(max+1).read_to_end(&mut b.0).ok()? as u64!=len{return None}Some(b)
 }
 /// A pipe-only compatibility decode. It does not create, reuse or export a

@@ -35,7 +35,7 @@ fn geometry(w:i32,h:i32,dpi:i32,allow_copy:bool)->Vec<(i32,[i32;4])>{
 }
 unsafe fn relayout(hwnd:HWND,d:&Dialog){let mut r:RECT=std::mem::zeroed();GetClientRect(hwnd,&mut r);let dpi=GetDpiForWindow(hwnd).max(96)as i32;for(id,[x,y,w,h])in geometry(r.right,r.bottom,dpi,d.allow_copy){let item=GetDlgItem(hwnd,id);if !item.is_null(){MoveWindow(item,x,y,w,h,1);}}}
 unsafe fn fonts(hwnd:HWND,d:&Dialog){let dpi=GetDpiForWindow(hwnd).max(96)as i32;let s=|v|crate::gdi::scale(v,dpi);let font=|size,face|CreateFontW(-s(size),0,0,0,FW_NORMAL as i32,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,DEFAULT_QUALITY as u32,0,face);
- let ui=font(14,w!("Segoe UI"));let body=font(16,w!("Consolas"));
+ let ui=font(14,crate::gdi::text_face());let body=font(16,w!("Consolas"));
  if !ui.is_null(){for id in [LABEL,SEARCH,NEXT,INFO,COPY,IDCANCEL]{let h=GetDlgItem(hwnd,id);if !h.is_null(){SendMessageW(h,WM_SETFONT,ui as usize,1);}}let old=d.ui_font.replace(ui);if !old.is_null(){DeleteObject(old);}}
  if !body.is_null(){SendMessageW(GetDlgItem(hwnd,BODY),WM_SETFONT,body as usize,1);let old=d.font.replace(body);if !old.is_null(){DeleteObject(old);}}
 }
@@ -98,9 +98,9 @@ unsafe fn choose_handler(owner:HWND,names:&[(usize,String)],valid:&dyn Fn()->boo
 
 impl App{
  fn doc_guard(&self,msg:&dialogs::Message,scope:&(String,i64),revision:u64)->bool{if self.model.try_borrow().is_err()||self.resume.try_borrow().is_err()||self.files.try_borrow().is_err(){return false}self.transfers_scope().as_ref()==Some(scope)&&self.file_tools_allowed(msg.chat_id)&&self.transfer_revision(msg.chat_id,msg.id)==revision&&!msg.protected&&!msg.restricted&&msg.archive_safe&&!msg.local_deleted}
- pub unsafe fn preview_document(&self,msg:&dialogs::Message,a:&media::Attachment,path:&str){
-  let Some(scope)=self.transfers_scope()else{return};let revision=self.transfer_revision(msg.chat_id,msg.id);
-  if !self.doc_guard(msg,&scope,revision)||!transfer_data::text_extension(&a.name)||a.spoiler{return}
+ pub unsafe fn preview_document(&self,msg:&dialogs::Message,a:&media::Attachment,path:&str)->bool{
+  let Some(scope)=self.transfers_scope()else{return false};let revision=self.transfer_revision(msg.chat_id,msg.id);
+  if !self.doc_guard(msg,&scope,revision)||!transfer_data::text_extension(&a.name)||a.spoiler{return false}
   let result=(||{let local=Local::open(path)?;if local.file.metadata().map_err(|_|"Файл недоступен.")?.len()>transfer_data::MAX_PREVIEW as u64{return Err("Документ превышает лимит предпросмотра 2 МиБ.".into())}
    let mut bytes=Vec::new();(&local.file).take(transfer_data::MAX_PREVIEW as u64+1).read_to_end(&mut bytes).map_err(|_|"Не удалось прочитать документ.")?;let text=match transfer_data::decode(&bytes){Ok(text)=>text,Err(e)=>{
     if bytes.starts_with(&[0xff,0xfe])||bytes.starts_with(&[0xfe,0xff])||bytes.starts_with(&[0xef,0xbb,0xbf]){return Err(e.into())}
@@ -109,8 +109,8 @@ impl App{
     if !self.approve("Выбор кодировки","Файл не является корректным Unicode. Показать как Windows-1251? Это только буквальный текст, не выполнение.","Windows-1251"){return Err("Кодировка не выбрана.".into())}
     alt
    }};Ok::<_,String>((local,text))})();
-  match result{Ok((_local,text))=>{let guard=||self.doc_guard(msg,&scope,revision);self.busy.set(true);let ok=show(self.hwnd,&format!("{} · текст",a.name),&text,&guard,true);self.busy.set(self.locked.get());if !ok&&guard(){self.alert("Не удалось открыть нативное окно предпросмотра.");}},
-   Err(e)=>{if !self.doc_guard(msg,&scope,revision){return}if self.approve("Предпросмотр невозможен",&format!("{e}\r\nОткрыть файл выбранной программой?"),"Выбрать программу"){if self.doc_guard(msg,&scope,revision){self.external_transfer_file(msg,path,true);}}}}
+  match result{Ok((_local,text))=>{let guard=||self.doc_guard(msg,&scope,revision);self.busy.set(true);let ok=show(self.hwnd,&format!("{} · текст",a.name),&text,&guard,true);self.busy.set(self.locked.get());if !ok&&guard(){self.alert("Не удалось открыть нативное окно предпросмотра.");}ok && guard()},
+   Err(e)=>{if !self.doc_guard(msg,&scope,revision){return false}if self.approve("Предпросмотр невозможен",&format!("{e}\r\nОткрыть файл выбранной программой?"),"Выбрать программу"){if self.doc_guard(msg,&scope,revision){self.external_transfer_file(msg,path,true);}}false}}
  }
  pub unsafe fn external_transfer_file(&self,msg:&dialogs::Message,path:&str,open:bool){
   let Some(scope)=self.transfers_scope()else{return};let revision=self.transfer_revision(msg.chat_id,msg.id);if !self.doc_guard(msg,&scope,revision){return}

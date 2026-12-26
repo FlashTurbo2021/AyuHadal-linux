@@ -17,9 +17,10 @@ impl App {
             set(DWMWA_TEXT_COLOR,0xffffffff);
             set(DWMWA_BORDER_COLOR,0xffffffff);
         }else{
-            set(DWMWA_CAPTION_COLOR, rgb(0x191919));
-            set(DWMWA_TEXT_COLOR, rgb(0xe4e4e4));
-            set(DWMWA_BORDER_COLOR, rgb(0x343434));
+            let t = crate::view::theme();
+            set(DWMWA_CAPTION_COLOR, rgb(t.base));
+            set(DWMWA_TEXT_COLOR, rgb(t.ink));
+            set(DWMWA_BORDER_COLOR, rgb(t.line));
         }
     }
     #[cfg(test)]

@@ -110,7 +110,7 @@ pub struct Snapshot{state:State,active:Vec<crate::transfer_data::Row>}
 impl Snapshot{
  pub fn new(state:&State,active:Vec<crate::transfer_data::Row>)->Self{Self{state:state.clone(),active}}
  pub fn packet(mut self)->Value{
-  for mut row in self.active{row.phase=crate::transfer_data::Phase::Unknown;row.path.clear();crate::transfer_data::insert(&mut self.state.transfer_history,row);}
+  for mut row in self.active{row.interrupted();crate::transfer_data::insert(&mut self.state.transfer_history,row);}
   self.state.packet()
  }
 }

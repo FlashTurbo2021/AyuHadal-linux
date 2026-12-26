@@ -5,6 +5,66 @@ use serde_json::{json,Value};
 #[path="../vendor/qrcodegen/src/lib.rs"]
 mod qrcodegen;
 
+/// One explicit selection, consumed only on the next WaitPhoneNumber for a
+/// newly created profile. Existing sessions keep their own authorization flow.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SignIn { Phone, Qr, Proxy, Bot }
+
+/// Mirror the syntax of the create-only Windows credential store. Checking
+/// both fields independently lets the dialog keep a previously valid value.
+pub fn valid_api_id(id: &str) -> bool {
+    let id = id.trim();
+    !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<i32>().is_ok()
+}
+
+pub fn valid_api_hash(hash: &str) -> bool {
+    let hash = hash.trim();
+    hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Local names are for display. Compare a normalized key, keep the user's
+/// spelling for the editor and never infer identity from it for requests.
+pub fn profile_key(name: &str) -> String {
+    let mut key = String::with_capacity(name.len());
+    for word in name.split_whitespace() {
+        if !key.is_empty() { key.push(' '); }
+        key.extend(word.chars().flat_map(char::to_lowercase));
+    }
+    key
+}
+
+pub fn valid_profile_name(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && name.chars().count() <= 64 &&
+        !name.chars().any(|c| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+    #[test]
+    fn individual_fields_reject_malformed_or_overlong_input() {
+        for id in ["", "0", "01", "-1", "+1", "1.2", "1 2", "2147483648", "１２"] {
+            assert!(!valid_api_id(id));
+        }
+        assert!(valid_api_id(" 2147483647 "));
+        let value = "aB09".repeat(8);
+        assert!(valid_api_hash(&value));
+        assert!(!valid_api_hash(&value[..31]));
+        assert!(!valid_api_hash(&(value + "0")));
+        assert!(!valid_api_hash(&"z".repeat(32)));
+    }
+    #[test]
+    fn profile_key_ignores_case_and_extra_spaces() {
+        assert_eq!(profile_key("  ТЕст\u{a0}  ПРОфиль "), profile_key("Тест профиль"));
+        assert_ne!(profile_key("Тест"), profile_key("Тест 2"));
+        assert!(!valid_profile_name("   "));
+        assert!(!valid_profile_name("А\u{202e}Б"));
+        assert!(valid_profile_name(&"😀".repeat(64)));
+        assert!(!valid_profile_name(&"я".repeat(65)));
+    }
+}
+
 pub struct QrMatrix { pub size:i32, modules:Vec<bool> }
 impl QrMatrix {
     pub fn from_channel_link(link:&str)->Option<Self>{

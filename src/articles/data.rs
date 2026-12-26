@@ -2,6 +2,7 @@
 use crate::media::File;
 use serde_json::{json, Value};
 #[path="direct_data.rs"] pub(super) mod direct_data;
+#[path="preview_rich.rs"] mod preview_rich;
 const MAX_BLOCKS: usize = 512;
 const MAX_TEXT: usize = 262_144;
 const MAX_DEPTH: usize = 20;
@@ -15,6 +16,9 @@ pub struct Preview {
     pub above: bool,
     pub instant: bool,
     pub instant_version:i64,
+    /// Full Telegram article bytes, or an empty buffer for a server excerpt.
+    /// Ordinary web previews never allocate this buffer.
+    pub rich: Option<std::sync::Arc<[u8]>>,
 }
 
 fn field<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -49,6 +53,9 @@ fn thumbnail(photo: &Value) -> Option<File> {
 
 impl Preview {
     pub fn parse(content: &Value) -> Option<Self> {
+        if content["@type"] == "messageRichMessage" {
+            return Some(Self::telegram_article(&content["message"]));
+        }
         if content["@type"] != "messageText" || content["link_preview_options"]["is_disabled"] == true {
             return None;
         }
@@ -82,6 +89,7 @@ impl Preview {
             above: v["show_above_text"] == true,
             instant: v["instant_view_version"].as_i64().unwrap_or(0) > 0,
             instant_version:v["instant_view_version"].as_i64().unwrap_or(0),
+            rich: None,
         })
     }
 
@@ -99,6 +107,9 @@ pub fn preview_options(fmt: &Value, default_disabled: bool) -> Value {
 // Instant View is a typed tree (not HTML). Keep inline UTF-16 entity offsets
 // so the native history renderer can shape mixed-script rich text correctly.
 const MAX_RICH:usize=8192;
+// A Telegram article can use its entire allowance in one paragraph.
+// Non-BMP characters count as two units for the native renderer.
+const MESSAGE_UNITS:usize=2*32_768;
 const MAX_CELLS:usize=512;
 const MAX_COLS:usize=24;
 const MAX_ROWS:usize=128;
@@ -110,15 +121,25 @@ pub(super) fn anchor_key(name:&str)->Option<String>{
     Some(s)
 }
 fn anchor_url(url:&str)->bool{url.starts_with(ANCHOR_PREFIX)}
+pub(super) fn article_link(url:&str)->bool{
+    safe_url(url)||(url.starts_with("tg://")&&url.len()>5&&crate::group_data::telegram_link(url).as_deref()==Some(url))
+}
 #[derive(Clone, Default)]
 pub(super) struct Rich{
     pub text:String,
     pub entities:Vec<Value>,
     pub anchors:Vec<String>,
     pub icons:Vec<(i64,File)>,
+    // Keep margin and code labels separate from TDLib's UTF-16 offsets.
+    pub marker:String,
+    pub language:String,
+    pub rtl:bool,
+    pub buttons:bool,
+    pub align:i8,
     units:usize,
     nodes:usize,
     truncated:bool,
+    metadata:usize,
 }
 impl std::fmt::Debug for Rich{
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
@@ -127,7 +148,12 @@ impl std::fmt::Debug for Rich{
 }
 impl Rich{
     fn plain(s:&str)->Self{let mut r=Self::default();r.push(s,MAX_RICH);r}
-    fn parse(v:&Value,limit:usize)->Self{let mut r=Self::default();r.walk(v,0,limit.min(MAX_RICH));r}
+    fn parse(v:&Value,limit:usize)->Self{Self::bounded(v,limit.min(MAX_RICH))}
+    fn bounded(v:&Value,limit:usize)->Self{
+        let mut r=Self::default();
+        r.walk(v,0,limit);
+        r
+    }
     fn push(&mut self,s:&str,limit:usize){
         for c in s.chars(){
             if self.units+c.len_utf16()>limit{self.truncated=true;break}
@@ -140,6 +166,44 @@ impl Rich{
     fn entity(&mut self,start:usize,kind:Value){
         if self.units>start&&(self.entities.len()<1024||kind["@type"]=="textEntityTypeSpoiler"){
             self.entities.push(json!({"@type":"textEntity","offset":start,"length":self.units-start,"type":kind}));
+        }
+    }
+    fn link_kind(&mut self,url:&str)->Option<Value>{
+        if !article_link(url){return None}
+        if self.metadata.saturating_add(url.len())>32*1024{self.truncated=true;return None}
+        self.metadata+=url.len();
+        Some(json!({"@type":"textEntityTypeTextUrl","url":url}))
+    }
+    fn button(&mut self,b:&Value,level:usize,limit:usize){
+        self.buttons=true;
+        let start=self.units;
+        self.walk(&b["text"],level+1,limit);
+        if self.units==start{self.push("Кнопка",limit);}
+        // A label cannot override the button's typed action, including
+        // disabled, callback, login, payment and WebApp button types.
+        self.entities.retain(|e|{
+            e["offset"].as_u64().unwrap_or_default()<start as u64 ||
+                !matches!(field(&e["type"],"@type"),"textEntityTypeTextUrl"|"textEntityTypeMention"|"textEntityTypeMentionName")
+        });
+        if b["type"]["@type"]=="inlineKeyboardButtonTypeUrl"{
+            if let Some(kind)=self.link_kind(field(&b["type"],"url")){
+                self.entity(start,kind);return
+            }
+        }
+        self.entity(start,json!({"@type":"textEntityTypeBold"}));
+    }
+    fn script(&mut self,v:&Value,upper:bool,level:usize,limit:usize){
+        // Unicode script glyphs keep simple indices searchable and leave
+        // one UTF-16 unit per digit. Retain the notation for complex groups.
+        let text=field(v,"text");
+        if field(v,"@type")=="richTextPlain" && !text.is_empty() && text.len()<=limit &&
+            text.bytes().all(|c|b"0123456789+-=()".contains(&c)){
+            let glyphs=if upper{"⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾"}else{"₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎"};
+            let s:String=text.bytes().filter_map(|c|glyphs.chars().nth(b"0123456789+-=()".iter().position(|&b|b==c)?)).collect();
+            self.push(&s,limit);
+        }else{
+            self.push(if upper{"^("}else{"_("},limit);
+            self.walk(v,level+1,limit);self.push(")",limit);
         }
     }
     fn walk(&mut self,v:&Value,level:usize,limit:usize){
@@ -167,6 +231,31 @@ impl Rich{
                 return
             }
             "richTextMathematicalExpression"=>{self.push(field(v,"expression"),limit);self.entity(start,json!({"@type":"textEntityTypeCode"}));return}
+            "richTextSubscript"|"richTextSuperscript"=>{self.script(&v["text"],ty=="richTextSuperscript",level,limit);return}
+            "richTextButton"=>{self.button(&v["button"],level,limit);return}
+            "richTextDiff"=>{
+                self.walk(&v["old_text"],level+1,limit);
+                if self.units>start{self.entity(start,json!({"@type":"textEntityTypeStrikethrough"}));self.push("  ",limit);}
+                let new_start=self.units;
+                self.walk(&v["text"],level+1,limit);
+                self.entity(new_start,json!({"@type":"textEntityTypeBold"}));
+                return
+            }
+            "richTextDateTime"=>{
+                let stamp=v["unix_time"].as_i64().and_then(|n|i32::try_from(n).ok()).filter(|n|*n>0);
+                stamp.zip(crate::date_data::Style::parse(&v["formatting_type"]))
+                    .map(|(unix_time,style)|crate::date_data::DateEntity{unix_time,style}.json())
+            }
+            "richTextMention"=>{
+                let name=field(v,"username").trim_start_matches('@');
+                if !name.is_empty()&&name.len()<=64&&name.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_'){
+                    self.link_kind(&format!("https://t.me/{name}"))
+                }else{None}
+            }
+            "richTextMentionName"=>v["user_id"].as_i64().filter(|n|*n>0)
+                .map(|id|json!({"@type":"textEntityTypeMentionName","user_id":id})),
+            "richTextHashtag"|"richTextCashtag"|"richTextBotCommand"|"richTextEmailAddress"|"richTextPhoneNumber"|
+            "richTextBankCardNumber"|"richTextTonAddress"=>Some(json!({"@type":format!("textEntityType{}",&ty["richText".len()..])})),
             "richTextAnchor"|"richTextReference"=>{
                 if self.anchors.len()<128{if let Some(key)=anchor_key(field(v,"name")){self.anchors.push(key);}}else{self.truncated=true;}
                 self.walk(&v["text"],level+1,limit);return
@@ -178,10 +267,7 @@ impl Rich{
             "richTextFixed"|"richTextCode"=>Some(json!({"@type":"textEntityTypeCode"})),
             "richTextSpoiler"=>Some(json!({"@type":"textEntityTypeSpoiler"})),
             "richTextMarked"=>Some(json!({"@type":"textEntityTypeBold"})),
-            "richTextUrl"=>{
-                let url=field(v,"url");
-                if safe_url(url)&&!anchor_url(url){Some(json!({"@type":"textEntityTypeTextUrl","url":url}))}else{None}
-            },
+            "richTextUrl"=>self.link_kind(field(v,"url")),
             "richTextAnchorLink"|"richTextReferenceLink"=>{
                 (if ty=="richTextAnchorLink"&&v["anchor_name"]==""{Some(ANCHOR_PREFIX.into())}else{anchor_key(field(v,if ty=="richTextReferenceLink"{"reference_name"}else{"anchor_name"}))}).map(|url|json!({"@type":"textEntityTypeTextUrl","url":url}))
             }
@@ -190,14 +276,22 @@ impl Rich{
         if let Some(text)=v.as_str(){self.push(text,limit)}
         else if v["text"].is_object(){self.walk(&v["text"],level+1,limit)}
         else if v["text"].is_string(){self.push(field(v,"text"),limit)}
+        if self.units==start {
+            let field_name=match ty{
+                "richTextMention"=>"username","richTextHashtag"=>"hashtag","richTextCashtag"=>"cashtag",
+                "richTextBotCommand"=>"bot_command","richTextPhoneNumber"=>"phone_number","richTextEmailAddress"=>"email_address",
+                "richTextBankCardNumber"=>"bank_card_number","richTextTonAddress"=>"address",_=>"",
+            };
+            if !field_name.is_empty(){self.push(field(v,field_name),limit);}
+        }
         if self.units==start&&matches!(ty,"richTextUrl"|"richTextAnchorLink"|"richTextReferenceLink"){
-            self.push(if ty=="richTextAnchorLink"{"Перейти"}else if safe_url(field(v,"url")){field(v,"url")}else{"Ссылка"},limit);
+            self.push(if ty=="richTextAnchorLink"{"Перейти"}else if article_link(field(v,"url")){field(v,"url")}else{"Ссылка"},limit);
         }
         if let Some(entity)=entity{self.entity(start,entity)}
     }
     pub fn format(&self,kind:Kind)->Value{
         let mut entities=self.entities.clone();
-        let style=match kind{Kind::Title|Kind::Heading=>Some("textEntityTypeBold"),Kind::Code=>Some("textEntityTypeCode"),Kind::Quote=>Some("textEntityTypeItalic"),_=>None};
+        let style=match kind{Kind::Title|Kind::Heading|Kind::Section(_)=>Some("textEntityTypeBold"),Kind::Code|Kind::Formula=>Some("textEntityTypeCode"),Kind::Quote=>Some("textEntityTypeItalic"),_=>None};
         if let Some(style)=style{if self.units>0{entities.insert(0,json!({"@type":"textEntity","offset":0,"length":self.units,"type":{"@type":style}}));}}
         json!({"text":self.text,"entities":entities})
     }
@@ -208,10 +302,10 @@ pub(super) struct TableCell{
     pub header:bool,pub align:String,pub valign:String,
 }
 #[derive(Clone,Debug)]
-pub(super) struct Table{pub cells:Vec<TableCell>,pub rows:usize,pub cols:usize,pub striped:bool,pub border:bool,truncated:bool}
+pub(super) struct Table{pub cells:Vec<TableCell>,pub rows:usize,pub cols:usize,pub striped:bool,pub border:bool,pub compact:bool,truncated:bool}
 impl Table{
-    fn parse(v:&Value,budget:&mut usize,cell_budget:&mut usize)->Self{
-        let mut t=Self{cells:vec![],rows:0,cols:0,striped:v["is_striped"]==true,border:v["is_bordered"]==true,truncated:v["cells"].as_array().is_some_and(|a|a.len()>MAX_ROWS)};
+    fn parse(v:&Value,budget:&mut usize,cell_budget:&mut usize,message:bool)->Self{
+        let mut t=Self{cells:vec![],rows:0,cols:0,striped:v["is_striped"]==true,border:v["is_bordered"]==true,compact:v["is_compact"]==true,truncated:v["cells"].as_array().is_some_and(|a|a.len()>MAX_ROWS)};
         let mut occupied=[0u32;MAX_ROWS];
         for (row,r) in v["cells"].as_array().into_iter().flatten().take(MAX_ROWS).enumerate(){
             if r.as_array().is_some_and(|a|a.len()>MAX_COLS){t.truncated=true;}
@@ -223,11 +317,16 @@ impl Table{
                 while span_x>1&&(row..row+span_y).any(|r|occupied[r]&(((1u32<<span_x)-1)<<col)!=0){span_x-=1}
                 if (row..row+span_y).any(|r|occupied[r]&(((1u32<<span_x)-1)<<col)!=0){continue}
                 for r in row..row+span_y{occupied[r]|=((1u32<<span_x)-1)<<col;}
-                let rich=Rich::parse(&c["text"],(*budget).min(2048));*budget=budget.saturating_sub(rich.units);t.truncated|=rich.truncated;
                 *cell_budget-=1;
+                t.rows=t.rows.max(row+span_y);t.cols=t.cols.max(col+span_x);
+                // A null cell occupies its span but has neither content,
+                // fill, border nor an input target.
+                if c["text"].is_null(){continue}
+                let cap=if message{MESSAGE_UNITS}else{2048};
+                let rich=Rich::bounded(&c["text"],(*budget).min(cap));
+                *budget=budget.saturating_sub(rich.units);t.truncated|=rich.truncated;
                 t.cells.push(TableCell{rich,row,col,span_x,span_y,header:c["is_header"]==true,
                     align:limited(field(&c["align"],"@type"),80),valign:limited(field(&c["valign"],"@type"),80)});
-                t.rows=t.rows.max(row+span_y);t.cols=t.cols.max(col+span_x);
             }
         }
         t
@@ -296,7 +395,7 @@ impl Block{
         fn file_ok(f:&File)->bool{f.id>0&&f._temp.is_none()&&f.path.len()<=8192}
         fn rich_bytes(r:&Rich)->Option<usize>{
             if r.icons.iter().any(|(_,f)|!file_ok(f)){return None}
-            Some(r.text.capacity().saturating_add(r.anchors.capacity()*std::mem::size_of::<String>())
+            Some(r.text.capacity().saturating_add(r.language.capacity()).saturating_add(r.marker.capacity()).saturating_add(r.anchors.capacity()*std::mem::size_of::<String>())
                 .saturating_add(r.anchors.iter().map(|s|s.capacity()).sum::<usize>())
                 .saturating_add(r.entities.capacity()*std::mem::size_of::<Value>()).saturating_add(r.entities.iter().map(value_bytes).sum::<usize>())
                 .saturating_add(r.icons.capacity()*std::mem::size_of::<(i64,File)>()))
@@ -338,7 +437,7 @@ impl Block{
     }
     pub(super) fn wipe_cache_text(&mut self){
         fn wipe(s:&mut String){crate::config::wipe(s);s.clear();}
-        fn rich(r:&mut Rich){wipe(&mut r.text);for a in &mut r.anchors{wipe(a)}for e in &mut r.entities{crate::config::clear_value(e);}for (_,f) in &mut r.icons{wipe(&mut f.path);}}
+        fn rich(r:&mut Rich){wipe(&mut r.text);wipe(&mut r.marker);wipe(&mut r.language);for a in &mut r.anchors{wipe(a)}for e in &mut r.entities{crate::config::clear_value(e);}for (_,f) in &mut r.icons{wipe(&mut f.path);}}
         fn visual(v:&mut Visual){wipe(&mut v.item.name);wipe(&mut v.item.file.path);if let Some(url)=&mut v.url{wipe(url)}if let Some(thumb)=&mut v.thumb{wipe(&mut thumb.path);}rich(&mut v.caption);}
         match self{
             Self::Text{content,..}|Self::Details{content,..}=>rich(content),
@@ -365,28 +464,69 @@ impl Block{
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Kind { Title, Heading, Body, Quote, Code, Detail, Divider }
-pub(super) struct Page { blocks: Vec<Block>, chars: usize, nodes:usize, cell_budget:usize,truncated:bool }
-impl Default for Page{fn default()->Self{Self{blocks:Vec::new(),chars:0,nodes:0,cell_budget:1024,truncated:false}}}
+pub(super) enum Kind { Title, Heading, Section(u8), Body, Quote, Code, Formula, Detail, Divider, Actions }
+pub(super) struct Page { blocks: Vec<Block>, chars: usize, nodes:usize, cell_budget:usize,truncated:bool,message:bool }
+impl Default for Page{fn default()->Self{Self{blocks:Vec::new(),chars:0,nodes:0,cell_budget:1024,truncated:false,message:false}}}
+
+fn list_marker(item:&Value)->String{
+    if item["has_checkbox"]==true{return (if item["is_checked"]==true{"☑"}else{"☐"}).into()}
+    let label=field(item,"label").trim();
+    if !label.is_empty(){
+        let mut clean=Rich::default();clean.push(label,32);
+        return clean.text.replace(['\r','\n','\t']," ")
+    }
+    let mut n=item["value"].as_u64().unwrap_or_default().min(i32::MAX as u64);
+    if n==0{return "•".into()}
+    let kind=field(item,"type");
+    let mut text=String::new();
+    match kind{
+        "A"|"a"=>while n>0{n-=1;text.insert(0,(b'A'+(n%26) as u8)as char);n/=26;},
+        "I"|"i" if n<=3999=>{
+            for (value,letter) in [(1000,"M"),(900,"CM"),(500,"D"),(400,"CD"),(100,"C"),(90,"XC"),(50,"L"),(40,"XL"),(10,"X"),(9,"IX"),(5,"V"),(4,"IV"),(1,"I")]{
+                while n>=value{n-=value;text.push_str(letter);}
+            }
+        }
+        _=>text=n.to_string(),
+    }
+    if matches!(kind,"a"|"i"){text.make_ascii_lowercase();}
+    text.push('.');text
+}
 impl Page {
     pub(super) fn parse(v: &Value) -> Vec<Block> {
-        if v["@type"] != "webPageInstantView" { return Vec::new(); }
-        let mut p = Self::default();
+        let message=match field(v,"@type"){"webPageInstantView"=>false,"richMessage"=>true,_=>return Vec::new()};
+        let mut p = Self{message,..Default::default()};
         p.list(&v["blocks"], 0, 0);
         if p.truncated||v["is_full"]==false {
-            let notice=if p.truncated{"Статья показана частично: достигнут безопасный лимит нативного просмотра. Полный текст — в оригинале."}else{"Telegram вернул только часть статьи. Полный текст — в оригинале."};
+            let notice=match (p.truncated,message){
+                (true,true)=>"Достигнут безопасный лимит просмотра. Показана часть статьи.",
+                (true,false)=>"Достигнут безопасный лимит просмотра. Полный текст доступен в оригинале.",
+                (false,true)=>"Telegram передал только часть статьи.",
+                (false,false)=>"Telegram передал часть статьи. Полный текст доступен в оригинале.",
+            };
             p.blocks.insert(0,Block::Text{content:Rich::plain(notice),kind:Kind::Heading,depth:0});
             for b in &mut p.blocks{if let Block::Details{end,..}=b{*end+=1;}}
         }
+        if v["is_rtl"]==true{
+            for block in &mut p.blocks{match block{
+                Block::Text{content,..}|Block::Details{content,..}=>content.rtl=true,
+                Block::Table{table,..}=>for cell in &mut table.cells{cell.rich.rtl=true;},
+                Block::Album{items,..}=>for item in items{item.caption.rtl=true;},
+                _=>{}
+            }}
+        }
         p.blocks
     }
+    fn run_limit(&self)->usize{
+        MAX_TEXT.saturating_sub(self.chars).min(if self.message{MESSAGE_UNITS}else{MAX_RICH})
+    }
     fn push_rich(&mut self,content:Rich,kind:Kind,depth:i32){
+        if self.blocks.len()>=MAX_BLOCKS||content.units>MAX_TEXT.saturating_sub(self.chars){self.truncated=true;return}
         self.truncated|=content.truncated;self.chars+=content.units;
         if !content.text.trim().is_empty()||kind==Kind::Divider||!content.anchors.is_empty(){self.blocks.push(Block::Text{content,kind,depth});}
     }
     fn text(&mut self, s: &str, kind: Kind, depth: i32) {
         if self.blocks.len() >= MAX_BLOCKS || self.chars >= MAX_TEXT { self.truncated=true;return; }
-        let mut rich=Rich::default();rich.push(s,(MAX_TEXT-self.chars).min(MAX_RICH));self.push_rich(rich,kind,depth);
+        let mut rich=Rich::default();rich.push(s,self.run_limit());self.push_rich(rich,kind,depth);
     }
     fn link(&mut self, label: String, url: String, depth: i32) {
         let size=label.chars().count()+url.chars().count();
@@ -395,8 +535,9 @@ impl Page {
         self.blocks.push(Block::Link{label,url,depth});
     }
     fn rich(&mut self, v: &Value, kind: Kind, depth: i32) {
+        if v.is_null(){return}
         if self.blocks.len()>=MAX_BLOCKS||self.chars>=MAX_TEXT{self.truncated=true;return}
-        let rich=Rich::parse(v,MAX_TEXT-self.chars);self.push_rich(rich,kind,depth);
+        let rich=Rich::bounded(v,self.run_limit());self.push_rich(rich,kind,depth);
     }
     fn list(&mut self,v: &Value,level: usize,depth: i32) {
         if level > MAX_DEPTH { self.truncated=true;return; }
@@ -407,6 +548,46 @@ impl Page {
         }
     }
     fn children(v:&Value)->&Value{&v["blocks"]}
+    fn list_item(&mut self,item:&Value,level:usize,depth:i32){
+        let label=list_marker(item);
+        let children=Self::children(item);
+        let inline=children.as_array().and_then(|a|a.first()).is_some_and(|first|matches!(field(first,"@type"),
+            "pageBlockParagraph"|"pageBlockSectionHeading"|"pageBlockHeader"|"pageBlockSubheader"|"pageBlockPreformatted"|"pageBlockMathematicalExpression"));
+        if !inline {self.text(&label,Kind::Detail,depth);}
+        let first=self.blocks.len();
+        self.list(children,level,depth+1);
+        if inline{
+            if let Some(Block::Text{content,depth:indent,..})=self.blocks.get_mut(first){
+                if content.marker.is_empty(){
+                    content.marker=label;
+                    *indent=depth;
+                }
+            }
+        }
+    }
+    fn fold(&mut self,v:&Value,level:usize,depth:i32,quote:bool){
+        let mut content=if quote{Rich::plain("Цитата")}else{Rich::bounded(&v["header"],self.run_limit())};
+        self.truncated|=content.truncated;
+        if content.text.trim().is_empty(){content.push("Подробнее",MAX_RICH);}
+        if content.units>MAX_TEXT.saturating_sub(self.chars){self.truncated=true;return}
+        self.chars+=content.units;
+        let index=self.blocks.len();
+        self.blocks.push(Block::Details{content,depth,end:index+1,open:!quote&&v["is_open"]==true});
+        if quote{self.quotation(v,level,depth);}
+        else{self.list(Self::children(v),level,depth+1);}
+        let next=self.blocks.len();
+        if let Block::Details{end,..}=&mut self.blocks[index]{*end=next;}
+    }
+    fn quotation(&mut self,v:&Value,level:usize,depth:i32){
+        let quote_depth=(depth+1).min(4);
+        if !v["text"].is_null(){self.rich(&v["text"],Kind::Quote,quote_depth);}
+        let begin=self.blocks.len();
+        self.list(Self::children(v),level,quote_depth);
+        for block in &mut self.blocks[begin..]{
+            if let Block::Text{kind,..}=block{if *kind==Kind::Body{*kind=Kind::Quote;}}
+        }
+        self.rich(&v["credit"],Kind::Detail,quote_depth);
+    }
     fn block(&mut self,v:&Value,level:usize,depth:i32) {
         if level > MAX_DEPTH||self.blocks.len()>=MAX_BLOCKS||self.chars>=MAX_TEXT||self.nodes>=4096{self.truncated=true;return}
         self.nodes+=1;
@@ -415,7 +596,10 @@ impl Page {
             "pageBlockSubtitle" => self.rich(&v["subtitle"],Kind::Heading,depth),
             "pageBlockHeader" => self.rich(&v["header"],Kind::Heading,depth),
             "pageBlockSubheader" => self.rich(&v["subheader"],Kind::Heading,depth),
-            "pageBlockSectionHeading" => self.rich(&v["text"],Kind::Heading,depth),
+            "pageBlockSectionHeading" => {
+                let size=v["size"].as_i64().unwrap_or(2).clamp(1,6)as u8;
+                self.rich(&v["text"],Kind::Section(size),depth);
+            }
             "pageBlockAuthorDate" => {
                 self.rich(&v["author"],Kind::Detail,depth);
                 if let Some(timestamp)=v["publish_date"].as_i64().filter(|t|*t>0){if self.blocks.len()<MAX_BLOCKS{self.blocks.push(Block::Date{timestamp,depth});}}
@@ -423,33 +607,35 @@ impl Page {
             "pageBlockKicker" => self.rich(&v["kicker"],Kind::Detail,depth),
             "pageBlockFooter" => self.rich(&v["footer"],Kind::Detail,depth),
             "pageBlockParagraph" => self.rich(&v["text"],Kind::Body,depth),
+            "pageBlockThinking"=>{
+                if v["text"].is_null(){self.text("Подготовка ответа…",Kind::Detail,depth);}
+                else{self.rich(&v["text"],Kind::Detail,depth);}
+            }
             "pageBlockPreformatted" => {
-                self.text(field(v,"language"),Kind::Detail,depth);
-                self.rich(&v["text"],Kind::Code,depth);
+                let mut content=Rich::bounded(&v["text"],self.run_limit());
+                content.language=field(v,"language").chars().filter(|c|c.is_ascii_alphanumeric()||matches!(*c,'+'|'-'|'#'|'.'|'_')).take(36).collect();
+                self.push_rich(content,Kind::Code,depth);
             }
             "pageBlockDivider" => self.text("",Kind::Divider,depth),
-            "pageBlockBlockQuote" | "pageBlockExpandableBlockQuote" | "pageBlockPullQuote" => {
-                self.rich(&v["text"],Kind::Quote,depth+1);
-                self.list(Self::children(v),level,depth+1);
-                self.rich(&v["credit"],Kind::Detail,depth+1);
-            }
+            "pageBlockBlockQuote" | "pageBlockPullQuote"=>self.quotation(v,level,depth),
+            "pageBlockExpandableBlockQuote"=>self.fold(v,level,depth,true),
             "pageBlockList" => {
                 if v["items"].as_array().is_some_and(|a|a.len()>MAX_BLOCKS){self.truncated=true;}
                 for item in v["items"].as_array().into_iter().flatten().take(MAX_BLOCKS) {
-                    let label=if item["has_checkbox"]==true{if item["is_checked"]==true{"✓"}else{"○"}}else if field(item,"label").is_empty(){"•"}else{field(item,"label")};
-                    self.text(label,Kind::Detail,depth);
-                    self.list(Self::children(item),level,depth+1);
+                    if self.blocks.len()>=MAX_BLOCKS||self.chars>=MAX_TEXT||self.nodes>=4096{self.truncated=true;break}
+                    self.list_item(item,level,depth);
                 }
             }
             "pageBlockTable" => {
                 self.rich(&v["caption"],Kind::Heading,depth);
-                let mut budget=MAX_TEXT-self.chars;let table=Table::parse(v,&mut budget,&mut self.cell_budget);
+                let mut budget=MAX_TEXT-self.chars;let table=Table::parse(v,&mut budget,&mut self.cell_budget,self.message);
                 self.chars=MAX_TEXT-budget;self.truncated|=table.truncated;
                 if self.blocks.len()<MAX_BLOCKS&&table.cols>0{self.blocks.push(Block::Table{table,depth});}
                 else{self.text("Таблица не помещается в безопасный лимит просмотра.",Kind::Detail,depth);}
             }
             "pageBlockPhoto" | "pageBlockVideo" | "pageBlockAudio" | "pageBlockVoiceNote" | "pageBlockAnimation" | "pageBlockDocument" => {
-                if let Some(visual)=Visual::parse(v,MAX_TEXT-self.chars){
+                if let Some(mut visual)=Visual::parse(v,MAX_TEXT-self.chars){
+                    if self.message{visual.url=None;}
                     self.truncated|=visual.caption.truncated;self.chars+=visual.caption.units;
                     let url=visual.url.clone();
                     self.blocks.push(Block::Media{visual,depth});
@@ -465,8 +651,20 @@ impl Page {
                 let mut album=Vec::new();let slideshow=field(v,"@type")=="pageBlockSlideshow";
                 if Self::children(v).as_array().is_some_and(|a|a.len()>128){self.truncated=true;}
                 for item in Self::children(v).as_array().into_iter().flatten().take(128){
-                    if self.blocks.len()>=MAX_BLOCKS||self.chars>=MAX_TEXT{self.truncated=true;break}
-                    if let Some(visual)=Visual::parse(item,MAX_TEXT-self.chars){self.truncated|=visual.caption.truncated;self.chars+=visual.caption.units;album.push(visual);}
+                    if self.blocks.len()>=MAX_BLOCKS||self.chars>=MAX_TEXT||self.nodes>=4096{self.truncated=true;break}
+                    if let Some(mut visual)=Visual::parse(item,MAX_TEXT-self.chars){
+                        self.nodes+=1;
+                        if self.message{visual.url=None;}
+                        let credit=&item["caption"]["credit"];
+                        if !credit.is_null(){
+                            let limit=MAX_TEXT.saturating_sub(self.chars).min(2048);
+                            if !visual.caption.text.is_empty(){visual.caption.push("\n",limit);}
+                            let start=visual.caption.units;
+                            visual.caption.walk(credit,0,limit);
+                            visual.caption.entity(start,json!({"@type":"textEntityTypeItalic"}));
+                        }
+                        self.truncated|=visual.caption.truncated;self.chars+=visual.caption.units;album.push(visual);
+                    }
                     else{if !album.is_empty(){self.blocks.push(Block::Album{items:std::mem::take(&mut album),slideshow,depth});}self.block(item,level+1,depth);}
                 }
                 if !album.is_empty()&&self.blocks.len()<MAX_BLOCKS{self.blocks.push(Block::Album{items:album,slideshow,depth});}
@@ -476,53 +674,63 @@ impl Page {
                 self.text(field(v,"author"),Kind::Heading,depth);
                 if let Some(timestamp)=v["date"].as_i64().filter(|t|*t>0){if self.blocks.len()<MAX_BLOCKS{self.blocks.push(Block::Date{timestamp,depth});}}
                 self.list(Self::children(v),level,depth);self.rich(&v["caption"]["text"],Kind::Detail,depth);
-                let url=field(v,"url");if safe_url(url){self.link("Открыть исходный пост ›".into(),url.into(),depth);}
+                self.rich(&v["caption"]["credit"],Kind::Detail,depth);
+                let url=field(v,"url");if !self.message && safe_url(url){self.link("Открыть исходный пост ›".into(),url.into(),depth);}
             }
             "pageBlockChatLink"=>{
                 let username=field(v,"username");
                 if !username.is_empty()&&username.len()<=64&&username.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_'){
                     let url=format!("https://t.me/{username}");
                     let title=limited(field(v,"title"),200);
-                    self.link(format!("{} · @{username} ›",if title.is_empty(){"Чат Telegram"}else{&title}),url,depth);
+                    if self.message{
+                        let mut content=Rich::plain(&format!("{} · @{username}",if title.is_empty(){"Чат Telegram"}else{&title}));
+                        if let Some(kind)=content.link_kind(&url){content.entity(0,kind);}
+                        self.push_rich(content,Kind::Body,depth);
+                    }else{self.link(format!("{} · @{username} ›",if title.is_empty(){"Чат Telegram"}else{&title}),url,depth);}
                 }else{self.text("Чат Telegram недоступен",Kind::Detail,depth);}
             }
             "pageBlockMap"=>{
                 if let Some(point)=MapPoint::parse(v){self.blocks.push(Block::Map{point,depth});}
                 else{self.text("Карта недоступна: некорректные координаты",Kind::Detail,depth);}
                 self.rich(&v["caption"]["text"],Kind::Detail,depth);
+                self.rich(&v["caption"]["credit"],Kind::Detail,depth);
             }
-            "pageBlockMathematicalExpression"=>self.text(field(v,"expression"),Kind::Code,depth),
+            "pageBlockMathematicalExpression"=>self.text(field(v,"expression"),Kind::Formula,depth),
             "pageBlockButtonRow"=>{
                 if v["buttons"].as_array().is_some_and(|a|a.len()>20){self.truncated=true;}
+                let mut content=Rich::default();
+                content.align=match field(&v["align"],"@type"){
+                    "pageBlockHorizontalAlignmentRight"=>1,"pageBlockHorizontalAlignmentLeft"=>-1,_=>0,
+                };
+                let limit=MAX_TEXT.saturating_sub(self.chars).min(MAX_RICH);
                 for b in v["buttons"].as_array().into_iter().flatten().take(20){
-                    let url=field(&b["type"],"url");
-                    if b["type"]["@type"]=="inlineKeyboardButtonTypeUrl"&&safe_url(url){
-                        let rich=Rich::parse(&b["text"],512);let label=crate::rich_semantics::masked(&rich.text,&rich.format(Kind::Body));
-                        self.link(if label.is_empty(){"Открыть ссылку".into()}else{label},url.into(),depth);
-                    }else{self.text("Интерактивная кнопка требует исходную страницу",Kind::Detail,depth);}
+                    if content.units>0{content.push("   ·   ",limit);}
+                    content.button(b,0,limit);
                 }
+                self.push_rich(content,Kind::Actions,depth);
             }
-            "pageBlockDetails" => {
-                let rich=Rich::parse(&v["header"],MAX_TEXT-self.chars);
-                self.truncated|=rich.truncated;self.chars+=rich.units;
-                let index=self.blocks.len();
-                let content=if rich.text.is_empty(){Rich::plain("Подробнее")}else{rich};
-                self.blocks.push(Block::Details{content,depth,end:index+1,open:v["is_open"]==true});
-                self.list(Self::children(v),level,depth+1);
-                let next=self.blocks.len();
-                if let Block::Details{end,..}=&mut self.blocks[index]{*end=next;}
-            }
+            "pageBlockDetails"=>self.fold(v,level,depth,false),
             "pageBlockRelatedArticles" => {
                 self.rich(&v["header"],Kind::Heading,depth);
                 if v["articles"].as_array().is_some_and(|a|a.len()>40){self.truncated=true;}
                 for item in v["articles"].as_array().into_iter().flatten().take(40) {
                     let url=field(item,"url");
-                    if safe_url(url) {
+                    if self.message{
+                        let title=limited(field(item,"title"),300);
+                        let mut content=Rich::plain(&title);
+                        if let Some(kind)=content.link_kind(url){content.entity(0,kind);}
+                        self.push_rich(content,Kind::Body,depth);
+                    }else if safe_url(url) {
                         self.link(limited(field(item,"title"),300),url.into(),depth);
                     }
                 }
             }
             "pageBlockAnchor" => {if let Some(key)=anchor_key(field(v,"name")){self.blocks.push(Block::Anchor{key});}},
+            "pageBlockEmbedded" if self.message=>{
+                self.text("Встроенная веб-страница недоступна в сообщении.",Kind::Detail,depth);
+                self.rich(&v["caption"]["text"],Kind::Detail,depth);
+                self.rich(&v["caption"]["credit"],Kind::Detail,depth);
+            }
             "pageBlockEmbedded" => {
                 // The exact URL can name a directly downloadable media file.
                 // No query is made while parsing; the in-app user must confirm
@@ -545,7 +753,7 @@ impl Page {
                 self.rich(&v["caption"]["text"],Kind::Detail,depth);
                 self.rich(&v["caption"]["credit"],Kind::Detail,depth);
             }
-            _ => self.text("Этот блок доступен в исходной статье.",Kind::Detail,depth),
+            _ => self.text(if self.message{"Этот блок пока не поддерживается."}else{"Этот блок доступен в исходной статье."},Kind::Detail,depth),
         }
     }
 }
@@ -553,6 +761,106 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn plain(text:&str)->Value{json!({"@type":"richTextPlain","text":text})}
+    #[test]
+    fn rich_message_sections_lists_code_and_formula_preserve_text_offsets(){
+        let rows=Page::parse(&json!({"@type":"richMessage","is_full":true,"is_rtl":true,"blocks":[
+            {"@type":"pageBlockSectionHeading","size":6,"text":plain("Заголовок")},
+            {"@type":"pageBlockList","items":[
+                {"@type":"pageBlockListItem","has_checkbox":true,"is_checked":true,"label":"1.","blocks":[
+                    {"@type":"pageBlockParagraph","text":{"@type":"richTexts","texts":[plain("🧭"),{"@type":"richTextBold","text":plain("Тест")}]}}]},
+                {"@type":"pageBlockListItem","value":27,"type":"a","blocks":[{"@type":"pageBlockParagraph","text":plain("Пример")}]}
+            ]},
+            {"@type":"pageBlockPreformatted","text":plain("x\n    y"),"language":"c++\n"},
+            {"@type":"pageBlockMathematicalExpression","expression":"\\sqrt{x^2+y^2}"}
+        ]}));
+        assert_eq!(rows.len(),5);
+        assert!(matches!(&rows[0],Block::Text{kind:Kind::Section(6),content,..} if content.rtl));
+        let Block::Text{content,..}=&rows[1]else{panic!()};
+        assert_eq!(content.marker,"☑");assert_eq!(content.text,"🧭Тест");
+        assert_eq!(content.entities[0]["offset"],2);assert_eq!(content.entities[0]["length"],4);
+        assert!(matches!(&rows[2],Block::Text{content,..} if content.marker=="aa."));
+        assert_eq!(list_marker(&json!({"value":49,"type":"I"})),"XLIX.");
+        assert_eq!(list_marker(&json!({"value":0})),"•");
+        assert_eq!(list_marker(&json!({"has_checkbox":true,"is_checked":false})),"☐");
+        assert!(matches!(&rows[3],Block::Text{kind:Kind::Code,content,..} if content.language=="c++"&&content.text=="x\n    y"));
+        assert!(matches!(&rows[4],Block::Text{kind:Kind::Formula,content,..} if content.text=="\\sqrt{x^2+y^2}"));
+    }
+    #[test]
+    fn rich_message_partial_folds_bound_nested_quotes_and_anchors(){
+        let rows=Page::parse(&json!({"@type":"richMessage","is_full":false,"blocks":[
+            {"@type":"pageBlockDetails","header":plain("Раздел"),"is_open":true,"blocks":[
+                {"@type":"pageBlockExpandableBlockQuote","blocks":[
+                    {"@type":"pageBlockAnchor","name":"§"},
+                    {"@type":"pageBlockParagraph","text":plain("Цитируемый текст")}
+                ],"credit":plain("Автор")}
+            ]},
+            {"@type":"pageBlockParagraph","text":{"@type":"richTextAnchorLink","anchor_name":"§","text":plain("Вернуться")}}
+        ]}));
+        assert!(matches!(&rows[0],Block::Text{content,..} if !content.text.contains("оригинал")));
+        assert!(matches!(rows[1],Block::Details{open:true,end:6,..}));
+        assert!(matches!(rows[2],Block::Details{open:false,end:6,..}));
+        let key=anchor_key("§").unwrap();
+        assert!(rows[3].matches_anchor(&key));
+        assert!(matches!(&rows[4],Block::Text{kind:Kind::Quote,content,..} if content.text=="Цитируемый текст"));
+        assert!(matches!(&rows[5],Block::Text{kind:Kind::Detail,content,..} if content.text=="Автор"));
+        assert!(matches!(&rows[6],Block::Text{content,..} if content.entities[0]["type"]["url"]==key));
+    }
+    #[test]
+    fn rich_message_inline_entities_and_buttons_retain_only_typed_actions(){
+        let label=json!({"@type":"richTextUrl","url":"https://ignored.test/","text":plain("Пример")});
+        let rows=Page::parse(&json!({"@type":"richMessage","is_full":true,"blocks":[
+            {"@type":"pageBlockParagraph","text":{"@type":"richTexts","texts":[
+                plain("H"),{"@type":"richTextSubscript","text":plain("2")},plain("O "),
+                {"@type":"richTextSuperscript","text":plain("-3")},
+                {"@type":"richTextDateTime","text":plain(" Дата"),"unix_time":1700000000,"formatting_type":{"@type":"dateTimeFormattingTypeRelative"}},
+                {"@type":"richTextMention","text":plain(" Имя"),"username":"example_name"},
+                {"@type":"richTextSpoiler","text":{"@type":"richTextDiff","old_text":plain("OLD"),"text":plain("NEW")}}
+            ]}},
+            {"@type":"pageBlockButtonRow","align":{"@type":"pageBlockHorizontalAlignmentRight"},"buttons":[
+                {"@type":"inlineButton","text":label,"type":{"@type":"inlineKeyboardButtonTypeCallback","data":"ignored"}},
+                {"@type":"inlineButton","text":label,"type":{"@type":"inlineKeyboardButtonTypeUrl","url":"https://example.test/"}},
+                {"@type":"inlineButton","text":label,"type":{"@type":"inlineKeyboardButtonTypeUrl","url":"javascript:bad"}}
+            ]}
+        ]}));
+        let Block::Text{content,..}=&rows[0]else{panic!()};
+        assert!(content.text.starts_with("H₂O ⁻³"));
+        assert!(content.entities.iter().any(|e|crate::date_data::DateEntity::parse(&e["type"]).is_some()));
+        assert!(content.entities.iter().any(|e|e["type"]["url"]=="https://t.me/example_name"));
+        let masked=crate::rich_semantics::masked(&content.text,&content.format(Kind::Body));
+        assert!(!masked.contains("OLD")&&!masked.contains("NEW"));
+        let Block::Text{kind:Kind::Actions,content,..}=&rows[1]else{panic!()};
+        assert!(content.buttons&&content.align==1);
+        let links:Vec<_>=content.entities.iter().filter_map(|e|e["type"]["url"].as_str()).collect();
+        assert_eq!(links,vec!["https://example.test/"]);
+    }
+    #[test]
+    fn rich_message_tables_and_media_do_not_create_browser_actions(){
+        let file=|id|json!({"@type":"file","id":id,"size":128,"local":{"can_be_downloaded":true}});
+        let photo=json!({"@type":"pageBlockPhoto","photo":{"sizes":[{"photo":file(8),"width":48,"height":64}]},
+            "url":"https://ignored.test/photo","has_spoiler":true,
+            "caption":{"text":plain("Имя"),"credit":plain("Подпись")}});
+        let rows=Page::parse(&json!({"@type":"richMessage","is_full":true,"blocks":[
+            {"@type":"pageBlockTable","is_compact":true,"is_bordered":true,"cells":[
+                [{"text":null,"rowspan":2},{"text":plain("Ячейка"),"is_header":true,"colspan":2}],
+                [{"text":plain("Внизу")}]
+            ]},
+            photo,{"@type":"pageBlockVoiceNote","voice_note":{"voice":file(9)}},
+            {"@type":"pageBlockCollage","blocks":[photo]},
+            {"@type":"pageBlockEmbedded","html":"<script>SECRET</script>","url":"https://example.test/video.mp4"}
+        ]}));
+        let Block::Table{table,..}=&rows[0]else{panic!()};
+        assert!(table.compact&&table.border);
+        assert_eq!((table.rows,table.cols,table.cells.len()),(2,3,2));
+        assert_eq!((table.cells[0].span_x,table.cells[1].col),(2,1));
+        assert!(matches!(&rows[1],Block::Media{visual,..} if visual.spoiler&&visual.url.is_none()));
+        assert!(matches!(&rows[2],Block::Text{content,..} if content.text=="Имя"));
+        assert!(matches!(&rows[3],Block::Text{content,..} if content.text=="Подпись"));
+        assert!(matches!(&rows[4],Block::Media{visual,..} if visual.item.kind==crate::reader_media_data::Kind::Voice));
+        assert!(matches!(&rows[5],Block::Album{items,..} if items[0].caption.text=="Имя\nПодпись"));
+        assert!(!rows.iter().any(|b|matches!(b,Block::DirectEmbed{..}|Block::Link{..})));
+        assert!(!rows.iter().any(|b|matches!(b,Block::Text{content,..} if content.text.contains("SECRET"))));
+    }
     #[test]
     fn previews_are_bounded_and_do_not_leak_spoilers() {
         let mut msg=json!({"@type":"messageText","text":{"text":"https://example.test"},"link_preview":{
@@ -624,6 +932,16 @@ mod tests {
         assert!(content.entities.iter().any(|e|e["type"]["@type"]=="hadalArticleInlineIcon"&&e["type"]["width"]==32&&e["type"]["height"]==16));
         for (i,name) in ["one","two"].iter().enumerate(){let key=anchor_key(name).unwrap();assert_eq!(content.entities[i]["type"]["url"],key);assert!(blocks[2+i].matches_anchor(&key));assert!(!blocks[3-i].matches_anchor(&key));}
     }
+    #[test]
+    fn rich_message_one_paragraph_can_hold_the_whole_telegram_limit(){
+        let text="🧭".repeat(32_768);
+        let page=json!({"@type":"richMessage","is_full":true,"blocks":[
+            {"@type":"pageBlockParagraph","text":{"@type":"richTextPlain","text":text}}
+        ]});
+        let blocks=Page::parse(&page);
+        assert!(matches!(blocks.as_slice(),[Block::Text{content,..}] if content.text==text&&content.units==MESSAGE_UNITS));
+    }
+
     #[test]
     fn full_server_article_reports_local_bounds_and_keeps_details_indices(){
         let p=|text:&str|json!({"@type":"richTextPlain","text":text});

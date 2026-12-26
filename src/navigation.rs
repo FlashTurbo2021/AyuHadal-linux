@@ -1,10 +1,12 @@
 //! Sidebar navigation. Folder and topic identifiers are stable Telegram IDs.
 use super::*;
-use crate::{interaction::Upload, receipts::FailedUpload};
+use crate::interaction::Upload;
 use serde_json::{json, Value};
 use std::{collections::VecDeque,time::{Duration,Instant}};
 use crate::nav_data::{Key,View,Trail};
-pub const TOPIC_ROW: i32 = 54;
+pub fn topic_row_height() -> i32 {
+    if crate::visual_system::compact_density() { 38 } else { 48 }
+}
 #[derive(Default)]
 pub struct Nav {
     pub open: Cell<bool>,
@@ -22,7 +24,8 @@ pub struct Nav {
     seek_token:Cell<u64>,
 }
 struct CachedView{profile:String,view:View,rows:Vec<model::Line>,older:bool,newer:bool,stored:Instant}
-#[derive(Clone)]struct UnreadSeek{token:u64,profile:String,key:Key,boundary:i64,from:i64,best:Option<i64>,pages:u16}
+#[path="unread_seek.rs"] mod unread_seek;
+use unread_seek::UnreadSeek;
 pub(crate) struct Replay<'a>{cell:&'a Cell<bool>,old:bool}
 impl Drop for Replay<'_>{fn drop(&mut self){self.cell.set(self.old)}}
 #[derive(Default)]
@@ -30,8 +33,6 @@ pub struct Draft {
     pub text: String,
     pub reply: Option<i64>,
     pub files: Vec<Upload>,
-    pub failed: VecDeque<String>,
-    pub failed_uploads: VecDeque<FailedUpload>,
 }
 /// The common unfiltered forum view can borrow its exact ordered rows.
 /// Only an actual search builds the filtered pointer list; rendering, hit
@@ -110,21 +111,6 @@ impl App {
     pub fn history_leave_position(&self,m:&Model)->Option<View>{let c=m.selected()?;let d=c.real.as_ref()?;if c.private||m.stream{return None}let v=self.nav.trail.borrow().saved(Key{chat:d.id,topic:c.forum.active})?;let current=if self.scroll.get()==0&&!c.newer{View::latest(v.key)}else{let(row,y)=c.visible.get().or(c.anchor.get()).unwrap_or((0,0));View{key:v.key,row,y,offset:self.scroll.get(),latest:false}};(!v.equivalent(current)).then_some(v)}
     pub unsafe fn history_latest(&self,remember:bool){self.nav.scroll.borrow_mut().cancel_deferred();let m=self.model.borrow();let Some(c)=m.selected()else{return};if m.demo{c.anchor.set(None);drop(m);self.ui.borrow_mut().history.cancel_pending_anchor();self.scroll.set(0);self.redraw();return}let Some(chat)=m.current_id()else{return};let key=Key{chat,topic:c.forum.active};drop(m);self.nav.unread_seek.replace(None);if remember{self.nav_leave_current(true);}self.resume.borrow().dev_archive.reset_ghost_cursor(key.chat,key.topic);self.ui.borrow_mut().history.invalidate();self.nav_apply_view(View::latest(key));}
     pub unsafe fn history_leave(&self){let v={let m=self.model.borrow();self.history_leave_position(&m)};if let Some(v)=v{self.nav_leave_current(true);self.nav_restore_view(v);}}
-    pub unsafe fn history_jump_menu(&self){let (first,leave,latest)={let m=self.model.borrow();let Some(c)=m.selected()else{return};(unread_boundary(c).is_some_and(|(_,n)|n>0),self.history_leave_position(&m).is_some(),self.scroll.get()>0||c.newer)};let mut items=vec![];if self.nav_seek_active(){items.push((6,"Отменить поиск…".into()));}if first{items.push((1,"К первому непрочитанному".into()));}if latest||!first{items.push((2,"К последнему сообщению".into()));}if leave{items.push((3,"К месту ухода".into()));}if self.nav_can_back(){items.push((4,"← Назад по переходам".into()));}if self.nav_can_forward(){items.push((5,"Вперёд по переходам →".into()));}let g=self.geo.get();self.busy.set(true);let pick=popup::show(self.hwnd,&items,g.s(g.w-193),g.s(54));self.busy.set(false);if self.locked.get(){return}match pick{1=>self.history_first_unread(),2=>self.history_latest(true),3=>self.history_leave(),4=>self.nav_step(false),5=>self.nav_step(true),6=>{self.nav_cancel_seek();self.redraw();},_=>{}}}
-    pub unsafe fn history_first_unread(&self){
-        let m=self.model.borrow();let Some(c)=m.selected()else{return};let Some(chat)=m.current_id()else{return};let Some((boundary,count))=unread_boundary(c)else{return};if count==0{return}let key=Key{chat,topic:c.forum.active};let loaded=c.recent.iter().find(|r|r.data.id>boundary&&!r.data.out&&!r.data.pending).map(|r|r.data.id);let oldest=c.recent.first().map_or(0,|r|r.data.id);let proven=(!c.has_more||boundary>0&&oldest>0&&oldest<=boundary&&c.recent.last().is_some_and(|r|r.data.id>boundary))&&loaded.is_some();let bot=m.bot;drop(m);self.nav_leave_current(true);self.nav.suppress_read.set(true);
-        if proven{self.nav_apply_view(View{key,row:loaded.unwrap(),y:HEAD+55,offset:0,latest:false});return}
-        if bot{return}
-        let token=self.nav.seek_token.get().wrapping_add(1).max(1);self.nav.seek_token.set(token);
-        let seek=UnreadSeek{token,profile:self.nav_profile(),key,boundary,from:if boundary>0{boundary}else{oldest.max(0)},best:if boundary==0{loaded}else{None},pages:0};self.nav.unread_seek.replace(Some(seek.clone()));if !self.send_unread_seek(&seek){self.nav.unread_seek.replace(None);self.alert("Не удалось запросить непрочитанную историю.");}self.redraw();
-    }
-    fn send_unread_seek(&self,s:&UnreadSeek)->bool{let m=self.model.borrow();let Some(c)=m.selected()else{return false};if m.current_id()!=Some(s.key.chat)||c.forum.active!=s.key.topic{return false}let mut req=c.forum.history(s.key.chat,s.from);if s.boundary>0{req["offset"]=json!(-39);}req["limit"]=json!(40);req["@extra"]=json!({"op":"nav_first_unread","token":s.token,"chat":s.key.chat,"topic":s.key.topic});drop(m);self.send(req)}
-    pub unsafe fn nav_unread_event(&self,v:&Value)->bool{if v["@extra"]["op"]!="nav_first_unread"{return false}let Some(mut seek)=self.nav.unread_seek.borrow().clone()else{return true};if v["@extra"]["token"].as_u64()!=Some(seek.token){return true}if self.nav_profile()!=seek.profile||self.model.borrow().current_id()!=Some(seek.key.chat)||self.current_topic()!=seek.key.topic||self.locked.get(){self.nav.unread_seek.replace(None);return true}let Some(rows)=v["messages"].as_array().filter(|_|v["@type"]=="messages")else{self.nav.unread_seek.replace(None);self.alert("Telegram не подтвердил начало непрочитанной истории.");self.redraw();return true};
-        let mut low=None;let mut high=None;for row in rows.iter(){if crate::live::number(&row["chat_id"])!=seek.key.chat||row["@type"]!="message"{continue}if seek.key.topic>0&&!row["topic_id"].is_null()&&(row["topic_id"]["@type"]!="messageTopicForum"||crate::live::number(&row["topic_id"]["forum_topic_id"])!=i64::from(seek.key.topic)){continue}let id=crate::live::number(&row["id"]);if id<=0{continue}low=Some(low.map_or(id,|x:i64|x.min(id)));high=Some(high.map_or(id,|x:i64|x.max(id)));if id>seek.boundary&&row["is_outgoing"]!=true&&row["sending_state"].is_null(){seek.best=Some(seek.best.map_or(id,|x|x.min(id)));}}
-        let next=if seek.boundary>0{if seek.best.is_some(){None}else{high.filter(|id|*id>seek.from)}}else{low.filter(|id|seek.from==0||*id<seek.from)};seek.pages=seek.pages.saturating_add(1);
-        if let Some(next)=next{if seek.pages>=250{self.nav.unread_seek.replace(None);self.alert("Слишком длинная непрочитанная история. Telegram не подтвердил её начало; можно продолжить вручную.");self.redraw();return true}seek.from=next;self.nav.unread_seek.replace(Some(seek.clone()));if self.send_unread_seek(&seek){return true}}
-        self.nav.unread_seek.replace(None);if next.is_some(){self.alert("Не удалось дочитать начало непрочитанной истории.");}else if let Some(id)=seek.best{self.nav_apply_view(View{key:seek.key,row:id,y:HEAD+55,offset:0,latest:false});}else{self.alert("Нет подтверждённого непрочитанного сообщения.");}self.redraw();true
-    }
     pub fn nav_cancel_seek(&self)->bool{let a=self.nav.unread_seek.replace(None).is_some();let b=self.nav.restore_pending.replace(None).is_some();a||b}
     pub fn nav_seek_active(&self)->bool{self.nav.unread_seek.borrow().is_some()}
     pub fn forum_active(&self) -> bool {
@@ -202,7 +188,7 @@ impl App {
         let (max, more) = {
             let m = self.model.borrow();
             let Some(c) = m.selected() else { return };
-            let visible = ((g.h - TOP) / TOPIC_ROW).max(1) as usize;
+            let visible = ((g.h - TOP) / topic_row_height()).max(1) as usize;
             (
                 rows(c, &self.nav.query.borrow())
                     .len()
@@ -263,7 +249,7 @@ impl App {
             self.alert(&e);
             return;
         }
-        let mut old = {
+        let old = {
             let mut ui = self.ui.borrow_mut();
             if ui.edit.as_ref().is_some_and(|e| e.sending) {
                 return;
@@ -276,7 +262,6 @@ impl App {
                     .unwrap_or_else(|| get_text(self.editor)),
                 reply: ui.reply,
                 files: std::mem::take(&mut ui.uploads),
-                ..Default::default()
             }
         };
         self.history_scroll_release();self.nav_leave_current(true);self.nav_cancel_seek();
@@ -286,13 +271,9 @@ impl App {
         let idx = m.active;
         if id<0{m.group_state.scopes.touch(id);}
         let c = &mut m.chats[idx];
-        old.failed = std::mem::take(&mut c.failed);
-        old.failed_uploads = std::mem::take(&mut c.failed_uploads);
         if !old.text.is_empty()
             || old.reply.is_some()
             || !old.files.is_empty()
-            || !old.failed.is_empty()
-            || !old.failed_uploads.is_empty()
         {
             c.topic_drafts.insert(c.forum.active, old);
         } else {
@@ -300,11 +281,14 @@ impl App {
         }
         let new = c.topic_drafts.remove(&id).unwrap_or_default();
         c.draft = new.text.clone();
-        c.failed = new.failed;
-        c.failed_uploads = new.failed_uploads;
         c.forum.active = id;
         c.forum.scope = scope;
-        c.last_seen = 0;
+        // The acknowledgement belongs to the old topic. It must neither block
+        // nor advance the next topic, even when the network is reconnecting.
+        c.read_pending = None;
+        c.last_seen = if id == 0 { c.boundary } else {
+            c.forum.topics.iter().find(|t| t.id == id).map_or(0, |t| t.read)
+        };
         c.highlight = 0;
         c.read_error = false;c.read_retry_at=None;c.read_failures=0;
         c.divider = None;
@@ -381,6 +365,7 @@ impl App {
         if active > 0 && !stream {
             items.push((315,"Общие ссылки папки…".into()));
             items.push((303, "Переименовать папку…".into()));
+            items.push((317, "Изменить значок папки…".into()));
             items.push((310, "Переместить выше".into()));
             items.push((311, "Переместить ниже".into()));
             items.push((312, "Удалить папку…".into()));
@@ -392,6 +377,7 @@ impl App {
         match choice {
             8000 => self.new_folder(),
             303 => self.rename_folder(active),
+            317 => self.choose_folder_icon(active),
             315 => self.folder_share_menu(active),
             316 => self.folder_join_prompt(),
             310|311|312 => self.folder_manage(active,choice),
@@ -465,14 +451,23 @@ impl App {
         if forum {
             items.push((305, "Показать темы".into()));
         }
+        items.extend(self.chat_settings_entries());
+        let origin = self.profile();
         let g = self.geo.get();
         self.busy.set(true);
         let selected = popup::show(self.hwnd, &items, g.s(x), g.s(y));
-        self.busy.set(false);
+        self.busy.set(self.locked.get());
+        if self.locked.get() || self.profile() != origin { return }
         let Some(i) = self.model.borrow().ids.get(&id).copied() else {
             return;
         };
         match selected {
+            810..=817 => {
+                if self.model.borrow().current_id() != Some(id) { self.select(i); }
+                if self.profile() == origin && self.model.borrow().current_id() == Some(id) {
+                    self.chat_settings_action(selected);
+                }
+            }
             300 | 301 => {
                 let list = folders::list(if selected == 300 { -1 } else { 0 });
                 if !self.send(json!({"@type":"addChatToList","chat_id":id,"chat_list":list,"@extra":{"op":"move_archive","chat":id}})){
@@ -489,11 +484,16 @@ impl App {
             _ => {}
         }
     }
+    pub(crate) fn topic_header_hit(&self, x: i32, y: i32) -> bool {
+        (10..46).contains(&y) && self.header_buttons(&self.model.borrow()).topic
+            .is_some_and(|rect| crate::composer_geometry::contains(rect, x, y))
+    }
+
     pub fn nav_hit(&self,x:i32,y:i32)->bool{
         use crate::sidebar_layout as sl;
-        let g=self.geo.get();if x>=g.side{return y<HEAD&&self.forum_active();}
+        let g=self.geo.get();if x>=g.side{return self.topic_header_hit(x,y)&&(self.forum_active()||self.model.borrow().selected().is_some_and(|c|c.forum.scope.is_some()));}
         if x<sl::RAIL{return sl::hit(g,&self.model.borrow(),self.update_button_visible(),x,y).is_some();}
-        if self.nav.open.get(){return y>=sl::FILTER_Y;}
+        if self.nav.open.get() { return y >= TOP || [sl::topic_back(), sl::topic_refresh(g), sl::topic_all(g)].into_iter().any(|r| crate::composer_geometry::contains(r, x, y)); }
         let m=self.model.borrow();
         crate::composer_geometry::contains(sl::filter_all(),x,y)||crate::composer_geometry::contains(sl::filter_unread(g),x,y)
         ||m.ready&&!m.bot&&!m.demo&&crate::composer_geometry::contains(sl::archive(g),x,y)
@@ -501,15 +501,16 @@ impl App {
     pub unsafe fn nav_click(&self,x:i32,y:i32)->bool{
         use crate::sidebar_layout as sl;
         let g=self.geo.get();
-        if x>=g.side{if y<HEAD&&self.forum_active(){self.show_topics(!self.nav.open.get());return true;}return false;}
+        if x>=g.side{if self.topic_header_hit(x,y)&&self.forum_active(){self.show_topics(!self.nav.open.get());return true;}return false;}
         if x<sl::RAIL{return false;}
         if self.nav.open.get(){
             if y<sl::FILTER_Y{return false;}
-            if y<99{
-                if crate::composer_geometry::contains(sl::topic_refresh(g),x,y){self.load_topics(false);}
-                else{self.show_topics(false);}
-            }else if y<TOP{self.switch_topic(0);}
-            else{self.choose_topic_row(((y-TOP)/TOPIC_ROW)as usize);}
+            if y < TOP {
+                if crate::composer_geometry::contains(sl::topic_refresh(g), x, y) { self.load_topics(false); }
+                else if crate::composer_geometry::contains(sl::topic_back(), x, y) { self.show_topics(false); }
+                else if crate::composer_geometry::contains(sl::topic_all(g), x, y) { self.switch_topic(0); }
+            }
+            else{self.choose_topic_row(((y-TOP)/topic_row_height())as usize);}
             return true;
         }
         let archive={let m=self.model.borrow();m.ready&&!m.bot&&!m.demo&&crate::composer_geometry::contains(sl::archive(g),x,y)};

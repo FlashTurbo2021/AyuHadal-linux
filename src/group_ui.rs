@@ -4,6 +4,8 @@ use super::*;
 use crate::{group_data::{telegram_link,status_allows,sender,limited_admin,member_role},live::number};
 use serde_json::{json,Value};
 #[path="group_admin.rs"] mod admin;
+#[path="group_invites.rs"] mod invites;
+use crate::group_data::MemberFailure;
 
 #[derive(Default)]
 pub struct GroupState {
@@ -27,12 +29,39 @@ impl App {
         extra["op"]=json!("group_ui");extra["kind"]=json!(op);extra["me"]=json!(me);extra["profile"]=json!(self.profile().map(|p|p.id));
         req["@extra"]=extra;self.send(req)
     }
-    fn member_page(&self,chat:i64,group:i64,status:&Value,query:&str,offset:i32,history:&Value){
+    unsafe fn member_page(&self,chat:i64,group:i64,status:&Value,query:&str,offset:i32,history:&Value){
         if group<=0||offset<0||self.model.borrow().current_id()!=Some(chat){return}
         let generation={let mut m=self.model.borrow_mut();let state=&mut m.group_state;state.member_generation=state.member_generation.wrapping_add(1);state.member_generation};
         // Every page, including backward navigation, must pass the full-info
         // rights gate again; no previously authorized page is blindly reused.
-        self.group_request(json!({"@type":"getSupergroupFullInfo","supergroup_id":group}),"member_full",json!({"chat":chat,"status":status,"group":group,"query":query,"offset":offset,"history":history,"generation":generation}));
+        if !self.group_request(json!({"@type":"getSupergroupFullInfo","supergroup_id":group}),"member_full",json!({"chat":chat,"status":status,"group":group,"query":query,"offset":offset,"history":history,"generation":generation})){
+            self.alert("Нет подключения. Откройте список после подключения к Telegram.");
+        }
+    }
+    unsafe fn member_error(&self,ex:&Value,failure:MemberFailure){
+        let chat=number(&ex["chat"]);
+        let group=number(&ex["group"]);
+        let profile=self.profile();
+        let current=||{
+            let m=self.model.borrow();
+            self.group_account().is_some()&&self.profile()==profile&&m.current_id()==Some(chat)
+                &&(group==0||m.group_state.member_generation==ex["generation"].as_u64().unwrap_or(0)
+                    &&m.selected().is_some_and(|c|c.supergroup==group))
+        };
+        if !current(){return}
+        if !failure.retry(){self.alert(failure.label());return}
+        if !self.approve("Участники",failure.label(),"Повторить")||!current(){return}
+        let query=ex["query"].as_str().unwrap_or_default();
+        if group!=0{
+            self.member_page(chat,group,&ex["status"],query,number(&ex["offset"]) as i32,&ex["history"]);
+        }else{
+            let request=if let Some(id)=ex["direct"].as_i64(){
+                json!({"@type":"getChatMember","chat_id":chat,"member_id":{"@type":"messageSenderUser","user_id":id}})
+            }else{
+                json!({"@type":"searchChatMembers","chat_id":chat,"query":query,"limit":100,"filter":{"@type":"chatMembersFilterMembers"}})
+            };
+            if !self.group_request(request,"members",ex.clone()){self.alert(MemberFailure::Offline.label());}
+        }
     }
     unsafe fn gmenu(&self,rows:&[(usize,String)])->usize{self.gmenu_danger(rows,&[])}
     unsafe fn gmenu_danger(&self, rows:&[(usize,String)],danger:&[usize])->usize{
@@ -69,6 +98,7 @@ impl App {
         }
         rows.push((9,"Избранное по источникам…".into()));
         if chat==me{rows.push((70,"Метки Избранного…".into()));}
+        if chat!=0{rows.extend(self.chat_settings_entries());}
         if chat!=0 && self.model.borrow().selected().is_some_and(|c|c.can_delete_self){
             rows.push((10,"Очистить историю…".into()));rows.push((11,"Удалить чат из списка…".into()));
         }
@@ -76,6 +106,7 @@ impl App {
         if self.group_account()!=Some(me){return}
         match action{
             1=>self.group_create(false),2=>self.group_create(true),
+            810..=817 if self.model.borrow().current_id()==Some(chat)=>self.chat_settings_action(action),
             3=>{if let Some(link)=self.gprompt("Ссылка Telegram","t.me/… или tg://…",4096){if !self.group_link(&link){self.alert("Это не ссылка Telegram.");}}},
             4 if chat!=0=>{if self.approve("Вступить в чат?", &self.group_title(chat),"Вступить"){self.group_request(json!({"@type":"joinChat","chat_id":chat}),"join",json!({}));}},
             5 if chat!=0=>{if self.approve("Покинуть чат?", &format!("«{}» исчезнет из списка. Это не удаляет историю у других участников.",self.group_title(chat)),"Покинуть"){self.group_request(json!({"@type":"leaveChat","chat_id":chat}),"changed",json!({"chat":chat}));}},
@@ -105,7 +136,7 @@ impl App {
             if !self.approve("Создать канал?", &format!("{title}\n{visibility}\nОписание: {description}\nБез приглашения участников (добавить можно отдельно)."),"Создать"){return}
             self.create_supergroup(json!({"title":title,"description":description,"username":username,"channel":true,"members":[]}));
         }else{
-            self.group_request(json!({"@type":"searchContacts","query":"","limit":100}),"create_contacts",json!({"title":title,"description":description,"username":username,"mode":mode}));
+            if !self.group_request(json!({"@type":"searchContacts","query":"","limit":100}),"create_contacts",json!({"title":title,"description":description,"username":username,"mode":mode})){self.alert("Нет подключения. Не удалось загрузить контакты.");}
         }
     }
     fn create_supergroup(&self,detail:Value){
@@ -118,7 +149,7 @@ impl App {
     }
     unsafe fn created_members(&self,chat:i64,detail:&Value){
         if detail["members"].as_array().is_some_and(|v|!v.is_empty()){
-            self.group_request(json!({"@type":"addChatMembers","chat_id":chat,"user_ids":detail["members"]}),"invited",json!({"chat":chat}));
+            self.send_invites(chat,&detail["members"]);
         }
         self.jump(chat,0,true);
     }
@@ -267,8 +298,8 @@ impl App {
                 let query=self.gprompt("Участники","Поиск по имени; пусто — все",128).unwrap_or_default();
                 let group=self.model.borrow().selected().map_or(0,|c|c.supergroup);
                 if group!=0{self.member_page(chat,group,status,&query,0,&json!([]));}
-                else{self.group_request(json!({"@type":"searchChatMembers","chat_id":chat,"query":query,"limit":100,"filter":{"@type":"chatMembersFilterMembers"}}),"members",json!({"chat":chat,"status":status}));}},
-            11=>{let q=self.gprompt("Пригласить контакт","Имя контакта; отмена — все",128).unwrap_or_default();self.group_request(json!({"@type":"searchContacts","query":q,"limit":100}),"invite_contacts",json!({"chat":chat}));},
+                else{self.group_request(json!({"@type":"searchChatMembers","chat_id":chat,"query":query,"limit":100,"filter":{"@type":"chatMembersFilterMembers"}}),"members",json!({"chat":chat,"status":status,"query":query}));}},
+            11=>{if !self.group_request(json!({"@type":"searchContacts","query":"","limit":100}),"invite_contacts",json!({"chat":chat})){self.alert("Не удалось загрузить контакты. Проверьте подключение.");}},
             12|13=>{let Some(value)=self.gprompt(if choice==12{"Название"}else{"Описание"},"Новое значение",if choice==12{128}else{255}) else{return};
                 let request=if choice==12{json!({"@type":"setChatTitle","chat_id":chat,"title":value})}else{json!({"@type":"setChatDescription","chat_id":chat,"description":value})};
                 if self.approve("Сохранить изменения?",&value,"Сохранить"){self.group_request(request,"changed",json!({"chat":chat}));}},
@@ -354,6 +385,16 @@ impl App {
                 let chat=number(&ex["chat"]);if chat!=0{self.jump(chat,0,true);}
                 return true
             }
+            if matches!(ex["kind"].as_str(),Some("member_full"|"members")){
+                self.member_error(ex,MemberFailure::from_response(v));return true
+            }
+            if matches!(ex["kind"].as_str(),Some("create_contacts"|"invite_contacts")){
+                self.choose_invites(&ex["previous_ids"],ex,true);return true
+            }
+            if ex["kind"]=="open_chat"&&ex["members"].is_array(){
+                self.invite_result(number(&ex["chat"]),&ex["members"],&ex["result"],true);
+            }
+            if ex["kind"]=="invited"{self.alert("Telegram не подтвердил приглашение. Проверьте список участников перед повтором.");return true}
             if ex["kind"]=="sender_set"{self.model.borrow_mut().group_state.sender_pending=None;self.redraw();}
             if ex["kind"]=="saved" && number(&v["code"])==404 {self.model.borrow_mut().group_state.saved_done=true;self.show_saved_menu();return true}
             self.alert(&format!("Telegram: {}",v["message"].as_str().unwrap_or("Операция недоступна")));return true
@@ -416,15 +457,22 @@ impl App {
             },
             "create_public"=>{if v["@type"]=="ok"{self.created_members(chat,&ex["detail"]);}},
             "open_chat"|"created"|"open_link"=>{
-                if v["@type"]=="createdBasicGroupChat"{let created=number(&v["chat_id"]);if created!=0{self.group_request(json!({"@type":"getChat","chat_id":created}),"open_chat",json!({}));}
-                    if v["failed_to_add_members"]["failed_to_add_members"].as_array().is_some_and(|a|!a.is_empty()){self.alert("Группа создана, но Telegram не смог добавить некоторых участников.");}
-                    return true}
+                if v["@type"]=="createdBasicGroupChat"{
+                    let created=number(&v["chat_id"]);
+                    if created==0{self.alert("Telegram не подтвердил создание группы.");return true}
+                    if !self.group_request(json!({"@type":"getChat","chat_id":created}),"open_chat",
+                        json!({"chat":created,"members":ex["members"],"result":v["failed_to_add_members"]})){
+                        self.invite_result(created,&ex["members"],&v["failed_to_add_members"],true);
+                    }
+                    return true
+                }
                 if v["@type"]!="chat"{self.alert("Чат недоступен.");return true}
                 let id=number(&v["id"]);self.model.borrow_mut().chat_update(v);
                 let target=number(&ex["id"]);let topic=number(&ex["topic"]);
                 if action=="open_link"&&topic>0{
                     self.group_request(json!({"@type":"getForumTopic","chat_id":id,"forum_topic_id":topic}),"open_topic",json!({"chat":id,"id":target,"topic":topic}));
                 }else{self.jump(id,target,true);}
+                if action=="open_chat"&&id==chat&&ex["members"].is_array(){self.invite_result(chat,&ex["members"],&ex["result"],true);}
             },
             "open_topic"=>{
                 let topic=number(&ex["topic"]) as i32;
@@ -451,47 +499,21 @@ impl App {
                 self.load_topics(false);self.redraw();
             }},
             "manage"=>{if v["@type"]=="chatMember"&&sender(&v["member_id"])==Some((false,me)){self.group_manage(chat,&v["status"],ex["topics"]==true);}},
-            "create_contacts"|"invite_contacts"=>{
-                let mut ids=v["user_ids"].as_array().into_iter().flatten().map(number).filter(|id|*id!=me&&*id>0).collect::<Vec<_>>();
-                ids.sort();ids.dedup();
-                let mut chosen=ex["selected"].as_array().into_iter().flatten().map(number).filter(|id|*id>0&&*id!=me).collect::<Vec<_>>();
-                chosen.sort();chosen.dedup();
-                for id in chosen.iter().copied(){if !ids.contains(&id){ids.push(id);}}
-                loop{
-                    let mut rows=ids.iter().enumerate().map(|(i,id)|(i+1,format!("{}{}",if chosen.contains(id){"✓ "}else{""},self.group_title(*id)))).collect::<Vec<_>>();
-                    rows.insert(0,(ids.len()+1,format!("Готово · выбрано {}",chosen.len())));
-                    rows.insert(1,(ids.len()+2,"Найти другие контакты…".into()));
-                    let n=self.gmenu(&rows);if n==0{return true}if n==ids.len()+1{break}
-                    if n==ids.len()+2{
-                        if let Some(query)=self.gprompt("Поиск контактов","Имя или @username",128){
-                            let mut extra=ex.clone();extra["selected"]=json!(chosen);
-                            self.group_request(json!({"@type":"searchContacts","query":query,"limit":100}),action,extra);return true
-                        }else{continue}
-                    }
-                    if let Some(id)=ids.get(n-1){if chosen.contains(id){chosen.retain(|v|v!=id)}else{chosen.push(*id)}}
-                }
-                if chosen.is_empty()&&(action=="invite_contacts"||number(&ex["mode"])==1){self.alert("Выбери хотя бы одного участника.");return true}
-                let names=chosen.iter().map(|id|self.group_title(*id)).collect::<Vec<_>>().join(", ");
-                if action=="create_contacts"{
-                    let title=ex["title"].as_str().unwrap_or("Группа");
-                    let mode=number(&ex["mode"]);
-                    let visibility=if mode==3{format!("Публичная супергруппа: @{}",ex["username"].as_str().unwrap_or(""))}else if mode==2{"Закрытая супергруппа".into()}else{"Закрытая группа".into()};
-                    if self.approve("Создать группу?", &format!("{title}\n{visibility}\nУчастники: {names}"),"Создать"){
-                        if mode==1{self.group_request(json!({"@type":"createNewBasicGroupChat","user_ids":chosen,"title":title,"message_auto_delete_time":0}),"created",json!({}));}
-                        else{self.create_supergroup(json!({"title":title,"description":ex["description"],"username":ex["username"],"channel":false,"members":chosen}));}
-                    }
-                } else if self.model.borrow().current_id()==Some(chat)&&self.approve("Пригласить участников?", &names,"Пригласить"){
-                    self.group_request(json!({"@type":"addChatMembers","chat_id":chat,"user_ids":chosen}),"invited",json!({"chat":chat}));
-                }
+            "create_contacts"|"invite_contacts"=>self.choose_invites(&v["user_ids"],ex,false),
+            "invited"=>self.invite_result(chat,&ex["members"],v,false),
+            "invite_retry_rights"=>{
+                if self.model.borrow().current_id()!=Some(chat){return true}
+                if crate::group_data::fresh_admin(v,me,"can_invite_users"){
+                    self.choose_invites(&ex["failed"],ex,false);
+                }else{self.alert("Прав на приглашение участников больше нет.");}
             },
-            "invited"=>{if v["failed_to_add_members"].as_array().is_some_and(|a|!a.is_empty()){self.alert("Telegram не смог пригласить часть участников.");}else{self.alert("Запрос на приглашение выполнен.");}},
             "member_full"=>{
                 let group=number(&ex["group"]);
                 if self.model.borrow().current_id()!=Some(chat)||self.model.borrow().group_state.member_generation!=ex["generation"].as_u64().unwrap_or(0)||self.model.borrow().selected().is_none_or(|c|c.supergroup!=group){return true}
-                if v["@type"]!="supergroupFullInfo"||v["can_get_members"]!=true{self.alert("Telegram не разрешил просмотр полного списка. Используй ID.");return true}
+                if v["@type"]!="supergroupFullInfo"||v["can_get_members"]!=true{self.member_error(ex,MemberFailure::Denied);return true}
                 let query=ex["query"].as_str().unwrap_or("");
                 let filter=if query.is_empty(){json!({"@type":"supergroupMembersFilterRecent"})}else{json!({"@type":"supergroupMembersFilterSearch","query":query})};
-                self.group_request(json!({"@type":"getSupergroupMembers","supergroup_id":group,"filter":filter,"offset":ex["offset"],"limit":100}),"members",ex.clone());
+                if !self.group_request(json!({"@type":"getSupergroupMembers","supergroup_id":group,"filter":filter,"offset":ex["offset"],"limit":100}),"members",ex.clone()){self.member_error(ex,MemberFailure::Offline);}
             },
             "members"=>{
                 if self.model.borrow().current_id()!=Some(chat){return true}
@@ -508,7 +530,7 @@ impl App {
                 if group!=0&&!history.is_empty(){rows.push((1001,"← Предыдущая страница".into()));}
                 if group!=0&&!raw.is_empty()&&i64::from(next)<total&&history.len()<1024{rows.push((1002,format!("Следующая страница · {next}/{total} →")));}
                 if group==0&&total>raw.len() as i64{self.alert("Telegram вернул не весь список. Уточни имя или введи точный ID.");}
-                if rows.is_empty(){self.alert("Участники не найдены или список недоступен.");return true}
+                if rows.is_empty(){self.alert(if ex["direct"].is_number(){"Участник не найден."}else if ex["query"].as_str().is_some_and(|s|!s.is_empty()){"Совпадений нет. Измените запрос."}else{"Список участников пуст."});return true}
                 let n=self.gmenu(&rows);if n==1001||n==1002{
                     let next=if n==1001{history.pop().map_or(0,|p|number(&p["offset"]) as i32)}else{
                         history.push(json!({"offset":offset,"seen":members.iter().map(|m|m["member_id"].clone()).collect::<Vec<_>>()}));next

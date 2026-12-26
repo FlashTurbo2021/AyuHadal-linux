@@ -9,6 +9,33 @@ fn now()->i64{crate::date_ui::now()}
 fn n(v:&Value)->i64{live::number(v)}
 #[derive(Clone,Debug,PartialEq,Eq)]struct Selection{chat:i64,kind:scope::Kind,topic:i32,topic_name:String,chat_name:String,reply_possible:bool}
 impl App{
+    pub(crate) unsafe fn retry_mcp_state(&self) {
+        let Some(profile) = self.profile() else { return };
+        let me = {
+            let m = self.model.borrow();
+            if self.locked.get() || !m.ready || m.demo || m.me <= 0 || !self.resume.borrow().loaded { return }
+            m.me
+        };
+        {
+            let current = self.mcp_scope.borrow();
+            if current.saving() || current.store.is_some() || current.pending_send.is_some()
+                || current.pending.is_some() || current.profile != profile.id || current.me != me { return }
+        }
+        // Never reconstruct a missing journal from the set of displayed targets.
+        // Re-open the exact profile store and verify its owner before use.
+        let mut next = mcp_state::Session::load_readonly(&profile, me);
+        if !next.ready(&profile, me) {
+            self.alert("Журнал MCP по-прежнему недоступен. Проверь доступ к данным этого профиля и свободное место. Если журнал повреждён, восстанови его из резервной копии. Отправки остаются заблокированы.");
+            return;
+        }
+        next.prune_after_load(&profile, now(), self.hwnd as isize);
+        let ok = next.ready(&profile, me);
+        self.targets.replace(next.targets());
+        self.mcp_scope.replace(next);
+        if !ok { self.alert("Проверка записи журнала MCP не удалась. Отправки остаются заблокированы."); }
+        self.redraw();
+    }
+
     fn selection_for_grant(&self,saved:bool)->Option<Selection>{let m=self.model.borrow();if !m.ready||m.me<=0||m.demo{return None}if saved&&m.bot{return None}if saved{return Some(Selection{chat:m.me,kind:scope::Kind::Private(m.me),topic:0,topic_name:String::new(),chat_name:"Избранное".into(),reply_possible:false})}
         let c=m.selected()?;let d=c.real.as_ref()?;if !m.may_send(m.active)||c.forum.scope.is_some()||c.blocked||!c.send_as.is_null()&&crate::group_data::sender(&c.send_as)!=Some((false,m.me)){return None}
         let kind=match d.kind.as_str(){"private"|"saved"=>scope::Kind::Private(if d.kind=="saved"{m.me}else{c.peer_user}),"group" if c.supergroup>0=>scope::Kind::Super(c.supergroup),"group" if c.basic_group>0=>scope::Kind::Basic(c.basic_group),_=>return None};
@@ -19,14 +46,19 @@ impl App{
     pub(crate) fn mcp_save(&self,p:&profiles::Profile,next:scope::Store)->Result<(),String>{let result=self.mcp_scope.borrow_mut().commit(p,next);self.targets.replace(self.mcp_scope.borrow().targets());result}
     unsafe fn mcp_copy_token(&self,mut token:String){let button=modal::confirm(self.hwnd,"Новый ключ интеграции","Ключ одноразово доступен здесь. Скопировать его в буфер обмена для настройки переменной окружения HADAL_MCP_TOKEN указанного приложения? Не вставляй его в обычный чат, историю агенту или инструмент MCP. При утрате нажми «Продлить и сменить ключ».","Скопировать");if button&&!self.locked.get(){if mcp_state::copy_capability(self.hwnd,&token).is_err(){if !self.locked.get()&&modal::confirm(self.hwnd,"Нет безопасного копирования","Windows не смогла отключить историю или облачную синхронизацию буфера. Показать ключ только в этом локальном окне вместо копирования?", "Показать локально")&&!self.locked.get(){let mut detail=format!("HADAL_MCP_TOKEN:\n{token}\n\nКлюч не был скопирован. Введи его вручную в локальную конфигурацию интеграции.");modal::confirm(self.hwnd,"Локальный ключ интеграции",&detail,"Закрыть");config::wipe(&mut detail);}}}config::wipe(&mut token);}
     pub unsafe fn astra_action(&self,action:usize){if self.busy.get()||self.locked.get(){return}
-        if action==4{self.alert("Астра/MCP работает только через локальный Hadal.exe той же Windows-сессии и отдельный ключ интеграции. Старые разрешения по имени/default/current отключены. Открой нужный чат или конкретную тему форума, добавь маршрут, укажи приложение и скопируй его новый ключ. Запускай MCP с переменной окружения HADAL_MCP_TOKEN; ключ не является аргументом инструмента. hadal_list_targets вернёт непрозрачный route. Для каждой отправки обязательны route и key. Повторы не отправляются 30 дней, unknown означает неопределённый результат известной отправки. Разрешение можно отозвать, срок 30 дней. Ответы с телефона включаются отдельно только в личном диалоге и доступны лишь как данные конкретного незавершённого вопроса.");return}
+        if action==4{
+            self.alert(&format!(
+                "Hadal {} · Астра и MCP\n\n1. Открой нужный чат или открытую тему. Добавь маршрут и подтверди интеграцию.\n2. Скопируй ключ в переменную HADAL_MCP_TOKEN процесса, запускающего Hadal.exe --mcp. Ключ в запросы не вставляй.\n3. Вызови hadal_status и hadal_list_targets без параметров. Возьми route из targets[0].\n4. Для hadal_notify нужны route, уникальный key и text. Для hadal_notification_status передай те же route и key. При unknown проверь чат вручную.\n\nЛимиты — {}. Разрешение действует 30 дней. Ответы через Reply, рабочие события и помощь с выделенным текстом включаются отдельно.",
+                env!("HADAL_BUILD"),scope::limits()));
+            return
+        }
         let Some((p,me))=self.mcp_ready()else{self.alert("Журнал MCP недоступен или профиль не подключён. Старые разрешения не используются. При повреждённом журнале не сбрасывай его: неизвестные отправки защищены от повторов.");return};
         self.busy.set(true);
         if matches!(action,1|2){let saved=action==2;let selected=self.selection_for_grant(saved);if let Some(sel)=selected{
                 let application=modal::prompt(self.hwnd,"Приложение интеграции","Местное название, например Codex. Разрешение привязано к ключу этой интеграции и только выбранному маршруту.",false,48).and_then(|x|scope::safe_label(&x,48));
                 let alias=application.as_ref().and_then(|_|modal::prompt(self.hwnd,"Название маршрута","Местное имя для интеграции, например «Телефон». Не идентификатор Telegram.",false,48)).and_then(|x|scope::safe_label(&x,48));
                 if let (Some(application),Some(alias))=(application,alias){let replies=sel.reply_possible&&modal::confirm(self.hwnd,"Разрешить ответы с телефона?",&format!("Только первый текстовый ответ через Reply от этого конкретного пользователя (ID {}). Только на вопрос текущей интеграции и не более 24 часов. Запросы на произвольное чтение чата и выполнение команд запрещены.",sel.chat),"Разрешить ответы");
-                    let detail=format!("Профиль: {} · аккаунт {me}\nИнтеграция: {application}\nМаршрут: {alias}\nЧат: {} · ID {}\nТема: {} · ID {}\n\nРазрешить этому локальному ключу отправлять только сюда уведомления 30 дней? Лимиты: 5/мин, 40/час. В группе или теме сообщения доступны участникам. Ответы через Reply: {}. Отзыв в настройках; уже принятая Telegram отправка не может быть гарантированно отменена.",p.name,sel.chat_name,sel.chat,if sel.topic==0{"Нет"}else{&sel.topic_name},sel.topic,if replies{"Да"}else{"Нет"});
+                    let detail=format!("Профиль: {} · аккаунт {me}\nИнтеграция: {application}\nМаршрут: {alias}\nЧат: {} · ID {}\nТема: {} · ID {}\n\nРазрешить этому локальному ключу отправлять только сюда уведомления 30 дней? Лимиты — {}. В группе или теме сообщения доступны участникам. Ответы через Reply: {}. Отзыв в настройках; уже принятая Telegram отправка не может быть гарантированно отменена.",p.name,sel.chat_name,sel.chat,if sel.topic==0{"Нет"}else{&sel.topic_name},sel.topic,scope::limits(),if replies{"Да"}else{"Нет"});
                     if modal::confirm(self.hwnd,"Разрешение интеграции MCP",&detail,"Разрешить")&&!self.locked.get()&&self.mcp_ready().is_some_and(|(q,id)|q==p&&id==me)&&self.selection_for_grant(saved).as_ref()==Some(&sel){
                         let result=(||->Result<String,String>{let mut store=self.mcp_scope.borrow().store.clone().ok_or("Журнал недоступен.")?;if store.grants.len()>=scope::MAX_GRANTS{return Err("Достигнут лимит 32 разрешений.".into())}let at=now();if at<=0||at<store.clock{return Err("Проверь системное время Windows.".into())}let mut token=profiles::mcp_token()?;let hash=match profiles::mcp_hash(&token){Ok(v)=>v,Err(e)=>{config::wipe(&mut token);return Err(e)}};let handle=match profiles::mcp_nonce(){Ok(v)=>format!("route_{v}"),Err(e)=>{config::wipe(&mut token);return Err(e)}};if store.grants.iter().any(|g|g.handle==handle||g.hash==hash){config::wipe(&mut token);return Err("Не удалось создать уникальный ключ.".into())}store.prune(at);store.grants.push(scope::Route{handle,alias,integration:application,chat:sel.chat,kind:sel.kind,topic:sel.topic,topic_name:sel.topic_name,chat_name:sel.chat_name,reply:replies,until:at+scope::SCOPE_TTL,hash});if let Err(e)=self.mcp_save(&p,store){config::wipe(&mut token);return Err(e)}Ok(token)})();match result{Ok(token)=>self.mcp_copy_token(token),Err(e)=>self.alert(&e)}
                     }
@@ -58,7 +90,7 @@ impl App{
         if v.as_object().is_none_or(|o|o.len()!=3||!o.keys().all(|k|matches!(k.as_str(),"name"|"arguments"|"capability"))){msg.respond(fail("Некорректный запрос интеграции."));return}
         let name=v["name"].as_str().unwrap_or("");let args=&v["arguments"];if !mcp::validate(name,args){msg.respond(fail("Обязательны разрешённые route и key; устаревшие псевдонимы не принимаются."));return}
         let Some(cap)=v["capability"].as_str().filter(|s|scope::token(s))else{msg.respond(fail("Нет действующего разрешения приложения."));return};let Ok(hash)=profiles::mcp_hash(cap)else{msg.respond(fail("Нет действующего разрешения приложения."));return};let at=now();let route=args["route"].as_str();let grant=self.mcp_scope.borrow().store.as_ref().and_then(|s|s.auth(&hash,route,at)).cloned();let Some(grant)=grant else{msg.respond(fail("Маршрут не принадлежит действующему разрешению этого профиля/приложения."));return};
-        if name=="hadal_status"{msg.respond(json!({"ok":true,"connected":self.model.borrow().connected,"authorized":true,"scope":grant.public()}));return}
+        if name=="hadal_status"{msg.respond(json!({"ok":true,"connected":self.model.borrow().connected,"authorized":true,"version":env!("HADAL_BUILD"),"scope":grant.public()}));return}
         if name=="hadal_list_targets"{msg.respond(json!({"ok":true,"targets":[grant.public()]}));return}
         if matches!(name,"hadal_text_pending"|"hadal_text_result"){let result=self.work_help_ipc(&grant,name,args);msg.respond(result);return}
         let key=args["key"].as_str().unwrap_or("");if matches!(name,"hadal_notification_status"|"hadal_question_status"){let result=self.mcp_scope.borrow().status(&grant.handle,key,at,name=="hadal_question_status");msg.respond(result);return}
@@ -91,7 +123,7 @@ impl App{
         let args=&pending.msg.value["arguments"];let key=args["key"].as_str().unwrap_or("");let ask=pending.msg.value["name"]=="hadal_ask";
         let work=if pending.msg.value["name"]=="hadal_task_events"{let prefs=next.work.prefs.get(&pending.route.handle).cloned().unwrap_or_default();let Some(events)=crate::work_events::events(&args["events"])else{pending.msg.respond(fail("Некорректные данные события."));return};match prefs.route_body(&events){Ok(Some(value))=>Some(value),_=>{pending.msg.respond(fail("Настройки рабочего маршрута изменились; ничего не отправлено."));return}}}else{None};
         let body=work.as_ref().map(|(s,_)|s.as_str()).unwrap_or_else(||args["text"].as_str().unwrap_or(""));if !pending.reviewed&&(next.work.prefs.get(&pending.route.handle).is_some_and(|p|p.preview)||crate::work_events::possible_secret(body)){pending.msg.respond(fail("Требуется новый локальный предпросмотр; отправка отменена."));return}let mut text=if ask{format!("Астра · вопрос\n\n{body}\n\nОтветь именно через «Ответить» на это сообщение в течение 24 часов.")}else{format!("Астра\n\n{body}")};if text.encode_utf16().count()>self.text_limits().text{config::wipe(&mut text);pending.msg.respond(fail("Превышен лимит текста Telegram."));return}
-        let Ok(fingerprint)=profiles::mcp_payload_hash(&pending.route.handle,key,ask,body)else{config::wipe(&mut text);pending.msg.respond(fail("Не удалось вычислить отпечаток операции."));return};if fingerprint!=pending.body_hash{config::wipe(&mut text);pending.msg.respond(fail("Содержание изменилось после проверки; отправка отменена."));return}if let Err(e)=next.reserve(&pending.route,key,&pending.seq,&fingerprint,ask,at){config::wipe(&mut text);pending.msg.respond(fail(e));return}if let Some((_,entries))=work{next.work.records.push(crate::work_events::EventRecord{route:pending.route.handle.clone(),key:key.to_owned(),entries});}
+        let Ok(fingerprint)=profiles::mcp_payload_hash(&pending.route.handle,key,ask,body)else{config::wipe(&mut text);pending.msg.respond(fail("Не удалось вычислить отпечаток операции."));return};if fingerprint!=pending.body_hash{config::wipe(&mut text);pending.msg.respond(fail("Содержание изменилось после проверки; отправка отменена."));return}if let Err(e)=next.reserve(&pending.route,key,&pending.seq,&fingerprint,ask,at){config::wipe(&mut text);pending.msg.respond(fail(&e));return}if let Some((_,entries))=work{next.work.records.push(crate::work_events::EventRecord{route:pending.route.handle.clone(),key:key.to_owned(),entries});}
         // Durably reserve unknown in the ordered journal worker before the
         // first irreversible queue call. While saving, external MCP requests
         // cannot observe tentative rows, and UI stays responsive.
@@ -159,9 +191,10 @@ impl App{
         key: Option<&str>,
         manual: bool,
     ) -> Result<(), String> {
+        let article=manual && self.article_mode();
         if chat == 0
             || body.trim().is_empty()
-            || body.encode_utf16().count() > self.text_limits().text
+            || (!article && body.encode_utf16().count() > self.text_limits().text)
             || !self.model.borrow().ready
         {
             return Err("Отправка недоступна или превышен лимит текста.".into());
@@ -170,6 +203,8 @@ impl App{
         // composer has its own Book; scoped automation uses the durable ledger.
         if !manual||key.is_some(){return Err("MCP требует отдельный защищённый маршрут и журнал.".into())}
         let target=self.composition_target(chat,self.ui.borrow().reply)?;
+        let fmt=crate::rich::adjust(&self.ui.borrow().format,body);
+        let rich_input=if article{Some(self.article_input(body,&fmt)?)}else{None};
         let seq = self
             .book
             .borrow_mut()
@@ -178,9 +213,12 @@ impl App{
         if manual {
             if !self.send_mode_valid(){self.book.borrow_mut().cancel(seq);return Err("Время отправки прошло.".into())}
             self.apply_send_mode(&mut request);
-            let fmt = crate::rich::adjust(&self.ui.borrow().format, body);
-            request["input_message_content"]["text"]["entities"] = fmt["entities"].clone();
-            request["input_message_content"]["link_preview_options"] = crate::articles::preview_options(&fmt, false);
+            if let Some(content)=rich_input{
+                request["input_message_content"]=content;
+            }else{
+                request["input_message_content"]["text"]["entities"] = fmt["entities"].clone();
+                request["input_message_content"]["link_preview_options"] = crate::articles::preview_options(&fmt, false);
+            }
             self.book.borrow_mut().format(seq, fmt);
             self.bind_topic(&mut request);
             self.book.borrow_mut().set_topic(seq, self.current_topic());

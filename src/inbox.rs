@@ -1,5 +1,5 @@
 use super::*;
-use crate::{accounts::wide, live::number};
+use crate::live::number;
 use serde_json::{json, Value};
 use std::time::Instant;
 
@@ -57,7 +57,8 @@ impl App {
     }
 
     pub unsafe fn refresh(&self) {
-        if self.session_loading(){return}if self.resume.borrow().load_failed{if let Some(p)=self.profile(){let me=self.model.borrow().me;self.restore_session(&p,me,true);}return}
+        if self.session_loading() { return }
+        if self.save_notice().is_some() { self.retry_local_save(); return }
         if self.model.borrow().demo {
             return;
         }
@@ -372,6 +373,17 @@ impl App {
             return;
         };
         let me = number(&v["id"]);
+        // Never rebind a live receipt book, writer or draft set to a different
+        // Telegram identity, even if a fresh authorization uses the same slot.
+        let previous = self.model.borrow().me;
+        if previous > 0 && me != previous {
+            self.account_ui.worker_failed.set(true);
+            if self.disconnect() {
+                self.reset_model("", false, false);
+                self.alert("Пользователь Telegram изменился. Открой профиль повторно.");
+            }
+            return;
+        }
         if me <= 0 || p.bot != (v["type"]["@type"] == "userTypeBot") {
             if !self.disconnect(){return}
             self.reset_model("", false, false);
@@ -382,6 +394,7 @@ impl App {
             let mut m = self.model.borrow_mut();
             m.ready = true;
             m.me = me;
+            if v["is_premium"]==true {m.premium_users.insert(me);}else if v["is_premium"]==false{m.premium_users.remove(&me);}
             m.status = format!(
                 "{} · {}",
                 if p.bot { "Бот" } else { "В сети" },
@@ -428,6 +441,12 @@ impl App {
             return;
         }
         if self.secret_event(&mut v){return;}
+        if v["@extra"]["op"] == "scheduled" {
+            self.scheduled_event(&mut v);
+            config::clear_value(&mut v);
+            return;
+        }
+        if self.gallery_event(&v){config::clear_value(&mut v);return;}
         if self.recovery_reply_event(&v){return;}
         if self.chat_tabs_event(&v){config::clear_value(&mut v);return;}
         if self.reading_extras_event(&v){config::clear_value(&mut v);return;}
@@ -435,6 +454,7 @@ impl App {
         self.nav_invalidate_event(&v);
         if self.model.borrow().history_affects_layout(&v){self.nav_preserve_anchor();}
         if self.mcp_event(&v){config::clear_value(&mut v);return;}
+        if self.notice_chat_search_event(&v) { config::clear_value(&mut v); return }
         if self.chat_stats_event(&v)||self.call_log_event(&v)||self.translation_event(&v)||self.notice_quick_reply_event(&v)||self.notice_sound_event(&v){return;}
         self.notice_metadata(&v);if self.notice_route_event(&v){return;}
         if v["@type"]=="updateChatMessageSender"{let chat=number(&v["chat_id"]);self.model.borrow_mut().group_state.sender_choices.remove(&chat);}
@@ -498,12 +518,15 @@ impl App {
         }
         if self.model.borrow().bot {
             self.resume.borrow_mut().bot_event(&v);
+            if self.model.borrow().find.bot_local { self.refresh_local_bot_search(); }
             if op == "bot_restore" && ty == "error" {
                 // Do not reopen cached chat if Telegram denies access.
                 if v["code"] == 403 || v["code"] == 404 {
                     let mut r = self.resume.borrow_mut();
                     let revoked = r.bot.clear_chat(id);
                     r.bot_revoked |= revoked;
+                    drop(r);
+                    self.refresh_local_bot_search();
                 }
                 return;
             }
@@ -536,10 +559,15 @@ impl App {
             // the checkpoint is durable. A dead worker is not an ordinary
             // network outage; sending is now explicitly disabled.
             self.account_ui.worker_failed.set(true);
-            let saved=self.checkpoint().is_ok();
-            if ty=="closed"&&v["logged_out"]==true&&saved{
-                if self.disconnect(){profiles::clear_active();self.reset_model("",false,false);}
-            }else{
+            if ty == "closed" && v["logged_out"] == true {
+                // disconnect() seals transfers and waits for the final writer
+                // acknowledgement. On failure it leaves this profile intact.
+                if self.disconnect() {
+                    profiles::clear_active();
+                    self.reset_model("",false,false);
+                }
+            } else {
+                let saved = self.checkpoint().is_ok();
                 self.hide_notice();
                 let info=v["text"].as_str().unwrap_or("Поток Telegram завершился.");
                 let message=if saved{format!("{info} Данные сохранены. Нажми «Переподключить» или выбери профиль повторно.")}
@@ -670,73 +698,12 @@ impl App {
             self.retry_page();
             self.load_archive_preview(true);
         }
-        if !failed.is_empty() {
-            for f in failed {
-                self.resume.borrow_mut().recover.push(json!({"chat":f.chat,"topic":f.topic,"text":f.text,"reply":f.reply,"format":f.format,"failed":true}));
+        if !failed.is_empty() || !failed_files.is_empty() {
+            self.resume.borrow_mut().store_failures(failed, failed_files);
+            let _ = self.checkpoint_later();
+            if !self.busy.get() && !self.locked.get() {
+                self.alert(&format!("Не удалось отправить. В исходном чате открой очередь восстановления клавишами {}.", self.shortcut_label(crate::hotkey_data::Action::RestoreFailed)));
             }
-            if !self.busy.get() {
-                self.alert(&format!("Сообщение не отправлено. В исходном чате: «Данные и чтение → Восстановить неотправленное» или сочетание {}.",self.shortcut_label(crate::hotkey_data::Action::RestoreFailed)));
-            }
-        }
-        if !failed_files.is_empty() {
-            let mut m = self.model.borrow_mut();
-            for (chat, file) in failed_files {
-                if let Some(&idx) = m.ids.get(&chat) {
-                    let c = &mut m.chats[idx];
-                    let queue = if file.topic == c.forum.active {
-                        &mut c.failed_uploads
-                    } else {
-                        &mut c.topic_drafts.entry(file.topic).or_default().failed_uploads
-                    };
-                    if queue.len() >= 32 {
-                        queue.pop_front();
-                    }
-                    queue.push_back(file);
-                }
-            }
-            drop(m);
-            if !self.busy.get() {
-                self.alert(&format!("Вложение не отправлено. В пустом поле этого чата: «Данные и чтение → Восстановить неотправленное» или сочетание {}.",self.shortcut_label(crate::hotkey_data::Action::RestoreFailed)));
-            }
-        }
-    }
-    pub unsafe fn restore_failed(&self) {
-        if self.busy.get()
-            || GetWindowTextLengthW(self.editor) != 0
-            || !self.show_editor()
-            || self.ui.borrow().bar()
-        {
-            return;
-        }
-        if self.recover_send() {
-            return;
-        }
-        let upload = {
-            let mut m = self.model.borrow_mut();
-            let idx = m.active;
-            m.chats
-                .get_mut(idx)
-                .and_then(|c| c.failed_uploads.pop_front())
-        };
-        if let Some(failed) = upload {
-            let mut ui = self.ui.borrow_mut();
-            ui.format = failed.format;
-            ui.uploads.push(failed.file);
-            ui.reply = failed.reply;
-            drop(ui);
-            self.update_input(&wide(&failed.caption));
-            self.refresh_ui();
-            SetFocus(self.editor);
-            return;
-        }
-        let failed = {
-            let mut m = self.model.borrow_mut();
-            let idx = m.active;
-            m.chats.get_mut(idx).and_then(|c| c.failed.pop_front())
-        };
-        if let Some(text) = failed {
-            self.update_input(&wide(&text));
-            SetFocus(self.editor);
         }
     }
     pub unsafe fn drain(&self) {

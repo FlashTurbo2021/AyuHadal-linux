@@ -171,6 +171,7 @@ impl App {
         self.reading_reset();
         if let Ok(mut mcp)=self.mcp_scope.try_borrow_mut(){mcp.help=None;mcp.work_link=None;}
         self.resume.borrow_mut().tab_pending=None;
+        self.resume.borrow_mut().scheduled.hide();
         self.local_extras.borrow_mut().clear();
         // Pause interaction and retain the current editor/scroll position. Modal
         // windows are closed before the first unlock attempt.
@@ -180,7 +181,7 @@ impl App {
         self.call_stop();self.story_reset();self.reader_media_reset();self.poll_voters_reset();self.checklist_reset();self.article_map_reset();
         self.live_location_stop();
         self.autoload_enforce();
-        self.transfer_cancel_exports();self.file_tip_hide();
+        self.transfer_cancel_exports();self.file_tip_hide();self.settings_tip_hide();
         self.secret_lock_close();
         unsafe extern "system" fn close_owned(hwnd:HWND,owner:LPARAM)->BOOL{
             let owner=owner as HWND;

@@ -4,7 +4,7 @@ use super::*;
 use crate::interaction::Upload;
 use serde_json::{json,Value};
 use std::{cell::{Cell,RefCell},ptr::{null,null_mut}};
-use windows_sys::Win32::{Foundation::*,Graphics::Gdi::*,System::LibraryLoader::GetModuleHandleW,UI::{Controls::{MakeDragList,LBItemFromPt,DrawInsert,DRAGLISTMSGSTRING,DRAGLISTINFO,DL_BEGINDRAG,DL_DRAGGING,DL_DROPPED,DL_CANCELDRAG,DL_MOVECURSOR,DL_STOPCURSOR,DRAWITEMSTRUCT},HiDpi::GetDpiForWindow,Input::KeyboardAndMouse::{EnableWindow,IsWindowEnabled,SetFocus},WindowsAndMessaging::*}};
+use windows_sys::Win32::{Foundation::*,Graphics::Gdi::*,System::LibraryLoader::GetModuleHandleW,UI::{Controls::{MakeDragList,LBItemFromPt,DrawInsert,DRAGLISTMSGSTRING,DRAGLISTINFO,DL_BEGINDRAG,DL_DRAGGING,DL_DROPPED,DL_CANCELDRAG,DL_MOVECURSOR,DL_STOPCURSOR,DRAWITEMSTRUCT},HiDpi::GetDpiForWindow,Input::KeyboardAndMouse::{EnableWindow,SetFocus},WindowsAndMessaging::*}};
 // Only the documented formattedText fields are accepted from the draft.
 fn format(text:&str,source:&Value)->Value{
  let adjusted=crate::rich::adjust(source,text);

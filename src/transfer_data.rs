@@ -15,8 +15,69 @@ impl Row{
  pub fn load(v:&Value)->Option<Self>{let r=Self{key:v[0].as_u64()?,chat:v[1].as_i64()?,message:v[2].as_i64()?,file:v[3].as_i64()?,name:v[4].as_str()?.chars().take(256).collect(),title:v[5].as_str()?.chars().take(180).collect(),date:v[6].as_i64()?,goal:v[7].as_str()?.into(),phase:Phase::parse(v[8].as_str()?)?,path:v[9].as_str()?.into(),bytes:v[10].as_u64()?,total:v[11].as_u64()?};
  if r.valid()&&r.phase.terminal(){Some(r)}else{None}}
  pub fn valid(&self)->bool{self.key>0&&self.chat!=0&&!crate::secret_data::is_secret(self.chat)&&self.message>0&&self.file>0&&self.path.len()<=8192&&matches!(self.goal.as_str(),"fetch"|"save"|"copy"|"view"|"listen"|"preview")}
- pub fn found(&self,query:&str,date:&str)->bool{let text=format!("{} {} {} {} {}",self.name,self.title,date,self.phase.label(),self.goal).to_lowercase();query.to_lowercase().split_whitespace().all(|q|text.contains(q))}
+ pub fn found(&self,query:&str,date:&str)->bool{let text=format!("{} {} {} {} {} {}",self.name,self.title,date,self.status(),purpose(&self.goal),self.goal).to_lowercase();query.to_lowercase().split_whitespace().all(|q|text.contains(q))}
 }
+pub fn purpose(goal: &str) -> &'static str {
+    match goal {
+        "save" => "Сохранить",
+        "copy" => "Скопировать изображение",
+        "view" => "Открыть в галерее",
+        "listen" => "Прослушать",
+        "preview" => "Открыть текст",
+        "fetch" => "Загрузить в кэш",
+        _ => "Передача",
+    }
+}
+
+pub fn bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["Б", "КиБ", "МиБ", "ГиБ", "ТиБ"];
+    let mut unit = 0;
+    let mut value = n as f64;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        unit += 1;
+        value /= 1024.0;
+    }
+    if unit == 0 { format!("{n} Б") } else { format!("{value:.1} {}", UNITS[unit]).replace('.', ",") }
+}
+
+impl Row {
+    pub fn status(&self) -> &'static str {
+        if self.phase != Phase::Done {
+            return if self.phase == Phase::Unknown && self.goal == "save" && !self.path.is_empty() {
+                "Сохранение прервано · можно проверить файл"
+            } else { self.phase.label() }
+        }
+        match self.goal.as_str() {
+            "save" => "Сохранено в файл",
+            "copy" => "Скопировано в буфер",
+            "preview" => "Текст открыт",
+            // The player and WIC decoder may still fail after receiving a valid file.
+            "view" => "Загружено для просмотра",
+            "listen" => "Загружено для прослушивания",
+            _ => "Загружено в кэш",
+        }
+    }
+
+    pub fn progress(&self) -> String {
+        if self.total == 0 {
+            if self.bytes == 0 { "Размер неизвестен".to_owned() } else { bytes(self.bytes) }
+        } else if self.phase == Phase::Done {
+            bytes(self.total)
+        } else {
+            format!("{} из {}", bytes(self.bytes), bytes(self.total))
+        }
+    }
+
+    pub fn can_check_local(&self) -> bool {
+        self.phase == Phase::Unknown && self.goal == "save" && !self.path.is_empty()
+    }
+
+    pub fn interrupted(&mut self) {
+        if self.goal != "save" || self.phase != Phase::Save { self.path.clear(); }
+        self.phase = Phase::Unknown;
+    }
+}
+
 pub fn insert(rows:&mut Vec<Row>,r:Row){if !r.valid()||!r.phase.terminal(){return}rows.retain(|x|x.key!=r.key);rows.insert(0,r);rows.truncate(128);}
 pub fn load(v:&Value)->Vec<Row>{v.as_array().into_iter().flatten().take(128).filter_map(Row::load).collect()}
 pub const MAX_PREVIEW:usize=2*1024*1024;
@@ -59,4 +120,28 @@ mod tests{
  #[test]fn explicit_legacy_cyrillic(){assert!(decode(&[0xcf,0xf0,0xe8,0xe2,0xe5,0xf2]).is_err());assert_eq!(decode_1251(&[0xcf,0xf0,0xe8,0xe2,0xe5,0xf2]).unwrap(),"Привет");assert!(decode_1251(&[0x98]).is_err());}
  #[test]fn search_utf16_wraps(){assert_eq!(find_utf16("a😀x\r\nx","x",0),Some((3,4)));assert_eq!(find_utf16("a😀x\r\nx","x",4),Some((6,7)));assert_eq!(find_utf16("a😀x\r\nx","x",7),Some((3,4)));}
  #[test]fn explicit_open_risk(){assert!(text_extension("source.JSON"));assert!(!text_extension("source.html"));assert!(risky_extension("payload.EXE"));assert!(risky_extension("script.js"));assert!(risky_extension("unknown.bin"));assert!(!risky_extension("notes.txt"));}
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    #[test]
+    fn interrupted_save_keeps_only_the_requested_destination() {
+        let mut row = Row { key: 1, chat: 2, message: 3, file: 4, name: "file".into(), title: "chat".into(),
+            date: 1, goal: "save".into(), phase: Phase::Save, path: "chosen.local".into(), bytes: 42, total: 4096 };
+        row.interrupted();
+        let recovered = Row::load(&row.packet()).unwrap();
+        assert!(recovered.can_check_local());
+        assert_eq!(recovered.path, "chosen.local");
+        row.goal = "view".into();
+        row.phase = Phase::Download;
+        row.interrupted();
+        assert!(row.path.is_empty());
+        assert!(!row.can_check_local());
+        assert_eq!(bytes(1024), "1,0 КиБ");
+        assert_eq!(bytes(5242880), "5,0 МиБ");
+        row.phase = Phase::Done;
+        assert_ne!(row.status(), "Завершено");
+        assert!(row.found("галерее", ""));
+    }
 }

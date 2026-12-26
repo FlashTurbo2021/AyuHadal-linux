@@ -1,8 +1,27 @@
-//! Monochrome live wallpapers. No textures, per-frame heap allocations or RNG state.
+//! Graphite and cool blue from the same chat surface, with no per-frame allocation.
+use crate::visual_system::tone::WALL;
+
+// Blue carries the intensity, so adding a ribbon never requires a second buffer.
+// The table also prevents bright overlapping stars from carrying across channels.
+const LIGHT: [u32; 256] = {
+    let mut values = [WALL; 256];
+    let mut i = WALL & 255;
+    while i < 256 {
+        let a = i - (WALL & 255);
+        values[i as usize] = WALL + ((a*5/8) << 16) + ((a*13/16) << 8) + a;
+        i += 1;
+    }
+    values
+};
+
+#[inline]
+fn illuminate(px: &mut u32, light: u32, limit: u32) {
+    *px = LIGHT[(((*px & 255) + light).min(limit)) as usize];
+}
 
 #[inline]
 fn brighter(px: &mut u32, light: f32) {
-    *px = (*px + ((light + 0.5) as i32 as u32) * 0x010101).min(0x626262);
+    illuminate(px, (light + 0.5) as u32, 96);
 }
 
 fn silk(buf: &mut [u32], w: usize, h: usize, time: f32) {
@@ -65,7 +84,7 @@ fn silk(buf: &mut [u32], w: usize, h: usize, time: f32) {
             ix += dir;
             for _ in 0..n {
                 if let Some(px) = buf.get_mut(ix as usize) {
-                    *px += ((value >> 16) as u32) * 0x010101;
+                    illuminate(px, (value >> 16) as u32, 96);
                 }
                 value -= delta;
                 ix += dir;
@@ -107,8 +126,7 @@ fn dust(buf: &mut [u32], w: usize, h: usize, t: f32, dense: bool) {
             for i in (x as usize).saturating_sub(2)..(x as usize + 4).min(w) {
                 let dist = ((i as f32 - x).powi(2) + (j as f32 - y).powi(2)) / (radius * radius);
                 let gain = lum / (1. + dist).powi(2);
-                buf[j * w + i] =
-                    (buf[j * w + i] + ((gain + 0.5) as i32 as u32) * 0x010101).min(0xededed);
+                illuminate(&mut buf[j * w + i], (gain + 0.5) as u32, 237);
             }
         }
     }
@@ -126,11 +144,8 @@ pub fn render(buf: &mut [u32], width: usize, height: usize, time: f32, kind: u8)
         }
         chunks.into_remainder().fill(BG);
     }
-    if kind == 0 {
-        clear::<0x181818>(buf);
-        return;
-    }
-    clear::<0x121212>(buf);
+    clear::<WALL>(buf);
+    if kind == 0 { return }
     if kind == 1 {
         silk(buf, width, height, time);
     }

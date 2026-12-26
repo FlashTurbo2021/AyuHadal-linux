@@ -1,6 +1,6 @@
 //! Explicit per-user uninstall, neither a shell script nor a recursive folder
 //! deletion. Only exact runtime hashes and managed links can be removed.
-use crate::{installer_fs, runtime_ownership::{self,Ownership},update_data::{self,FILES,Version},update_winfile,shortcuts};
+use crate::{installer_fs, runtime_ownership::{self,Ownership},update_data::{FILES,Version},update_winfile,shortcuts};
 use std::{fs::{self,File,OpenOptions},io::Read,path::{Path,PathBuf},os::windows::{ffi::OsStringExt,io::AsRawHandle,fs::{MetadataExt,OpenOptionsExt}},time::{Duration,Instant},thread};
 use windows_sys::Win32::{Foundation::{HANDLE,CloseHandle,GENERIC_READ},System::Threading::{OpenProcess,QueryFullProcessImageNameW,PROCESS_QUERY_LIMITED_INFORMATION},Storage::FileSystem::{DELETE,FILE_FLAG_OPEN_REPARSE_POINT,FILE_ATTRIBUTE_REPARSE_POINT,FILE_DISPOSITION_INFO,FileDispositionInfo,SetFileInformationByHandle}};
 type Result<T>=std::result::Result<T,String>;
@@ -92,7 +92,7 @@ fn uninstall_inner(root:PathBuf,profile:PathBuf,offline_only:bool)->Result<Strin
   if preserved.is_empty(){String::new()}else{format!("\nНе принадлежат этому релизу, сохранены: {}.",preserved.join(", "))}))
 }
 
-use runtime_ownership::{profile_id,target_record,profile_record,draft_dir,draft_blob};
+use runtime_ownership::data::{profile_id,target_record,profile_record,draft_dir,draft_blob};
 #[derive(Clone)]struct DeleteEntry{path:PathBuf,directory:bool}
 fn ordinary_dir(m:&fs::Metadata)->bool{m.is_dir()&&m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT==0}
 /// Explicit, bounded walk of *only* the recognized TDLib database/files for

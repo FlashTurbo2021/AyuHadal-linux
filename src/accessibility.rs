@@ -9,12 +9,12 @@ const BUTTON:i32=0x2b;
 const ITEM:i32=0x22;
 const LINK:i32=0x1e;
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) enum Action{Click,Message(i64),Native(HWND),Unlock,Popup(usize),HistoryNav}
+pub(crate) enum Action{Click,Message(i64),Native(HWND),Unlock,Popup(usize),HistoryNav,Gallery(crate::gallery::Command)}
 #[derive(Clone)]
-pub(crate) struct Node{key:String,name:String,rect:[i32;4],role:i32,selected:bool,action:Action}
+pub(crate) struct Node{key:String,name:String,rect:[i32;4],role:i32,selected:bool,action:Action,unavailable:bool}
 impl Node{
     pub(crate) fn new(key:impl Into<String>,name:impl Into<String>,rect:[i32;4],role:i32,selected:bool,action:Action)->Self{
-        Self{key:key.into(),name:name.into(),rect,role,selected,action}
+        Self{key:key.into(),name:name.into(),rect,role,selected,action,unavailable:false}
     }
     fn center(&self)->(i32,i32){let [x,y,w,h]=self.rect;(x+w/2,y+h/2)}
     fn contains(&self,x:i32,y:i32)->bool{crate::composer_geometry::contains(self.rect,x,y)}
@@ -94,6 +94,11 @@ fn push_native(out:&mut Vec<Node>,a:&App,hwnd:HWND,key:&str){
     }
 }
 unsafe fn nodes(a:&App)->Vec<Node>{nodes_with_detail(a,true)}
+
+#[cfg(test)]
+pub(crate) unsafe fn submit_for_test(a:&App) -> Option<(String,bool)> {
+    nodes(a).into_iter().find(|n|n.key=="send").map(|n|(n.name,n.unavailable))
+}
 pub(crate) unsafe fn focused_message(a:&App)->Option<i64>{
     if GetFocus()!=a.hwnd{return None}
     let key=focused()?;
@@ -134,7 +139,7 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
             RailAction::Folder(id)=>(format!("folder:{id}"),format!("Папка: {}",item.title)),
             RailAction::More=>("folders".into(),"Управление папками и все папки".into()),
             RailAction::Update=>("update".into(),"Обновление Hadal".into()),
-            RailAction::Account=>{let hidden=m.current_id().is_some_and(|id|a.invisible(id));("connection-mode".into(),format!("{} · Telegram: {}; {}",item.title,a.account_ui.connection(),if hidden{"Не помечать прочитанным"}else{"Обычное чтение"}))},
+            RailAction::Account => ("connection-mode".into(), sl::account_label(a, &m)),
         };
         add(&mut out,key,label,item.rect,BUTTON,item.selected);
     }
@@ -144,30 +149,35 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
     }
     if !m.ready&&!m.demo{for (id,name,r) in welcome::accessible_items(g,!m.profile.is_empty(),false,a.account_ui.qr_active(),!m.bot&&!m.stream){add(&mut out,format!("welcome:{id}"),name,r,BUTTON,false);}history_epoch(None);return clipped(out,g)}
     push_native(&mut out,a,a.search,"search");
-    if !m.query.is_empty()||a.nav.open.get()&&!a.nav.query.borrow().is_empty(){
+    if !sl::search_empty(a,&m){
         add(&mut out,"search-clear","Очистить поиск",sl::search_clear(g),BUTTON,false);
-    }else if !a.nav.open.get()&&m.ready&&!m.stream&&!m.demo&&!m.selected().is_some_and(|c|c.private){
+    }else if sl::search_command(a,&m){
         add(&mut out,"search-commands","Открыть команды Hadal",sl::search_clear(g),BUTTON,false);
     }
     if a.nav.open.get(){
         if let Some(c)=m.selected(){
-            add(&mut out,"topic-all","Все сообщения",[sl::RAIL+8,102,g.side-sl::RAIL-16,38],ITEM,c.forum.active==0);
+            add(&mut out,"topic-all","Все сообщения",sl::topic_all(g),ITEM,c.forum.active==0);
             let q=a.nav.query.borrow();
             let list=navigation::rows(c,&q);
             for (n,t) in list.iter().skip(a.nav.first.get()).enumerate(){
-                let y=TOP+n as i32*navigation::TOPIC_ROW;if y>=g.h{break}
-                let name=if m.stream{"Тема".into()}else{format!("{} — {} непрочитанных",t.name,t.unread)};
-                add(&mut out,format!("topic:{:?}:{}",m.current_id(),t.id),name,sl::chat_rect(g,y,navigation::TOPIC_ROW),ITEM,c.forum.active==t.id);
+                let y=TOP+n as i32*navigation::topic_row_height();if y>=g.h{break}
+                let name = t.accessible_name(m.stream);
+                add(&mut out,format!("topic:{:?}:{}",m.current_id(),t.id),name,sl::chat_rect(g,y,navigation::topic_row_height()),ITEM,c.forum.active==t.id);
             }
-            let y=TOP+(list.len().saturating_sub(a.nav.first.get())as i32)*navigation::TOPIC_ROW;
+            let y=TOP+(list.len().saturating_sub(a.nav.first.get())as i32)*navigation::topic_row_height();
             if c.forum.next.is_some()&&y<g.h{add(&mut out,"topics-more","Загрузить ещё темы",[sl::RAIL+8,y,g.side-sl::RAIL-16,42],BUTTON,false);}
         }
-    }else if m.find.active{
-        if !m.find.pending()&&(m.find.more||m.find.failed()||m.find.tab_mode&&!m.find.tab_searched&&!m.find.tab_query.trim().is_empty()){add(&mut out,"find-more",if m.find.failed(){"Повторить поиск"}else if m.find.tab_mode&&!m.find.tab_searched&&!m.find.tab_query.trim().is_empty(){"Поиск Telegram"}else{"Ещё результаты"},[g.side-86,99,76,38],BUTTON,false);}
-        for (n,r) in m.find.rows.iter().skip(m.find.first).enumerate(){
-            let y=TOP+n as i32*crate::model::chat_row_height();if y>=g.h{break}
-            let name=if m.stream{"Результат поиска".into()}else{format!("{} — {}",r.display_title(&m),r.detail)};
-            add(&mut out,format!("result:{}:{}:{}:{}",r.chat,r.id,r.contact,r.topic),name,sl::chat_rect(g,y,crate::model::chat_row_height()),ITEM,m.find.first+n==m.find.selected);
+    } else if m.find.active {
+        for button in sl::find_actions(g, &m.find).into_iter().flatten() {
+            add(&mut out, button.key, button.label, button.rect, BUTTON, false);
+        }
+        let h = sl::find_row_height(g, &m.find);
+        for (n, r) in m.find.rows.iter().skip(m.find.first).enumerate() {
+            let y = sl::find_top(&m.find) + n as i32 * h;
+            if y >= g.h { break }
+            let name = if detail { r.accessible_name(&m) } else { String::new() };
+            add(&mut out, format!("result:{}:{}:{}:{}", r.chat, r.id, r.contact, r.topic),
+                name, sl::chat_rect(g, y, h.min(g.h - y)), ITEM, m.find.first + n == m.find.selected);
         }
     }else{
         add(&mut out,"all","Все чаты",sl::filter_all(),ITEM,!m.only_unread);
@@ -175,35 +185,46 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
         if m.ready&&!m.bot{
             add(&mut out,"archive",if m.folders.active==-1{"Назад из архива"}else{"Архив"},sl::archive(g),BUTTON,m.folders.active==-1);
         }
-        for (n,i) in m.filtered().skip(m.first).enumerate(){
-            let y=TOP+n as i32*crate::model::chat_row_height();if y>=g.h{break}
-            let c=&m.chats[i];
-            let name=if m.stream{"Чат".into()}else{format!("{} — {} непрочитанных",c.name,c.unread)};
-            add(&mut out,format!("chat:{}:{:?}:{i}",m.profile,c.real.as_ref().map(|d|d.id)),name,sl::chat_rect(g,y,crate::model::chat_row_height()),ITEM,m.active==i);
+        let end = if m.ready && !m.bot && (m.only_unread || !m.query.is_empty() || m.folders.load_state().failed()) {
+            m.more_y(g.h)
+        } else { g.h };
+        for (n,i) in m.filtered().skip(m.first).enumerate() {
+            let y = TOP + n as i32 * crate::model::chat_row_height();
+            if y >= end { break }
+            let c = &m.chats[i];
+            let rect = sl::chat_rect(g, y, crate::model::chat_row_height().min(end - y));
+            add(&mut out, format!("chat:{}:{:?}:{i}", m.profile, c.real.as_ref().map(|d| d.id)),
+                sl::chat_label(&m, i), rect, ITEM, m.active == i);
         }
         if m.ready&&!m.bot&&(m.only_unread||!m.query.is_empty()||m.folders.load_state().failed())&&m.more_y(g.h)<g.h{
-            add(&mut out,"chats-more",if m.folders.load_state().failed(){"Повторить загрузку чатов"}else{"Загрузить ещё чаты"},[sl::RAIL,m.more_y(g.h),(g.side-sl::RAIL)/2,40],BUTTON,false);
-            if !m.query.is_empty(){add(&mut out,"global-search","Поиск Telegram",[(g.side+sl::RAIL)/2,m.more_y(g.h),(g.side-sl::RAIL)/2,40],BUTTON,false);}
+            add(&mut out, "chats-more", sl::footer_label(&m), sl::footer_primary(g, &m), BUTTON, false);
+            if let Some(r) = sl::global_search(g, &m) {
+                add(&mut out, "global-search", "Поиск в Telegram", r, BUTTON, false);
+            }
         }
     }
-    if let Some((label,_,rect))=a.transfer_header(&m){add(&mut out,"transfer-manager",label,rect,BUTTON,false);}
+    if let Some((label,rect))=a.transfer_header(&m){add(&mut out,"transfer-manager",label,rect,BUTTON,false);}
     if a.call_control_visible(){add(&mut out,"call","Управление звонком",[g.w-144,9,138,HEAD-16],BUTTON,false);}
+    if let (Some((title, action)), Some(rect)) = (a.save_notice(), a.save_notice_rect(&m)) {
+        add(&mut out,"save-retry",format!("{title}. {action}"),rect,BUTTON,false);
+    }
     if let Some(c)=m.selected(){
-        if a.accessible_chat_profile(){add(&mut out,"profile","Профиль чата",[g.side+8,8,(a.header_content_end(&m)-g.side-8).max(0),HEAD-16],BUTTON,false);}
-        if !a.call_control_visible(){
-            if m.ready&&!m.demo&&!m.bot{add(&mut out,"group-menu","Действия чата",[a.header_action_x(&m,33),16,30,40],BUTTON,false);}
-            if c.forum.scope.is_some(){add(&mut out,"scope-back","Назад",[g.w-115,18,96,38],BUTTON,false);}
-            else if a.forum_active(){add(&mut out,"topics","Темы",[g.w-115,18,96,38],BUTTON,a.nav.open.get());}
+        if a.accessible_chat_profile(){add(&mut out,"profile",crate::view::header_label(a,&m),[g.side+8,8,(a.header_content_end(&m)-g.side-8).max(0),HEAD-16],BUTTON,false);}
+        let buttons = a.header_buttons(&m);
+        if let Some(rect) = buttons.menu { add(&mut out,"group-menu","Действия чата",rect,BUTTON,false); }
+        if let Some(rect) = buttons.topic {
+            if c.forum.scope.is_some(){add(&mut out,"scope-back","Назад",rect,BUTTON,false);}
+            else {add(&mut out,"topics","Темы",rect,BUTTON,a.nav.open.get());}
         }
         for (key,label,rect,selected) in a.chat_tabs_accessible(&m){add(&mut out,key,label,rect,BUTTON,selected);}
         for (key,label,rect,selected) in a.reading_filter_accessible(&m){add(&mut out,key,label,rect,BUTTON,selected);}
-        if a.history_header_available(&m){out.push(Node::new("history-nav",if a.nav_can_back(){"Переход по истории; доступен возврат назад"}else if a.nav_can_forward(){"Переход по истории; доступен переход вперёд"}else{"Переход по истории"},a.history_header_rect(),BUTTON,false,Action::HistoryNav));}
+        if let Some(rect)=buttons.history{out.push(Node::new("history-nav",if a.nav_can_back(){"Переход по истории; доступен возврат назад"}else if a.nav_can_forward(){"Переход по истории; доступен переход вперёд"}else{"Переход по истории"},rect,BUTTON,false,Action::HistoryNav));}
         if let Some(rect)=a.history_jump_rect(){out.push(Node::new("history-latest","К последнему сообщению",rect,BUTTON,false,Action::HistoryNav));}
-        let pin=a.pinned_height(&m);
+        let pin=a.pin_strip_height(&m);
         if pin>0{
             for (id,label,r) in [(0,"Перейти к закреплённому сообщению",[g.side+12,HEAD,g.w-g.side-123,pin]),(1,"Предыдущее закреплённое",[g.w-111,HEAD,34,pin]),(2,"Следующее закреплённое",[g.w-77,HEAD,34,pin]),(3,"Список закреплённых",[g.w-43,HEAD,36,pin])]{add(&mut out,format!("pin:{id}:{:?}",m.current_id()),label,r,BUTTON,false);}
         }
-        if c.retry.is_some()&&!c.loading{add(&mut out,"retry","Повторить загрузку",crate::composer_geometry::retry_rect(g.w,g.side,HEAD+pin+a.chat_tabs_height(&m)+a.reading_filter_height(&m)),BUTTON,false);}
+        if c.retry.is_some()&&!c.loading{add(&mut out,"retry",crate::history::retry_name(c),crate::composer_geometry::retry_rect(g.w,g.side,HEAD+a.pinned_height(&m)+a.chat_tabs_height(&m)+a.reading_filter_height(&m)),BUTTON,false);}
         if ui.zoom.is_none(){
             let epoch=observe_history(a,&m,c,&ui);
             let begin=out.len();
@@ -212,7 +233,9 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
             for h in hits {
                 let Some(r)=m.row(h.id)else{continue};
                 let name=if !detail{String::new()}else if m.stream{"Сообщение".into()}else{
-                    let text=if let Some(raw)=r.data.format["text"].as_str(){
+                    let text=if r.data.article.as_ref().is_some_and(|v|v.rich.is_some()){
+                        crate::rich::preview_message(&r.data)
+                    }else if let Some(raw)=r.data.format["text"].as_str(){
                         let shown=crate::rich_semantics::display_with_dates(raw,&r.data.format,&Default::default(),true,|_|None);
                         String::from_utf16_lossy(&shown.words)
                     }else{crate::rich::preview_message(&r.data)};
@@ -220,25 +243,57 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
                     let status=crate::history::delivery_status(&m,c,&r.data).map_or("",|(label,_)|label);
                     format!("{}; {}; {}. {}. Ответить: {}",m.author(&r.data),r.time,status,preview,a.shortcut_label(crate::hotkey_data::Action::ReplyFocused))
                 };
+                let name = if detail && ui.selected.contains(&h.id) && ui.selection_issues.contains(&h.id) {
+                    format!("Действие недоступно. {name}")
+                } else { name };
                 out.push(Node::new(format!("msg:{:?}:{}:{}",m.current_id(),c.forum.active,h.id),name,h.rect,ITEM,ui.selected.contains(&h.id),Action::Message(h.id)));
                 if let Some(rect)=h.media{
-                    let label=if detail&&!m.stream&&!r.data.restricted&&!r.data.protected&&!r.data.local_deleted{
-                        if let Some(doc)=r.data.attachment.as_ref().filter(|a|a.kind=="document"&&!a.spoiler){
-                            let (meta,action,_)=a.document_status(&r.data,doc);let name=doc.name.chars().filter(|c|!c.is_control()).take(4096).collect::<String>();format!("{action}; {name}; {meta}")
-                        }else{"Открыть вложение".into()}
-                    }else{"Открыть вложение".into()};
+                    let label=if detail {a.attachment_label(&r.data)} else {String::new()};
                     add(&mut out,format!("media:{:?}:{}",m.current_id(),h.id),&label,rect,BUTTON,false);
                 }
             }
             for (n,(r,id)) in ui.archive_hits.iter().enumerate(){
-                out.push(Node::new(format!("archive-message:{id}:{n}:{:?}",m.current_id()),"Локальная копия удалённого сообщения",*r,ITEM,false,Action::Message(*id)));
+                out.push(Node::new(format!("archive-message:{id}:{n}:{:?}",m.current_id()),if detail {
+                    let label=if m.stream {"Локальная копия".into()} else {ui.history.archive_name(*id)};
+                    format!("{label}. Копия {} из {}",n+1,ui.archive_hits.len())
+                } else { String::new() },*r,ITEM,false,Action::Message(*id)));
             }
-            for (n,(r,_)) in ui.day_hits.iter().enumerate(){add(&mut out,format!("day:{n}:{:?}",m.current_id()),"Календарь истории",*r,BUTTON,false);}
+            for (n,(r,(year,month,day))) in ui.day_hits.iter().enumerate(){
+                let name=if detail&&!m.stream {format!("Календарь истории. {day:02}.{month:02}.{year}")}
+                    else {format!("Календарь истории. День {}",n+1)};
+                add(&mut out,format!("day:{n}:{:?}",m.current_id()),name,*r,BUTTON,false);
+            }
             for (n,(r,_)) in ui.unread_hits.iter().enumerate(){add(&mut out,format!("unread-jump:{n}:{:?}",m.current_id()),"Перейти к непрочитанному событию",*r,BUTTON,false);}
-            for (n,(r,id)) in ui.article_hits.iter().enumerate(){add(&mut out,format!("article:{n}:{id}:{:?}",m.current_id()),"Открыть статью",*r,BUTTON,false);}
+            if !m.stream {
+                for (n,(rect,id)) in ui.article_hits.iter().enumerate(){
+                    let Some(row)=m.row(*id) else {continue};
+                    let msg=&row.data;
+                    let Some(preview)=msg.article.as_ref().filter(|_|!msg.local_deleted&&!msg.restricted) else {continue};
+                    if preview.rich.is_some(){
+                        let label=if !detail {String::new()} else if msg.protected||c.private {
+                            "Читать статью".into()
+                        } else {
+                            let title=crate::rich::preview_excerpt(msg,preview.rich_title());
+                            format!("Читать статью «{title}»")
+                        };
+                        let key=format!("article:rich:{n}:{id}:{:?}",m.current_id());
+                        let mut node=Node::new(key,label,*rect,BUTTON,false,Action::Click);
+                        node.unavailable=!ui.selected.is_empty()||ui.recording.is_some();
+                        out.push(node);
+                    }else{
+                        add(&mut out,format!("article:{n}:{id}:{:?}",m.current_id()),"Открыть статью",*rect,BUTTON,false);
+                    }
+                }
+            }
             for (n,(r,id)) in ui.speech_hits.iter().enumerate(){add(&mut out,format!("speech:{n}:{id}:{:?}",m.current_id()),"Расшифровка аудио",*r,BUTTON,false);}
-            for (n,(r,chat,id)) in ui.quote_hits.iter().enumerate(){add(&mut out,format!("quote:{n}:{chat}:{id}"),"Перейти к связанному сообщению",*r,BUTTON,false);}
-            for (n,(r,_)) in ui.origin_hits.iter().enumerate(){add(&mut out,format!("origin:{n}:{:?}",m.current_id()),"Перейти к источнику пересылки",*r,BUTTON,false);}
+            for (n,(r,chat,id)) in ui.quote_hits.iter().enumerate(){
+                let label=target_label("Перейти к цитате",n,ui.quote_hits.len(),*r,&ui,&m,detail);
+                add(&mut out,format!("quote:{n}:{chat}:{id}"),label,*r,BUTTON,false);
+            }
+            for (n,(r,_)) in ui.origin_hits.iter().enumerate(){
+                let label=target_label("Источник пересылки",n,ui.origin_hits.len(),*r,&ui,&m,detail);
+                add(&mut out,format!("origin:{n}:{:?}",m.current_id()),label,*r,BUTTON,false);
+            }
             for (id,r) in &ui.shares{add(&mut out,format!("share:{id}:{:?}",m.current_id()),"Переслать сообщение",*r,BUTTON,false);}
             if !m.stream{
                 for (n,h) in ui.bot_social.hits.iter().enumerate(){
@@ -250,17 +305,32 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
                     };add(&mut out,format!("social:{n}:{}:{:?}",h.id,m.current_id()),label,h.rect,BUTTON,false);
                 }
                 for (n,(r,_,_,_)) in ui.spoiler_hits.iter().enumerate(){add(&mut out,format!("spoiler:{n}:{:?}",m.current_id()),"Раскрыть скрытый текст",from_px(g,*r),BUTTON,false);}
-                for (n,link) in ui.links.iter().enumerate(){
-                    // The underlying URL may be concealed by a spoiler.
-                    let hidden=ui.spoiler_hits.iter().any(|(r,_,_,_)|r.left<link.rect.right&&link.rect.left<r.right&&r.top<link.rect.bottom&&link.rect.top<r.bottom);
-                    if !hidden{add(&mut out,format!("link:{n}:{:?}",m.current_id()),"Открыть ссылку",from_px(g,link.rect),LINK,false);}
+                // Do not count links hidden by spoilers. The only context
+                // spoken is the time of the visible bubble, never its URL.
+                let visible=|r:RECT| !ui.spoiler_hits.iter().any(|(s,_,_,_)|
+                    s.left<r.right&&r.left<s.right&&s.top<r.bottom&&r.top<s.bottom);
+                let mut links=ui.links.iter().enumerate().filter(|(_,l)|visible(l.rect)).collect::<Vec<_>>();
+                links.sort_by_key(|(_,l)|(l.rect.top,l.rect.left));
+                for (i,(n,link)) in links.iter().enumerate(){
+                    let rect=from_px(g,link.rect);
+                    let label=target_label("Открыть ссылку",i,links.len(),rect,&ui,&m,detail);
+                    add(&mut out,format!("link:{n}:{:?}",m.current_id()),label,rect,LINK,false);
                 }
-                for (n,h) in ui.date_hits.iter().enumerate(){add(&mut out,format!("date:{n}:{:?}",m.current_id()),"Показать дату",from_px(g,h.rect),BUTTON,false);}
+                for (n,h) in ui.date_hits.iter().enumerate(){
+                    if !visible(h.rect){continue}
+                    let rect=from_px(g,h.rect);
+                    let label=target_label("Показать дату",n,ui.date_hits.len(),rect,&ui,&m,detail);
+                    add(&mut out,format!("date:{n}:{:?}",m.current_id()),label,rect,BUTTON,false);
+                }
             }
             for n in &mut out[begin..]{n.key.push_str(&format!(":history:{epoch}"));}
         }else{history_epoch(None);}
         let y=g.h-BOTTOM-g.extra;let(left,right)=g.axis();
-        if ui.reply.is_some()&&!ui.uploads.is_empty()&&ui.edit.is_none()&&ui.forward.is_empty(){let [r,cr,f,cf]=crate::composer_geometry::combined_bar(left,right,y-48);add(&mut out,"reply-jump","Перейти к цели ответа",r,BUTTON,false);add(&mut out,"reply-close","Отменить ответ, оставить вложения",cr,BUTTON,false);add(&mut out,"files","Настройки вложений",f,BUTTON,false);add(&mut out,"bar-close","Убрать последнее вложение",cf,BUTTON,false);}
+        if let Some(record) = ui.recording.as_ref() {
+            for (key, name, rect) in record.accessible(g) {
+                add(&mut out, key, name, rect, BUTTON, false);
+            }
+        } else if ui.reply.is_some()&&!ui.uploads.is_empty()&&ui.edit.is_none()&&ui.forward.is_empty(){let [r,cr,f,cf]=crate::composer_geometry::combined_bar(left,right,y-48);add(&mut out,"reply-jump","Перейти к цели ответа",r,BUTTON,false);add(&mut out,"reply-close","Отменить ответ, оставить вложения",cr,BUTTON,false);add(&mut out,"files","Настройки вложений",f,BUTTON,false);add(&mut out,"bar-close","Убрать последнее вложение",cf,BUTTON,false);}
         else if ui.bar(){add(&mut out,"bar-close","Закрыть панель ответа или вложений",[right-58,y-48,58,48],BUTTON,false);
             if !ui.uploads.is_empty()&&ui.edit.is_none(){add(&mut out,"files","Настройки вложений",[left+10,y-48,right-left-70,48],BUTTON,false);}
         }
@@ -273,11 +343,22 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
             let controls=g.composer();
             add(&mut out,"attach",format!("Прикрепить файл; {}",a.shortcut_label(crate::hotkey_data::Action::Attach)),controls.attach,BUTTON,false);
             push_native(&mut out,a,a.editor,"editor");
-            if crate::compose_view::link_control_visible(a,&ui){add(&mut out,"preview","Переключить предпросмотр ссылки",controls.preview,BUTTON,false);}
+            if detail {
+                if let Some(input) = out.last_mut().filter(|n| n.key == "editor") {
+                    if let Some((limit, _, _)) = crate::compose_view::counter(a, &ui) {
+                        input.name.push_str(". ");
+                        input.name.push_str(&limit);
+                    }
+                }
+            }
+            if crate::compose_view::link_control_visible(a,&ui){add(&mut out,"preview",if ui.markdown(){"Открыть редактор статьи Markdown"}else{"Переключить предпросмотр ссылки"},controls.preview,BUTTON,false);}
             else if a.inline_input_ready(){add(&mut out,"inline","Поиск inline-бота",controls.preview,BUTTON,false);}
             else if a.reply_keyboard_available(){add(&mut out,"reply-keyboard","Клавиатура бота",controls.preview,BUTTON,false);}
             add(&mut out,"emoji","Эмодзи и стикеры",controls.emoji,BUTTON,false);
-            let send_label=if a.attachment_pending()||a.resume.borrow().restoring_files(){"Подготовка вложения, отправка недоступна"}else if a.resume.borrow().missing_count()>0||ui.uploads.iter().any(|u|u.recent_lock.as_ref().is_none_or(|g|g.failed())){"Ошибка вложения, проверь или восстанови"}else if ui.uploads.iter().any(|u|u.temp.is_none()&&u.recent_lock.as_ref().is_some_and(|g|g.digest().is_none())){"Проверка вложения"}else if ui.edit.is_some(){"Сохранить изменения"}else if !m.connected&&!m.demo{"Отправить; ожидается сеть"}else{"Отправить сообщение"};add(&mut out,"send",send_label,controls.send,BUTTON,false);
+            let status=crate::compose_view::Submit::current(a,&m,&ui);
+            let mut send=Node::new("send",status.label(),controls.send,BUTTON,false,Action::Click);
+            send.unavailable=!status.enabled();
+            out.push(send);
         }
     }else{
         history_epoch(None);
@@ -287,6 +368,20 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
     }
     clipped(out,g)
 }
+fn target_label(action:&str, n:usize, count:usize, rect:[i32;4], ui:&crate::interaction::State,
+    m:&Model, detail:bool)->String {
+    if !detail {return String::new()}
+    let mut label=format!("{action} {} из {count}",n+1);
+    let [x,y,w,h]=rect;
+    if !m.stream {
+        if let Some(row)=ui.hit(x+w/2,y+h/2).and_then(|hit|m.row(hit.id))
+            .filter(|r|!r.time.is_empty()&&!r.data.protected&&!r.data.restricted) {
+            label.push_str(". Сообщение в ");
+            label.push_str(&row.time);
+        }
+    }
+    label
+}
 fn from_px(g:Geo,r:RECT)->[i32;4]{[g.unit(r.left),g.unit(r.top),g.unit(r.right-r.left),g.unit(r.bottom-r.top)]}
 fn clipped(mut list:Vec<Node>,g:Geo)->Vec<Node>{
     for n in &mut list{
@@ -294,7 +389,7 @@ fn clipped(mut list:Vec<Node>,g:Geo)->Vec<Node>{
     }
     list.retain(|n|n.rect[2]>0&&n.rect[3]>0);list
 }
-unsafe fn focus_node(a:&App,n:&Node){if let Some(id)=n.key.strip_prefix("setting:").and_then(|v|v.parse().ok()){a.settings_focus_detail(id);}else{a.settings_tip_hide();}
+unsafe fn focus_node(a:&App,n:&Node){if let Some(id)=n.key.strip_prefix("setting:").and_then(|v|v.parse().ok()){a.settings_focus_detail(id);}else{a.sidebar_focus_detail(&n.key,n.rect);}
     match n.action{
         Action::Native(hwnd)=>{set_focus_key(None);SetFocus(hwnd);}
         _=>{set_focus_key(Some(n.key.clone()));SetFocus(a.hwnd);
@@ -305,7 +400,18 @@ unsafe fn focus_node(a:&App,n:&Node){if let Some(id)=n.key.strip_prefix("setting
     }
     a.redraw();
 }
+pub unsafe fn record_ready(a: &App) {
+    if a.locked.get() || a.busy.get() { return }
+    let list = nodes(a);
+    if let Some((i, cancel)) = list.iter().enumerate().find(|(_, n)| n.key.starts_with("record:Cancel:")) {
+        if GetFocus() == a.hwnd && focused().is_some_and(|k| k.starts_with("record:")) {
+            focus_node(a, cancel);
+        }
+        NotifyWinEvent(0x800c, a.hwnd, -4, (i + 1) as i32);
+    }
+}
 unsafe fn activate(a:&App,n:&Node,alternate:bool){
+    if n.unavailable {return}
     if a.busy.get()&&!a.locked.get(){return}
     let (x,y)=n.center();
     match n.action{
@@ -320,7 +426,7 @@ unsafe fn activate(a:&App,n:&Node,alternate:bool){
         },
         Action::Click if alternate&&n.key.starts_with("chat:")=>a.chat_menu(x,y),
         Action::Click=>a.click(x,y),
-        Action::Popup(_)=>{},
+        Action::Popup(_)|Action::Gallery(_)=>{},
         Action::HistoryNav=>{a.history_scroll_press(x,y);}
     }
 }
@@ -336,17 +442,28 @@ pub unsafe fn key(a:&App,key:u16,focus:HWND)->bool{
     let k=focused();
     let pos=list.iter().position(|n|match n.action{Action::Native(hwnd)=>hwnd==focus,_=>focus==a.hwnd&&k.as_ref()==Some(&n.key)});
     let shift=GetKeyState(VK_SHIFT as i32)<0;
+    if focus == a.hwnd && a.contact_is_open() && matches!(key, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_PRIOR | VK_NEXT | VK_TAB) {
+        if let Some(next) = pos.and_then(|i| a.contact_focus_next(&list[i].key, key, shift)) {
+            if let Some(target) = nodes(a).iter().find(|n| n.key == next) {
+                focus_node(a, target);
+                return true;
+            }
+        }
+    }
     if focus==a.hwnd&&matches!(key,VK_UP|VK_DOWN|VK_PRIOR|VK_NEXT){
         if let Some(i)=pos{
             let n=&list[i];let g=a.geo.get();
-            let group=if n.key.starts_with("chat:"){"chat:"}else if n.key.starts_with("topic:"){"topic:"}else if n.key.starts_with("result:"){"result:"}else{""};
+            let group=if n.key.starts_with("chat:"){"chat:"}else if n.key.starts_with("topic:"){"topic:"}else if n.key.starts_with("result:"){"result:"}else if n.key.starts_with("folder:"){"folder:"}else{""};
             let back=matches!(key,VK_UP|VK_PRIOR);
             let page=matches!(key,VK_PRIOR|VK_NEXT);
             if !group.is_empty(){
                 let neighbor=if back{i.checked_sub(1)}else{Some(i+1)};
                 if page||!neighbor.and_then(|j|list.get(j)).is_some_and(|x|x.key.starts_with(group)){
                     let step=if back{120}else{-120};
-                    for _ in 0..if page{((g.h-TOP)/crate::model::chat_row_height()).max(1)}else{1}{a.wheel(g.side/2,step);}
+                    let step_count = if page {
+                        list.iter().filter(|item| item.key.starts_with(group)).count().saturating_sub(1).max(1)
+                    } else { 1 };
+                    for _ in 0..step_count { a.wheel(if group=="folder:"{1}else{g.side/2},step); }
                     let new=nodes(a);let candidates=new.iter().filter(|n|n.key.starts_with(group)).collect::<Vec<_>>();
                     let target=if back{candidates.first()}else{candidates.last()}.copied();
                     if let Some(target)=target{if target.key!=n.key{focus_node(a,target);return true}}
@@ -357,7 +474,7 @@ pub unsafe fn key(a:&App,key:u16,focus:HWND)->bool{
                 let (x,y)=n.center();
                 if a.contact_is_open(){a.contact_wheel(x,step);return true}
                 if a.picker_open(){a.picker_wheel(x,y,step);return true}
-                if a.panel.open(){a.settings_scroll(step);return true}
+                if a.panel.open(){a.settings_page(step);return true}
             }
         }
     }
@@ -374,7 +491,7 @@ pub unsafe fn key(a:&App,key:u16,focus:HWND)->bool{
             else{activate(a,n,key==VK_SPACE&&matches!(n.action,Action::Message(_)))}
             return true
         }
-        if key==VK_ESCAPE{set_focus_key(None);a.redraw();}
+        if key==VK_ESCAPE{a.settings_tip_hide();set_focus_key(None);a.redraw();}
     }
     false
 }
@@ -387,11 +504,39 @@ unsafe fn paint_stamp(a:&App,observe:bool)->Option<PaintStamp>{
  Some(PaintStamp{hwnd:a.hwnd as usize,version:m.history_version,active:m.active,stream:m.stream,epoch,jump:a.history_jump_rect(),retry:a.history_retry_rect(&m),header:a.history_header_available(&m),call:a.call_control_visible()})
 }
 unsafe fn outline(a:&App,dc:HDC,rect:[i32;4]){let [x,y,w,h]=rect;let g=a.geo.get();let r=g.rect(x+1,y+1,(w-2).max(1),(h-2).max(1));let b=GetStockObject(DC_BRUSH)as HBRUSH;SetDCBrushColor(dc,rgb(0));FrameRect(dc,&r,b);let inner=RECT{left:r.left+1,top:r.top+1,right:r.right-1,bottom:r.bottom-1};SetDCBrushColor(dc,rgb(0xffffff));FrameRect(dc,&inner,b);}
+thread_local! {
+    static LAST_SUBMIT: RefCell<Option<(usize,String,bool)>>=const{RefCell::new(None)};
+}
+
+// Use the current child number only after the reorder notification. Emitting
+// these events must not move keyboard focus away from the editor or IME.
+unsafe fn notify_submit(hwnd: HWND, list:&[Node]) {
+    let Some((index,node))=list.iter().enumerate().find(|(_,n)|n.key=="send") else {
+        LAST_SUBMIT.with(|s|s.borrow_mut().take());
+        return;
+    };
+    let changed=LAST_SUBMIT.with(|slot| {
+        let mut slot=slot.borrow_mut();
+        let same=slot.as_ref().filter(|(old,_,_)|*old==hwnd as usize);
+        let changed=same.map(|(_,name,unavailable)|(name!=&node.name,*unavailable!=node.unavailable));
+        if !matches!(changed,Some((false,false))) {
+            *slot=Some((hwnd as usize,node.name.clone(),node.unavailable));
+        }
+        changed
+    });
+    let child=(index+1) as i32;
+    if let Some((name,state))=changed {
+        if state {NotifyWinEvent(0x800a,hwnd,-4,child);}
+        if name {NotifyWinEvent(0x800c,hwnd,-4,child);}
+    }
+}
+
 pub unsafe fn paint(a:&App,dc:HDC,area:RECT){
  let _measure=crate::ui_bench::measure(crate::ui_bench::Phase::Accessibility);let focus=if GetFocus()==a.hwnd{focused()}else{None};
  let history_only=a.model.try_borrow().ok().is_some_and(|m|{let r=a.history_region(&m);area.left>=r.left&&area.top>=r.top&&area.right<=r.right&&area.bottom<=r.bottom});
  if history_only{let stamp=paint_stamp(a,true);if let Some(rect)=PAINT_CACHE.with(|c|{let c=c.borrow();if stamp.is_some()&&c.stamp==stamp&&c.focus==focus{Some(c.rect)}else{None}}){crate::ui_bench::accessible_skip();if let Some(rect)=rect{outline(a,dc,rect)}return}}
  crate::ui_bench::accessible_build();let list=nodes_with_detail(a,false);let changed=ORDER.with(|order|{let mut order=order.borrow_mut();let keys=list.iter().map(|n|n.key.clone()).collect::<Vec<_>>();if *order==keys{false}else{*order=keys;true}});if changed{NotifyWinEvent(0x8004,a.hwnd,-4,0);}
+ notify_submit(a.hwnd,&list);
  let rect=focus.as_ref().and_then(|key|list.iter().find(|n|&n.key==key&&!matches!(n.action,Action::Native(_)))).map(|n|n.rect);let stamp=paint_stamp(a,false);PAINT_CACHE.with(|c|*c.borrow_mut()=PaintCache{stamp,focus,rect});if let Some(rect)=rect{outline(a,dc,rect)}
 }
 
@@ -413,10 +558,11 @@ struct Guid{a:u32,b:u16,c:u16,d:[u8;8]}
 const IA:Guid=Guid{a:0x618736e0,b:0x3c3d,c:0x11cf,d:[0x81,0x0c,0,0xaa,0,0x38,0x9b,0x71]};
 const UNKNOWN:Guid=Guid{a:0,b:0,c:0,d:[0xc0,0,0,0,0,0,0,0x46]};
 const DISPATCH:Guid=Guid{a:0x00020400,b:0,c:0,d:[0xc0,0,0,0,0,0,0,0x46]};
-#[link(name="oleacc")]
-extern "system"{
-    fn LresultFromObject(iid:*const Guid,wparam:usize,obj:*mut c_void)->isize;
-    fn AccessibleObjectFromWindow(hwnd:HWND,id:u32,iid:*const Guid,out:*mut *mut c_void)->i32;
+use windows_sys::Win32::UI::Accessibility::{AccessibleObjectFromWindow, LresultFromObject};
+impl Guid {
+    const fn native(self) -> windows_sys::core::GUID {
+        windows_sys::core::GUID { data1:self.a, data2:self.b, data3:self.c, data4:self.d }
+    }
 }
 #[link(name="oleaut32")]
 extern "system"{fn SysAllocStringLen(src:*const u16,len:u32)->*mut u16;}
@@ -447,7 +593,9 @@ impl Accessible{
     }
     unsafe fn live_nodes(&self)->Option<Vec<Node>>{
         if !self.valid(){return None}
-        if self.popup{crate::popup::accessible_nodes(self.hwnd)}else{Some(nodes(self.app()?))}
+        if self.popup{crate::popup::accessible_nodes(self.hwnd)}
+        else if self.gallery(){self.app()?.gallery_nodes(self.hwnd)}
+        else{Some(nodes(self.app()?))}
     }
     unsafe fn nodes(&self)->Option<Vec<Node>>{
         if self.profile()?.as_str()!=self.profile.borrow().as_str(){return None}
@@ -461,7 +609,9 @@ impl Accessible{
     }
     unsafe fn geo(&self)->Option<Geo>{
         if !self.valid(){return None}
-        if self.popup{crate::popup::accessible_geo(self.hwnd)}else{Some(self.app()?.geo.get())}
+        if self.popup{crate::popup::accessible_geo(self.hwnd)}
+        else if self.gallery(){self.app()?.gallery_geo(self.hwnd)}
+        else{Some(self.app()?.geo.get())}
     }
     unsafe fn profile(&self)->Option<String>{if self.popup{Some(String::new())}else{Some(self.app()?.model.try_borrow().ok()?.profile.clone())}}
     unsafe fn node(&self,id:Variant)->Option<Node>{
@@ -474,6 +624,7 @@ impl Accessible{
     unsafe fn focused(&self)->Option<String>{
         if !self.valid(){return None}
         if self.popup{crate::popup::accessible_focus_key(self.hwnd)}
+        else if self.gallery(){self.app()?.gallery_focus_key(self.hwnd)}
         else if GetFocus()==self.hwnd{focused()}else{None}
     }
     unsafe fn busy(&self)->bool{
@@ -566,7 +717,7 @@ unsafe extern "system" fn invoke(p:A,id:i32,iid:*const Guid,locale:u32,flags:u16
 unsafe extern "system" fn parent(p:A,out:*mut *mut c_void)->i32{
     if out.is_null(){return POINTER}*out=null_mut();
     if !(*p).valid(){return DISCONNECTED}
-    AccessibleObjectFromWindow((*p).hwnd,0,&IA,out)
+    AccessibleObjectFromWindow((*p).hwnd,0,&IA.native(),out)
 }
 unsafe extern "system" fn count(p:A,out:*mut i32)->i32{
     if out.is_null(){return POINTER}*out=0;
@@ -575,7 +726,7 @@ unsafe extern "system" fn count(p:A,out:*mut i32)->i32{
 unsafe extern "system" fn child(p:A,id:Variant,out:*mut *mut c_void)->i32{
     if out.is_null(){return POINTER}*out=null_mut();
     if let Some(n)=(*p).node(id){
-        if let Action::Native(hwnd)=n.action{return AccessibleObjectFromWindow(hwnd,(-4i32)as u32,&DISPATCH,out)}
+        if let Action::Native(hwnd)=n.action{return AccessibleObjectFromWindow(hwnd,(-4i32)as u32,&DISPATCH.native(),out)}
         FALSE
     }else{INVALID}
 }
@@ -587,7 +738,7 @@ unsafe fn string(out:*mut Bstr,value:&str)->i32{
 unsafe extern "system" fn name(p:A,id:Variant,out:*mut Bstr)->i32{
     if out.is_null(){return POINTER}*out=null_mut();
     if !(*p).valid(){return DISCONNECTED}
-    if id.child()==Some(0){return string(out,if (*p).popup{"Меню действий"}else{"Hadal"})}
+    if id.child()==Some(0){return string(out,if (*p).popup{"Меню действий"}else if (*p).gallery(){"Просмотр медиа в Hadal"}else{"Hadal"})}
     if let Some(n)=(*p).node(id){string(out,&n.name)}else{INVALID}
 }
 unsafe extern "system" fn none_bstr(_:A,_:Variant,out:*mut Bstr)->i32{
@@ -609,7 +760,11 @@ unsafe extern "system" fn state(p:A,id:Variant,out:*mut Variant)->i32{
         if key.as_ref()==Some(&n.key)||matches!(n.action,Action::Native(hwnd) if GetFocus()==hwnd){st|=4;}
         if n.role==ITEM{st|=0x00200000;}
         if n.selected{st|=if n.role==ITEM{2}else{0x10};}
-        if (*p).busy()||matches!(n.action,Action::Popup(i) if !crate::popup::accessible_ready((*p).hwnd,i)){st|=1;}
+        if n.unavailable || (*p).busy()||matches!(n.action,Action::Popup(i) if !crate::popup::accessible_ready((*p).hwnd,i)){st|=1;}
+        if let Action::Gallery(c)=n.action{
+            if c==crate::gallery::Command::Info {st=0;}
+            else if !(*p).app().is_some_and(|app|app.gallery_enabled(c)){st|=1;}
+        }
         if let Some(g)=(*p).geo(){if n.rect[1]+n.rect[3]<=0||n.rect[1]>=g.h{st|=0x00010000;}}
     }else{return INVALID}
     *out=Variant::int(st);OK
@@ -624,7 +779,7 @@ unsafe extern "system" fn focus(p:A,out:*mut Variant)->i32{
     if !(*p).popup{
         let focus=GetFocus();
         if let Some(nodes)=(*p).nodes(){if nodes.iter().any(|n|matches!(n.action,Action::Native(hwnd) if hwnd==focus)){
-            let mut ptr=null_mut();let hr=AccessibleObjectFromWindow(focus,(-4i32)as u32,&DISPATCH,&mut ptr);
+            let mut ptr=null_mut();let hr=AccessibleObjectFromWindow(focus,(-4i32)as u32,&DISPATCH.native(),&mut ptr);
             if hr>=0&&!ptr.is_null(){*out=Variant::dispatch(ptr);return OK}
         }}
     }
@@ -638,7 +793,18 @@ unsafe extern "system" fn selection(p:A,out:*mut Variant)->i32{
 }
 unsafe extern "system" fn default_action(p:A,id:Variant,out:*mut Bstr)->i32{
     if out.is_null(){return POINTER}*out=null_mut();
-    if let Some(n)=(*p).node(id){string(out,if matches!(n.action,Action::Message(_)){"Открыть меню сообщения"}else{"Открыть"})}else{FALSE}
+    if (*p).gallery(){
+        let Some(n)=(*p).node(id)else{return FALSE};
+        return match n.action{
+            Action::Gallery(crate::gallery::Command::Info)=>FALSE,
+            Action::Gallery(crate::gallery::Command::Position)=>string(out,"Изменить позицию"),
+            _=>string(out,"Нажать"),
+        }
+    }
+    if let Some(n)=(*p).node(id){
+        if n.unavailable {return FALSE}
+        string(out,if n.key.starts_with("article:rich:"){"Читать"}else if matches!(n.action,Action::Message(_)){"Открыть меню сообщения"}else{"Открыть"})
+    }else{FALSE}
 }
 unsafe extern "system" fn select(p:A,flags:i32,id:Variant)->i32{
     if !(*p).valid(){return DISCONNECTED}
@@ -646,6 +812,7 @@ unsafe extern "system" fn select(p:A,flags:i32,id:Variant)->i32{
     if id.child()==Some(0){if !(*p).popup{SetFocus((*p).hwnd);return OK}else{return FALSE}}
     let Some(n)=(*p).node(id)else{return INVALID};
     if let Action::Popup(i)=n.action{return if crate::popup::accessible_focus((*p).hwnd,i){OK}else{FAILED}}
+    if let Action::Gallery(c)=n.action{return if (*p).app().is_some_and(|a|a.gallery_access(c,false)){OK}else{FAILED}}
     let Some(a)=(*p).app()else{return DISCONNECTED};focus_node(a,&n);OK
 }
 unsafe extern "system" fn location(p:A,l:*mut i32,t:*mut i32,w:*mut i32,h:*mut i32,id:Variant)->i32{
@@ -667,11 +834,11 @@ unsafe extern "system" fn hit(p:A,x:i32,y:i32,out:*mut Variant)->i32{
     if out.is_null(){return POINTER}*out=Variant::empty();
     let Some(g)=(*p).geo()else{return DISCONNECTED};
     let mut pt=POINT{x,y};ScreenToClient((*p).hwnd,&mut pt);
-    let (x,y)=(g.unit(pt.x),g.unit(pt.y));if x<0||y<0||x>=g.w||y>=g.h{return FALSE}
+    let (x,y)=if (*p).gallery(){(g.hit_unit(pt.x),g.hit_unit(pt.y))}else{(g.unit(pt.x),g.unit(pt.y))};if x<0||y<0||x>=g.w||y>=g.h{return FALSE}
     let Some(nodes)=(*p).nodes()else{return DISCONNECTED};
     let node=nodes.iter().rev().find(|n|n.contains(x,y));
     if let Some(Node{action:Action::Native(hwnd),..})=node{
-        let mut raw=null_mut();let hr=AccessibleObjectFromWindow(*hwnd,(-4i32)as u32,&DISPATCH,&mut raw);
+        let mut raw=null_mut();let hr=AccessibleObjectFromWindow(*hwnd,(-4i32)as u32,&DISPATCH.native(),&mut raw);
         if hr>=0&&!raw.is_null(){*out=Variant::dispatch(raw);return OK}
     }
     let id=node.and_then(|n|(*p).id(&n.key)).unwrap_or(0);
@@ -680,18 +847,20 @@ unsafe extern "system" fn hit(p:A,x:i32,y:i32,out:*mut Variant)->i32{
 unsafe extern "system" fn action(p:A,id:Variant)->i32{
     if !(*p).valid(){return DISCONNECTED}
     let Some(n)=(*p).node(id)else{return INVALID};
+    if n.unavailable{return FAILED}
     if let Action::Popup(i)=n.action{return if crate::popup::accessible_action((*p).hwnd,i){OK}else{FAILED}}
+    if let Action::Gallery(c)=n.action{return if (*p).app().is_some_and(|a|a.gallery_access(c,true)){OK}else{FAILED}}
     let Some(a)=(*p).app()else{return DISCONNECTED};
     if (*p).busy(){return FAILED}
     activate(a,&n,false);OK
 }
 unsafe extern "system" fn put(_:A,_:Variant,_:Bstr)->i32{NOTIMPL}
-static VT:Vtable=Vtable{qi,addref,release,tic,ti,ids,invoke,parent,count,child,name,value:none_bstr,description:none_bstr,role,state,help:none_bstr,topic,shortcut:none_bstr,focus,selection,default_action,select,location,navigate,hit,action,put_name:put,put_value:put};
+static VT:Vtable=Vtable{qi,addref,release,tic,ti,ids,invoke,parent,count,child,name,value:accessible_value,description:none_bstr,role,state,help:none_bstr,topic,shortcut:none_bstr,focus,selection,default_action,select,location,navigate,hit,action,put_name:put,put_value:put};
 unsafe fn marshal(hwnd:HWND,app:usize,popup:bool,wparam:usize)->isize{
     let obj=Box::into_raw(Box::new(Accessible{vt:&VT,refs:AtomicU32::new(1),hwnd,app,thread:windows_sys::Win32::System::Threading::GetCurrentThreadId(),popup,keys:RefCell::new(Vec::new()),profile:RefCell::new(String::new())}));
     if let Some(nodes)=(*obj).live_nodes(){*(*obj).keys.borrow_mut()=nodes.into_iter().map(|n|n.key).collect();}
     if let Some(profile)=(*obj).profile(){*(*obj).profile.borrow_mut()=profile;}
-    let result=LresultFromObject(&IA,wparam,obj.cast());
+    let result=LresultFromObject(&IA.native(),wparam,obj.cast());
     release(obj);result
 }
 pub unsafe fn object(a:&App,wparam:usize,lparam:isize)->Option<isize>{
@@ -712,12 +881,52 @@ mod tests{
 }
 
 #[cfg(test)]
+pub(crate) unsafe fn verify_rich_article(a:&App,title:&str,rect:Option<[i32;4]>) {
+    #[link(name="oleaut32")]
+    extern "system" { fn SysStringLen(v:Bstr)->u32; fn SysFreeString(v:Bstr); }
+    let list=nodes(a);
+    let card=list.iter().position(|n|n.key.starts_with("article:rich:"));
+    let Some(rect)=rect else{
+        assert!(card.is_none());
+        assert!(list.iter().filter(|n|n.key.starts_with("msg:")).all(|n|!n.name.contains(title)));
+        return
+    };
+    let index=card.expect("accessible Telegram article");
+    assert_eq!(list[index].rect,rect);
+    assert_eq!(list[index].action,Action::Click);
+    let mut raw=null_mut();
+    assert_eq!(AccessibleObjectFromWindow(a.hwnd,(-4i32) as u32,&IA.native(),&mut raw),OK);
+    assert!(!raw.is_null());
+    let p=raw as A;
+    let vt=&*(*p).vt;
+    let child=index as i32+1;
+    let mut role=Variant::empty();
+    assert_eq!((vt.role)(p,Variant::int(child),&mut role),OK);
+    assert_eq!(role.child(),Some(BUTTON));
+    for (field,expected) in [(vt.name,format!("Читать статью «{title}»")),(vt.default_action,"Читать".into())] {
+        let mut b=null_mut();
+        assert_eq!(field(p,Variant::int(child),&mut b),OK);
+        let text=String::from_utf16_lossy(std::slice::from_raw_parts(b,SysStringLen(b) as usize));
+        SysFreeString(b);
+        assert_eq!(text,expected);
+    }
+    let (x,y)=list[index].center();
+    let g=a.geo.get();
+    let mut point=POINT{x:g.s(x),y:g.s(y)};
+    assert_ne!(ClientToScreen(a.hwnd,&mut point),0);
+    let mut hit=Variant::empty();
+    assert_eq!((vt.hit)(p,point.x,point.y,&mut hit),OK);
+    assert_eq!(hit.child(),Some(child));
+    (vt.release)(p);
+}
+
+#[cfg(test)]
 pub unsafe fn verify_provider(a:&App,second:usize){
     #[link(name="oleaut32")]
     extern "system"{fn SysStringLen(v:Bstr)->u32;fn SysFreeString(v:Bstr);}
     let _apartment=Apartment::new();
     let mut raw=null_mut();
-    assert_eq!(AccessibleObjectFromWindow(a.hwnd,(-4i32)as u32,&IA,&mut raw),OK);
+    assert_eq!(AccessibleObjectFromWindow(a.hwnd,(-4i32)as u32,&IA.native(),&mut raw),OK);
     assert!(!raw.is_null());
     let p=raw as A;let vt=&*(*p).vt;
     let mut count=0;assert_eq!((vt.count)(p,&mut count),OK);assert!(count>3);
@@ -743,7 +952,7 @@ pub unsafe fn verify_provider(a:&App,second:usize){
     assert_eq!((vt.count)(p,&mut count),DISCONNECTED);
     (vt.release)(p);
     raw=null_mut();
-    assert_eq!(AccessibleObjectFromWindow(a.hwnd,(-4i32)as u32,&IA,&mut raw),OK);
+    assert_eq!(AccessibleObjectFromWindow(a.hwnd,(-4i32)as u32,&IA.native(),&mut raw),OK);
     let p=raw as A;let vt=&*(*p).vt;
     assert_eq!((vt.count)(p,&mut count),OK);assert_eq!(count,1);
     assert_eq!((vt.name)(p,Variant::int(1),&mut b),OK);
@@ -778,7 +987,7 @@ unsafe fn verify_stale_history_children(a:&App){
     let old_scroll=a.scroll.get();
     for round in 0..2 {
         let mut raw=null_mut();
-        assert_eq!(AccessibleObjectFromWindow(a.hwnd,(-4i32)as u32,&IA,&mut raw),OK);
+        assert_eq!(AccessibleObjectFromWindow(a.hwnd,(-4i32)as u32,&IA.native(),&mut raw),OK);
         assert!(!raw.is_null());
         let p=raw as A;let vt=&*(*p).vt;let mut count=0;
         assert_eq!((vt.count)(p,&mut count),OK);
@@ -786,8 +995,8 @@ unsafe fn verify_stale_history_children(a:&App){
         for i in 1..=count{
             let mut value=null_mut();assert_eq!((vt.name)(p,Variant::int(i),&mut value),OK);
             let name=String::from_utf16_lossy(std::slice::from_raw_parts(value,SysStringLen(value)as usize));SysFreeString(value);
-            if name=="Открыть ссылку"{held[0]=i}
-            if name=="Показать дату"{held[1]=i}
+            if name.starts_with("Открыть ссылку "){held[0]=i}
+            if name.starts_with("Показать дату "){held[1]=i}
             if name.starts_with("Реакция "){held[2]=i}
         }
         assert!(held.iter().all(|&i|i>0));
@@ -843,3 +1052,85 @@ unsafe fn native_annotation(hwnd:HWND,label:Option<*const u16>){
 }
 pub unsafe fn name_native(hwnd:HWND,label:*const u16){native_annotation(hwnd,Some(label));}
 pub unsafe fn clear_native(hwnd:HWND){native_annotation(hwnd,None);}
+
+// Gallery windows have the same App pointer as the main window, but their
+// own coordinate system, child IDs, focus and action routing.
+impl Accessible {
+    unsafe fn gallery(&self)->bool{self.app().is_some_and(|a|a.hwnd!=self.hwnd)}
+}
+unsafe extern "system" fn accessible_value(p:A,id:Variant,out:*mut Bstr)->i32{
+    if out.is_null(){return POINTER}
+    *out=null_mut();
+    if !(*p).gallery(){return FALSE}
+    let Some(node)=(*p).node(id)else{return FALSE};
+    let Action::Gallery(command)=node.action else{return FALSE};
+    if let Some(value)=(*p).app().and_then(|a|a.gallery_access_value(command)){
+        return string(out,&value)
+    }
+    FALSE
+}
+pub(crate) unsafe fn gallery_object(a:&App,hwnd:HWND,wp:usize,lp:isize)->Option<isize>{
+    if lp as i32 != -4 || a.gallery_geo(hwnd).is_none(){return None}
+    Some(marshal(hwnd,a as *const App as usize,false,wp))
+}
+pub(crate) unsafe fn restore_gallery_focus(a:&App,id:i64){
+    if a.locked.get() || a.busy.get() || a.model.borrow().stream || a.ui.borrow().zoom.is_some(){return}
+    if let Some(node)=nodes_with_detail(a,false).iter().find(|n|matches!(n.action,Action::Message(row) if row==id)&&n.key.starts_with("msg:")){
+        focus_node(a,node);
+    }else{
+        set_focus_key(None);
+        SetFocus(a.hwnd);
+    }
+}
+#[cfg(test)]
+pub(crate) unsafe fn verify_gallery_provider(a:&App,hwnd:HWND,playable:bool){
+    #[link(name="oleaut32")]
+    extern "system" {fn SysStringLen(v:Bstr)->u32; fn SysFreeString(v:Bstr);}
+    let mut raw=null_mut();
+    assert_eq!(AccessibleObjectFromWindow(hwnd,(-4i32)as u32,&IA.native(),&mut raw),OK);
+    assert!(!raw.is_null());
+    let p=raw as A;
+    let vt=&*(*p).vt;
+    let mut count=0;
+    assert_eq!((vt.count)(p,&mut count),OK);
+    let live=a.gallery_nodes(hwnd).expect("live gallery");
+    assert_eq!(count as usize,live.len());
+    let mut checked_play=false;
+    let mut checked_slider=false;
+    for (index,n) in live.iter().enumerate(){
+        let id=Variant::int(index as i32+1);
+        let mut b=null_mut();
+        assert_eq!((vt.name)(p,id,&mut b),OK);
+        let text=String::from_utf16_lossy(std::slice::from_raw_parts(b,SysStringLen(b)as usize));
+        SysFreeString(b);
+        assert_eq!(text,n.name);
+        let mut r=Variant::empty();
+        assert_eq!((vt.role)(p,id,&mut r),OK);
+        assert_eq!(r.child(),Some(n.role));
+        let (mut x,mut y,mut w,mut h)=(0,0,0,0);
+        assert_eq!((vt.location)(p,&mut x,&mut y,&mut w,&mut h,id),OK);
+        assert!(w>0&&h>0);
+        let mut hit=Variant::empty();
+        assert_eq!((vt.hit)(p,x+w/2,y+h/2,&mut hit),OK);
+        assert_eq!(hit.child(),id.child());
+        if matches!(n.action,Action::Gallery(crate::gallery::Command::Position)){
+            checked_slider=true;
+            assert_eq!(n.role,0x33);
+            assert_eq!((vt.value)(p,id,&mut b),OK);
+            assert!(SysStringLen(b)>0);
+            SysFreeString(b);
+            assert_eq!((vt.select)(p,1,id),OK);
+        }
+        if matches!(n.action,Action::Gallery(crate::gallery::Command::Play)){
+            checked_play=true;
+            assert_eq!((vt.action)(p,id),OK);
+            assert_eq!((vt.name)(p,id,&mut b),OK);
+            let after=String::from_utf16_lossy(std::slice::from_raw_parts(b,SysStringLen(b)as usize));
+            SysFreeString(b);
+            assert_ne!(text,after);
+            assert_eq!((vt.action)(p,id),OK);
+        }
+    }
+    assert_eq!((checked_play,checked_slider),(playable,playable));
+    (vt.release)(p);
+}

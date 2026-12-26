@@ -213,6 +213,12 @@ impl App{
                 if !converting{self.cancel_listen(media.file.id,msg.chat_id,msg.id);}self.audio_stop();self.redraw();return;
             }
         }
+        self.begin_audio_request(msg);
+    }
+
+    pub(crate) unsafe fn begin_audio_request(&self, msg: &Message) {
+        let Some(media) = msg.attachment.as_ref().filter(|a| a.is_audio()) else { return };
+        if self.locked.get() || self.model.borrow().stream || !self.media_visible(msg) { return }
         self.audio_stop();
         {
             let mut s=self.gallery.audio.borrow_mut();
@@ -307,6 +313,10 @@ impl App{
         }
         p.text(left+seek_w+3,y+17,45,21,&stamp(if playing||time>0.{time}else{duration}),SMALL,t.secondary,DT_RIGHT);
         let rate_control=item.kind=="voice"&&self.ordinary_audio(msg.chat_id,msg.id);let footer_room=if rate_control{(room-50).max(1)}else{room};if rate_control{p.pill(x+w-52,y+h-20,48,18,8,t.field,bg);p.text(x+w-52,y+h-20,48,18,self.gallery.voice_rate.get().label(),SMALL,t.ink,DT_CENTER);}
-        p.text(left,y+h-17,footer_room,16,if converting{"Нажми, чтобы отменить подготовку"}else if loading{"Нажми, чтобы отменить загрузку"}else{"Воспроизведение · позиция по полосе"},SMALL,t.secondary,DT_LEFT);
+        let clock = format!("{} / {}", stamp(time), stamp(duration));
+        let hint = if converting { "Нажми, чтобы отменить подготовку" }
+            else if loading { "Нажми, чтобы отменить загрузку" }
+            else if duration > 0. { &clock } else { "Длительность неизвестна" };
+        p.text(left, y + h - 17, footer_room, 16, hint, SMALL, t.secondary, DT_LEFT);
     }
 }

@@ -24,7 +24,11 @@ pub struct Topic {
     sidebar_named:bool,
     sidebar_hidden:bool,
     sidebar_date:i64,
+    // Only opened forum pages carry a short, redacted line. The automatic
+    // metadata-only sidebar cache has no such field.
+    activity:Option<Box<Activity>>,
 }
+struct Activity { message:i64, line:String }
 
 #[derive(Default)]
 pub struct Forum {
@@ -70,7 +74,40 @@ pub fn history(chat: i64, topic: i32, from: i64) -> Value {
            "@extra":{"op":"history","chat":chat,"topic":topic,"from":from}})
 }
 
-impl Topic{pub(crate) fn matches_folded(&self,query:&str)->bool{query.is_empty()||self.folded_name.contains(query)}}
+impl Topic {
+    pub(crate) fn matches_folded(&self,query:&str)->bool{query.is_empty()||self.folded_name.contains(query)}
+    pub(crate) fn accessible_name(&self, stream:bool)->String{
+        if stream { return "Тема".into() }
+        let mut label = self.name.clone();
+        if self.closed { label.push_str(", закрыта"); }
+        if self.pinned { label.push_str(", закреплена"); }
+        if self.unread>0 { label.push_str(&format!(", непрочитанных {}",self.unread)); }
+        label
+    }
+    pub(crate) fn activity(&self)->Option<&str>{
+        self.activity.as_ref().filter(|_|!self.sidebar_hidden).map(|a|a.line.as_str())
+    }
+    fn update_activity(&mut self, chat:i64, msg:&Value, allow:bool) {
+        self.activity=None;
+        if self.sidebar_hidden || self.sidebar_date<=0 || number(&msg["id"])<=0
+            || !msg["sending_state"].is_null() || !msg["scheduling_state"].is_null()
+            || !msg["chat_id"].is_null() && number(&msg["chat_id"])!=chat
+            || !msg["topic_id"].is_null() && (msg["topic_id"]["@type"]!="messageTopicForum" || id(&msg["topic_id"])!=self.id)
+        { return }
+        let mut line=crate::live::time(self.sidebar_date);
+        if allow && crate::archive_data::message_allowed(msg) && msg["content"].is_object(){
+            let sender=&msg["sender_id"];
+            let from=if sender["@type"]=="messageSenderChat"{number(&sender["chat_id"])}else{number(&sender["user_id"])};
+            let preview=crate::rich::preview_content_for(chat,from,&msg["content"]);
+            let text=crate::notice_data::safe_text(&preview,76);
+            if !text.trim().is_empty(){
+                if !line.is_empty(){line.push_str(" · ");}
+                line.push_str(text.trim());
+            }
+        }
+        if !line.is_empty(){self.activity=Some(Box::new(Activity{message:number(&msg["id"]),line}));}
+    }
+}
 
 impl Forum {
     fn sidebar_rank(&self,i:usize)->Option<(bool,i64,i64,std::cmp::Reverse<i32>)>{let t=self.topics.get(i)?;(!t.sidebar_hidden&&t.sidebar_named&&t.order>0).then(||sidebar::rank(t.sidebar_date,t.order,t.id))}
@@ -81,10 +118,20 @@ impl Forum {
         if let Some(i)=place{for k in (i+1..sidebar::LIMIT).rev(){self.sidebar_recent[k]=self.sidebar_recent[k-1];}self.sidebar_recent[i]=Some(index);}
     }
     fn rebuild_sidebar_order(&mut self){self.sidebar_recent=[None;sidebar::LIMIT];for i in 0..self.topics.len(){self.offer_sidebar_index(i);}}
-    fn sidebar_message_date(&mut self,msg:&Value){
+    fn sidebar_message_date(&mut self,msg:&Value,allow:bool){
         if msg["topic_id"]["@type"]!="messageTopicForum"||number(&msg["id"])<=0||!msg["sending_state"].is_null(){return}
         let date=number(&msg["date"]);if date<=0{return}
-        if let Some(i)=self.topics.iter().position(|t|t.id==id(&msg["topic_id"])){if date>self.topics[i].sidebar_date{self.topics[i].sidebar_date=date;self.offer_sidebar_index(i);}}
+        if let Some(i)=self.topics.iter().position(|t|t.id==id(&msg["topic_id"])){
+            let topic=&mut self.topics[i];
+            // TDLib commonly sends the same row as updateNewMessage and
+            // updateChatLastMessage. Do not redact and reallocate twice.
+            if date==topic.sidebar_date&&topic.activity.as_ref().is_some_and(|a|a.message==number(&msg["id"])){return}
+            if (date,number(&msg["id"]))>=(topic.sidebar_date,topic.last){
+                topic.sidebar_date=date;
+                topic.update_activity(number(&msg["chat_id"]),msg,allow);
+                self.offer_sidebar_index(i);
+            }
+        }
     }
     pub fn accept(&self, msg: &Message) -> bool {
         if let Some(scope)=&self.scope {return scope.matches(&msg.topic,msg.id);}
@@ -102,7 +149,7 @@ impl Forum {
             .find(|t| t.id == self.active)
             .map(|t| t.name.as_str())
     }
-    fn merge(&mut self, chat: i64, info: &Value, full: Option<&Value>) {
+    fn merge(&mut self, chat: i64, info: &Value, full: Option<&Value>, allow:bool) {
         let topic_id = id(info);
         if topic_id <= 0 || number(&info["chat_id"]) != chat {
             return;
@@ -127,11 +174,13 @@ impl Forum {
         let name=name.unwrap_or_else(||if info["is_general"]==true{"Общий".into()}else{format!("Тема {topic_id}")});
         if topic.name!=name{topic.folded_name=name.to_lowercase();topic.name=name;}
         topic.closed = info["is_closed"] == true;
+        if topic.sidebar_hidden{topic.activity=None;}
         if let Some(row) = full {
             topic.events=crate::unread::Counts::from(row);
             topic.pinned = row["is_pinned"] == true;
             topic.order = number(&row["order"]);topic.epoch=self.epoch;
             topic.last = number(&row["last_message"]["id"]);topic.sidebar_date=number(&row["last_message"]["date"]).max(0);
+            topic.update_activity(chat,&row["last_message"],allow);
             topic.outbox = topic
                 .outbox
                 .max(number(&row["last_read_outbox_message_id"]));
@@ -139,7 +188,7 @@ impl Forum {
             topic.unread = number(&row["unread_count"]).clamp(0, u32::MAX as i64) as u32;
         }
     }
-    fn page(&mut self, chat: i64, v: &Value) {
+    fn page(&mut self, chat: i64, v: &Value, allow:bool) {
         self.loading = false;
         if v["@type"] != "forumTopics" || !v["topics"].is_array() {
             return;
@@ -162,7 +211,7 @@ impl Forum {
             .map(Vec::as_slice)
             .unwrap_or_default();
         for row in items {
-            self.merge(chat, &row["info"], Some(row));
+            self.merge(chat, &row["info"], Some(row),allow);
         }
         self.topics.sort_by_key(|t| std::cmp::Reverse(t.order));
         let next = (
@@ -177,6 +226,9 @@ impl Forum {
 }
 
 impl Model {
+    pub(crate) fn topic_previews_allowed(&self,chat:i64)->bool{
+        self.ids.get(&chat).is_some_and(|&i|self.sidebar_eligible(i).is_some())
+    }
     pub fn is_forum(&self, index: usize) -> bool {
         self.chats.get(index).is_some_and(|c| {
             c.supergroup != 0
@@ -196,7 +248,8 @@ impl Model {
         self.sidebar_topics.event(v,std::time::Instant::now());
         if ex["op"] == "topics" {
             let first=v["@type"]=="forumTopics"&&v["topics"].is_array()&&number(&ex["offset"][0])==0&&number(&ex["offset"][1])==0&&number(&ex["offset"][2])==0;
-            let valid_full=if let Some(f)=self.forum_mut(chat){f.page(chat,v);first&&f.sidebar_full_at.is_some()}else{false};
+            let allow=self.topic_previews_allowed(chat);
+            let valid_full=if let Some(f)=self.forum_mut(chat){f.page(chat,v,allow);first&&f.sidebar_full_at.is_some()}else{false};
             if valid_full{self.sidebar_topics.full_received(chat);}
             return true;
         }
@@ -262,9 +315,10 @@ impl Model {
             "updateForumTopicInfo" | "forumTopic" => {
                 let info = &v["info"];
                 let chat = number(&info["chat_id"]);
+                let allow=self.topic_previews_allowed(chat);
                 if let Some(f) = self.forum_mut(chat) {
                     f.refresh_due=true;if v["@type"]=="updateForumTopicInfo"{f.sidebar_meta_at=Some(std::time::Instant::now());}
-                    f.merge(chat, info, (v["@type"] == "forumTopic").then_some(v));f.rebuild_sidebar_order();
+                    f.merge(chat, info, (v["@type"] == "forumTopic").then_some(v),allow);f.rebuild_sidebar_order();
                 }
                 true
             }
@@ -288,8 +342,9 @@ impl Model {
                 let msg = &v["message"];
                 let topic = &msg["topic_id"];
                 if topic["@type"] == "messageTopicForum" {
+                    let allow=self.topic_previews_allowed(number(&msg["chat_id"]));
                     if let Some(f) = self.forum_mut(number(&msg["chat_id"])) {
-                        f.refresh_due=true;f.sidebar_message_date(msg);
+                        f.refresh_due=true;f.sidebar_message_date(msg,allow);
                         if let Some(t) = f.topics.iter_mut().find(|t| t.id == id(topic)) {
                             let message = number(&msg["id"]);
                             if message > t.last && msg["sending_state"].is_null() {
@@ -305,7 +360,25 @@ impl Model {
             }
             "updateChatLastMessage"|"updateMessageSendSucceeded"=>{
                 let msg=if v["@type"]=="updateChatLastMessage"{&v["last_message"]}else{&v["message"]};
-                if let Some(f)=self.forum_mut(number(&msg["chat_id"])){f.sidebar_message_date(msg);f.refresh_due=true;}
+                let chat=number(&msg["chat_id"]);
+                let allow=msg["topic_id"]["@type"]=="messageTopicForum"&&self.topic_previews_allowed(chat);
+                if let Some(f)=self.forum_mut(chat){f.sidebar_message_date(msg,allow);f.refresh_due=true;}
+                false
+            }
+            "updateMessageContent"|"updateMessageEdited"|"updateMessageEphemeralContent"|"updateDeleteMessages"|"updateChatHasProtectedContent"|"updateChatMessageAutoDeleteTime"=>{
+                if let Some(f)=self.forum_mut(number(&v["chat_id"])).filter(|f|!f.topics.is_empty()){
+                    let all=v["has_protected_content"]==true||number(&v["message_auto_delete_time"])>0;
+                    let message=number(&v["message_id"]);
+                    let removed=v["message_ids"].as_array().map(|rows|rows.iter().map(number).collect::<std::collections::HashSet<_>>());
+                    if all||message>0||removed.is_some(){
+                        for t in &mut f.topics{
+                            if all||t.activity.as_ref().is_some_and(|a|a.message==message||removed.as_ref().is_some_and(|ids|ids.contains(&a.message))){
+                                t.activity=None;
+                                f.refresh_due=true;
+                            }
+                        }
+                    }
+                }
                 false
             }
             _ => false,
@@ -322,6 +395,59 @@ mod tests {
         m.handle(&json!({"@type":"chat","id":-5,"type":{"@type":"chatTypeSupergroup","supergroup_id":8}}));
         assert!(m.is_forum(0));
         m
+    }
+    #[test]
+    fn topic_activity_requires_access_and_clears_after_edits_or_protection(){
+        let mut m=forum();
+        m.ready=true;
+        m.handle(&json!({"@type":"updateSupergroup","supergroup":{"id":8,"is_forum":true,"status":{"@type":"chatMemberStatusMember"}}}));
+        let mut row=json!({
+            "info":{"chat_id":-5,"forum_topic_id":7,"name":"Проект","is_hidden":false,
+                "is_closed":true,"icon":{"color":7649456,"custom_emoji_id":"12345"}},
+            "order":"100","is_pinned":true,"unread_count":25,
+            "last_message":{"@type":"message","id":97,"date":1797931800,"chat_id":-5,"topic_id":target(7),
+                "can_be_saved":true,"content":{"@type":"messageText","text":{"text":"Готово\nк показу"}}}
+        });
+        let page=|row:&Value|json!({"@type":"forumTopics","@extra":list(-5,None)["@extra"],"topics":[row]});
+        m.handle(&page(&row));
+        let t=&m.chats[0].forum.topics[0];
+        let line=t.activity().unwrap();
+        assert!(line.starts_with(&crate::live::time(1797931800)));
+        assert!(line.ends_with("Готово к показу"));
+        let visual=t.visual();
+        assert!(visual.closed&&visual.pinned);
+        assert_eq!((visual.custom_emoji_id,visual.color),(12345,Some(7649456)));
+        assert!(t.accessible_name(false).contains("закрыта, закреплена"));
+        assert_eq!(t.accessible_name(true),"Тема");
+        m.handle(&json!({"@type":"updateMessageEdited","chat_id":-5,"message_id":97}));
+        assert!(m.chats[0].forum.topics[0].activity().is_none());
+        row["last_message"]["content"]["text"]["text"]=json!("Код входа 123456");
+        m.handle(&page(&row));
+        assert!(!m.chats[0].forum.topics[0].activity().unwrap().contains("123456"));
+        row["last_message"]["content"]["text"]=json!({"text":"секрет","entities":[{"offset":0,"length":6,"type":{"@type":"textEntityTypeSpoiler"}}]});
+        m.handle(&page(&row));
+        assert!(!m.chats[0].forum.topics[0].activity().unwrap().contains("секрет"));
+        row["last_message"]["content"]["text"]=json!({"text":"Личное"});
+        row["last_message"]["can_be_saved"]=json!(false);
+        m.handle(&page(&row));
+        assert!(!m.chats[0].forum.topics[0].activity().unwrap().contains("Личное"));
+        row["last_message"]["can_be_saved"]=json!(true);
+        m.stream=true;
+        m.handle(&page(&row));
+        assert!(!m.topic_previews_allowed(-5));
+        assert!(!m.chats[0].forum.topics[0].activity().unwrap().contains("Личное"));
+        m.stream=false;
+        m.handle(&page(&row));
+        assert!(m.chats[0].forum.topics[0].activity().unwrap().contains("Личное"));
+        m.handle(&json!({"@type":"updateDeleteMessages","chat_id":-5,"message_ids":[97],"from_cache":false}));
+        assert!(m.chats[0].forum.topics[0].activity().is_none());
+        m.handle(&page(&row));
+        m.handle(&json!({"@type":"updateChatHasProtectedContent","chat_id":-5,"has_protected_content":true}));
+        assert!(m.chats[0].forum.topics[0].activity().is_none());
+        assert!(!m.topic_previews_allowed(-5));
+        row["last_message"]["chat_id"]=json!(-9);
+        m.handle(&page(&row));
+        assert!(m.chats[0].forum.topics[0].activity().is_none());
     }
     #[test]
     fn topic_pages_sort_merge_and_update() {

@@ -96,7 +96,13 @@ impl Feed{
         accepted
     }
 }
-fn local_minute()->u16{unsafe{let mut t:SYSTEMTIME=zeroed();GetLocalTime(&mut t);t.wHour*60+t.wMinute}}
+fn local_minute() -> u16 {
+    unsafe {
+        let mut t: SYSTEMTIME = zeroed();
+        GetLocalTime(&mut t);
+        crate::notice_data::week_minute(t.wDayOfWeek, t.wHour, t.wMinute)
+    }
+}
 fn metadata_request(v:&Value)->bool{matches!(v["@type"].as_str(),Some("getChat"|"getBasicGroup"|"getSupergroup"|"getForumTopic"|"getScopeNotificationSettings"))}
 fn option(n:i64)->Value{json!({"@type":"setOption","name":"notification_group_count_max","value":{"@type":"optionValueInteger","value":n}})}
 fn worker(profile:&Profile,consent:&Consent,cancel:&AtomicBool,report:&Mutex<Report>)->Result<Status,String>{

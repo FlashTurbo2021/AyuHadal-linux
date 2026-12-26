@@ -6,6 +6,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+pulldown-cmark = { version = "=0.12.2", default-features = false }
 serde_json = "1"
 unicode-segmentation = "=1.12.0"
 windows = { version = "0.58.0", features = ["Foundation", "Foundation_Collections", "UI_Notifications", "Data_Xml_Dom", "Win32_System_Variant", "Networking_Connectivity", "Devices_Geolocation", "Media_Capture", "Media_MediaProperties", "Storage", "Win32_System_WinRT", "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell_PropertiesSystem", "Win32_Storage_FileSystem", "Foundation_Numerics", "Win32_Foundation", "Win32_Graphics_DirectWrite", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_UI_Controls_RichEdit", "Graphics", "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11", "Win32_System_WinRT_Graphics_Capture", "Win32_System_WinRT_Direct3D11", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi"] }
@@ -30,6 +31,7 @@ windows-sys = { version = "0.59.0", features = [
   "Win32_System_Registry",
   "Win32_System_LibraryLoader",
   "Win32_System_SystemInformation",
+  "Win32_UI_Accessibility",
   "Win32_UI_Controls",
   "Win32_UI_Controls_Dialogs",
   "Win32_System_DataExchange",
@@ -38,6 +40,11 @@ windows-sys = { version = "0.59.0", features = [
   "Win32_UI_HiDpi",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging"
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+windows-sys = { version = "0.59.0", features = [
+  "Win32_Foundation", "Win32_Security_Credentials", "Win32_Security_Cryptography"
 ] }
 
 [profile.release]

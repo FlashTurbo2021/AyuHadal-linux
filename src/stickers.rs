@@ -1248,19 +1248,28 @@ impl App {
             let bot=number(&payload["bot"]);let Some(name)=payload["name"].as_str()else{return false};let Some(query)=payload["query"].as_str()else{return false};
             if bot<=0||name.is_empty()||!name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'){return false}
             if !self.approve("Повторить поиск inline-бота?","Старый результат мог устареть. Будет восстановлен запрос; выбери результат вручную.","Восстановить запрос")||self.locked.get()||self.profile()!=profile||self.model.borrow().me!=me||self.model.borrow().current_id()!=Some(chat)||self.current_topic_target()!=*target{return false}
-            let mut ui=self.ui.borrow_mut();ui.format=v["format"].clone();ui.format["_hadal_remote"]=Value::Null;ui.format["_hadal_inline_expected_bot"]=json!(bot);ui.reply=reply;drop(ui);
+            let mut ui=self.ui.borrow_mut();ui.format=v["format"].clone();ui.format["_hadal_remote"]=Value::Null;ui.format["_hadal_inline_expected_bot"]=json!(bot);ui.reply=reply;ui.recovered_mode=crate::text_data::SendMode::restore(&v["mode"]);drop(ui);
             self.update_input(&accounts::wide(&format!("@{name} {query}")));self.refresh_ui();return true
         }
         let mut content=payload["content"].clone();let field=match payload["kind"].as_str(){Some("sticker") if content["@type"]=="inputMessageSticker"=>"sticker",Some("animation") if content["@type"]=="inputMessageAnimation"=>"animation",_=>return false};
         if !self.model.borrow().can_sticker(){self.alert("Отправка медиа теперь запрещена.");return false}
         let id=number(&content[field][field]["id"]);if id<=0{return false}
         if let Some(remote)=payload["remote"].as_str().filter(|x|!x.is_empty()&&x.len()<=4096){content[field][field]=json!({"@type":"inputFileRemote","id":remote});}
-        if !self.approve("Повторить отправку медиа?","Отправить именно ранее выбранное медиа в исходную тему?","Отправить"){return false}
+        let mode = if let Some(mode) = crate::text_data::SendMode::restore(&v["mode"]) {
+            let Some(choice) = self.choose_recovered_mode(mode) else { return false };
+            choice
+        } else {
+            if !self.approve("Повторить отправку медиа?", "Отправить ранее выбранное медиа в исходную тему?", "Отправить") { return false }
+            crate::text_data::SendMode::Normal
+        };
         if self.locked.get()||self.profile()!=profile||self.model.borrow().me!=me||self.model.borrow().current_id()!=Some(chat)||self.current_topic_target()!=*target||!self.model.borrow().can_sticker()||reply.is_some_and(|id|!self.recovered_reply_valid(chat,id,target,&v["format"]["reply_quote"])){return false}
         let seq=match self.book.borrow_mut().allocate(chat,None,""){Ok(n)=>n,Err(_)=>return false};
         {let mut b=self.book.borrow_mut();b.format(seq,v["format"].clone());b.destination(seq,chat,self.current_topic(),target);if let Some(id)=reply{b.reply(seq,id);}}
         let mut req=json!({"@type":"sendMessage","chat_id":chat,"topic_id":target,"input_message_content":content,"options":{"@type":"messageSendOptions","allow_paid_broadcast":false,"paid_message_star_count":0},"@extra":{"op":"send","chat":chat,"seq":seq,"sticker":true}});
         if let Some(id)=reply{req["reply_to"]=crate::actions::reply(id);if v["format"]["reply_quote"]["quote"].is_object(){req["reply_to"]["quote"]=v["format"]["reply_quote"]["quote"].clone();}}
+        if !mode.valid_at(crate::date_ui::now()) { self.book.borrow_mut().cancel(seq); return false }
+        mode.apply(&mut req);
+        self.book.borrow_mut().record_mode(&req["@extra"], mode);
         if !self.send(req){self.book.borrow_mut().cancel(seq);self.alert("Telegram недоступен. Запись сохранена.");return false}true
     }
     unsafe fn send_gif(&self,gif:&Gif){

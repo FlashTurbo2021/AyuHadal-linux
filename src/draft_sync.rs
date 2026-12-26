@@ -97,7 +97,7 @@ impl App {
     }
     unsafe fn local_sync_draft(&self)->Option<Value>{
         let ui=self.ui.borrow();
-        if self.resume.borrow().missing_count()>0||!ui.uploads.is_empty()||ui.edit.is_some()||!ui.forward.is_empty()||ui.format["reply_quote"].is_object(){return None}
+        if self.resume.borrow().missing_count()>0||!ui.uploads.is_empty()||ui.edit.is_some()||!ui.forward.is_empty()||ui.markdown()||ui.format["reply_quote"].is_object(){return None}
         let text=get_text(self.editor);let fmt=crate::rich::adjust(&ui.format,&text);
         Some(draft_data::normalize(&text,&fmt,ui.reply))
     }
@@ -105,7 +105,7 @@ impl App {
         if !valid_snapshot(v){return}
         {
             let mut ui=self.ui.borrow_mut();
-            if !ui.uploads.is_empty()||ui.edit.is_some(){return}
+            if ui.markdown()||!ui.uploads.is_empty()||ui.edit.is_some(){return}
             ui.format=json!({"text":v["text"].clone(),"entities":v["entities"].clone(),"preview":v["preview"].clone()});
             ui.reply=v["reply"].as_i64();
         }

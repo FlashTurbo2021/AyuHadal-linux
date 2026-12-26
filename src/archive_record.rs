@@ -13,12 +13,18 @@ impl Image{
  fn write_json(&self,out:&mut impl Write)->io::Result<()>{match self{Self::Bytes(b)=>{out.write_all(b"\"")?;for block in b.chunks(3*4096){out.write_all(crate::calls_data::b64_encode(block).as_bytes())?;}out.write_all(b"\"")},Self::Text(s)=>serde_json::to_writer(out,s.as_ref()).map_err(io::Error::other)}}
  #[cfg(test)]fn storage_bytes(&self)->usize{match self{Self::Bytes(b)=>b.len(),Self::Text(s)=>s.len()}}
 }
-pub(super) struct Record{raw:Box<[u8]>,images:[Option<Image>;4],pub key:Key,pub delete:bool,pub edit:bool,pub date:i64,pub topic:Value,pub reply:Option<Key>,pub reply_neutral:bool,pub bytes:usize,pub rank:u8,pub files:Box<[i64]>,spoiler:bool}
+pub(super) struct Record{raw:Box<[u8]>,images:[Option<Image>;4],pub key:Key,pub delete:bool,pub edit:bool,pub date:i64,pub retained_at:i64,pub event_at:i64,pub topic:Value,pub reply:Option<Key>,pub reply_neutral:bool,pub bytes:usize,pub rank:u8,pub files:Box<[i64]>,spoiler:bool}
 impl Record{
  pub fn new(mut v:Value,key:Key)->Self{
   let bytes=size(&v);let rank=archive_data::row_image_rank(&v).min(2);let files=image_refs(&v).into_iter().collect::<Vec<_>>().into_boxed_slice();let reply=reply_source(&v,key.0);let reply_neutral=v["reply"]["label"]=="Исходное сообщение недоступно";let delete=v["kind"]=="delete";let edit=v["kind"]=="edit";let date=live::number(&v["date"]);let topic=v["topic"].clone();let spoiler=v["media"]["spoiler"]==true;
+  let observed = live::number(&v["observed"]);
+  let edited = live::number(&v["edit_date"]);
+  let captured = live::number(&v["captured_at"]);
+  let event_at = if edit && edited > 0 { edited } else if observed > 0 { observed } else { date };
+  let retained_at = if (delete || edit) && observed > 0 { observed }
+    else if captured > 0 { captured } else { event_at };
   let mut images:[Option<Image>;4]=Default::default();for(i,(field,name))in FIELDS.into_iter().enumerate(){if let Some(o)=v.as_object_mut().and_then(|o|o.get_mut(field)).and_then(Value::as_object_mut){if o.get(name).is_some_and(Value::is_string){if let Some(Value::String(s))=o.remove(name){images[i]=Some(Image::new(s));}}}}
-  let raw=serde_json::to_vec(&v).expect("valid JSON archive row").into_boxed_slice();Self{raw,images,key,delete,edit,date,topic,reply,reply_neutral,bytes,rank,files,spoiler}
+  let raw=serde_json::to_vec(&v).expect("valid JSON archive row").into_boxed_slice();Self{raw,images,key,delete,edit,date,retained_at,event_at,topic,reply,reply_neutral,bytes,rank,files,spoiler}
  }
  pub fn face(&self)->Value{serde_json::from_slice(&self.raw).expect("immutable archive JSON")}
  pub fn value(&self)->Value{let mut v=self.face();for(i,(field,name))in FIELDS.into_iter().enumerate(){if let Some(img)=&self.images[i]{v[field][name]=json!(img.string());}}v}

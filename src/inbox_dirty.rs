@@ -135,6 +135,11 @@ impl Probe{
         dirty.tabs|=self.tab&&matches!(vtype,"updateChatTitle"|"updateChatHasProtectedContent"|"updateNewChat"|"chat");
         if self.related{dirty.history=true;}if self.sender{dirty.header=true;dirty.compose=true;}
         if self.active{
+          if self.nav && matches!(vtype, "updateMessageEdited" | "updateMessageContent"
+              | "updateDeleteMessages" | "updateMessageEphemeralContent" | "updateChatHasProtectedContent"
+              | "updateChatMessageAutoDeleteTime" | "updateChatBlockList") {
+              dirty.left = true;
+          }
           match vtype{
             "updateMessageInteractionInfo"|"updateMessageIsPinned"=>{dirty.history|=self.active_msg;if vtype=="updateMessageIsPinned"{dirty.tabs=true;dirty.header=true;}},
             "updateMessageEdited"|"updateMessageContent"|"updateDeleteMessages"|"updateMessageEphemeralContent"=>{dirty.history|=self.active_msg;dirty.compose=true;dirty.reconcile=true;dirty.tabs=true;},
@@ -176,22 +181,44 @@ mod replay_tests{
     for id in 2..=1001i64{let a=&next.chats[next.ids[&id]];let b=&baseline.chats[baseline.ids[&id]];assert_eq!(a.recent[0].data,b.recent[0].data);assert_eq!(a.unread,b.unread);}
     assert_eq!(reordered,50);before.sort_unstable();after.sort_unstable();eprintln!("Real Model 10k chats/1000 active rows/1000 events, legacy full sort vs exact change: p95/p99 {} / {} us -> {} / {} us; {} order changes, no active revisions",before[949]/1000,before[989]/1000,after[949]/1000,after[989]/1000,reordered);
  }
- fn hidden_replay(rows:usize){unsafe{
+ fn hidden_replay(rows:usize,mixed:bool){unsafe{
+    let _apartment=crate::accessibility::Apartment::new();
+    let _graphics=crate::rich_layout::ThreadGraphics;
     let a=crate::create().expect("native main window");a.preferences.set(profiles::Settings{close_to_tray:false,minimize_to_tray:false,build_quiet:false,..a.preferences.get()});
     let (session,_commands,events_tx)=crate::network::memory_session();a.session.replace(Some(session));a.model.replace(fixture(10_000,rows));
     // Complete actual progressive native layout in memory; no visible window.
     for _ in 0..250{crate::offscreen(&a,|_,_,_|{});if !a.ui.borrow().history.pending(){break}}
     assert!(!a.ui.borrow().history.pending());assert_eq!(IsWindowVisible(a.hwnd),0);let revision=a.model.borrow().history_version;let builds=a.ui.borrow().history.test_plan_builds();assert!(builds>0);
-    let mut timings=vec![];let events=events();for batch in events.chunks(4){let start=std::time::Instant::now();for v in batch{events_tx.send(v.clone()).unwrap();}for _ in 0..batch.len(){a.drain();}crate::offscreen(&a,|_,_,_|{});timings.push(start.elapsed().as_nanos());}
+    let mut timings=vec![];
+    let events=events();
+    for (i,batch) in events.chunks(4).enumerate(){
+        let start=std::time::Instant::now();
+        for v in batch{events_tx.send(v.clone()).unwrap();}
+        if mixed{
+            events_tx.send(json!({"@type":"updateFile","file":{"id":8765,"size":65536,
+                "local":{"is_downloading_active":true,"downloaded_size":(i+1)*128}}})).unwrap();
+            a.update_input(&crate::accounts::wide(&format!("Пишу сообщение 🪸 {i}")));
+        }
+        for _ in 0..batch.len(){a.drain();}
+        crate::offscreen(&a,|_,_,_|{});
+        timings.push(start.elapsed().as_nanos());
+    }
+    if mixed {
+        assert_eq!(a.files.borrow().observed_bytes(8765),Some(250*128));
+        assert_eq!(crate::get_text(a.editor),"Пишу сообщение 🪸 249");
+    }
     assert_eq!(a.model.borrow().history_version,revision);assert_eq!(a.ui.borrow().history.test_plan_builds(),builds);assert!(!a.ui.borrow().history.pending());assert_eq!(a.model.borrow().selected().unwrap().recent.len(),rows);assert_eq!(IsWindowVisible(a.hwnd),0);
     {let m=a.model.borrow();for i in 0..1000i64{let chat=i+2;let c=&m.chats[m.ids[&chat]];if i%10==0{assert_eq!(c.real.as_ref().unwrap().order,if i%20==0{1_000_000+i}else{chat*97});}else if i%10==2{assert_eq!(c.unread,1);}else if i%10!=1{assert_eq!(c.recent[0].data.views,i+1);assert_eq!(c.recent[0].data.reactions,vec![("👍".into(),i+1,false)]);}}}
-    timings.sort_unstable();eprintln!("Native hidden replay {rows} active rows, 250 batches/1000 events with paint: p95/p99 {} / {} us; active history plan rebuilds 0",timings[237]/1000,timings[247]/1000);
+    timings.sort_unstable();eprintln!("Native hidden replay mixed={mixed} {rows} active rows, 250 batches/1000 events with paint: p95/p99 {} / {} us; active history plan rebuilds 0",timings[237]/1000,timings[247]/1000);
     assert_ne!(DestroyWindow(a.hwnd),0);
  }}
  #[test]
  #[ignore="hidden native HWND and synthetic memory session; separate process"]
- fn hidden_replay_preserves_history_plan(){hidden_replay(1000)}
+ fn hidden_replay_preserves_history_plan(){hidden_replay(1000,false)}
  #[test]
  #[ignore="hidden native HWND and synthetic memory session; separate process"]
- fn hidden_replay_180(){hidden_replay(180)}
+ fn hidden_replay_180(){hidden_replay(180,false)}
+ #[test]
+ #[ignore="mixed media, text and 1000 synthetic TDLib events; separate benchmark"]
+ fn hidden_replay_mixed_input(){hidden_replay(1000,true)}
 }

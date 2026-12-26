@@ -7,7 +7,7 @@ type CachedSprites=((usize,usize),Rc<Vec<Sprite>>);
 const CHECKPOINT:usize=128;
 #[derive(Clone,Copy,Debug)]pub(crate) enum EditKind{Replace,BackwardDelete,ForwardDelete}
 pub struct Snapshot{
-    pub text:String,pub units:usize,pub link:bool,pub bidi:bool,
+    pub text:String,pub units:usize,pub link:bool,pub bidi:bool,pub blank:bool,
     // (UTF-16 units, UTF-8 bytes), always on scalar boundaries.
     checkpoints:Vec<(usize,usize)>,ascii:bool,sprites:RefCell<Option<CachedSprites>>
 }
@@ -21,7 +21,8 @@ impl Snapshot{
             }
         }
         let link=text.contains("://")||text.contains("www.")||text.contains("t.me/");
-        Self{text,units,link,bidi,checkpoints,ascii,sprites:Default::default()}
+        let blank = text.trim_start().is_empty();
+        Self{text,units,link,bidi,blank,checkpoints,ascii,sprites:Default::default()}
     }
     fn byte_floor(&self,unit:usize)->(usize,usize){
         let unit=unit.min(self.units);

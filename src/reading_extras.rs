@@ -109,8 +109,30 @@ impl Aux{
 }
 impl App{
     fn reading_session(&self)->Option<SessionKey>{if self.locked.get()||self.banner.session_locked.get(){return None}let m=self.model.try_borrow().ok()?;if !m.ready||m.demo||m.me<=0{return None}let me=m.me;drop(m);Some(SessionKey{profile:self.profile()?.id,me})}
-    fn reading_filter_key(&self,m:&Model)->Option<FilterKey>{if self.locked.get()||m.demo||!m.ready||m.me<=0{return None}let chat=m.current_id()?;if crate::secret_data::is_secret(chat){return None}Some(FilterKey{session:SessionKey{profile:self.profile()?.id,me:m.me},chat,target:m.selected()?.forum.target()})}
-    pub(crate) fn reading_filter_active_for(&self,m:&Model)->bool{let Some(key)=self.reading_filter_key(m)else{return false};self.reading.try_borrow().is_ok_and(|s|s.filter.as_ref().is_some_and(|f|f.key==key))}
+    // Painting the header or hovering a button only needs the scope. Build
+    // the TDLib topic object lazily for an actual filter or request.
+    fn reading_filter_chat(&self, m: &Model) -> Option<i64> {
+        if self.locked.get() || m.demo || !m.ready || m.me <= 0 {
+            return None;
+        }
+        let chat = m.current_id()?;
+        if crate::secret_data::is_secret(chat) {
+            return None;
+        }
+        self.session.try_borrow().ok()?.as_ref()?;
+        Some(chat)
+    }
+    fn reading_filter_key(&self, m: &Model) -> Option<FilterKey> {
+        let chat = self.reading_filter_chat(m)?;
+        let profile = self.session.try_borrow().ok()?.as_ref()?.profile.id.clone();
+        let session = SessionKey { profile, me: m.me };
+        Some(FilterKey { session, chat, target: m.selected()?.forum.target() })
+    }
+    pub(crate) fn reading_filter_active_for(&self, m: &Model) -> bool {
+        self.reading.try_borrow().is_ok_and(|s| {
+            s.filter.as_ref().is_some_and(|f| self.reading_filter_key(m).as_ref() == Some(&f.key))
+        })
+    }
     pub(crate) fn reading_filter_active(&self)->bool{self.model.try_borrow().is_ok_and(|m|self.reading_filter_active_for(&m))}
     pub(crate) fn reading_filter_height(&self,m:&Model)->i32{if self.reading_filter_active_for(m){44}else{0}}
     pub(crate) fn reading_filter_matches(&self,m:&Model,msg:&Message)->bool{
@@ -121,15 +143,14 @@ impl App{
             Filter::Pinned=>msg.pinned,Filter::File=>msg.attachment.as_ref().is_some_and(|a|a.kind=="document"),Filter::Link=>data::has_link(&msg.format,msg.article.is_some()),
         }
     }
-    pub(crate) fn reading_filter_button(&self,m:&Model)->bool{let g=self.geo.get();self.reading_filter_key(m).is_some()&&g.w-g.side>=405}
-    fn reading_button_rect(&self)->[i32;4]{let m=self.model.borrow();[self.header_action_x(&m,115),18,34,38]}
-    pub(crate) unsafe fn reading_filter_button_draw(&self,p:&Pen,m:&Model,t:&view::Theme){if !self.reading_filter_button(m){return}let [x,y,w,h]=self.reading_button_rect();let active=self.reading_filter_active_for(m);p.pill(x,y,w,h,10,if active{t.picked}else{t.field},t.base);p.text(x,y,w,h,"≡",BOLD,if active{t.accent}else{t.ink},DT_CENTER);}
-    pub(crate) fn reading_filter_hit(&self,x:i32,y:i32)->bool{if self.panel.open()||self.contact_is_open()||self.picker_open()||self.locked.get(){return false}let m=self.model.borrow();let g=self.geo.get();let top=HEAD+self.pinned_height(&m)+self.chat_tabs_height(&m);(self.reading_filter_button(&m)&&contains(self.reading_button_rect(),x,y))||(self.reading_filter_active_for(&m)&&contains([g.side,top,g.w-g.side,44],x,y))}
-    pub(crate) unsafe fn reading_filter_click(&self,x:i32,y:i32)->bool{if !self.reading_filter_hit(x,y){return false}let g=self.geo.get();if contains(self.reading_button_rect(),x,y){self.reading_filter_menu();return true}if x>=g.w-86{self.reading_filter_clear(true);}else if x>=g.w-173{self.load_history_edge(false);}else{self.reading_filter_menu();}true}
+    pub(crate) fn reading_filter_button(&self,m:&Model)->bool{let g=self.geo.get();g.w-g.side>=405&&self.reading_filter_chat(m).is_some()}
+    pub(crate) unsafe fn reading_filter_button_draw(&self,p:&Pen,m:&Model,t:&view::Theme,[x,y,w,h]:[i32;4]){let active=self.reading_filter_active_for(m);p.pill(x,y,w,h,16,if active{t.picked}else{t.field},t.base);p.text(x,y,w,h,"\u{e71c}",crate::gdi::ICON,if active{t.accent}else{t.ink},DT_CENTER);}
+    pub(crate) fn reading_filter_hit(&self,x:i32,y:i32)->bool{if self.panel.open()||self.contact_is_open()||self.picker_open()||self.locked.get(){return false}let m=self.model.borrow();let g=self.geo.get();let top=HEAD+self.pinned_height(&m)+self.chat_tabs_height(&m);((10..46).contains(&y)&&self.header_buttons(&m).filter.is_some_and(|r|contains(r,x,y)))||(self.reading_filter_active_for(&m)&&contains([g.side,top,g.w-g.side,44],x,y))}
+    pub(crate) unsafe fn reading_filter_click(&self,x:i32,y:i32)->bool{if !self.reading_filter_hit(x,y){return false}let g=self.geo.get();if y<HEAD{self.reading_filter_menu();return true}if x>=g.w-86{self.reading_filter_clear(true);}else if x>=g.w-173{self.load_history_edge(false);}else{self.reading_filter_menu();}true}
     /// Use the same half-open rectangles and live status as the painted strip.
     pub(crate) fn reading_filter_accessible(&self,m:&Model)->Vec<(String,String,[i32;4],bool)>{
         let mut out=vec![];
-        if self.reading_filter_button(m){out.push(("reading-filter".into(),"Фильтр ленты".into(),self.reading_button_rect(),self.reading_filter_active_for(m)));}
+        if let Some(rect)=self.header_buttons(m).filter{out.push(("reading-filter".into(),"Фильтр ленты".into(),rect,self.reading_filter_active_for(m)));}
         if !self.reading_filter_active_for(m){return out}
         let s=self.reading.borrow();let Some(f)=s.filter.as_ref()else{return out};let Some(c)=m.selected()else{return out};
         let shown=c.recent.iter().filter(|l|self.reading_filter_matches(m,&l.data)).count();

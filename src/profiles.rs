@@ -13,7 +13,7 @@ use std::{
     sync::atomic::{compiler_fence, Ordering},
 };
 use windows_sys::Win32::{
-    Foundation::LocalFree,
+    Foundation::{LocalFree, GetLastError, ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION},
     Security::Cryptography::*,
     Storage::FileSystem::{
         MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -183,6 +183,40 @@ fn nonce() -> Result<String> {
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
+// File::create_new accounts for MAX_PATH, but our explicit atomic rename
+// must use the same path namespace for deeply nested profile snapshots.
+fn move_path(path: &Path) -> Vec<u16> {
+    let mut name = path.as_os_str().encode_wide().collect::<Vec<_>>();
+    if name.len() >= 248 && is_local(path) {
+        for c in &mut name {
+            if *c == b'/' as u16 { *c = b'\\' as u16; }
+        }
+        name.splice(..0, r"\\?\".encode_utf16());
+    }
+    name.push(0);
+    name
+}
+
+// A file watcher may briefly hold the newly written file or the previous
+// generation without FILE_SHARE_DELETE. Retry only the atomic rename, using
+// the same flushed source and the same no-replace/replace policy each time.
+fn publish_move(source: &Path, destination: &Path, flags: u32) -> bool {
+    let source = move_path(source);
+    let destination = move_path(destination);
+    let mut backoff = [1, 2, 4, 8, 16].into_iter();
+    loop {
+        if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) } != 0 {
+            return true;
+        }
+        let error = unsafe { GetLastError() };
+        if !matches!(error, ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_ACCESS_DENIED) {
+            return false;
+        }
+        let Some(delay) = backoff.next() else { return false };
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+    }
+}
+
 fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     publish_with(path, |file| file.write_all(bytes))
 }
@@ -191,7 +225,6 @@ fn publish_with(path: &Path, write: impl FnOnce(&mut File) -> std::io::Result<()
     let mut file = File::create_new(&temp).map_err(|_| IO_ERROR)?;
     let result = write(&mut file).and_then(|_| file.sync_all());
     drop(file);
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
     // Profile identity and database encryption keys are never replaced.
     let mut flags = MOVEFILE_WRITE_THROUGH;
     if path.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
@@ -216,9 +249,7 @@ fn publish_with(path: &Path, write: impl FnOnce(&mut File) -> std::io::Result<()
     }) {
         flags |= MOVEFILE_REPLACE_EXISTING;
     }
-    if result.is_err()
-        || unsafe { MoveFileExW(wide(&temp).as_ptr(), wide(path).as_ptr(), flags) } == 0
-    {
+    if result.is_err() || !publish_move(&temp, path, flags) {
         let _ = fs::remove_file(temp);
         return Err(IO_ERROR.into());
     }
@@ -669,6 +700,34 @@ mod tests {
     const ID: &str = "0123456789abcdef0123456789abcdef";
 
     #[test]
+    fn settings_publish_survives_short_reader_and_respects_permanent_locks() {
+        let dir = std::env::temp_dir().join(format!("hadal-publish-{}",nonce().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join(SETTINGS);
+        for n in 0..24 {
+            publish(&file, &[n]).unwrap();
+            assert_eq!(fs::read(&file).unwrap(), [n]);
+        }
+        let guard = OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+        assert!(publish(&file, b"blocked").is_err());
+        assert_eq!(fs::read(&file).unwrap(), [23]);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            drop(guard);
+        });
+        publish(&file, b"ready").unwrap();
+        release.join().unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"ready");
+        let key = dir.join("immutable");
+        publish(&key, b"original").unwrap();
+        assert!(publish(&key, b"replacement").is_err());
+        assert_eq!(fs::read(&key).unwrap(), b"original");
+        fs::remove_file(file).unwrap();
+        fs::remove_file(key).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn keyboard_preferences_roundtrip_and_reject_conflict(){
         let mut s=Settings::default();let action=crate::hotkey_data::Action::Palette;
         s.hotkeys.0[action as usize]=crate::hotkey_data::CTRL|crate::hotkey_data::SHIFT|b'Y' as u16;
@@ -944,7 +1003,8 @@ pub(crate) const AUX_MAX_BYTES:usize=112*1024*1024;
 // with an empty one after failing to read the new envelope. Atomically move the
 // original first, so a failed migration leaves one intact, readable record.
 #[path="profiles_aux.rs"]mod aux_stream;
-pub(crate) const AUX_VERSION_CONFLICT:&str="Обнаружены два формата локального архива после отката версии. Оба файла сохранены; запись заблокирована до восстановления совместимой версии архива.";
+pub(crate) const AUX_VERSION_CONFLICT: &str =
+    "После отката найдены два формата архива. Чтение и запись приостановлены. Сохрани копии обоих файлов, закрой Hadal и верни версию, записавшую новый архив. Старый файл aux перемести за пределы профиля только после резервного копирования. Запусти Hadal и выбери «Проверить снова» или F5.";
 struct AuxLocation{legacy:PathBuf,current:PathBuf,context:String,legacy_exists:bool,current_exists:bool}
 fn aux_location(p:&Profile,me:i64)->Result<AuxLocation>{
  let(legacy,context,legacy_exists)=resume_section_location(p,me,"aux")?;
@@ -954,7 +1014,7 @@ fn aux_location(p:&Profile,me:i64)->Result<AuxLocation>{
 }
 pub(crate) fn resume_aux_stream(p:&Profile,me:i64,write:impl FnOnce(&mut dyn Write)->std::io::Result<()>)->Result<()> {
  let loc=aux_location(p,me)?;
- if loc.legacy_exists{let wide=|p:&Path|p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();if unsafe{MoveFileExW(wide(&loc.legacy).as_ptr(),wide(&loc.current).as_ptr(),MOVEFILE_WRITE_THROUGH)}==0{return Err(IO_ERROR.into())}}
+ if loc.legacy_exists&&!publish_move(&loc.legacy,&loc.current,MOVEFILE_WRITE_THROUGH){return Err(IO_ERROR.into())}
  aux_stream::write_file(&loc.current,&loc.context,write)
 }
 pub(crate) fn unique_store(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{resume_section(p,me,"unique-local",4*1024*1024,data)}

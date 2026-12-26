@@ -3,17 +3,38 @@ use serde_json::{json,Value};
 use unicode_segmentation::UnicodeSegmentation;
 use std::ops::Range;
 pub const EDITOR_LIMIT:usize=65_536;
-pub const OPTIONS:[&str;3]=["message_text_length_max","message_caption_length_max","message_reply_quote_length_max"];
+pub const OPTIONS: [&str;8] = [
+    "message_text_length_max", "message_caption_length_max", "message_reply_quote_length_max",
+    "rich_message_text_length_max", "rich_message_block_count_max", "rich_message_depth_max",
+    "rich_message_table_column_count_max", "rich_message_media_count_max",
+];
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct Limits{pub text:usize,pub caption:usize,pub quote:usize}
-impl Default for Limits{fn default()->Self{Self{text:4096,caption:1024,quote:1024}}}
+pub struct Limits {
+    pub text:usize, pub caption:usize, pub quote:usize,
+    pub article:usize, pub blocks:usize, pub depth:usize, pub columns:usize, pub media:usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {text:4096,caption:1024,quote:1024,article:32768,blocks:500,depth:16,columns:20,media:50}
+    }
+}
 impl Limits{
     pub fn update(&mut self,name:&str,v:&Value)->bool{
         if v["@type"]!="optionValueInteger"{return false}
         let Some(n)=num(&v["value"]).and_then(|n|usize::try_from(n).ok()).filter(|n|*n>0)else{return false};
         // Explicit local input cap; don't claim a higher size than this UI can retain.
         let n=n.min(EDITOR_LIMIT);
-        match name{ "message_text_length_max"=>self.text=n,"message_caption_length_max"=>self.caption=n,"message_reply_quote_length_max"=>self.quote=n,_=>return false}
+        match name {
+            "message_text_length_max"=>self.text=n,
+            "message_caption_length_max"=>self.caption=n,
+            "message_reply_quote_length_max"=>self.quote=n,
+            "rich_message_text_length_max"=>self.article=n,
+            "rich_message_block_count_max"=>self.blocks=n.min(512),
+            "rich_message_depth_max"=>self.depth=n.min(20),
+            "rich_message_table_column_count_max"=>self.columns=n.min(24),
+            "rich_message_media_count_max"=>self.media=n.min(50),
+            _=>return false
+        }
         true
     }
 }
@@ -175,6 +196,14 @@ pub fn edit_offset(text:&str,display_offset:usize)->Option<usize>{
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub enum SendMode{#[default]Normal,Silent,At(i32)}
 impl SendMode{
+    /// Null denotes an ordinary draft without a pending mode choice.
+    pub fn packet(self) -> Value {
+        match self { Self::Normal => Value::Null, Self::Silent => json!("silent"), Self::At(t) => json!(t) }
+    }
+    pub fn restore(v: &Value) -> Option<Self> {
+        if v == "silent" { return Some(Self::Silent); }
+        v.as_i64().and_then(|t| i32::try_from(t).ok()).map(Self::At)
+    }
     pub fn valid_at(self,now:i64)->bool{
         match self{Self::At(t)=>i64::from(t)>now&&i64::from(t)<=now.saturating_add(367*86_400),_=>true}
     }

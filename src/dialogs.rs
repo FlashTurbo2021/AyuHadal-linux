@@ -379,7 +379,8 @@ pub fn content(v: &Value) -> (String, bool) {
         "messageForumTopicCreated" => "Тема создана",
         "messageForumTopicEdited" => "Тема изменена",
         "messageGift" | "messageUpgradedGift" | "messageGiftedPremium" => "Подарок",
-        "messageUnsupported" | "messageRichMessage" | "messageWidget" | "" => {
+        "messageRichMessage" => return (crate::articles::Preview::summary(&v["message"]), false),
+        "messageUnsupported" | "messageWidget" | "" => {
             "Неподдерживаемое сообщение"
         }
         _ => "Служебное сообщение",

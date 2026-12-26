@@ -3,8 +3,8 @@
 use crate::{update_data::{FILES,Version},update_winfile};
 use std::{fs::{self,File,OpenOptions},io::{Read,Write,Seek,SeekFrom},path::{Path,PathBuf},os::windows::{fs::{OpenOptionsExt,MetadataExt},ffi::OsStrExt,io::AsRawHandle},time::{SystemTime,UNIX_EPOCH}};
 use windows_sys::Win32::{Foundation::{HANDLE,CloseHandle,WAIT_OBJECT_0,WAIT_ABANDONED,GENERIC_READ},System::Threading::{CreateMutexW,ReleaseMutex,WaitForSingleObject},Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_DELETE_ON_CLOSE,FILE_SHARE_READ,MoveFileExW,MOVEFILE_WRITE_THROUGH,DELETE,SetFileInformationByHandle,FILE_RENAME_INFO,FileRenameInfo,FILE_DISPOSITION_INFO,FileDispositionInfo}};
-#[path="runtime_ownership_data.rs"] mod data;
-pub use data::{NAME,Hashes,Ownership,profile_id,target_record,profile_record,draft_dir,draft_blob};
+#[path="runtime_ownership_data.rs"] pub(crate) mod data;
+pub use data::{NAME,Hashes,Ownership};
 type Result<T>=std::result::Result<T,String>;
 fn wide(p:&Path)->Vec<u16>{p.as_os_str().encode_wide().chain([0]).collect()}
 fn good(m:&fs::Metadata)->bool{m.is_file()&&m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT==0}

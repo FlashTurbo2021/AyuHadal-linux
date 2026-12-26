@@ -1,0 +1,4 @@
+# The signed manifest and signature are byte-exact test vectors.
+fixtures/release-signature/test.manifest -text
+fixtures/release-signature/test.sig -text
+assets/folder-icons.bin -text

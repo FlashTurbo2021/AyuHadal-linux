@@ -77,8 +77,9 @@ registry!(
     (Send,"send","Отправить сообщение",0x0d,EDIT),
     (Newline,"newline","Новая строка",c(0x0d,SHIFT),EDIT),
     (ReplyFocused,"reply_focused","Ответить на сообщение в фокусе",c(b'R',CTRL|ALT|SHIFT),CANVAS),
-    (ShortcutHelp,"shortcut_help","Справочник горячих клавиш",c(0x70,0),ALL),
+    (ShortcutHelp,"shortcut_help","Справка по клавишам",c(0x70,0),ALL),
     (NoticeActions,"notice_actions","Действия с уведомлениями",c(b'N',CTRL|ALT),ALL),
+    (Article,"article","Статья · Markdown",c(b'A',CTRL|SHIFT),EDIT|CANVAS),
 );
 pub const N:usize=SPECS.len();
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -120,7 +121,7 @@ impl Bindings{
             out.0[s.action as usize]=raw;
         }
         if !map.contains_key("work_points")&&!out.conflicts(Action::WorkPoints,DEFAULT,ctrl_enter).is_empty(){out.0[Action::WorkPoints as usize]=DISABLED;}
-        for action in [Action::ReplyFocused,Action::ShortcutHelp,Action::NoticeActions]{if !map.contains_key(spec(action).id)&&!out.conflicts(action,DEFAULT,ctrl_enter).is_empty(){out.0[action as usize]=DISABLED;}}
+        for action in [Action::ReplyFocused,Action::ShortcutHelp,Action::NoticeActions,Action::Article]{if !map.contains_key(spec(action).id)&&!out.conflicts(action,DEFAULT,ctrl_enter).is_empty(){out.0[action as usize]=DISABLED;}}
         out.validate(ctrl_enter)?;Ok(out)
     }
 }
@@ -169,6 +170,19 @@ pub fn matches(s:&Spec,b:&Bindings,ctrl_enter:bool,query:&str)->bool{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]
+    fn article_shortcut_keeps_existing_custom_bindings() {
+        let chord = parse_chord("Ctrl+Shift+A").unwrap();
+        let defaults = Bindings::default();
+        for context in [Context::Editor, Context::Canvas] {
+            assert_eq!(defaults.action(chord, context, false), Some(Action::Article));
+        }
+        assert_eq!(defaults.action(chord, Context::Search, false), None);
+        let old = Bindings::parse(&json!({"attach": chord}), false).unwrap();
+        assert_eq!(old.chord(Action::Article, false), DISABLED);
+        assert_eq!(old.action(chord, Context::Editor, false), Some(Action::Attach));
+        assert_eq!(Bindings::parse(&old.json(), false).unwrap(), old);
+    }
     #[test]fn defaults_exact_no_collisions(){for enter in [false,true]{let b=Bindings::default();b.validate(enter).unwrap();assert_eq!(b.action(c(b'R',CTRL),Context::Editor,enter),Some(Action::RestoreFailed));assert_eq!(b.action(c(b'R',CTRL|SHIFT),Context::Editor,enter),Some(Action::Record));assert_eq!(b.action(c(b'C',CTRL),Context::Editor,enter),None);assert_eq!(b.action(c(b'V',CTRL),Context::Editor,enter),None);assert_eq!(b.action(c(0x0d,SHIFT),Context::Editor,enter),Some(Action::Newline));}}
     #[test]fn reassign_disable_context_conflict_and_roundtrip(){let mut b=Bindings::default();let n=parse_chord("Ctrl+K").unwrap();assert_eq!(b.conflicts(Action::Palette,n,false),vec![Action::SearchChats]);b.0[Action::SearchChats as usize]=0;b.0[Action::Palette as usize]=n;b.validate(false).unwrap();assert_eq!(Bindings::parse(&b.json(),false).unwrap(),b);assert_eq!(b.action(n,Context::Search,false),Some(Action::Palette));assert_eq!(b.action(c(b'K',CTRL|ALT),Context::Search,false),None);}
     #[test]fn rejects_native_reserved_unknown_and_bad_modifier(){assert!(validate_chord(Action::Stream,parse_chord("Ctrl+C").unwrap()).is_err());assert!(validate_chord(Action::Stream,parse_chord("Alt+F4").unwrap()).is_err());assert!(parse_chord("Ctrl+Ctrl+B").is_err());assert!(Bindings::parse(&json!({"password":123}),false).is_err());}

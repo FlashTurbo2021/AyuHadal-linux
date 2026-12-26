@@ -400,11 +400,10 @@ impl App{
  fn cleanup_chats(&self)->Vec<i64>{
   if self.file_scope().is_none()||self.book.borrow().pending()>0||!self.ui.borrow().uploads.is_empty()||self.has_saved_attachment_drafts()||self.gallery.file.get()!=0||!self.files.borrow().cleanup_idle(){return vec![]}
   let m=self.model.borrow();let r=self.resume.borrow();
-  if m.chats.iter().any(|c|!c.failed_uploads.is_empty()||c.topic_drafts.values().any(|d|!d.failed_uploads.is_empty())){return vec![]}
   // Never send an empty chat_ids array: TDLib treats it as every chat.
   m.chats.iter().filter_map(|c|{
    let d=c.real.as_ref()?;
-   (!c.private&&!c.blocked&&!crate::secret_data::is_secret(d.id)&&r.dev_archive.policy.allowed(d.id)&&!c.recent.iter().any(|row|row.data.protected||row.data.restricted)&&c.failed_uploads.is_empty()&&c.topic_drafts.values().all(|d|d.failed_uploads.is_empty())).then_some(d.id)
+   (!c.private&&!c.blocked&&!crate::secret_data::is_secret(d.id)&&r.dev_archive.policy.allowed(d.id)&&!c.recent.iter().any(|row|row.data.protected||row.data.restricted)).then_some(d.id)
   }).take(128).collect()
  }
  unsafe fn local_cache_cleanup(&self,scope:(String,i64)){

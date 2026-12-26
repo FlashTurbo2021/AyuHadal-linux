@@ -68,9 +68,17 @@ impl App{
         let quota=self.files.borrow().speech.trial.text();
         if matches!(a.speech,Speech::Text(_)|Speech::Pending(_)){
             let stale=matches!(a.speech,Speech::Pending(_))&&self.files.borrow().speech.work.get(&key).is_none_or(|v|matches!(v,Work::Error(_)));
-            let desc=format!("{}\n\n{}",text.unwrap_or_default(),quota);
-            let was=self.busy.replace(true);let refresh=modal::confirm(self.hwnd,&label,&desc,if stale{"Обновить результат"}else{"Закрыть"});self.busy.set(was||self.locked.get());
-            if refresh&&stale&&self.speech_current(key.0,key.1).is_some(){
+            let profile = self.profile();
+            let guard = || self.profile() == profile && self.speech_current(key.0, key.1)
+                .and_then(|m| m.attachment.map(|v| v.speech.clone()))
+                .is_some_and(|s| s == a.speech);
+            let title = if matches!(a.speech, Speech::Pending(_)) { "Частичная расшифровка" } else { "Расшифровка готова" };
+            let desc = format!("{}\n\n{}", text.unwrap_or_default(), quota);
+            let was = self.busy.replace(true);
+            let refresh = modal::guarded_text(self.hwnd, title, &desc,
+                if stale { "Обновить результат" } else { "Закрыть" }, &guard);
+            self.busy.set(was || self.locked.get());
+            if refresh && stale && guard() {
                 let token=TOKEN.fetch_add(1,Ordering::Relaxed);
                 self.files.borrow_mut().speech.work.insert(key,Work::Refresh(token,Instant::now()));
                 if self.send(json!({"@type":"getMessage","chat_id":key.0,"message_id":key.1,"@extra":{"op":"speech_refresh","chat":key.0,"id":key.1,"token":token}})){SetTimer(self.hwnd,TIMER,1000,None);}

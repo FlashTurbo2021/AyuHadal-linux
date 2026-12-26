@@ -18,6 +18,8 @@ use windows::{
 };
 use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
 
+mod fonts;
+
 pub use crate::rich_semantics::{fingerprint,has_spoiler,masked};
 use crate::rich_semantics::{display_with_dates,overlaps,Disclosure};
 fn safe_http(url: &str) -> bool {
@@ -30,15 +32,21 @@ fn tr(range:&Range<usize>)->DWRITE_TEXT_RANGE {
     DWRITE_TEXT_RANGE { startPosition:range.start as u32,length:(range.end-range.start) as u32 }
 }
 thread_local! {
-    static FACTORY:RefCell<Option<IDWriteFactory>>=const{RefCell::new(None)};
+    static FACTORY:RefCell<Option<fonts::Resources>>=const{RefCell::new(None)};
     static RENDERER: RefCell<Option<Surface>> = const { RefCell::new(None) };
     static TEXT_RASTERS:RefCell<TextRasters>=RefCell::new(TextRasters::default());
     #[cfg(test)]static VISUAL_TEST_TRACE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
 }
 #[cfg(test)]fn trace(stage:&str){let _=VISUAL_TEST_TRACE.try_with(|enabled|if enabled.get(){eprintln!("[native rich layout] {stage}");});}
 #[cfg(not(test))]#[inline(always)]fn trace(_: &str){}
-fn with_factory<T>(f:impl FnOnce(Option<&IDWriteFactory>)->T)->T{
-    FACTORY.with(|slot|{let mut factory=slot.borrow_mut();if factory.is_none(){trace("DWriteCreateFactory begin");*factory=unsafe{DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()};trace("DWriteCreateFactory end");}f(factory.as_ref())})
+fn with_factory<T>(f: impl FnOnce(Option<&fonts::Resources>) -> T) -> T {
+    FACTORY.with(|slot| {
+        let mut factory = slot.borrow_mut();
+        if factory.is_none() {
+            *factory = unsafe { fonts::Resources::new().ok() };
+        }
+        f(factory.as_ref())
+    })
 }
 /// Explicit UI-thread graphics lifetime, declared after the COM apartment
 /// and before App/layout objects so native interfaces release in reverse
@@ -71,6 +79,7 @@ struct Region { bounds:[f32;4], action:Action }
 static LAYOUT_SERIAL:AtomicU64=AtomicU64::new(1);
 pub struct Layout {
     serial:u64,cacheable:bool,
+    color_font: bool,
     native: Option<IDWriteTextLayout>,
     words:Vec<u16>,
     regions:Vec<Region>,
@@ -79,8 +88,34 @@ pub struct Layout {
     pub width:i32,
     pub height:i32,
 }
+#[derive(Clone, Copy)]
+struct Glyphs<'a> {
+    layout: &'a IDWriteTextLayout,
+    effects: &'a [Range<usize>],
+    concealed: &'a [Range<usize>],
+    color: u32,
+    bg: u32,
+    color_font: bool,
+}
+
 impl Layout {
+    fn glyphs<'a>(&'a self, layout: &'a IDWriteTextLayout, color:u32,bg:u32)->Glyphs<'a> {
+        Glyphs { layout, effects:&self.effects, concealed:&self.concealed_effects, color, bg, color_font:self.color_font }
+    }
     pub fn disable_raster_cache(&mut self){self.cacheable=false;}
+    /// Ask DirectWrite for the visual rightmost cluster on the last line.
+    /// A logical end position can be somewhere in the middle of a bidi line.
+    /// Query only a measured, wrapped row with a potentially crowded footer.
+    pub(crate) unsafe fn last_line_width(&self)->i32 {
+        let Some(layout)=&self.native else{return self.width};
+        let mut hit=DWRITE_HIT_TEST_METRICS::default();
+        let (mut trailing,mut inside)=(Default::default(),Default::default());
+        let result=layout.HitTestPoint(self.width as f32+2.0,self.height as f32-1.0,
+            &mut trailing,&mut inside,&mut hit);
+        if result.is_err() || hit.width<=0.0 || hit.height<=0.0 || hit.left<0.0 ||
+           hit.top+hit.height+1.0<self.height as f32 {return self.width}
+        ((hit.left+hit.width).ceil() as i32+1).min(self.width)
+    }
     pub unsafe fn new(dc:HDC,text:&str,fmt:&Value,width:i32,dpi:i32,revealed:&std::collections::BTreeSet<Disclosure>,restricted:bool,protected:bool)->Self {
         Self::new_sized(dc,text,fmt,width,dpi,revealed,restricted,protected,16.0,true)
     }
@@ -97,18 +132,18 @@ impl Layout {
         let mut words=display.words;
         let es=display.entities;
         let hidden=display.concealed;
-        let mut out=Self{serial:LAYOUT_SERIAL.fetch_add(1,Ordering::Relaxed),cacheable:!restricted&&!protected&&!has_spoiler(fmt),native:None,words:Vec::new(),regions:Vec::new(),effects:Vec::new(),concealed_effects:Vec::new(),width:0,height:0};
+        let mut out=Self{color_font:true,serial:LAYOUT_SERIAL.fetch_add(1,Ordering::Relaxed),cacheable:!restricted&&!protected&&!has_spoiler(fmt),native:None,words:Vec::new(),regions:Vec::new(),effects:Vec::new(),concealed_effects:Vec::new(),width:0,height:0};
         let visible=String::from_utf16_lossy(&words);
         let result=with_factory(|factory| -> windows::core::Result<()> {
             let Some(factory)=factory else {return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80004005u32 as i32)))};
             let size=logical_size.clamp(10.0,42.0)*dpi as f32/96.0*crate::visual_system::text_scale() as f32/100.0;
-            trace("CreateTextFormat begin");let tf=factory.CreateTextFormat(w!("Segoe UI"),None,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,w!("ru-RU"))?;trace("CreateTextFormat end");
-            trace("CreateTextLayout begin");let layout=factory.CreateTextLayout(&words,&tf,width.max(1) as f32,200000.0)?;trace("CreateTextLayout end");
+            let tf = factory.body(size, fonts::compact(&visible))?;
+            trace("CreateTextLayout begin");let layout=factory.factory.CreateTextLayout(&words,&tf,width.max(1) as f32,200000.0)?;trace("CreateTextLayout end");
             // Emergency wrapping is essential for a URL or a single token
             // wider than the viewport; native hit-test uses the same layout.
             trace("SetWordWrapping begin");layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;trace("SetWordWrapping end");
-            if let (Ok(f2),Ok(l2))=(factory.cast::<IDWriteFactory2>(),layout.cast::<IDWriteTextLayout2>()) {
-                trace("GetSystemFontFallback begin");if let Ok(fallback)=f2.GetSystemFontFallback(){trace("GetSystemFontFallback end");let _=l2.SetFontFallback(&fallback);trace("SetFontFallback end");}
+            if let (Some(fallback), Ok(l2)) = (&factory.fallback, layout.cast::<IDWriteTextLayout2>()) {
+                let _ = l2.SetFontFallback(fallback);
             }
             let mut action_ranges=Vec::<(Range<usize>,Action)>::new();
             for entity in es {
@@ -121,7 +156,7 @@ impl Layout {
                     "textEntityTypeItalic"=>{layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC,r)?;},
                     "textEntityTypeUnderline"=>{layout.SetUnderline(true,r)?;},
                     "textEntityTypeStrikethrough"=>{layout.SetStrikethrough(true,r)?;},
-                    "textEntityTypeCode"|"textEntityTypePre"|"textEntityTypePreCode"=>{layout.SetFontFamilyName(w!("Consolas"),r)?;},
+                    "textEntityTypeCode"|"textEntityTypePre"|"textEntityTypePreCode"=>{factory.system_run(&layout,w!("Consolas"),r)?;},
                     "textEntityTypeBlockQuote"|"textEntityTypeExpandableBlockQuote"=> {
                         layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC,r)?;
                         action_ranges.push((entity.range,Action::Quote));
@@ -179,12 +214,14 @@ impl Layout {
             for (h,key) in &hidden { action_ranges.push((h.clone(),Action::Disclosure(*key))); }
             let single=enlarge_single&&visible.graphemes(true).count()==1 && emoji(&visible);
             let bidi=visible.chars().any(|c|matches!(c as u32,0x0590..=0x08ff|0x200e..=0x200f|0x202a..=0x202e|0x2066..=0x2069|0xfb1d..=0xfdff|0xfe70..=0xfeff));
+            let mut emoji_count = 0;
             let mut at=0;
             for cluster in visible.graphemes(true){
                 let end=at+cluster.encode_utf16().count();
                 if emoji(cluster) {
+                    emoji_count += 1;
                     let r=tr(&(at..end));
-                    layout.SetFontFamilyName(w!("Segoe UI Emoji"),r)?;
+                    factory.system_run(&layout,w!("Segoe UI Emoji"),r)?;
                     if single {layout.SetFontSize(size*2.0,r)?;}
                     let range=at..end;
                     // Respect masked spoilers and prefer the actual Telegram
@@ -198,21 +235,34 @@ impl Layout {
                 }
                 at=end;
             }
-            for (range,action) in action_ranges {
-                if range.is_empty(){continue}
-                if matches!(action,Action::Url(..)|Action::User(_)|Action::Hashtag(_)|Action::Date(..)) {
-                    layout.SetUnderline(true,tr(&range))?;
+            // Complete formatting before asking for hit metrics. Mutating
+            // the next link between queries can invalidate the whole layout.
+            for (range, action) in &action_ranges {
+                if range.is_empty() { continue; }
+                if matches!(action, Action::Url(..) | Action::User(_) | Action::Hashtag(_) | Action::Date(..)) {
+                    layout.SetUnderline(true, tr(range))?;
                     out.effects.push(range.clone());
                 }
-                if matches!(action,Action::Disclosure((_,_,false))){
+                if matches!(action, Action::Disclosure((_, _, false))) {
                     out.concealed_effects.push(range.clone());
                 }
-                for met in hit_range(&layout,&range) {
+            }
+            let mut overlays = 0;
+            for (range, action) in action_ranges {
+                if range.is_empty() { continue; }
+                let metrics = hit_range(&layout, &range);
+                if matches!(action, Action::Art(_)) && metrics.iter().any(|m| m.width > 0. && m.height > 0.) {
+                    overlays += 1;
+                }
+                for met in metrics {
                     if met.width>0.0 && met.height>0.0 {
                         out.regions.push(Region{bounds:[met.left,met.top,met.width,met.height],action:action.clone()});
                     }
                 }
             }
+            // A complete sprite overlay covers the system glyphs. Keep
+            // native colour for custom, bidi and missing emoji fallbacks.
+            out.color_font = emoji_count == 0 || overlays != emoji_count;
             trace("GetMetrics begin");let mut metrics=DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;trace("GetMetrics end");
             out.width=(metrics.widthIncludingTrailingWhitespace.ceil() as i32+1).min(width);
@@ -263,7 +313,16 @@ impl Layout {
         clip.left=clip.left.max(visible.left);clip.top=clip.top.max(visible.top);
         clip.right=clip.right.min(visible.right);clip.bottom=clip.bottom.min(visible.bottom);
         let dirty=painted&&clip.right>clip.left&&clip.bottom>clip.top;
-        let drawn=if dirty {self.native.as_ref().is_some_and(|layout|{let full=RECT{left:rect.left,top:rect.top,right:(rect.left+self.width+3).min(rect.right),bottom:(rect.top+self.height+2).min(rect.bottom)};let cached=self.cacheable&&draw_cached(self.serial,p.dc,&full,&clip,layout,&self.effects,&self.concealed_effects,color,bg);cached||draw_native(p.dc,&rect,&clip,layout,&self.effects,&self.concealed_effects,color,bg)})}else{self.native.is_some()};
+        let drawn = if dirty {
+            self.native.as_ref().is_some_and(|layout| {
+                let full = RECT { left:rect.left, top:rect.top,
+                    right:(rect.left+self.width+3).min(rect.right),
+                    bottom:(rect.top+self.height+2).min(rect.bottom) };
+                let glyphs = self.glyphs(layout, color, bg);
+                (self.cacheable && draw_cached(self.serial, p.dc, &full, &clip, glyphs))
+                    || draw_native(p.dc, &rect, &clip, glyphs)
+            })
+        } else { self.native.is_some() };
         let fallback_cover=!drawn&&!self.concealed_effects.is_empty();
         if dirty&&fallback_cover {
             let cover=crate::spoiler::Cover{rect:visible,origin:[rect.left,rect.top],seed,bg,ink:color,dpi:p.g.dpi};
@@ -323,7 +382,17 @@ impl Layout {
     }
 }
 impl Drop for Layout{fn drop(&mut self){let id=self.serial;let _=TEXT_RASTERS.try_with(|slot|if let Ok(mut cache)=slot.try_borrow_mut(){cache.remove(id)});}}
-#[derive(Clone,Copy,PartialEq,Eq)]struct RasterKey{serial:u64,width:i32,height:i32,ink:u32,bg:u32,link:u32,contrast:bool}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RasterKey {
+    serial: u64,
+    width: i32,
+    height: i32,
+    top: i32,
+    ink: u32,
+    bg: u32,
+    link: u32,
+    contrast: bool,
+}
 struct Raster{key:RasterKey,bmp:HBITMAP,bytes:usize}
 impl Drop for Raster{fn drop(&mut self){unsafe{DeleteObject(self.bmp);}}}
 #[derive(Default)]struct TextRasters{dc:HDC,device:[i32;3],rows:VecDeque<Raster>,bytes:usize}
@@ -345,14 +414,108 @@ pub(crate) fn retained_test_gdi_objects()->(u32,u32,u32) {
     (bitmaps,dc,surface)
 }
 pub(crate) fn release_text_rasters(){let _=TEXT_RASTERS.try_with(|slot|if let Ok(mut cache)=slot.try_borrow_mut(){unsafe{cache.clear()}});}
-unsafe fn draw_cached(id:u64,dc:HDC,full:&RECT,clip:&RECT,layout:&IDWriteTextLayout,effects:&[Range<usize>],concealed:&[Range<usize>],color:u32,bg:u32)->bool{
- let (w,h)=(full.right-full.left,full.bottom-full.top);if w<1||h<1||w>1600||h>1024{return false}let bytes=(w as usize).saturating_mul(h as usize).saturating_mul(4);if bytes>1_048_576{return false}
- let key=RasterKey{serial:id,width:w,height:h,ink:crate::visual_system::resolve(color),bg:crate::visual_system::resolve(bg),link:crate::visual_system::resolve(0x83c5ff),contrast:crate::visual_system::high_contrast()};
- trace("raster cache lookup begin");TEXT_RASTERS.with(|slot|{let Ok(mut cache)=slot.try_borrow_mut()else{return false};trace("raster compatible DC begin");if !cache.compatible(dc){return false}trace("raster compatible DC end");
- if let Some(i)=cache.rows.iter().position(|r|r.key==key){trace("raster hit copy begin");let r=cache.rows.remove(i).unwrap();let ok=cache.copy(dc,r.bmp,full,clip);trace("raster hit copy end");if ok{crate::ui_bench::rich_raster(true);cache.rows.push_front(r);return true}cache.bytes=cache.bytes.saturating_sub(r.bytes);return false}
- crate::ui_bench::rich_raster(false);trace("raster miss CreateCompatibleBitmap begin");let bmp=CreateCompatibleBitmap(dc,w,h);trace("raster miss CreateCompatibleBitmap end");if bmp.is_null(){return false}let raster=Raster{key,bmp,bytes};trace("raster miss SelectObject begin");let old=SelectObject(cache.dc,bmp);trace("raster miss SelectObject end");if old.is_null()||old as isize == -1{return false}
- let region=RECT{left:0,top:0,right:w,bottom:h};trace("raster miss draw_native begin");let ok=draw_native(cache.dc,&region,&region,layout,effects,concealed,color,bg);trace("raster miss draw_native end");SelectObject(cache.dc,old);trace("raster miss restore old bitmap end");
- if !ok||!cache.copy(dc,bmp,full,clip){return false}cache.bytes+=bytes;cache.rows.push_front(raster);while cache.bytes>16*1024*1024||cache.rows.len()>48{if let Some(r)=cache.rows.pop_back(){cache.bytes-=r.bytes;}else{break}}true})
+/// Cache only the bands intersecting the dirty area. Large posts used to
+/// miss the whole-message limit and shape their glyphs on every wheel tick.
+unsafe fn draw_cached(
+    id: u64,
+    dc: HDC,
+    full: &RECT,
+    clip: &RECT,
+    glyphs: Glyphs<'_>,
+) -> bool {
+    let (color,bg) = (glyphs.color,glyphs.bg);
+    let (width, height) = (full.right - full.left, full.bottom - full.top);
+    if !(1..=1600).contains(&width) || height <= 0 {
+        return false;
+    }
+    // Same 1 MiB allocation bound, 48 objects and 16 MiB per UI thread.
+    // Tile boundaries are layout-relative, independent of scroll position.
+    let stride = (1_048_576 / (4 * width)).min(1024);
+    let mut top = (clip.top - full.top) / stride * stride;
+    let mut key = RasterKey {
+        serial: id,
+        width,
+        height: 0,
+        top,
+        ink: crate::visual_system::resolve(color),
+        bg: crate::visual_system::resolve(bg),
+        link: crate::visual_system::resolve(0x83c5ff),
+        contrast: crate::visual_system::high_contrast(),
+    };
+    TEXT_RASTERS.with(|slot| {
+        let Ok(mut cache) = slot.try_borrow_mut() else { return false };
+        if !cache.compatible(dc) {
+            return false;
+        }
+        while top < clip.bottom - full.top {
+            key.top = top;
+            key.height = stride.min(height - top);
+            let band = RECT {
+                top: full.top + top,
+                bottom: full.top + top + key.height,
+                ..*full
+            };
+            let visible = RECT {
+                top: clip.top.max(band.top),
+                bottom: clip.bottom.min(band.bottom),
+                ..*clip
+            };
+            if !cache.paint_band(dc, key, &band, &visible, glyphs) {
+                return false;
+            }
+            top += stride;
+        }
+        true
+    })
+}
+
+impl TextRasters {
+    unsafe fn paint_band(
+        &mut self,
+        dc: HDC,
+        key: RasterKey,
+        band: &RECT,
+        visible: &RECT,
+        glyphs: Glyphs<'_>,
+    ) -> bool {
+        if let Some(i) = self.rows.iter().position(|r| r.key == key) {
+            let raster = self.rows.remove(i).unwrap();
+            if !self.copy(dc, raster.bmp, band, visible) {
+                self.bytes -= raster.bytes;
+                return false;
+            }
+            crate::ui_bench::rich_raster(true);
+            self.rows.push_front(raster);
+            return true;
+        }
+
+        crate::ui_bench::rich_raster(false);
+        let bmp = CreateCompatibleBitmap(dc, key.width, key.height);
+        if bmp.is_null() {
+            return false;
+        }
+        let bytes = (key.width * key.height * 4) as usize;
+        let raster = Raster { key, bmp, bytes };
+        let old = SelectObject(self.dc, bmp);
+        if old.is_null() || old as isize == -1 {
+            return false;
+        }
+        let local = RECT { left: 0, top: 0, right: key.width, bottom: key.height };
+        let origin = RECT { top: -key.top, ..local };
+        let ok = draw_native(self.dc, &origin, &local, glyphs);
+        SelectObject(self.dc, old);
+        if !ok || !self.copy(dc, bmp, band, visible) {
+            return false;
+        }
+        self.bytes += bytes;
+        self.rows.push_front(raster);
+        while self.bytes > 16 * 1024 * 1024 || self.rows.len() > 48 {
+            if let Some(row) = self.rows.pop_back() {
+                self.bytes -= row.bytes;
+            }
+        }
+        true
+    }
 }
 unsafe fn hit_range(layout:&IDWriteTextLayout,r:&Range<usize>)->Vec<DWRITE_HIT_TEST_METRICS> {
     let mut count=0;
@@ -366,8 +529,35 @@ fn colorf(c:u32)->D2D1_COLOR_F{
     let c=crate::visual_system::resolve(c);
     D2D1_COLOR_F{r:((c>>16)&255)as f32/255.,g:((c>>8)&255)as f32/255.,b:(c&255)as f32/255.,a:1.}
 }
+// Brushes belong to a Direct2D render target, not to an individual line.
+// Keep a fixed set per surface and never allocate a link or spoiler brush
+// for plain text. Release these before the target drops its DC binding.
+#[derive(Default)]
+struct TextBrush(Option<d2::ID2D1SolidColorBrush>);
+
+impl TextBrush {
+    unsafe fn color(&mut self, target: &d2::ID2D1DCRenderTarget, ink: u32) -> Option<&d2::ID2D1SolidColorBrush> {
+        let color = colorf(ink);
+        if let Some(brush) = self.0.as_ref() {
+            brush.SetColor(&color);
+        } else {
+            self.0 = Some(target.CreateSolidColorBrush(&color, None).ok()?);
+        }
+        self.0.as_ref()
+    }
+
+    unsafe fn apply(&mut self, target: &d2::ID2D1DCRenderTarget, layout: &IDWriteTextLayout, runs: &[Range<usize>], ink: u32) -> bool {
+        if runs.is_empty() {
+            return true;
+        }
+        let Some(brush) = self.color(target, ink) else { return false };
+        runs.iter().all(|range| layout.SetDrawingEffect(brush, tr(range)).is_ok())
+    }
+}
+
 struct Surface {
     target:Option<d2::ID2D1DCRenderTarget>,
+    brushes: [TextBrush; 3],
     dc:HDC,
     bitmap:HBITMAP,
     original:HGDIOBJ,
@@ -375,7 +565,7 @@ struct Surface {
 }
 impl Drop for Surface {
     fn drop(&mut self){unsafe{
-        trace("D2D release begin");self.target.take();trace("D2D release end");
+        trace("D2D release begin");self.brushes=Default::default();self.target.take();trace("D2D release end");
         if !self.original.is_null(){trace("surface restore bitmap begin");SelectObject(self.dc,self.original);trace("surface restore bitmap end");}
         if !self.bitmap.is_null(){trace("surface DeleteObject begin");DeleteObject(self.bitmap);trace("surface DeleteObject end");}
         if !self.dc.is_null(){trace("surface DeleteDC begin");DeleteDC(self.dc);trace("surface DeleteDC end");}
@@ -384,11 +574,13 @@ impl Drop for Surface {
 impl Surface {
     unsafe fn new(dc:HDC)->Option<Self>{
         trace("D2D1CreateFactory begin");let factory:d2::ID2D1Factory=d2::D2D1CreateFactory(d2::D2D1_FACTORY_TYPE_SINGLE_THREADED,None).ok()?;trace("D2D1CreateFactory end");
-        let props=d2::D2D1_RENDER_TARGET_PROPERTIES{r#type:d2::D2D1_RENDER_TARGET_TYPE_DEFAULT,pixelFormat:D2D1_PIXEL_FORMAT{format:DXGI_FORMAT_B8G8R8A8_UNORM,alphaMode:D2D1_ALPHA_MODE_IGNORE},dpiX:96.,dpiY:96.,usage:d2::D2D1_RENDER_TARGET_USAGE_NONE,minLevel:d2::D2D1_FEATURE_LEVEL_DEFAULT};
+        // The destination is a memory DC. Software Direct2D keeps the
+        // small glyph runs on the CPU and avoids a GPU readback per miss.
+        let props=d2::D2D1_RENDER_TARGET_PROPERTIES{r#type:d2::D2D1_RENDER_TARGET_TYPE_SOFTWARE,pixelFormat:D2D1_PIXEL_FORMAT{format:DXGI_FORMAT_B8G8R8A8_UNORM,alphaMode:D2D1_ALPHA_MODE_IGNORE},dpiX:96.,dpiY:96.,usage:d2::D2D1_RENDER_TARGET_USAGE_NONE,minLevel:d2::D2D1_FEATURE_LEVEL_DEFAULT};
         trace("CreateDCRenderTarget begin");let target=factory.CreateDCRenderTarget(&props).ok()?;trace("CreateDCRenderTarget end");
         trace("surface CreateCompatibleDC begin");let mem=CreateCompatibleDC(dc);trace("surface CreateCompatibleDC end");
         if mem.is_null(){return None}
-        Some(Self{target:Some(target),dc:mem,bitmap:std::ptr::null_mut(),original:std::ptr::null_mut(),size:[0,0]})
+        Some(Self{target:Some(target),brushes:Default::default(),dc:mem,bitmap:std::ptr::null_mut(),original:std::ptr::null_mut(),size:[0,0]})
     }
     unsafe fn fit(&mut self,dc:HDC,w:i32,h:i32)->bool{
         if self.size[0]>=w&&self.size[1]>=h{return true}
@@ -401,23 +593,54 @@ impl Surface {
         self.bitmap=bmp;self.size=size;true
     }
 }
-unsafe fn draw_native(dc:HDC,rect:&RECT,clip:&RECT,layout:&IDWriteTextLayout,effects:&[Range<usize>],concealed:&[Range<usize>],color:u32,bg:u32)->bool{
+unsafe fn draw_native(dc:HDC,rect:&RECT,clip:&RECT,glyphs:Glyphs<'_>)->bool{
+    let Glyphs {layout, effects, concealed, color, bg, color_font} = glyphs;
     RENDERER.with(|slot|{
         let mut target=slot.borrow_mut();let(w,h)=(clip.right-clip.left,clip.bottom-clip.top);if w<=0||h<=0{return false}
         // A D2D DC target holds a binding to the HDC. Do not replace its
         // selected bitmap while it is bound. Recreate on capacity growth.
-        if target.as_ref().is_none_or(|s|s.size[0]<w||s.size[1]<h){trace("surface growth old release begin");let old=target.take();drop(old);trace("surface growth old release end");let Some(mut surface)=Surface::new(dc)else{return false};let round=|n:i32|n.saturating_add(63)/64*64;if !surface.fit(dc,round(w),round(h)){return false}*target=Some(surface);}
+        if target.as_ref().is_none_or(|s| s.size[0] < w || s.size[1] < h) {
+            let previous = target.as_ref().map_or([0, 0], |s| s.size);
+            drop(target.take());
+            let Some(mut surface) = Surface::new(dc) else { return false };
+            let round = |n: i32| n.saturating_add(63) / 64 * 64;
+            let (mut width, mut height) = (round(w), round(h));
+            let (max_w, max_h) = (width.max(previous[0]), height.max(previous[1]));
+            // Avoid switching repeatedly between a long line and a tall
+            // paragraph. Only combine dimensions below a 4 MiB working set.
+            if i64::from(max_w) * i64::from(max_h) <= 1_048_576 {
+                (width, height) = (max_w, max_h);
+            }
+            if !surface.fit(dc, width, height) { return false }
+            *target = Some(surface);
+        }
         let Some(surface)=target.as_mut()else{return false};let Some(rt)=surface.target.as_ref()else{return false};
         let r=Rect{left:0,top:0,right:w,bottom:h};
-        trace("BindDC begin");if rt.BindDC(NativeDc(surface.dc),&r).is_err(){return false}trace("BindDC end");
-        trace("Create brushes begin");let (Ok(brush),Ok(link_brush),Ok(hidden_brush))=(rt.CreateSolidColorBrush(&colorf(color),None),rt.CreateSolidColorBrush(&colorf(0x83c5ff),None),rt.CreateSolidColorBrush(&colorf(bg),None))else{return false};trace("Create brushes end");
-        trace("SetDrawingEffect begin");for r in effects{ let _=layout.SetDrawingEffect(&link_brush,tr(r)); }
-        for r in concealed{ let _=layout.SetDrawingEffect(&hidden_brush,tr(r)); }
+        trace("BindDC begin");
+        if rt.BindDC(NativeDc(surface.dc), &r).is_err() {
+            *target = None;
+            return false;
+        }
+        trace("BindDC end");
+        let [text, link, hidden] = &mut surface.brushes;
+        let Some(brush) = text.color(rt, color) else { return false };
+        let clear_effects = || {
+            for range in effects.iter().chain(concealed) {
+                let _ = layout.SetDrawingEffect(None, tr(range));
+            }
+        };
+        // Failure to conceal even one span must use the fully covered fallback.
+        if !link.apply(rt, layout, effects, 0x83c5ff)
+            || !hidden.apply(rt, layout, concealed, bg)
+        {
+            clear_effects();
+            return false;
+        }
         trace("SetDrawingEffect end");trace("BeginDraw begin");rt.BeginDraw();trace("BeginDraw end");
         trace("Clear begin");rt.Clear(Some(&colorf(bg)));trace("Clear end");
-        trace("DrawTextLayout begin");rt.DrawTextLayout(D2D_POINT_2F{x:(rect.left-clip.left)as f32,y:(rect.top-clip.top)as f32},layout,&brush,(if crate::visual_system::high_contrast(){d2::D2D1_DRAW_TEXT_OPTIONS_NONE}else{d2::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT})|d2::D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        trace("DrawTextLayout begin");rt.DrawTextLayout(D2D_POINT_2F{x:(rect.left-clip.left)as f32,y:(rect.top-clip.top)as f32},layout,brush,(if !color_font || crate::visual_system::high_contrast(){d2::D2D1_DRAW_TEXT_OPTIONS_NONE}else{d2::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT})|d2::D2D1_DRAW_TEXT_OPTIONS_CLIP);
         trace("DrawTextLayout end");trace("EndDraw begin");let ok=rt.EndDraw(None,None).is_ok();trace("EndDraw end");
-        trace("clear drawing effects begin");for r in effects.iter().chain(concealed){ let _=layout.SetDrawingEffect(None,tr(r)); }
+        trace("clear drawing effects begin");clear_effects();
         trace("clear drawing effects end");if ok{trace("surface BitBlt begin");let copied=BitBlt(dc,clip.left,clip.top,w,h,surface.dc,0,0,SRCCOPY)!=0;trace("surface BitBlt end");copied
         }else{*target=None;false}
     })
@@ -426,7 +649,11 @@ unsafe fn draw_native(dc:HDC,rect:&RECT,clip:&RECT,layout:&IDWriteTextLayout,eff
 /// A deliberately separate plain-text surface for OBS safe scene. Only the
 /// already-authorized Projected.text reaches this interface. There are no
 /// entities, inferred URLs, sprites, media, hit targets, or shared rasters.
-pub(crate) struct SceneFormat{format:IDWriteTextFormat,fallback:Option<IDWriteFontFallback>}
+pub(crate) struct SceneFormat {
+    format: IDWriteTextFormat,
+    compact: IDWriteTextFormat,
+    fallback: Option<IDWriteFontFallback>,
+}
 pub(crate) struct SceneTextLayout{native:IDWriteTextLayout,pub(crate) height:i32}
 #[derive(Default)]pub(crate) struct SceneRenderer{surface:Option<Surface>}
 impl SceneFormat{
@@ -434,9 +661,9 @@ impl SceneFormat{
         with_factory(|factory|{
             let f=factory?;
             let size=16.0*dpi.max(96) as f32/96.0*crate::visual_system::text_scale() as f32/100.0;
-            let format=f.CreateTextFormat(w!("Segoe UI"),None,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,w!("ru-RU")).ok()?;
-            let fallback=f.cast::<IDWriteFactory2>().ok().and_then(|f|f.GetSystemFontFallback().ok());
-            Some(Self{format,fallback})
+            let format = f.body(size, false).ok()?;
+            let compact = f.body(size, true).ok()?;
+            Some(Self { format, compact, fallback: f.fallback.clone() })
         })
     }
     pub(crate) unsafe fn layout(&self,text:&str,width:i32)->Option<SceneTextLayout>{
@@ -444,7 +671,8 @@ impl SceneFormat{
         // transient UTF-16 input is explicitly wiped even on failure.
         let mut words:Vec<u16>=text.encode_utf16().collect();
         let result=with_factory(|factory|{
-            let layout=factory?.CreateTextLayout(&words,&self.format,width.max(1) as f32,200000.0).ok()?;
+            let format = if fonts::compact(text) { &self.compact } else { &self.format };
+            let layout=factory?.factory.CreateTextLayout(&words,format,width.max(1) as f32,200000.0).ok()?;
             layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK).ok()?;
             if let (Some(fallback),Ok(l2))=(&self.fallback,layout.cast::<IDWriteTextLayout2>()){let _=l2.SetFontFallback(fallback);}
             let mut metrics=DWRITE_TEXT_METRICS::default();layout.GetMetrics(&mut metrics).ok()?;
@@ -478,12 +706,11 @@ impl SceneRenderer{
         let Some(rt)=surface.target.as_ref()else{return false};
         let target=Rect{left:0,top:0,right:width,bottom:height};
         if rt.BindDC(NativeDc(surface.dc),&target).is_err(){self.release();return false}
-        let Ok(brush)=rt.CreateSolidColorBrush(&colorf(ink),None)else{self.release();return false};
+        let Some(brush)=surface.brushes[0].color(rt, ink)else{self.release();return false};
         rt.BeginDraw();rt.Clear(Some(&colorf(bg)));
         let flags=if crate::visual_system::high_contrast(){d2::D2D1_DRAW_TEXT_OPTIONS_NONE}else{d2::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT};
-        rt.DrawTextLayout(D2D_POINT_2F{x:(rect.left-clip.left)as f32,y:(rect.top-clip.top)as f32},&layout.native,&brush,flags|d2::D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        rt.DrawTextLayout(D2D_POINT_2F{x:(rect.left-clip.left)as f32,y:(rect.top-clip.top)as f32},&layout.native,brush,flags|d2::D2D1_DRAW_TEXT_OPTIONS_CLIP);
         let copied=rt.EndDraw(None,None).is_ok()&&BitBlt(dc,clip.left,clip.top,width,height,surface.dc,0,0,SRCCOPY)!=0;
-        drop(brush);
         // Never retain projected pixels between paints, even in this private
         // surface. A failed wipe destroys the entire scratch surface.
         let wiped=PatBlt(surface.dc,0,0,surface.size[0],surface.size[1],BLACKNESS)!=0;
@@ -495,9 +722,10 @@ impl SceneRenderer{
 pub(crate) unsafe fn scene_reference_height(text:&str,width:i32,dpi:i32)->Option<i32>{
     // Independent one-off native reference: no SceneFormat, SceneLayout,
     // cache, position list or renderer state participates.
-    let f:IDWriteFactory=DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+    let resources = fonts::Resources::new().ok()?;
+    let f = &resources.factory;
     let size=16.0*dpi.max(96) as f32/96.0*crate::visual_system::text_scale() as f32/100.0;
-    let format=f.CreateTextFormat(w!("Segoe UI"),None,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,w!("ru-RU")).ok()?;
+    let format = resources.body(size, fonts::compact(text)).ok()?;
     let words:Vec<u16>=text.encode_utf16().collect();
     let layout=f.CreateTextLayout(&words,&format,width.max(1) as f32,200000.0).ok()?;
     layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK).ok()?;
@@ -520,7 +748,7 @@ pub unsafe fn draw_emoji_sized(dc:HDC,rect:RECT,emoji:&str,dpi:i32,color:u32,bg:
         if crate::emoji_art::draw(dc,rect,asset,size,None){return true}
     }
     let result=with_factory(|factory| -> Option<_>{
-        let factory=factory?;
+        let factory=&factory?.factory;
         let w=(rect.right-rect.left).max(1);let h=(rect.bottom-rect.top).max(1);
         let mut size=(side as f32*dpi as f32/96.0).min(h as f32*0.8);
         let words:Vec<_>=emoji.encode_utf16().collect();let mut fitted=None;
@@ -533,7 +761,7 @@ pub unsafe fn draw_emoji_sized(dc:HDC,rect:RECT,emoji:&str,dpi:i32,color:u32,bg:
         let layout=fitted?;
         Some(layout)
     });
-    result.is_some_and(|layout|draw_native(dc,&rect,&rect,&layout,&[],&[],color,bg))
+    result.is_some_and(|layout| draw_native(dc,&rect,&rect,Glyphs { layout:&layout, effects:&[], concealed:&[], color,bg,color_font:true }))
 }
 
 #[cfg(test)]
@@ -552,10 +780,47 @@ mod visual_tests{
             eprintln!("cached raster: layout");let layout=Layout::new(dc,text,&fmt,300,96,&Default::default(),false,false);let native=layout.native.as_ref().unwrap();
             let full=RECT{left:19,top:11,right:19+layout.width+3,bottom:11+layout.height+2};let clip=RECT{left:full.left+8,top:full.top+2,right:full.right-3,bottom:full.bottom-1};assert!(clip.right>clip.left&&clip.bottom>clip.top&&full.bottom<140);
             let capture=||{trace("cached GdiFlush begin");GdiFlush();trace("cached GdiFlush end / direct DIB read begin");let pixels=std::slice::from_raw_parts(bits.cast::<u32>(),400*140);(clip.top..clip.bottom).flat_map(|y|(clip.left..clip.right).map(move |x|(y*400+x)as usize)).map(|i|pixels[i]&0x00ff_ffff).collect::<Vec<_>>()};
-            eprintln!("cached raster: direct");assert!(draw_native(dc,&full,&clip,native,&layout.effects,&layout.concealed_effects,0xf5f5f5,0x202020));let direct=capture();trace("cached direct comparison pixels captured");
-            eprintln!("cached raster: miss");assert!(draw_cached(layout.serial,dc,&full,&clip,native,&layout.effects,&layout.concealed_effects,0xf5f5f5,0x202020));let first=capture();trace("cached miss comparison pixels captured");
+            eprintln!("cached raster: direct");assert!(draw_native(dc,&full,&clip,layout.glyphs(native,0xf5f5f5,0x202020)));let direct=capture();trace("cached direct comparison pixels captured");
+            eprintln!("cached raster: miss");assert!(draw_cached(layout.serial,dc,&full,&clip,layout.glyphs(native,0xf5f5f5,0x202020)));let first=capture();trace("cached miss comparison pixels captured");
             let differences=direct.iter().zip(&first).filter(|(a,b)|a!=b).count();assert_eq!(differences,0,"full cached surface must equal direct clipped pixels; first mismatch {:?}",direct.iter().zip(&first).position(|(a,b)|a!=b));
-            eprintln!("cached raster: hit");assert!(draw_cached(layout.serial,dc,&full,&clip,native,&layout.effects,&layout.concealed_effects,0xf5f5f5,0x202020));let warm=capture();trace("cached hit comparison pixels captured");assert_eq!(warm.iter().zip(&first).filter(|(a,b)|a!=b).count(),0);
+            eprintln!("cached raster: hit");assert!(draw_cached(layout.serial,dc,&full,&clip,layout.glyphs(native,0xf5f5f5,0x202020)));let warm=capture();trace("cached hit comparison pixels captured");assert_eq!(warm.iter().zip(&first).filter(|(a,b)|a!=b).count(),0);
+            // Scroll a long paragraph across an actual cache band boundary.
+            // Compare both the cold raster and a shifted warm hit with the
+            // direct clipped renderer, including a partial first/last line.
+            let paragraph = "Пример длинной строки со ссылкой https://example.org и переносом. ".repeat(120);
+            let block = Layout::new(dc, &paragraph, &Value::Null, 330, 96, &Default::default(), false, false);
+            let native = block.native.as_ref().unwrap();
+            let width = block.width + 3;
+            let stride = (1_048_576 / (4 * width)).min(1024);
+            assert!(block.height > stride + 140 && width < 400);
+            let viewport = RECT { left: 10, top: 5, right: width - 5, bottom: 130 };
+            for shift in [72, 39] {
+                let top = shift - stride;
+                let full = RECT { left: 0, top, right: width, bottom: top + block.height + 2 };
+                let pixels = || {
+                    GdiFlush();
+                    let data = std::slice::from_raw_parts(bits.cast::<u32>(), 400 * 140);
+                    (viewport.top..viewport.bottom)
+                        .flat_map(|y| (viewport.left..viewport.right).map(move |x| (y * 400 + x) as usize))
+                        .map(|i| data[i] & 0x00ff_ffff)
+                        .collect::<Vec<_>>()
+                };
+                assert!(draw_native(dc, &full, &viewport, block.glyphs(native, 0xe9e9ee, 0x25252a)));
+                let reference = pixels();
+                PatBlt(dc, 0, 0, 400, 140, BLACKNESS);
+                assert!(draw_cached(block.serial, dc, &full, &viewport, block.glyphs(native, 0xe9e9ee, 0x25252a)));
+                assert_eq!(pixels().iter().zip(reference).filter(|(a, b)| **a != *b).count(), 0);
+                TEXT_RASTERS.with(|slot| {
+                    let cache = slot.borrow();
+                    assert_eq!(cache.rows.iter().filter(|row| row.key.serial == block.serial).count(), 2);
+                    assert!(cache.rows.iter().all(|row| row.bytes <= 1_048_576));
+                });
+            }
+            drop(block);
+            let sprites = Layout::new(dc, "😀 👩‍💻", &Value::Null, 300, 96, &Default::default(), false, false);
+            assert!(!sprites.color_font);
+            let mixed = Layout::new(dc, "אב 😀", &Value::Null, 300, 96, &Default::default(), false, false);
+            assert!(mixed.color_font);
             trace("cached fixture exact assertions complete; drop Layout begin");drop(layout);trace("cached fixture drop Layout end");drop(graphics);trace("cached fixture graphics released");SelectObject(dc,old);trace("cached fixture selected original");DeleteObject(bmp);trace("cached fixture bitmap deleted");DeleteDC(dc);trace("cached fixture DC deleted");ReleaseDC(std::ptr::null_mut(),screen);trace("cached fixture screen released");drop(apartment);trace("cached fixture COM released");
         }
     }

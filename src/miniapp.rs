@@ -6,6 +6,8 @@ use serde_json::{Value,json};
 use windows::{core::{PCWSTR,PWSTR,Interface},Win32::{Foundation::{HWND as Wh,RECT as Wr},System::{Com::*,WinRT::EventRegistrationToken}}};
 use webview2_com::{*,Microsoft::Web::WebView2::Win32::*};
 #[path="miniapp_download.rs"] mod download;
+#[path="miniapp_launch.rs"] mod launch;
+use launch::Failure as LaunchFailure;
 pub const TIMER:usize=crate::timer_ids::MINI_APP;
 const CHECK_TIMER:usize=crate::timer_ids::MINI_APP_WINDOW;
 const REQUEST_CLOSE:u32=WM_APP+16;
@@ -49,14 +51,16 @@ enum Delivery{
     WriteResult(u64,bool),AskWrite(u64,String),PhoneResult(u64,bool),AskPhone(u64,String,bool),
     DownloadResult(u64),AskDownload(u64,download::Spec,String),BeginDownload(u64,download::Spec,std::path::PathBuf),CustomResult(u64,PrivateJson),Theme(Value)
 }
-enum Outcome{Data(String),Inline(crate::bot_social_data::MiniSwitch)}
-enum Event{Closed(std::result::Result<Option<Outcome>,()>),Link(String),External(String),
+struct PrivateData { value:String, document:u64 }
+impl Drop for PrivateData { fn drop(&mut self) { config::wipe(&mut self.value); } }
+enum Outcome{Data(PrivateData),Inline(crate::bot_social_data::MiniSwitch)}
+enum Event{Closed(std::result::Result<Option<Outcome>,LaunchFailure>),Link(String),External(String),
     WriteAccess(u64,u64),WriteDecision(u64,bool),PhoneAccess(u64,u64),PhoneDecision(u64,bool),
     DownloadAccess(u64,u64,download::Spec),DownloadDecision(u64,Option<std::path::PathBuf>),CustomAccess(u64,u64,Custom)
 }
 #[derive(Default)]
 pub struct State(Vec<Session>);
-struct Session{sid:u64,host:String,epoch:Arc<AtomicU64>,permission:Option<Permission>,phone:Option<PhoneRequest>,phone_unknown:bool,phone_shared_epoch:Option<u64>,download:Option<DownloadRequest>,custom:std::collections::BTreeMap<u64,CustomWait>,custom_rate:std::collections::VecDeque<std::time::Instant>,delivery:mpsc::SyncSender<Delivery>,theme:Value,stop:Arc<AtomicBool>,active:Arc<AtomicBool>,events:mpsc::Receiver<Event>,profile:profiles::Profile,chat:i64,topic:i32,launch:i64,bot:i64,label:String}
+struct Session{sid:u64,account_epoch:u64,host:String,epoch:Arc<AtomicU64>,permission:Option<Permission>,phone:Option<PhoneRequest>,phone_unknown:bool,phone_shared_epoch:Option<u64>,download:Option<DownloadRequest>,custom:std::collections::BTreeMap<u64,CustomWait>,custom_rate:std::collections::VecDeque<std::time::Instant>,delivery:mpsc::SyncSender<Delivery>,theme:Value,stop:Arc<AtomicBool>,active:Arc<AtomicBool>,events:mpsc::Receiver<Event>,profile:profiles::Profile,chat:i64,topic:i32,launch:i64,bot:i64,label:String}
 impl Drop for Session{fn drop(&mut self){self.stop.store(true,Ordering::Relaxed);}}
 use crate::fix_data::mini_origin as origin;
 const BRIDGE:&str=r#"(()=>{if(window.top!==window)return;
@@ -181,63 +185,43 @@ unsafe fn enter_fullscreen(hwnd:HWND)->Option<Fullscreen>{
  let mut actual:RECT=zeroed();if !ok||GetWindowRect(hwnd,&mut actual)==0||actual.left!=rect.left||actual.top!=rect.top||actual.right!=rect.right||actual.bottom!=rect.bottom{leave_fullscreen(hwnd,&prior);return None}Some(prior)
 }
 unsafe fn leave_fullscreen(hwnd:HWND,s:&Fullscreen)->bool{SetLastError(0);let r=SetWindowLongPtrW(hwnd,GWL_STYLE,s.style);if r==0&&GetLastError()!=0{return false}SetWindowPos(hwnd,null_mut(),0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE)!=0&&SetWindowPlacement(hwnd,&s.placement)!=0}
-unsafe fn run(url:String,host:String,dir:std::path::PathBuf,stop:Arc<AtomicBool>,allow_data:bool,allow_inline:bool,events:mpsc::SyncSender<Event>,reply:mpsc::Receiver<Delivery>,initial_theme:Value,document_epoch:Arc<AtomicU64>)->std::result::Result<Option<Outcome>,()>{
-    let _=CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok().map_err(|_|())?;
+unsafe fn run(url:String,host:String,dir:std::path::PathBuf,stop:Arc<AtomicBool>,allow_data:bool,allow_inline:bool,events:mpsc::SyncSender<Event>,reply:mpsc::Receiver<Delivery>,initial_theme:Value,document_epoch:Arc<AtomicU64>)->std::result::Result<Option<Outcome>,LaunchFailure>{
+    let _=CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok().map_err(|_|LaunchFailure::Initialize)?;
     struct Com;impl Drop for Com{fn drop(&mut self){unsafe{CoUninitialize();}}}let _com=Com;
     let instance=GetModuleHandleW(null());let cls=w!("HadalMiniAppWindow");
     let wc=WNDCLASSW{lpfnWndProc:Some(wnd),hInstance:instance,lpszClassName:cls,hCursor:LoadCursorW(null_mut(),IDC_ARROW),hbrBackground:GetStockObject(BLACK_BRUSH)as HBRUSH,..zeroed()};RegisterClassW(&wc);
-    let title=accounts::wide(&format!("Hadal · Mini App · {host}"));let hwnd=CreateWindowExW(0,cls,title.as_ptr(),WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,540,760,null_mut(),null_mut(),instance,null());if hwnd.is_null(){return Err(())}
+    let title=accounts::wide(&format!("Hadal · Mini App · {host}"));let hwnd=CreateWindowExW(0,cls,title.as_ptr(),WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,540,760,null_mut(),null_mut(),instance,null());if hwnd.is_null(){return Err(LaunchFailure::Initialize)}
     struct Frame(HWND);impl Drop for Frame{fn drop(&mut self){unsafe{if IsWindow(self.0)!=0{DestroyWindow(self.0);}}}}let _frame=Frame(hwnd);
     let safety=CreateWindowExW(0,w!("STATIC"),title.as_ptr(),WS_CHILD,0,0,0,0,hwnd,null_mut(),instance,null());
     let exit=CreateWindowExW(0,w!("BUTTON"),w!("Выйти из полноэкранного (Esc)"),WS_CHILD|WS_TABSTOP|BS_PUSHBUTTON as u32,0,0,0,0,hwnd,EXIT_FULLSCREEN as HMENU,instance,null());
     let download_status=CreateWindowExW(0,w!("STATIC"),null(),WS_CHILD|0x000c|0x4000,0,0,0,0,hwnd,null_mut(),instance,null());
     let download_cancel=CreateWindowExW(0,w!("BUTTON"),w!("Отменить все"),WS_CHILD|WS_TABSTOP|BS_PUSHBUTTON as u32,0,0,0,0,hwnd,CANCEL_DOWNLOAD as HMENU,instance,null());
-    if safety.is_null()||exit.is_null()||download_status.is_null()||download_cancel.is_null(){return Err(())}for h in [safety,exit,download_status,download_cancel]{SendMessageW(h,WM_SETFONT,GetStockObject(DEFAULT_GUI_FONT)as usize,1);}
-    let parent=Wh(hwnd);let user=accounts::wide(dir.to_str().ok_or(())?);
-    // Load the small SDK loader only on Mini App launch, from the actual
-    // executable directory. The regular messenger doesn't depend on it.
-    let loader_path=std::env::current_exe().map_err(|_|())?.with_file_name("WebView2Loader.dll");
-    use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
-    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT,FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ};
-    let locks=crate::tgs_worker::lock_dirs(loader_path.parent().ok_or(())?).ok_or(())?;
-    let mut file=std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&loader_path).map_err(|_|())?;
-    let meta=file.metadata().map_err(|_|())?;
-    if !meta.is_file()||meta.len()!=165968||meta.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT!=0{return Err(())}
-    let digest=crate::tgs_worker::hash(&mut file).ok_or(())?.iter().map(|b|format!("{b:02x}")).collect::<String>();
-    if digest!=include_str!("../native/WebView2Loader.sha256").trim(){return Err(())}
-    let module=windows_sys::Win32::System::LibraryLoader::LoadLibraryExW(accounts::wide(loader_path.to_str().ok_or(())?).as_ptr(),null_mut(),windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if module.is_null(){return Err(())}
-    drop(file);drop(locks);
-    struct Loader(HMODULE);impl Drop for Loader{fn drop(&mut self){unsafe{FreeLibrary(self.0);}}}let _loader=Loader(module);
-    type Create=unsafe extern "system" fn(PCWSTR,PCWSTR,*mut std::ffi::c_void,*mut std::ffi::c_void)->windows::core::HRESULT;
-    let symbol=windows_sys::Win32::System::LibraryLoader::GetProcAddress(module,b"CreateCoreWebView2EnvironmentWithOptions\0".as_ptr()).ok_or(())?;
-    let create:Create=std::mem::transmute(symbol);
-    let (tx,rx)=mpsc::channel();
-    CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(Box::new(move|h|create(PCWSTR::null(),PCWSTR(user.as_ptr()),null_mut(),h.as_raw()).ok().map_err(webview2_com::Error::from)),Box::new(move|e,env|{e?;let _=tx.send(env);Ok(())})).map_err(|_|())?;
-    let env=rx.recv().map_err(|_|())?.ok_or(())?;
+    if safety.is_null()||exit.is_null()||download_status.is_null()||download_cancel.is_null(){return Err(LaunchFailure::Initialize)}for h in [safety,exit,download_status,download_cancel]{SendMessageW(h,WM_SETFONT,GetStockObject(DEFAULT_GUI_FONT)as usize,1);}
+    let parent=Wh(hwnd);
+    let (_loader,env)=launch::Loader::environment(&dir)?;
     if stop.load(Ordering::Relaxed){return Ok(None)}
     let (tx,rx)=mpsc::channel();
-    CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(Box::new(move|h|env.CreateCoreWebView2Controller(parent,&h).map_err(webview2_com::Error::from)),Box::new(move|e,controller|{e?;let _=tx.send(controller);Ok(())})).map_err(|_|())?;
-    let controller=rx.recv().map_err(|_|())?.ok_or(())?;
+    CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(Box::new(move|h|env.CreateCoreWebView2Controller(parent,&h).map_err(webview2_com::Error::from)),Box::new(move|e,controller|{e?;let _=tx.send(controller);Ok(())})).map_err(|_|LaunchFailure::Initialize)?;
+    let controller=rx.recv().map_err(|_|LaunchFailure::Initialize)?.ok_or(LaunchFailure::Initialize)?;
     struct Ctrl(ICoreWebView2Controller);impl Drop for Ctrl{fn drop(&mut self){unsafe{let _=self.0.Close();}}}let _ctrl=Ctrl(controller.clone());
-    let web=controller.CoreWebView2().map_err(|_|())?;
-    let settings=web.Settings().map_err(|_|())?;settings.SetAreDevToolsEnabled(false).map_err(|_|())?;settings.SetAreHostObjectsAllowed(false).map_err(|_|())?;settings.SetAreDefaultContextMenusEnabled(false).map_err(|_|())?;settings.SetIsWebMessageEnabled(true).map_err(|_|())?;
+    let web=controller.CoreWebView2().map_err(|_|LaunchFailure::Initialize)?;
+    let settings=web.Settings().map_err(|_|LaunchFailure::Initialize)?;settings.SetAreDevToolsEnabled(false).map_err(|_|LaunchFailure::Initialize)?;settings.SetAreHostObjectsAllowed(false).map_err(|_|LaunchFailure::Initialize)?;settings.SetAreDefaultContextMenusEnabled(false).map_err(|_|LaunchFailure::Initialize)?;settings.SetIsWebMessageEnabled(true).map_err(|_|LaunchFailure::Initialize)?;
     let mut tok=EventRegistrationToken::default();let permitted=host.clone();let nav_epoch=document_epoch.clone();
-    web.add_NavigationStarting(&NavigationStartingEventHandler::create(Box::new(move|_,args|{if let Some(a)=args{let uri=text_param(|p|a.Uri(p));if origin(&uri).as_deref()!=Some(&permitted){a.SetCancel(true)?;}else{nav_epoch.fetch_add(1,Ordering::AcqRel);}}Ok(())})),&mut tok).map_err(|_|())?;
+    web.add_NavigationStarting(&NavigationStartingEventHandler::create(Box::new(move|_,args|{if let Some(a)=args{let uri=text_param(|p|a.Uri(p));if origin(&uri).as_deref()!=Some(&permitted){a.SetCancel(true)?;}else{nav_epoch.fetch_add(1,Ordering::AcqRel);}}Ok(())})),&mut tok).map_err(|_|LaunchFailure::Initialize)?;
     // Registration is mandatory: a custom scheme must not bypass the
     // bridge's explicit native confirmation by requesting an OS handler.
-    let w18=web.cast::<ICoreWebView2_18>().map_err(|_|())?;
-    w18.add_LaunchingExternalUriScheme(&LaunchingExternalUriSchemeEventHandler::create(Box::new(|_,args|{if let Some(a)=args{a.SetCancel(true)?;}Ok(())})),&mut tok).map_err(|_|())?;
+    let w18=web.cast::<ICoreWebView2_18>().map_err(|_|LaunchFailure::UpdateRuntime)?;
+    w18.add_LaunchingExternalUriScheme(&LaunchingExternalUriSchemeEventHandler::create(Box::new(|_,args|{if let Some(a)=args{a.SetCancel(true)?;}Ok(())})),&mut tok).map_err(|_|LaunchFailure::Initialize)?;
     let frame_origin=host.clone();
     web.add_FrameNavigationStarting(&NavigationStartingEventHandler::create(Box::new(move|_,args|{if let Some(a)=args{
         let uri=text_param(|p|a.Uri(p));if origin(&uri).as_deref()!=Some(&frame_origin){a.SetCancel(true)?;}
-    }Ok(())})),&mut tok).map_err(|_|())?;
-    web.add_NewWindowRequested(&NewWindowRequestedEventHandler::create(Box::new(|_,args|{if let Some(a)=args{a.SetHandled(true)?;}Ok(())})),&mut tok).map_err(|_|())?;
-    web.add_PermissionRequested(&PermissionRequestedEventHandler::create(Box::new(|_,args|{if let Some(a)=args{a.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;}Ok(())})),&mut tok).map_err(|_|())?;
-    let w4=web.cast::<ICoreWebView2_4>().map_err(|_|())?;
-    w4.add_DownloadStarting(&DownloadStartingEventHandler::create(Box::new(|_,args|{if let Some(a)=args{a.SetCancel(true)?;}Ok(())})),&mut tok).map_err(|_|())?;
+    }Ok(())})),&mut tok).map_err(|_|LaunchFailure::Initialize)?;
+    web.add_NewWindowRequested(&NewWindowRequestedEventHandler::create(Box::new(|_,args|{if let Some(a)=args{a.SetHandled(true)?;}Ok(())})),&mut tok).map_err(|_|LaunchFailure::Initialize)?;
+    web.add_PermissionRequested(&PermissionRequestedEventHandler::create(Box::new(|_,args|{if let Some(a)=args{a.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;}Ok(())})),&mut tok).map_err(|_|LaunchFailure::Initialize)?;
+    let w4=web.cast::<ICoreWebView2_4>().map_err(|_|LaunchFailure::UpdateRuntime)?;
+    w4.add_DownloadStarting(&DownloadStartingEventHandler::create(Box::new(|_,args|{if let Some(a)=args{a.SetCancel(true)?;}Ok(())})),&mut tok).map_err(|_|LaunchFailure::Initialize)?;
     let fullscreen_flag=std::rc::Rc::new(Cell::new(false));let key_flag=fullscreen_flag.clone();let full_pending=std::rc::Rc::new(Cell::new(false));let full_cb=full_pending.clone();let full_denied=std::rc::Rc::new(Cell::new(false));let denied_cb=full_denied.clone();
-    controller.add_AcceleratorKeyPressed(&AcceleratorKeyPressedEventHandler::create(Box::new(move|_,args|{if let Some(a)=args{let mut key=0;let mut kind=COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;a.VirtualKey(&mut key)?;a.KeyEventKind(&mut kind)?;if key_flag.get()&&key==27&&kind==COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN{a.SetHandled(true)?;PostMessageW(hwnd,FULLSCREEN,0,0);}}Ok(())})),&mut tok).map_err(|_|())?;
+    controller.add_AcceleratorKeyPressed(&AcceleratorKeyPressedEventHandler::create(Box::new(move|_,args|{if let Some(a)=args{let mut key=0;let mut kind=COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;a.VirtualKey(&mut key)?;a.KeyEventKind(&mut kind)?;if key_flag.get()&&key==27&&kind==COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN{a.SetHandled(true)?;PostMessageW(hwnd,FULLSCREEN,0,0);}}Ok(())})),&mut tok).map_err(|_|LaunchFailure::Initialize)?;
     let pending_permission=std::rc::Rc::new(Cell::new(None::<PendingUi>));let permission_cb=pending_permission.clone();
     let pending_phone=std::rc::Rc::new(Cell::new(None::<PendingUi>));let phone_cb=pending_phone.clone();
     let pending_download=std::rc::Rc::new(Cell::new(None::<PendingUi>));let download_cb=pending_download.clone();
@@ -272,7 +256,7 @@ unsafe fn run(url:String,host:String,dir:std::path::PathBuf,stop:Arc<AtomicBool>
             },
             Some("web_app_close")=>{PostMessageW(hwnd,REQUEST_CLOSE,1,0);},
             Some("web_app_data_send") if allow_data=>{if let Some(s)=v["data"]["data"].as_str().filter(|v|!v.is_empty()&&v.len()<=4096){
-                let mut out=result.borrow_mut();if out.is_none(){*out=Some(Outcome::Data(s.to_owned()));PostMessageW(hwnd,REQUEST_CLOSE,1,0);}
+                let mut out=result.borrow_mut();if out.is_none(){*out=Some(Outcome::Data(PrivateData{value:s.to_owned(),document:request_epoch.load(Ordering::Acquire)}));PostMessageW(hwnd,REQUEST_CLOSE,1,0);}
             }},
             Some("web_app_switch_inline_query") if allow_inline=>{if let Some(request)=crate::bot_social_data::mini_switch(&v["data"]){let mut out=result.borrow_mut();if out.is_none(){*out=Some(Outcome::Inline(request));PostMessageW(hwnd,REQUEST_CLOSE,1,0);}}},
             Some("web_app_open_tg_link") if permission_cb.get().is_none()&&phone_cb.get().is_none()&&download_cb.get().is_none()&&!link_busy_cb.get()=>{if let Some(link)=crate::bot_social_data::mini_tg_url(&v["data"]){link_busy_cb.set(true);*link_cb.borrow_mut()=Some((link,false));PostMessageW(hwnd,TG_LINK,0,0);}},
@@ -282,14 +266,14 @@ unsafe fn run(url:String,host:String,dir:std::path::PathBuf,stop:Arc<AtomicBool>
             _=>{}
         }config::clear_value(&mut v);}
         config::wipe(&mut raw);
-    }Ok(())})),&mut tok).map_err(|_|())?;
+    }Ok(())})),&mut tok).map_err(|_|LaunchFailure::Initialize)?;
     let w=web.clone();let script=BRIDGE.replace("__HADAL_THEME__",&initial_theme.to_string());
-    AddScriptToExecuteOnDocumentCreatedCompletedHandler::wait_for_async_operation(Box::new(move|h|w.AddScriptToExecuteOnDocumentCreated(PCWSTR(accounts::wide(&script).as_ptr()),&h).map_err(webview2_com::Error::from)),Box::new(|e,_|e)).map_err(|_|())?;
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler::wait_for_async_operation(Box::new(move|h|w.AddScriptToExecuteOnDocumentCreated(PCWSTR(accounts::wide(&script).as_ptr()),&h).map_err(webview2_com::Error::from)),Box::new(|e,_|e)).map_err(|_|LaunchFailure::Initialize)?;
     if stop.load(Ordering::Relaxed){return Ok(None)}
     let download_bar=Cell::new(false);let last_bounds=Cell::new(None);let resize=||{let mut rect:RECT=zeroed();GetClientRect(hwnd,&mut rect);let dpi=windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96)as i32;let top=if fullscreen_flag.get(){crate::gdi::scale(34,dpi)}else{0};let bottom=if download_bar.get(){crate::gdi::scale(34,dpi)}else{0};let stamp=(rect.right,rect.bottom,top,bottom,dpi,download_running.get());if last_bounds.get()==Some(stamp){return}last_bounds.set(Some(stamp));let width=crate::gdi::scale(230,dpi).min(rect.right/2).max(1);if top>0{MoveWindow(safety,8,2,(rect.right-width-18).max(1),top-4,1);MoveWindow(exit,rect.right-width-4,2,width,top-4,1);}ShowWindow(safety,if top>0{SW_SHOWNA}else{SW_HIDE});ShowWindow(exit,if top>0{SW_SHOWNA}else{SW_HIDE});if bottom>0{let width=crate::gdi::scale(100,dpi).min(rect.right/3).max(1);MoveWindow(download_status,6,rect.bottom-bottom+4,(rect.right-width-18).max(1),bottom-8,1);MoveWindow(download_cancel,rect.right-width-4,rect.bottom-bottom+2,width,bottom-4,1);}
     ShowWindow(download_status,if bottom>0{SW_SHOWNA}else{SW_HIDE});ShowWindow(download_cancel,if bottom>0&&download_running.get(){SW_SHOWNA}else{SW_HIDE});let _=controller.SetBounds(Wr{left:0,top,right:rect.right,bottom:(rect.bottom-bottom).max(top)});};
-    resize();controller.SetIsVisible(true).map_err(|_|())?;web.Navigate(PCWSTR(accounts::wide(&url).as_ptr())).map_err(|_|())?;
-    if SetTimer(hwnd,CHECK_TIMER,250,None)==0{return Err(())}ShowWindow(hwnd,SW_SHOWNORMAL);
+    resize();controller.SetIsVisible(true).map_err(|_|LaunchFailure::Initialize)?;web.Navigate(PCWSTR(accounts::wide(&url).as_ptr())).map_err(|_|LaunchFailure::Initialize)?;
+    if SetTimer(hwnd,CHECK_TIMER,250,None)==0{return Err(LaunchFailure::Initialize)}ShowWindow(hwnd,SW_SHOWNORMAL);
     let mut jobs:Vec<download::Job>=Vec::new();let mut done_queue=std::collections::VecDeque::new();let mut download_done:Option<std::time::Instant>=None;let mut last_download_label=String::new();let current=|p:&Cell<Option<PendingUi>>,id|p.get().is_some_and(|(request,_,epoch)|request==id&&epoch==document_epoch.load(Ordering::Acquire));
     let mut fullscreen:Option<Fullscreen>=None;let mut msg:MSG=zeroed();while GetMessageW(&mut msg,null_mut(),0,0)>0{
         if stop.load(Ordering::Relaxed){break}
@@ -330,7 +314,7 @@ unsafe fn run(url:String,host:String,dir:std::path::PathBuf,stop:Arc<AtomicBool>
             WM_SIZE=>{resize();continue},
             WM_COMMAND if (msg.wParam&0xffff)==CANCEL_DOWNLOAD as usize=>{for j in &jobs{j.cancel.store(true,Ordering::Release);}continue},
             WM_COMMAND if (msg.wParam&0xffff)==EXIT_FULLSCREEN as usize=>{PostMessageW(hwnd,FULLSCREEN,0,0);continue},
-            FULLSCREEN=>{if msg.wParam==0{if let Some(old)=fullscreen.take(){if !leave_fullscreen(hwnd,&old){return Err(())}}fullscreen_flag.set(false);resize();receive(&web,"fullscreen_changed",&json!({"is_fullscreen":false}));}
+            FULLSCREEN=>{if msg.wParam==0{if let Some(old)=fullscreen.take(){if !leave_fullscreen(hwnd,&old){return Err(LaunchFailure::Initialize)}}fullscreen_flag.set(false);resize();receive(&web,"fullscreen_changed",&json!({"is_fullscreen":false}));}
                 else if fullscreen.is_some(){receive(&web,"fullscreen_failed",&json!({"error":"ALREADY_FULLSCREEN"}));}
                 else{let buttons=[("yes".into(),"На весь экран".into()),("no".into(),"Оставить окно".into())];if native_popup(hwnd,"Полноэкранный Mini App?",&host,&buttons,&stop).as_deref()==Some("yes")&&!stop.load(Ordering::Relaxed){fullscreen=enter_fullscreen(hwnd);}if fullscreen.is_some(){fullscreen_flag.set(true);resize();receive(&web,"fullscreen_changed",&json!({"is_fullscreen":true,"blur_enabled":false}));}else{full_denied.set(true);receive(&web,"fullscreen_failed",&json!({"error":"UNSUPPORTED"}));}}full_pending.set(false);continue},
             REQUEST_CLOSE=>{
@@ -366,7 +350,48 @@ fn phone_message(v:&Value,chat:i64,me:i64)->bool{
     live::number(&v["chat_id"])==chat&&live::number(&v["id"])>0&&v["is_outgoing"]==true&&v["content"]["@type"]=="messageContact"&&live::number(&v["content"]["contact"]["user_id"])==me
 }
 fn permission_extra(op:&str,sid:u64,req:u64,bot:i64,step:&str)->Value{json!({"op":op,"session":sid,"request":req,"bot":bot,"step":step})}
+fn result_details(bot:i64, name:Option<&str>, host:&str, bytes:usize) -> String {
+    let name = notice_data::safe_text(name.unwrap_or_default(),60).replace(['\u{2028}','\u{2029}']," ");
+    let title = match name.trim() {
+        "" => format!("ID бота · {bot}"),
+        text => format!("Бот · {text}\nID бота · {bot}"),
+    };
+    let units = match (bytes % 100,bytes % 10) {
+        (11..=14,_) => "байт",
+        (_,1) => "байт",
+        (_,2..=4) => "байта",
+        _ => "байт",
+    };
+    let domain = host.strip_prefix("https://").unwrap_or(host);
+    format!("{title}\nСайт · {domain}\nОбъём данных · {bytes} {units}\n\nTelegram передаст этому боту результат работы мини-приложения.")
+}
 impl App{
+    /// The WebView is already closed when it returns a keyboard result. Bind
+    /// the review to the original document, account, chat and forum topic.
+    unsafe fn miniapp_result(&self,s:&Session,mut data:PrivateData,confirm:impl FnOnce(&str,&dyn Fn()->bool)->bool) {
+        let bytes = data.value.len();
+        if !(1..=4096).contains(&bytes) || s.launch != 0 || s.bot <= 0 || s.label.is_empty() ||
+            origin(&s.host).as_deref() != Some(s.host.as_str()) { return; }
+        let allowed = || {
+            let m = self.model.borrow();
+            !self.locked.get() && !m.stream && !m.demo && !m.bot && m.ready && m.me > 0 &&
+                m.current_id() == Some(s.chat) && self.current_topic() == s.topic &&
+                self.account_ui.session_epoch() == s.account_epoch && self.profile().as_ref() == Some(&s.profile) &&
+                !s.stop.load(Ordering::Acquire) && data.document == s.epoch.load(Ordering::Acquire)
+        };
+        if !allowed() { return; }
+        let details = {
+            let m = self.model.borrow();
+            let name = m.users.get(&s.bot).filter(|_|m.bot_users.contains(&s.bot)).map(String::as_str);
+            result_details(s.bot,name,&s.host,bytes)
+        };
+        if !confirm(&details,&allowed) || !allowed() { return; }
+        let mut command = json!({"@type":"sendWebAppData","bot_user_id":s.bot,"button_text":s.label,
+            "@extra":{"op":"miniapp_data","chat":s.chat,"topic":s.topic}});
+        command["data"] = Value::String(std::mem::take(&mut data.value));
+        if !self.send(command) { self.alert("Данные мини-приложения не отправлены. Проверь подключение к Telegram."); }
+    }
+
     pub fn miniapp_stop(&self){
         let launches=if let Ok(mut state)=self.miniapp.try_borrow_mut(){state.0.iter_mut().filter_map(|s|{s.stop.store(true,Ordering::Relaxed);let launch=std::mem::take(&mut s.launch);(launch!=0).then_some(launch)}).collect::<Vec<_>>()}else{Vec::new()};
         for launch in launches{self.send(json!({"@type":"closeWebApp","web_app_launch_id":launch.to_string()}));}
@@ -382,7 +407,7 @@ impl App{
         let dir=std::env::temp_dir().join(format!("Hadal-WebView-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
         if std::thread::Builder::new().name("hadal-miniapp".into()).spawn(move||{let result=unsafe{run(url,host,dir.clone(),thread_stop,allow_data,allow_inline,tx.clone(),reply,initial_theme,thread_epoch)};thread_active.store(false,Ordering::Release);let _=tx.send(Event::Closed(result));for _ in 0..8{if std::fs::remove_dir_all(&dir).is_ok()||!dir.exists(){break}std::thread::sleep(Duration::from_millis(250));}}).is_err(){return false}
         if SetTimer(self.hwnd,TIMER,500,None)==0{stop.store(true,Ordering::Relaxed);return false}
-        self.miniapp.borrow_mut().0.push(Session{sid,host:session_host,epoch,permission:None,phone:None,phone_unknown:false,phone_shared_epoch:None,download:None,custom:Default::default(),custom_rate:Default::default(),delivery,theme,stop,active,events:rx,profile,chat,topic:self.current_topic(),launch,bot,label:label.to_owned()});true
+        self.miniapp.borrow_mut().0.push(Session{sid,account_epoch:self.account_ui.session_epoch(),host:session_host,epoch,permission:None,phone:None,phone_unknown:false,phone_shared_epoch:None,download:None,custom:Default::default(),custom_rate:Default::default(),delivery,theme,stop,active,events:rx,profile,chat,topic:self.current_topic(),launch,bot,label:label.to_owned()});true
     }
     fn finish_mini_write(&self,sid:u64,request:u64,allowed:bool){if let Some(s)=self.miniapp.borrow_mut().0.iter_mut().find(|s|s.sid==sid&&s.permission.as_ref().is_some_and(|p|p.request==request)){s.permission=None;let _=s.delivery.try_send(Delivery::WriteResult(request,allowed));}}
     fn miniapp_sensitive_valid(&self,s:&Session)->bool{
@@ -474,7 +499,7 @@ impl App{
     pub unsafe fn miniapp_tick(&self){
         let mut state=self.miniapp.borrow_mut();if state.0.is_empty(){KillTimer(self.hwnd,TIMER);return}
         let profile=self.profile();let theme=js_theme();let stream=self.model.borrow().stream;for s in &mut state.0{
-            if self.locked.get()||stream||profile.as_ref()!=Some(&s.profile){s.stop.store(true,Ordering::Release);}
+            if self.locked.get()||stream||profile.as_ref()!=Some(&s.profile)||self.account_ui.session_epoch()!=s.account_epoch{s.stop.store(true,Ordering::Release);}
             if s.theme!=theme&&s.delivery.try_send(Delivery::Theme(theme.clone())).is_ok(){s.theme=theme.clone();}
             let epoch=s.epoch.load(Ordering::Acquire);let now=std::time::Instant::now();
             let expired=s.custom.iter().filter(|(_,p)|p.epoch!=epoch||now>=p.until).map(|(id,_)|*id).collect::<Vec<_>>();for id in expired{if let Some(p)=s.custom.remove(&id){if p.epoch==epoch{let _=s.delivery.try_send(Delivery::CustomResult(id,PrivateJson(json!({"req_id":p.req_id,"error":"TIMEOUT"}))));}}}
@@ -485,7 +510,7 @@ impl App{
             if s.download.as_ref().is_some_and(|p|now>=p.until||p.epoch!=epoch){if let Some(p)=s.download.take(){let _=s.delivery.try_send(Delivery::DownloadResult(p.request));}}
         }
         if self.busy.get()&&!self.locked.get(){return}
-        let Some((i,event))=state.0.iter().enumerate().find_map(|(i,s)|match s.events.try_recv(){Ok(v)=>Some((i,v)),Err(mpsc::TryRecvError::Disconnected)=>Some((i,Event::Closed(Err(())))),Err(mpsc::TryRecvError::Empty)=>None})else{return};
+        let Some((i,event))=state.0.iter().enumerate().find_map(|(i,s)|match s.events.try_recv(){Ok(v)=>Some((i,v)),Err(mpsc::TryRecvError::Disconnected)=>Some((i,Event::Closed(Err(LaunchFailure::Initialize)))),Err(mpsc::TryRecvError::Empty)=>None})else{return};
         let s=&state.0[i];let valid=self.profile().as_ref()==Some(&s.profile)&&!self.locked.get()&&!s.stop.load(Ordering::Relaxed);
         let link_valid=valid&&s.active.load(Ordering::Acquire);
         let original=valid&&self.model.borrow().current_id().unwrap_or_default()==s.chat&&self.current_topic()==s.topic;
@@ -534,11 +559,19 @@ impl App{
         if s.launch!=0{self.send(json!({"@type":"closeWebApp","web_app_launch_id":s.launch.to_string()}));}
         if self.locked.get(){return}
         match result{
-            Err(())=>self.alert("Не удалось запустить встроенное Mini App. Проверьте наличие Microsoft Edge WebView2 Runtime. Внешний браузер не открывался."),
-            Ok(Some(Outcome::Data(data))) if original&&self.approve("Отправить данные боту?","Mini App запросило передачу результата в Telegram.","Отправить")=>{
-                if self.profile().as_ref()==Some(&s.profile)&&self.model.borrow().current_id().unwrap_or_default()==s.chat&&self.current_topic()==s.topic&&!self.locked.get(){
-                    if !self.send(json!({"@type":"sendWebAppData","bot_user_id":s.bot,"button_text":s.label,"data":data,"@extra":{"op":"miniapp_data","chat":s.chat,"topic":s.topic}})){self.alert("Данные Mini App не отправлены: Telegram недоступен.");}
-                }
+            Err(issue) if valid => {
+                let (title,details) = issue.explanation();
+                self.busy.set(true);
+                modal::notice(self.hwnd,title,details);
+                self.busy.set(self.locked.get());
+            },
+            Ok(Some(Outcome::Data(data))) if original => {
+                self.miniapp_result(&s,data,|details,allowed| {
+                    self.busy.set(true);
+                    let approved = modal::guarded_confirm(self.hwnd,"Отправить данные боту?",details,"Отправить",allowed);
+                    self.busy.set(self.locked.get());
+                    approved
+                });
             },
             Ok(Some(Outcome::Inline(request))) if valid=>{
                 ShowWindow(self.hwnd,SW_RESTORE);SetForegroundWindow(self.hwnd);
@@ -557,6 +590,90 @@ impl App{
 #[cfg(test)]
 mod sensitive_tests{
  use super::*;
+ #[test]
+ fn keyboard_data_prompt_is_bound_to_sender_origin_and_document() { unsafe {
+    let _apartment = accessibility::Apartment::new();
+    let _graphics = rich_layout::ThreadGraphics;
+    let app = create().unwrap();
+    assert_eq!(IsWindowVisible(app.hwnd),0);
+    let (session,commands,_events) = network::memory_session();
+    app.session.replace(Some(session));
+    {
+        let mut m = app.model.borrow_mut();
+        m.ready = true;
+        m.me = 99;
+        m.stream = false;
+        m.bot = false;
+        m.demo = false;
+        m.active = 0;
+        m.chats = vec![model::Chat {
+            real:Some(dialogs::Dialog { id:4321, title:"Тест".into(),kind:"private".into(),unread:0,
+                preview:String::new(), date:0,order:1,can_send:true }),
+            ..Default::default()
+        }];
+        m.users.insert(4321,"Тестовый бот".into());
+        m.bot_users.insert(4321);
+    }
+    let (_tx,events) = mpsc::sync_channel(1);
+    let (delivery,_rx) = mpsc::sync_channel(1);
+    let mut session = Session {
+        sid:13,account_epoch:app.account_ui.session_epoch(),
+        host:origin("https://alpha.example:443/a?secret=test#fixture").unwrap(),
+        epoch:Arc::new(AtomicU64::new(2)),permission:None,phone:None,phone_unknown:false,
+        phone_shared_epoch:None,download:None,custom:Default::default(),custom_rate:Default::default(),
+        delivery,theme:Value::Null,stop:Arc::new(AtomicBool::new(false)),active:Arc::new(AtomicBool::new(false)),
+        events,profile:app.profile().unwrap(),chat:4321,topic:0,launch:0,bot:4321,label:"Test Button".into()
+    };
+    let payload = || PrivateData{value:"aβ●".into(),document:2};
+    let shown = Cell::new(0);
+    app.miniapp_result(&session,payload(),|details,allowed| {
+        shown.set(shown.get()+1);
+        assert!(allowed() && commands.try_recv().is_err());
+        assert!(details.contains("Тестовый бот") && details.contains("4321"));
+        assert!(details.contains("alpha.example") && details.contains("6 байт"));
+        assert!(!details.contains("aβ●") && !details.contains("secret") && !details.contains("Test Button"));
+        false
+    });
+    assert_eq!(shown.get(),1);
+    assert!(commands.try_recv().is_err());
+    session.host = "https://beta.example:8443".into();
+    session.bot = 6543;
+    for mode in 0..=4 {
+        app.miniapp_result(&session,payload(),|details,allowed| {
+            assert!(allowed() && details.contains("beta.example:8443") && details.contains("6543"));
+            assert!(!details.contains("alpha.example") && !details.contains("Тестовый бот"));
+            match mode {
+                0 => app.locked.set(true),
+                1 => app.model.borrow_mut().stream = true,
+                2 => app.model.borrow_mut().chats[0].forum.active = 42,
+                3 => session.epoch.store(3,Ordering::Release),
+                _ => app.model.borrow_mut().active = model::NONE,
+            }
+            assert!(!allowed());
+            shown.set(shown.get()+1);
+            true
+        });
+        assert!(commands.try_recv().is_err());
+        app.locked.set(false);
+        app.model.borrow_mut().stream = false;
+        app.model.borrow_mut().active = 0;
+        app.model.borrow_mut().chats[0].forum.active = 0;
+        session.epoch.store(2,Ordering::Release);
+    }
+    assert_eq!(shown.get(),6);
+    session.account_epoch = session.account_epoch.wrapping_add(1);
+    app.miniapp_result(&session,payload(),|_,_|panic!("outdated account prompted"));
+    session.account_epoch = app.account_ui.session_epoch();
+    app.miniapp_result(&session,payload(),|_,allowed| allowed());
+    let sent = commands.try_recv().unwrap();
+    assert_eq!(sent["@type"],"sendWebAppData");
+    assert_eq!(sent["bot_user_id"],6543);
+    assert_eq!(sent["data"],"aβ●");
+    assert_eq!(sent["button_text"],"Test Button");
+    assert!(commands.try_recv().is_err());
+    app.session.borrow_mut().take();
+    DestroyWindow(app.hwnd);
+ }}
  #[test]fn phone_payload_is_only_exact_authenticated_self(){
     let me=json!({"@type":"user","id":17,"type":{"@type":"userTypeRegular"},"phone_number":"+1234567890","first_name":"Тест","last_name":"Профиль"});
     let content=phone_content(&me,17).unwrap();
@@ -591,7 +708,7 @@ mod sensitive_tests{
     assert_eq!(IsWindowVisible(a.hwnd),0);let (session,commands,_events)=network::memory_session();a.session.replace(Some(session));
     {let mut m=a.model.borrow_mut();m.ready=true;m.me=111;m.stream=false;m.bot=false;m.demo=false;}
     let profile=a.profile().unwrap();let (events,source)=mpsc::sync_channel(16);let (delivery,replies)=mpsc::sync_channel(16);
-    let doc=Arc::new(AtomicU64::new(1));a.miniapp.borrow_mut().0.push(Session{sid:987,host:"https://fixture.example".into(),epoch:doc.clone(),permission:None,phone:None,phone_unknown:false,phone_shared_epoch:None,download:None,custom:Default::default(),custom_rate:Default::default(),delivery,theme:js_theme(),stop:Arc::new(AtomicBool::new(false)),active:Arc::new(AtomicBool::new(true)),events:source,profile,chat:4321,topic:0,launch:0,bot:4321,label:String::new()});
+    let doc=Arc::new(AtomicU64::new(1));a.miniapp.borrow_mut().0.push(Session{sid:987,account_epoch:a.account_ui.session_epoch(),host:"https://fixture.example".into(),epoch:doc.clone(),permission:None,phone:None,phone_unknown:false,phone_shared_epoch:None,download:None,custom:Default::default(),custom_rate:Default::default(),delivery,theme:js_theme(),stop:Arc::new(AtomicBool::new(false)),active:Arc::new(AtomicBool::new(true)),events:source,profile,chat:4321,topic:0,launch:0,bot:4321,label:String::new()});
     let request=|event:Event|{events.send(event).unwrap();a.miniapp_tick();};
     let respond=|cmd:Value,mut reply:Value|{reply["@extra"]=cmd["@extra"].clone();assert!(a.miniapp_permission_event(&reply));};
     let custom=||Custom::parse(&json!({"req_id":"contact","method":"getRequestedContact","params":{}})).unwrap();

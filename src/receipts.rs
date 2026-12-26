@@ -1,5 +1,5 @@
 //! Per-account, in-memory send receipts. No message bodies for keyed sends.
-use crate::interaction::Upload;
+use crate::{interaction::Upload, text_data::SendMode};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,6 +11,7 @@ const MAX_EARLY: usize = MAX_ACTIVE * 2;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 pub struct FailedSend {
+    pub mode: SendMode,
     pub chat: i64,
     pub topic: i32,
     pub text: String,
@@ -19,6 +20,7 @@ pub struct FailedSend {
     seq: u64,
 }
 struct Send {
+    mode: SendMode,
     format: Value,
     reply: Option<i64>,
     topic: i32,
@@ -31,6 +33,7 @@ struct Send {
 }
 
 pub struct FailedUpload {
+    pub mode: SendMode,
     pub format: Value,
     pub topic: i32,
     pub file: Upload,
@@ -89,7 +92,7 @@ impl Book {
                 .as_ref()
                 .map(|(f, _)| crate::resume::pack(f))
                 .transpose()?;
-            rows.push(serde_json::json!({"chat":s.chat,"topic":s.topic,"temp":s.temporary,"key":s.key,"text":s.draft,"format":s.format,"reply":s.reply.or_else(||s.upload.as_ref()?.1),"file":file}));
+            rows.push(serde_json::json!({"chat":s.chat,"topic":s.topic,"mode":s.mode.packet(),"temp":s.temporary,"key":s.key,"text":s.draft,"format":s.format,"reply":s.reply.or_else(||s.upload.as_ref()?.1),"file":file}));
         }
         let mut keys = serde_json::Map::new();
         for (k, v) in &self.done {
@@ -138,6 +141,7 @@ impl Book {
         }
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         self.active.push(Send {
+            mode: SendMode::Normal,
             format: Value::Null,
             reply: None,
             topic: 0,
@@ -149,6 +153,16 @@ impl Book {
             upload: None,
         });
         Ok(seq)
+    }
+
+    pub fn record_mode(&mut self, extra: &Value, mode: SendMode) {
+        let single = extra["seq"].as_u64();
+        let album = extra["seqs"].as_array().into_iter().flatten().filter_map(Value::as_u64);
+        for seq in single.into_iter().chain(album) {
+            if let Some(send) = self.active.iter_mut().find(|s| s.seq == seq) {
+                send.mode = mode;
+            }
+        }
     }
 
     pub fn set_topic(&mut self, seq: u64, topic: i32) {
@@ -325,6 +339,7 @@ impl Book {
                 self.failed_uploads.push((
                     send.chat,
                     FailedUpload {
+                        mode: send.mode,
                         format: send.format,
                         topic: send.topic,
                         file,
@@ -335,6 +350,7 @@ impl Book {
                 return None;
             }
             self.failures.push(FailedSend {
+                mode: send.mode,
                 chat: send.chat,
                 topic: send.topic,
                 text: send.draft.or_else(||send.format["_hadal_remote"].is_object().then(String::new))?,

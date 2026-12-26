@@ -36,5 +36,39 @@ send('web_app_open_popup',{message:'Test',buttons:[{type:'ok',id:'ok'}]});assert
 send('web_app_data_send',{data:'fixture'});assert.equal(messages.at(-1).type,'web_app_data_send');
 send('web_app_switch_inline_query',{query:'кот',chat_types:['users']});assert.equal(messages.at(-1).type,'web_app_switch_inline_query');
 send('web_app_open_tg_link',{path_full:'/channel/42'});assert.equal(messages.at(-1).type,'web_app_open_tg_link');
-const n=messages.length;for(const event of ['web_app_open_link','web_app_open_invoice','web_app_request_phone','web_app_request_location','web_app_request_write_access'])send(event,{});assert.equal(messages.length,n,'unsupported privileged APIs must not reach host');
-console.log('Mini App bridge: viewport/theme, buttons, popup, data, privileged-event exclusions OK');
+// The bridge forwards requests for native decisions. It must not grant
+// permissions or report a successful download from the page itself.
+for (const [type, data] of [
+  ['web_app_open_link', {url:'https://example.org/'}],
+  ['web_app_request_phone', {}],
+  ['web_app_request_write_access', {}],
+  ['web_app_request_file_download', {url:'https://example.org/item',file_name:'item.txt'}],
+  ['web_app_invoke_custom_method', {req_id:'r1',method:'test',params:{}}],
+]) {
+  const before = messages.length;
+  const replies = events.length;
+  send(type, data);
+  assert.equal(messages.length, before + 1, type);
+  assert.deepEqual(JSON.parse(JSON.stringify(messages.at(-1))), {type, data});
+  assert.equal(events.length, replies, 'only a native decision may resolve ' + type);
+}
+
+// Unsupported or unavailable features never reach the native host.
+const before = messages.length;
+send('web_app_open_invoice', {slug:'test'});
+send('web_app_request_location', {});
+assert.equal(events.at(-1)[0], 'location_requested');
+assert.equal(events.at(-1)[1].available, false);
+send('web_app_read_text_from_clipboard', {req_id:'c1'});
+assert.deepEqual(JSON.parse(JSON.stringify(events.at(-1))), ['clipboard_text_received', {req_id:'c1'}]);
+send('web_app_biometry_request_access', {});
+assert.equal(events.at(-1)[1].access_granted, false);
+send('web_app_secure_storage_get_key', {req_id:'s1',key:'test'});
+assert.deepEqual(JSON.parse(JSON.stringify(events.at(-1))), ['secure_storage_failed', {req_id:'s1',error:'UNSUPPORTED'}]);
+send('web_app_unknown', {});
+assert.equal(messages.length, before);
+
+const child = {top:win};
+vm.runInNewContext(script, {window:child,document,innerHeight:600});
+assert.equal(child.TelegramWebviewProxy, undefined);
+console.log('Mini App bridge passed theme, buttons, native consent requests, unsupported features and subframes.');

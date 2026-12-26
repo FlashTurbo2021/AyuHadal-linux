@@ -23,6 +23,54 @@ pub fn sender(v:&Value)->Option<(bool,i64)>{
     (id!=0).then_some((channel,id))
 }
 
+/// Keep transient transport failures distinct from a legitimately empty list.
+/// Never echo server exception strings, which may contain a private query.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MemberFailure { Denied, Offline, Temporary, Missing, Unavailable }
+impl MemberFailure {
+    pub fn from_response(v:&Value)->Self {
+        let code=number(&v["code"]);
+        match v["message"].as_str().unwrap_or_default() {
+            "CHAT_ADMIN_REQUIRED"|"CHANNEL_PRIVATE"|"CHAT_WRITE_FORBIDDEN"|
+            "USER_BANNED_IN_CHANNEL"|"RIGHT_FORBIDDEN"|"CHAT_ACCESS_FORBIDDEN"=>Self::Denied,
+            "USER_NOT_PARTICIPANT"|"MEMBER_NOT_FOUND"=>Self::Missing,
+            "NETWORK_ERROR"|"CONNECTION_LOST"|"CONNECTION_FAILED"|"REQUEST_TIMEOUT"=>Self::Offline,
+            _=>match code{
+                401|403=>Self::Denied,
+                408|500..=599=>Self::Temporary,
+                _=>Self::Unavailable,
+            }
+        }
+    }
+    pub fn retry(self)->bool{matches!(self,Self::Offline|Self::Temporary)}
+    pub fn label(self)->&'static str{match self{
+        Self::Denied=>"Нет доступа к списку участников",
+        Self::Offline=>"Нет подключения к Telegram",
+        Self::Temporary=>"Не удалось обновить список",
+        Self::Missing=>"Участник не найден",
+        Self::Unavailable=>"Список сейчас недоступен",
+    }}
+}
+
+#[cfg(test)]
+mod member_failure_tests{
+    use super::*;
+    #[test]fn member_errors_do_not_offer_an_access_bypass(){
+        for (code,message,failure,retry) in [
+            (400,"CHAT_ADMIN_REQUIRED",MemberFailure::Denied,false),
+            (403,"",MemberFailure::Denied,false),
+            (400,"USER_NOT_PARTICIPANT",MemberFailure::Missing,false),
+            (500,"NETWORK_ERROR",MemberFailure::Offline,true),
+            (503,"",MemberFailure::Temporary,true),
+            (429,"",MemberFailure::Unavailable,false),
+        ]{
+            let result=MemberFailure::from_response(&json!({"code":code,"message":message}));
+            assert_eq!(result,failure);
+            assert_eq!(result.retry(),retry);
+        }
+    }
+}
+
 /// Keep the server's raw offset independent of visible row count. The recent
 /// members list can move between requests, so overlapping server rows must not
 /// appear twice on forward navigation. History contains typed identities only.

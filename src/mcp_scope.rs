@@ -9,7 +9,13 @@ pub const MAX_KEYS:usize=4096;
 pub const MAX_GRANTS:usize=32;
 pub const ANSWER_MAX:usize=512;
 pub const MAX_QUESTIONS:usize=64;
-const PER_MIN:usize=5;const PER_HOUR:usize=40;const PROFILE_MIN:usize=20;
+const PER_MIN:usize=5;
+const PER_HOUR:usize=40;
+const PROFILE_MIN:usize=20;
+
+pub fn limits() -> String {
+    format!("{PER_MIN} в минуту и {PER_HOUR} в час на маршрут, {PROFILE_MIN} в минуту суммарно на профиль")
+}
 fn n(v:&Value)->i64{v.as_i64().or_else(||v.as_str()?.parse().ok()).unwrap_or(0)}
 pub fn safe_label(s:&str,max:usize)->Option<String>{let s=s.trim();(!s.is_empty()&&s.chars().count()<=max&&!s.chars().any(|c|c.is_control()||matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))).then(||s.to_owned())}
 pub fn handle(s:&str)->bool{s.len()==38&&s.starts_with("route_")&&hex(&s[6..],32)}
@@ -99,12 +105,40 @@ impl Store{
     pub(crate) fn delivery_index(&self,d:&Delivery)->Option<usize>{self.message_indices(d.chat,d.temp).into_iter().find(|&i|self.rows.get(i).is_some_and(|r|r.result==Outcome::Unknown&&d.matches(r)))}
 
     pub fn prune(&mut self,now:i64){if now<self.clock||now<=0{return}self.invalidate_index();self.clock=now;for row in &mut self.rows{if row.question&&now>=row.created.saturating_add(QUESTION_TTL){row.wipe_answer();row.question_closed=true;}}self.rows.retain(|r|now<r.created.saturating_add(RETENTION));let keys=self.rows.iter().map(|r|(&r.route,&r.key)).collect::<BTreeSet<_>>();self.work.records.retain(|e|keys.contains(&(&e.route,&e.key)));}
-    pub fn reserve(&mut self,route:&Route,key_:&str,txn:&str,payload_hash:&str,question:bool,now:i64)->Result<(),&'static str>{
-        if now<=0||now<self.clock||now>=route.until||!self.grants.iter().any(|r|r==route)||!key(key_)||!transaction(txn)||!token(payload_hash)||question&&!route.reply{return Err("Разрешение или время изменилось.")}
-        self.prune(now);if self.find(&route.handle,key_).is_some()||self.by_txn(txn).is_some(){return Err("Ключ уже использован.")}
-        if self.rows.len()>=MAX_KEYS{return Err("Журнал MCP заполнен; новые ключи недоступны до истечения гарантированного окна 30 дней.")}
-        let recent=|seconds:i64,scope:bool|self.rows.iter().filter(|r|(!scope||r.route==route.handle)&&r.created>=now.saturating_sub(seconds)).count();if recent(60,true)>=PER_MIN||recent(3600,true)>=PER_HOUR||recent(60,false)>=PROFILE_MIN{return Err("Лимит MCP: 5 отправок/мин и 40/час на маршрут, 20/мин на профиль.")}
-        if question&&self.rows.iter().filter(|r|r.question&&!r.question_closed&&r.result!=Outcome::Failed&&r.answer.is_none()&&now<r.created.saturating_add(QUESTION_TTL)).count()>=MAX_QUESTIONS{return Err("Слишком много ожидающих ответов.")}
+    // The durable ledger is authoritative, including reservations that have
+    // not yet received a Telegram acknowledgement. Order on disk is arbitrary.
+    fn rate_error(&self, handle:&str, now:i64)->Option<String> {
+        let windows=[
+            (60,PER_MIN,true,"маршрут за минуту"),
+            (3600,PER_HOUR,true,"маршрут за час"),
+            (60,PROFILE_MIN,false,"профиль за минуту"),
+        ];
+        let mut wait=0;
+        let mut reached=Vec::new();
+        for (span,cap,scoped,label) in windows {
+            let matches=||self.rows.iter().filter(|r|(!scoped||r.route==handle)
+                && r.created>=now.saturating_sub(span)).map(|r|r.created);
+            let count=matches().count();
+            if count<cap {continue}
+            // Wait until enough entries leave this inclusive window, even
+            // if several limits apply or times are identical.
+            let mut times=matches().collect::<Vec<_>>();
+            let oldest=*times.select_nth_unstable(count-cap).1;
+            wait=wait.max(oldest.saturating_add(span+1).saturating_sub(now).max(1));
+            reached.push(format!("{label} ({cap})"));
+        }
+        (wait>0).then(||format!("Достигнут лимит MCP — {}. Следующая отправка возможна через {wait} с.",reached.join(", ")))
+    }
+    pub fn reserve(&mut self,route:&Route,key_:&str,txn:&str,payload_hash:&str,question:bool,now:i64)->Result<(),String>{
+        if now<=0||now<self.clock||now>=route.until||!self.grants.iter().any(|r|r==route)||!key(key_)||!transaction(txn)||!token(payload_hash)||question&&!route.reply{return Err("Разрешение или время изменилось.".into())}
+        self.prune(now);
+        if self.find(&route.handle,key_).is_some()||self.by_txn(txn).is_some(){return Err("Ключ уже использован.".into())}
+        if self.rows.len()>=MAX_KEYS{
+            let next=self.rows.iter().map(|r|r.created.saturating_add(RETENTION)).min().unwrap_or(now);
+            return Err(format!("Журнал MCP заполнен. Первое место освободится через {} с.",next.saturating_sub(now).max(1)));
+        }
+        if let Some(message)=self.rate_error(&route.handle,now){return Err(message)}
+        if question&&self.rows.iter().filter(|r|r.question&&!r.question_closed&&r.result!=Outcome::Failed&&r.answer.is_none()&&now<r.created.saturating_add(QUESTION_TTL)).count()>=MAX_QUESTIONS{return Err("Слишком много ожидающих ответов.".into())}
         self.invalidate_index();self.rows.push(Receipt{route:route.handle.clone(),key:key_.to_owned(),txn:txn.to_owned(),payload_hash:payload_hash.to_owned(),chat:route.chat,topic:route.topic,created:now,checked:now,result:Outcome::Unknown,temp:0,final_id:0,question,question_closed:false,answer:None,answer_id:0});Ok(())
     }
     pub fn revoke(&mut self,route:&str){self.invalidate_index();self.grants.retain(|g|g.handle!=route);self.work.prefs.remove(route);for row in &mut self.rows{if row.route==route&&row.question{row.wipe_answer();row.question_closed=true;}}}
@@ -161,6 +195,23 @@ impl Early{pub fn record(&mut self,d:Delivery,txns:BTreeSet<String>){if txns.is_
     #[test]fn durable_reservation_blocks_replay_after_crash_and_known_delivery(){let mut s=store();let r=grant();s.reserve(&r,"once",TX,HASH,false,AT).unwrap();let snapshot=s.encode("profile-a",11);assert!(!snapshot.to_string().contains("body"));let mut restart=Store::decode(&snapshot,"profile-a",11).unwrap();assert_eq!(restart.find(H,"once").unwrap().status(false,AT,false)["state"],"unknown");assert!(restart.find(H,"new").is_none());assert!(restart.reserve(&r,"once",TX2,HASH,false,AT+10).is_err());let row=restart.by_txn_mut(TX).unwrap();row.result=Outcome::Sent;row.final_id=44;let mut restart=Store::decode(&restart.encode("profile-a",11),"profile-a",11).unwrap();assert_eq!(restart.find(H,"once").unwrap().status(false,AT,false)["state"],"sent");assert!(restart.reserve(&r,"once",TX2,HASH,false,AT+10).is_err());}
     #[test]fn route_and_profile_scope_are_exact(){let mut s=store();let mut second=grant();second.handle=H2.into();second.hash=HASH2.into();second.alias="Телефон".into();second.chat=23;second.kind=Kind::Private(23);s.grants.push(second.clone());assert_eq!(s.auth(HASH,None,AT).unwrap().handle,H);assert!(s.auth(HASH,Some(H2),AT).is_none());assert!(s.auth(HASH2,Some("Телефон"),AT).is_none());s.reserve(&grant(),"same",TX,HASH,false,AT).unwrap();s.reserve(&second,"same",TX2,HASH,false,AT).unwrap();let packed=s.encode("p1",11);assert!(Store::decode(&packed,"p2",11).is_none());assert!(Store::decode(&packed,"p1",12).is_none());assert_eq!(Store::decode(&packed,"p1",11).unwrap().rows.len(),2);}
     #[test]fn forum_route_is_explicit_and_server_checked(){let mut g=grant();g.reply=false;g.chat=-42;g.kind=Kind::Super(42);g.topic=92;g.topic_name="Сборки".into();let mut chat=json!({"@type":"chat","id":-42,"type":{"@type":"chatTypeSupergroup","supergroup_id":42,"is_channel":false},"message_sender_id":{"@type":"messageSenderUser","user_id":11}});assert!(g.valid_chat(&chat,11));chat["message_sender_id"]["user_id"]=json!(12);assert!(!g.valid_chat(&chat,11));let group=json!({"@type":"supergroup","id":42,"is_channel":false,"is_forum":true,"status":{"@type":"chatMemberStatusMember"}});assert!(g.member_allowed(&group,true));assert!(!g.member_allowed(&group,false));let info=json!({"@type":"forumTopic","info":{"chat_id":-42,"forum_topic_id":92,"name":"Сборки","is_closed":false,"is_hidden":false}});assert!(g.valid_topic(&info));let mut bad=info.clone();bad["info"]["forum_topic_id"]=json!(93);assert!(!g.valid_topic(&bad));bad=info.clone();bad["info"]["is_closed"]=json!(true);assert!(!g.valid_topic(&bad));bad=info;bad["info"]["name"]=json!("Переименовано");assert!(!g.valid_topic(&bad));assert_eq!(g.topic_value()["forum_topic_id"],92);g.topic=0;assert!(!g.member_allowed(&group,true));}
+    #[test]
+    fn rate_window_reports_the_first_usable_second() {
+        let mut s=store();
+        for n in 0..PER_HOUR {
+            s.reserve(&grant(),&format!("msg-{n}"),&format!("{n:032x}"),HASH,false,
+                AT+61*(n/PER_MIN) as i64).unwrap();
+            if n==PER_MIN-1 {
+                assert!(s.rate_error(H,AT).unwrap().ends_with("61 с."));
+                assert!(s.rate_error(H,AT+60).unwrap().ends_with("1 с."));
+                assert!(s.rate_error(H,AT+61).is_none());
+                assert!(s.rate_error(H2,AT).is_none());
+            }
+        }
+        assert!(s.rate_error(H,AT+7*61).unwrap().ends_with("3174 с."));
+        assert!(s.rate_error(H,AT+3600).unwrap().ends_with("1 с."));
+        assert!(s.rate_error(H,AT+3601).is_none());
+    }
     #[test]fn limits_revoke_and_retention(){let mut s=store();let r=grant();for i in 0..5{s.reserve(&r,&format!("k{i}"),&format!("{i:032x}"),HASH,false,AT).unwrap()}assert!(s.reserve(&r,"six",TX,HASH,false,AT).is_err());assert!(s.reserve(&r,"new",TX,HASH,false,AT-1).is_err());s.revoke(H);assert!(s.auth(HASH,Some(H),AT+60).is_none());assert_eq!(s.rows.len(),5);s.prune(AT+RETENTION-1);assert_eq!(s.rows.len(),5);s.prune(AT+RETENTION);assert!(s.rows.is_empty());}
     fn reply(sender:i64,chat:i64,target:i64)->Value{json!({"@type":"updateNewMessage","message":{"id":77,"chat_id":chat,"date":AT+4,"is_outgoing":false,"can_be_saved":true,"sender_id":{"@type":"messageSenderUser","user_id":sender},"reply_to":{"@type":"messageReplyToMessage","chat_id":chat,"message_id":target},"content":{"@type":"messageText","text":{"text":"Готово","entities":[]}}}})}
     #[test]fn phone_reply_never_reads_other_messages_and_is_one_shot(){let mut s=store();s.reserve(&grant(),"q",TX,HASH,true,AT).unwrap();assert!(!s.accept_reply(&reply(22,22,50),AT+5,11));let row=s.by_txn_mut(TX).unwrap();row.result=Outcome::Sent;row.final_id=50;assert!(!s.accept_reply(&reply(12,22,50),AT+5,11));assert!(!s.accept_reply(&reply(22,23,50),AT+5,11));assert!(!s.accept_reply(&reply(22,22,51),AT+5,11));let mut ordinary=reply(22,22,50);ordinary["message"]["reply_to"]=Value::Null;assert!(!s.accept_reply(&ordinary,AT+5,11));let mut secret=reply(22,22,50);secret["message"]["can_be_saved"]=json!(false);assert!(!s.accept_reply(&secret,AT+5,11));let mut automated=reply(22,22,50);automated["message"]["is_from_offline"]=json!(true);assert!(!s.accept_reply(&automated,AT+5,11));let mut spoiler=reply(22,22,50);spoiler["message"]["content"]["text"]["entities"]=json!([{"offset":0,"length":3,"type":{"@type":"textEntityTypeSpoiler"}}]);assert!(!s.accept_reply(&spoiler,AT+5,11));spoiler["message"]["content"]["text"]["entities"][0]["type"]["@type"]=json!("textEntityTypeExpandableBlockQuote");assert!(!s.accept_reply(&spoiler,AT+5,11));assert!(s.accept_reply(&reply(22,22,50),AT+5,11));assert!(!s.accept_reply(&reply(22,22,50),AT+5,11));assert_eq!(s.find(H,"q").unwrap().status(false,AT+5,true)["untrusted_response"]["text"],"Готово");assert!(s.find(H,"q").unwrap().status(false,AT+QUESTION_TTL,true)["untrusted_response"].is_null());let packed=s.encode("p",11);let mut restored=Store::decode(&packed,"p",11).unwrap();assert!(!restored.accept_reply(&reply(22,22,50),AT+6,11));restored.revoke(H);assert!(restored.find(H,"q").unwrap().answer.is_none());}

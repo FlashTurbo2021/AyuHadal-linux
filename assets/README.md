@@ -13,6 +13,19 @@ nine Unicode Emoji 16.0 groups in test-data order (Smileys & Emotion,
 People & Body, Animals & Nature, Food & Drink, Travel & Places,
 Activities, Objects, Symbols, Flags). It has no additional assets.
 
+# Telegram folder icons
+
+`folder-icons.bin` contains lossless run-length encoded alpha masks from
+[Telegram Desktop's folder resources](https://github.com/telegramdesktop/tdesktop/tree/be80088b699f1e9e3f1a1c1f9cc7302d97978441/Telegram/Resources/icons/folders)
+at the same revision as the emoji atlas. The artwork is © Telegram Desktop
+contributors. See [the upstream licence](../licenses/Telegram-Desktop-LICENSE.txt).
+The 30 names and order match [TDLib DialogFilter](https://github.com/tdlib/td/blob/ba53e6aefe05047ca11c476bfad519c5d580e7d5/td/telegram/DialogFilter.cpp).
+
+To regenerate, install Pillow for Python 3 and run
+`python tools/make-folder-icons.py path/to/Telegram/Resources/icons/folders`
+from the repository root. Rendering uses the embedded masks at the current
+window DPI and theme colour. No artwork is downloaded at runtime.
+
 
 # Telegram Desktop emoji artwork
 

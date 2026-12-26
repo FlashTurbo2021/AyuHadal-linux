@@ -29,6 +29,7 @@ pub struct Verified {
     pub text:Option<String>,
     export:Option<crate::local_export::Row>,
     protected:bool,
+    confirmed:bool,
 }
 pub struct Batch {
     token:u64,
@@ -49,6 +50,28 @@ pub struct ForwardSend {
     ids:Vec<i64>,
 }
 use crate::history_logic::sorted_ids;
+
+impl Batch {
+    fn missing_ids(&self, v: &Value) -> Vec<i64> {
+        self.ids.iter().enumerate().filter_map(|(i, &id)| {
+            let raw = &v["messages"][i];
+            let failed = !crate::history_logic::verified_row(raw, self.chat, 0, id)
+                || !text_data::in_topic(&self.target, raw)
+                || dialogs::message(raw).is_none_or(|m| m.failed || m.pending || m.local_deleted
+                    || matches!(self.purpose,Purpose::Export(_)) && crate::local_export::Row::from_raw(raw,&m).is_none());
+            failed.then_some(id)
+        }).collect()
+    }
+
+    fn denied(&self, allow: impl Fn(&Verified)->bool) -> Vec<i64> {
+        self.ids.iter().copied().filter(|id| self.rows.get(id).is_none_or(|v| !allow(v))).collect()
+    }
+
+    fn best_subset<const N: usize>(&self, rules: [(&'static str,fn(&Verified)->bool); N]) -> (&'static str, Vec<i64>) {
+        rules.into_iter().map(|(reason, allow)| (reason, self.denied(allow)))
+            .min_by_key(|(_,ids)| ids.len()).unwrap_or(("Действие недоступно",self.ids.clone()))
+    }
+}
 impl App {
     pub unsafe fn request_batch(&self,ids:&[i64],purpose:Purpose){
         let Some(ids)=sorted_ids(ids)else{self.alert("Выбери от 1 до 100 отправленных сообщений."); return;};
@@ -66,6 +89,7 @@ impl App {
             drop(ui);self.alert("Предыдущее действие ещё выполняется.");return;
         }
         let token=NEXT.fetch_add(1,Ordering::Relaxed);
+        ui.selection_issues.clear();
         ui.batch=Some(Batch{token,chat,topic,target,ids:ids.clone(),purpose,started:Instant::now(),rows:Default::default(),awaiting:Default::default()});
         drop(ui);
         if !self.send(json!({"@type":"getMessages","chat_id":chat,"message_ids":ids,
@@ -79,11 +103,64 @@ impl App {
         self.model.borrow().current_id()==Some(b.chat) && self.current_topic()==b.topic && self.current_topic_target()==b.target && !self.busy.get() && !self.locked.get() && b.started.elapsed()<Duration::from_secs(30) && match &b.purpose{Purpose::Export(plan)=>self.export_plan_current(plan,b.chat,&b.ids),_=>true}
     }
 
+    unsafe fn batch_blocked(&self, b: &Batch, affected: Vec<i64>, reason: &str) {
+        if !self.batch_current(b) { return; }
+        let source = self.profile();
+        let restart_forward = matches!(b.purpose, Purpose::CommitForward{..});
+        let selected = {
+            let ui = self.ui.borrow();
+            b.ids.iter().all(|id|ui.selected.contains(id))
+                || (restart_forward && ui.forward == b.ids)
+        };
+        if !selected || affected.is_empty() {
+            self.alert(reason);
+            return;
+        }
+        let issues: BTreeSet<_> = affected.iter().copied().collect();
+        self.ui.borrow_mut().selection_issues = issues.clone();
+        self.redraw();
+        let mut menu = Vec::new();
+        if issues.len() > 1 {
+            menu.push((1,format!("Снять выделение с недоступных ({})",issues.len())));
+        }
+        for (index,id) in b.ids.iter().enumerate() {
+            if issues.contains(id) {
+                menu.push((index + 2, format!("№{} · {} · Снять",index + 1,reason)));
+            }
+        }
+        let g = self.geo.get();
+        self.busy.set(true);
+        let choice = popup::show(self.hwnd,&menu,g.s(g.side + 12),g.s(g.h - 108));
+        self.busy.set(self.locked.get());
+        if choice == 0 || !self.batch_current(b) || self.profile() != source { return; }
+        let mut ui = self.ui.borrow_mut();
+        if restart_forward {
+            if ui.forward != b.ids || ui.forward_send.is_some() { return; }
+            ui.forward.clear();
+            ui.route = None;
+            ui.batch_verified.clear();
+            let restore = std::mem::take(&mut ui.forward_restore);
+            ui.selected.extend(restore);
+            ui.selected.extend(b.ids.iter().copied());
+        }
+        if !b.ids.iter().all(|id|ui.selected.contains(id)) { return; }
+        if choice == 1 {
+            ui.selected.retain(|id|!issues.contains(id));
+            ui.selection_issues.clear();
+        } else if let Some(id) = b.ids.get(choice - 2).filter(|id|issues.contains(id)) {
+            ui.selected.remove(id);
+            ui.selection_issues.remove(id);
+        }
+        drop(ui);
+        // No automatic continuation. The next click rechecks the reduced selection.
+        self.refresh_ui();
+    }
+
     /// Reject the whole operation if any row/rights response is missing.
     fn verify_rows(b:&mut Batch,v:&Value)->bool{
         let Some(rows)=crate::history_logic::verified_rows(v,b.chat,0,&b.ids)else{return false;};
         for (&id,raw) in b.ids.iter().zip(rows){
-            let Some(msg)=dialogs::message(raw).filter(|m|m.id==id && m.chat_id==b.chat && !m.pending && !m.failed)else{return false};
+            let Some(msg)=dialogs::message(raw).filter(|m|m.id==id && m.chat_id==b.chat && !m.pending && !m.failed && !m.local_deleted)else{return false};
             if !crate::text_data::in_topic(&b.target,raw){return false}
             let protected=msg.protected || msg.restricted;
             let text=if !protected {match b.purpose{Purpose::Copy=>interaction::copy_text(&msg),Purpose::CodeBlock{index,fingerprint,..} if crate::rich_semantics::fingerprint(&msg.format)==fingerprint=>crate::code_extras_data::block_text(&msg.format,index).map(str::to_owned),Purpose::CopyPreview=>Some(crate::notice_data::safe_text(&crate::rich::preview_message(&msg),320)),_=>None}}else{None};
@@ -108,6 +185,7 @@ impl App {
         if ty=="updateDeleteMessages" && v["from_cache"]!=true{
             let ids: BTreeSet<_>=v["message_ids"].as_array().into_iter().flatten().map(live::number).collect();
             ui.selected.retain(|i|!ids.contains(i));
+            ui.selection_issues.retain(|i|!ids.contains(i));
             ui.forward_restore.retain(|i|!ids.contains(i));
             ui.batch_verified.retain(|i,_|!ids.contains(i));
             if ui.forward.iter().any(|id|ids.contains(id)) && ui.forward_send.is_none(){
@@ -150,7 +228,10 @@ impl App {
         }
         if op=="batch_verify"{
             if !Self::verify_rows(&mut b,v){
-                self.alert("Одно из выбранных сообщений недоступно или изменилось. Действие отменено.");return true;
+                if v["@type"] == "messages" {
+                    self.batch_blocked(&b,b.missing_ids(v),"Сообщение недоступно");
+                } else { self.alert("Telegram не подтвердил список. Выделение сохранено."); }
+                return true;
             }
             let ids=b.ids.clone();let chat=b.chat;
             self.ui.borrow_mut().batch=Some(b);
@@ -163,9 +244,9 @@ impl App {
             return true;
         }
         let id=live::number(&ex["id"]);
-        if v["@type"]!="messageProperties"{self.alert("Telegram не подтвердил права на все сообщения.");return true}
         if !b.awaiting.remove(&id){self.ui.borrow_mut().batch=Some(b);return true}
         let Some(row)=b.rows.get_mut(&id)else{return true};
+        row.confirmed = v["@type"] == "messageProperties";
         row.delete_local=v["can_be_deleted_only_for_self"]==true;
         row.delete_all=v["can_be_deleted_for_all_users"]==true;
         row.protected|=v["has_protected_content_by_current_user"]==true || v["has_protected_content_by_other_user"]==true;
@@ -173,7 +254,11 @@ impl App {
         row.copy=!row.protected && v["can_be_copied"]==true;
         row.copy_secret=!row.protected && v["can_be_copied_to_secret_chat"]==true;
         if row.protected || v["can_be_saved"]!=true{row.text=None;row.export=None;}
-        if b.awaiting.is_empty(){self.finish_batch(b);}else{self.ui.borrow_mut().batch=Some(b);}
+        if b.awaiting.is_empty() {
+            let unknown = b.denied(|r| r.confirmed);
+            if unknown.is_empty() { self.finish_batch(b); }
+            else { self.batch_blocked(&b,unknown,"Права не подтверждены"); }
+        } else { self.ui.borrow_mut().batch=Some(b); }
         true
     }
 
@@ -181,7 +266,7 @@ impl App {
         if !self.batch_current(&b){return}
         let private=self.model.borrow().stream || self.model.borrow().selected().is_none_or(|c|c.private);
         match b.purpose.clone(){
-            Purpose::Export(_)=>{if private||b.rows.values().any(|r|r.export.is_none()){self.alert("Экспорт запрещён для одного из выбранных сообщений.");return}let req=json!({"@type":"getChat","chat_id":b.chat,"@extra":{"op":"batch_export_chat","token":b.token,"chat":b.chat}});self.ui.borrow_mut().batch=Some(b);if !self.send(req){self.ui.borrow_mut().batch=None;self.alert("Права чата не подтверждены.");}},
+            Purpose::Export(_)=>{if private{self.alert("Экспорт запрещён.");return}let denied=b.denied(|r|r.export.is_some());if !denied.is_empty(){self.batch_blocked(&b,denied,"Экспорт запрещён");return}let req=json!({"@type":"getChat","chat_id":b.chat,"@extra":{"op":"batch_export_chat","token":b.token,"chat":b.chat}});self.ui.borrow_mut().batch=Some(b);if !self.send(req){self.ui.borrow_mut().batch=None;self.alert("Права чата не подтверждены.");}},
             Purpose::CodeBlock{fingerprint,query,..}=>{
                 if private||b.ids.len()!=1{return}
                 let id=b.ids[0];
@@ -192,7 +277,7 @@ impl App {
                 if private {self.alert("Копирование запрещено.");return}
                 let texts=b.ids.iter().map(|id|b.rows.get(id)?.text.clone()).collect::<Option<Vec<_>>>();
                 let Some(text)=texts.map(|a|a.join("\r\n\r\n")).filter(|s|!s.is_empty())else{
-                    self.alert("Не все сообщения содержат копируемый текст.");return
+                    self.batch_blocked(&b,b.denied(|r|r.text.as_deref().is_some_and(|s|!s.is_empty())),"Нет доступного текста");return
                 };
                 if let Err(e)=file_ui::clipboard(self.hwnd,&text){self.alert(&e);return}
                 self.ui.borrow_mut().selected.retain(|id|!b.ids.contains(id));
@@ -204,7 +289,15 @@ impl App {
                     && b.rows.values().all(|v|v.delete_local);
                 let everyone=b.rows.values().all(|v|v.delete_all);
                 drop(m);
-                if !local && !everyone{self.alert("Удаление всех выбранных сообщений недоступно.");return}
+                if !local && !everyone {
+                    let may_local = {let m=self.model.borrow(); !m.bot && m.selected().is_some_and(|c|c.supergroup==0)};
+                    let (reason, denied) = if may_local {
+                        b.best_subset([("Нельзя удалить у всех", |r|r.delete_all),
+                            ("Нельзя удалить у себя", |r|r.delete_local)])
+                    } else { ("Нельзя удалить у всех", b.denied(|r|r.delete_all)) };
+                    self.batch_blocked(&b,denied,reason);
+                    return;
+                }
                 let revoke=if local && everyone{
                     let g=self.geo.get();self.busy.set(true);
                     let choice=popup::show(self.hwnd,&[(5,"Удалить у меня".into()),(15,"Удалить у всех".into())],g.s(x),g.s(y));
@@ -223,13 +316,19 @@ impl App {
                 let allowed=if revoke {b.rows.values().all(|v|v.delete_all)}
                     else {!m.bot && m.selected().is_some_and(|c|c.supergroup==0) && b.rows.values().all(|v|v.delete_local)};
                 drop(m);
-                if !allowed{self.alert("Права на удаление изменились. Ничего не удалено.");return}
+                if !allowed {
+                    self.batch_blocked(&b,b.denied(|r| if revoke {r.delete_all} else {r.delete_local}),"Права на удаление изменились");
+                    return;
+                }
                 if self.send(actions::delete(b.chat,&b.ids,revoke)){
                     self.ui.borrow_mut().delete_send=Some((b.chat,Instant::now()));
                 }else{self.alert("Не удалось поставить удаление в очередь.");}
             }
             Purpose::Forward=>{
-                if private || !(b.rows.values().all(|r|r.forward) || b.rows.values().all(|r|r.copy) || b.rows.values().all(|r|r.copy_secret)){self.alert("Пересылка одного из выбранных сообщений запрещена.");return}
+                if private { self.alert("Пересылка недоступна."); return; }
+                let (reason, denied) = b.best_subset([("Пересылка запрещена",|r|r.forward),
+                    ("Копия запрещена",|r|r.copy), ("Недоступно для секретного чата",|r|r.copy_secret)]);
+                if !denied.is_empty() { self.batch_blocked(&b,denied,reason);return; }
                 self.show_topics(false);
                 let mut ui=self.ui.borrow_mut();
                 ui.route=None;
@@ -239,7 +338,9 @@ impl App {
             }
             Purpose::CommitForward{to,topic,forum,send_copy,remove_caption}=>{
                 let secret={let m=self.model.borrow();m.ids.get(&to).and_then(|&i|m.chats[i].real.as_ref()).is_some_and(|d|d.kind=="secret")};
-                if private || remove_caption && !send_copy || secret&&!send_copy || !b.rows.values().all(|r|if send_copy&&secret{r.copy_secret}else if send_copy{r.copy}else{r.forward}){self.alert("Условия пересылки изменились.");return}
+                if private || remove_caption && !send_copy || secret&&!send_copy { self.alert("Условия пересылки изменились."); return; }
+                let denied = b.denied(|r|if send_copy&&secret{r.copy_secret}else if send_copy{r.copy}else{r.forward});
+                if !denied.is_empty() { self.batch_blocked(&b,denied,"Пересылка запрещена");return; }
                 let allowed={
                     let m=self.model.borrow();let ui=self.ui.borrow();
                     ui.forward==b.ids && m.ids.get(&to).is_some_and(|&i|m.chat_rights(i).text && m.is_forum(i)==forum)
@@ -289,9 +390,24 @@ mod tests{
         let check=|purpose|{let mut b=Batch{token:1,chat:-7,topic:0,target:Value::Null,ids:vec![10],purpose,started:Instant::now(),rows:Default::default(),awaiting:Default::default()};assert!(App::verify_rows(&mut b,&payload));b.rows.remove(&10).unwrap().text.unwrap()};
         assert_eq!(check(Purpose::Copy),"Your login code: 000000");assert_eq!(check(Purpose::CopyPreview),crate::preview_privacy::HIDDEN);
     }
+    #[test]
+    fn one_blocked_item_leaves_nineteen_selected() {
+        let ids = (1..=20).collect::<Vec<i64>>();
+        let mut rows = HashMap::new();
+        for &id in &ids { rows.insert(id,Verified{forward:id!=7,..Default::default()}); }
+        let b=Batch {token:1,chat:10,topic:0,target:Value::Null,ids:ids.clone(),purpose:Purpose::Forward,
+            started:Instant::now(),rows,awaiting:Default::default()};
+        let (_,denied)=b.best_subset([("Пересылка",|r|r.forward),("Копия",|r|r.copy)]);
+        assert_eq!(denied,vec![7]);
+        let mut selected=ids.into_iter().collect::<BTreeSet<_>>();
+        selected.retain(|id|!denied.contains(id));
+        assert_eq!(selected.len(),19);
+        assert!(selected.contains(&6)&&selected.contains(&8));
+    }
     #[test]fn responses_must_match_every_source_id(){
         let mut b=Batch{token:1,chat:-7,topic:0,target:Value::Null,ids:vec![10,20],purpose:Purpose::Copy,started:Instant::now(),rows:Default::default(),awaiting:Default::default()};
         let msg=|id,chat|json!({"@type":"message","id":id,"chat_id":chat,"can_be_saved":true,"content":{"@type":"messageText","text":{"text":"ok"}}});
+        assert_eq!(b.missing_ids(&json!({"@type":"messages","messages":[msg(10,-7),null]})),vec![20]);
         assert!(!App::verify_rows(&mut b,&json!({"@type":"messages","messages":[msg(10,-7),null]})));
         assert!(!App::verify_rows(&mut b,&json!({"@type":"messages","messages":[msg(10,-7),msg(20,-8)]})));
         assert!(App::verify_rows(&mut b,&json!({"@type":"messages","messages":[msg(10,-7),msg(20,-7)]})));

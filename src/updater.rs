@@ -20,7 +20,7 @@ impl State {
     fn active(&self)->bool{self.download.is_some()||self.install.is_some()}
     fn caption(&self)->Option<String>{
         if self.install.is_some(){Some("Подготовка…".into())}
-        else if let Some(d)=&self.download{let n=d.progress.load(Ordering::Acquire);if n>=d.rel.size{Some("Проверка…".into())}else{Some(format!("Подготовка {}%",(n*100/d.rel.size.max(1)).min(100)))}}
+        else if let Some(d)=&self.download{let n=d.progress.load(Ordering::Acquire);if n>=d.rel.size{Some("Проверка…".into())}else{Some(format!("Подготовка {}%",update_ui::percent(n,d.rel.size)))}}
         else if self.release.is_some(){Some(if !self.status.is_empty()&&!self.status.starts_with("Новая версия:"){"Повторить"}else{"Обновить"}.into())}else{None}
     }
 }
@@ -47,9 +47,13 @@ impl App{
         let s=self.updater.borrow();
         if let Some(caption)=s.caption(){
             let detail=if let Some(rel)=&s.release{
-                let progress=if let Some(d)=&s.download{format!("Подготовлено {} из {} МБ · нажми для отмены",d.progress.load(Ordering::Acquire).min(d.rel.size).div_ceil(1024*1024),d.rel.size.div_ceil(1024*1024))}
-                    else if s.install.is_some(){"Проверка и подготовка замены".into()}else{s.status.clone()+" · Что нового"};
-                format!("{} · до {} МБ · {}",rel.version.tag(),rel.size.div_ceil(1024*1024),progress)
+                if let Some(d)=&s.download {
+                    format!("{} · подготовлено {} · нажми для отмены",rel.version.tag(),
+                        update_ui::progress(d.progress.load(Ordering::Acquire),d.rel.size))
+                } else {
+                    let progress=if s.install.is_some(){"Проверка и подготовка замены".into()}else{s.status.clone()+" · Что нового"};
+                    format!("{} · до {} МиБ · {}",rel.version.tag(),update_ui::package_size(rel.size),progress)
+                }
             }else{"Не закрывай Hadal во время установки".into()};
             return (caption,detail)
         }
@@ -66,7 +70,7 @@ impl App{
     pub unsafe fn draw_update_button(&self,p:&Pen,t:&view::Theme){
         if let Some(caption)=self.updater.borrow().caption(){
             let [x,y,w,h]=self.update_rect(p.g);
-            p.pill(x,y,w,h,10,t.accent,0x171717);
+            p.pill(x,y,w,h,10,t.accent,t.rail);
             let caption=caption.split_whitespace().last().filter(|v|v.ends_with('%')).unwrap_or(if caption=="Повторить"{"Повтор"}else if caption=="Обновить"{"Обнов."}else{"Ждите"});
             p.text(x+3,y,w-6,h,caption,SMALL,crate::visual_system::on_accent(t.accent),DT_CENTER);
         }
@@ -96,7 +100,7 @@ impl App{
             return
         }
         if active{
-            let detail={let state=self.updater.borrow();state.download.as_ref().map(|d|{let done=d.progress.load(Ordering::Acquire).min(d.rel.size);format!("{} · подготовлено {} из {} МБ\n{}",d.rel.version.tag(),done.div_ceil(1024*1024),d.rel.size.div_ceil(1024*1024),if done>=d.rel.size{"Проверка подписи, хэша и содержимого"}else{"Проверка локальных компонентов и загрузка недостающих"})}).unwrap_or_default()};
+            let detail={let state=self.updater.borrow();state.download.as_ref().map(|d|{let done=d.progress.load(Ordering::Acquire).min(d.rel.size);format!("{} · подготовлено {}\n{}",d.rel.version.tag(),update_ui::progress(done,d.rel.size),if done>=d.rel.size{"Проверка подписи, хэша и содержимого"}else{"Проверка локальных компонентов и загрузка недостающих"})}).unwrap_or_default()};
             if self.approve("Обновление Hadal",&format!("{detail}\n\nОтмена не изменит текущую версию."),"Отменить загрузку"){
                 // The download may finish during this modal and start a
                 // helper, but update_tick cannot commit while the modal owns
@@ -110,7 +114,9 @@ impl App{
         }
         if let Some(rel)=release{
             let notes=self.updater.borrow().notes.clone();let notes=if notes.trim().is_empty(){"Автор релиза не добавил описание.".into()}else{notes};
-            let text=format!("Текущая версия: {}\nДоступна: {} · до {} МБ (совпавшие подписанные компоненты используются повторно)\nИсточник: официальный GitHub · подпись проверена\n\nЧто нового (текст автора релиза):\n{notes}\n\nСкачивание и установка только после подтверждения.",update_install::current().tag(),rel.version.tag(),rel.size.div_ceil(1024*1024));
+            let note=std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+                .map(|p|update_ui::migration_note(&p.join("Hadal"),rel.version)).unwrap_or_default();
+            let text=format!("Текущая версия · {}\nДоступна · {} · до {} МиБ\nСовпавшие подписанные компоненты будут использованы повторно.\nОфициальный GitHub · подпись проверена{note}\n\nИзменения от автора релиза\n{notes}\n\nСкачивание и установка начнутся после подтверждения.",env!("HADAL_BUILD"),rel.version.tag(),update_ui::package_size(rel.size));
             if self.approve("Обновление Hadal",&text,"Скачать и установить")&&self.updater.borrow().release.as_ref()==Some(&rel){self.download_update(rel);self.redraw();}
         }else{self.update_check();self.redraw();}
     }

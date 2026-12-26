@@ -1,6 +1,10 @@
 use super::*;
 use crate::{network::Session, profiles::Profile};
 use serde_json::{json, Value};
+use crate::account_data::SignIn;
+#[path = "account_dialog.rs"]
+mod dialog;
+pub(crate) use dialog::coordinate_fields;
 
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -28,7 +32,7 @@ impl App {
         if self.locked.get(){return;}
         let prior = self.busy.replace(true);
         modal::notice(self.hwnd,"Hadal",text);
-        self.busy.set(prior);
+        self.busy.set(prior || self.locked.get());
     }
     pub fn send(&self, mut v: Value) -> bool {
         if self.account_ui.worker_failed.get(){config::clear_value(&mut v);return false}
@@ -67,6 +71,7 @@ impl App {
     pub fn disconnect(&self)->bool {
         // The retiring transfer journal contains UNKNOWN, never an apparent
         // success. Commit that final snapshot before we release the old UI.
+        unsafe { self.interrupt_quick_reply(); }
         self.transfer_retire_snapshot();
         if self.resume.borrow().loaded{
             if let Err(e)=unsafe{self.checkpoint()}{unsafe{self.alert(&format!("Не удалось сохранить профиль. Смена/выход отменены: {e}"));}return false}
@@ -105,6 +110,7 @@ impl App {
         !self.resume.borrow().load_failed && !self.locked.get() && !self.panel.open() && !self.contact_is_open()
             && self.model.borrow().can_write()
             && ui.zoom.is_none()
+            && ui.recording.is_none()
             && ui.selected.is_empty()
             && ui.forward.is_empty()
     }
@@ -150,6 +156,7 @@ impl App {
         self.input_visible();
     }
     pub unsafe fn reset_model(&self, label: &str, bot: bool, demo: bool) {
+        self.account_ui.welcome_hot.set(0);
         self.backing.borrow_mut().release();crate::rich_layout::release_text_rasters();
         self.local_extras.borrow_mut().clear();
         self.nav_reset();self.show_topics(false);
@@ -174,44 +181,31 @@ impl App {
         self.sync_motion();
         InvalidateRect(self.hwnd, null(), 0);
     }
-    pub unsafe fn ensure_api_credentials(&self)->bool {
-        if credentials::exists(){return true;}
-        if self.locked.get(){return false;}
-        self.busy.set(true);
-        let start=modal::confirm(self.hwnd,"Настройка Telegram API",
-            "Для первого входа нужны собственные API ID и API hash. Получить их можно на my.telegram.org → API development tools. Hadal сохранит их только в диспетчере учётных данных Windows. Токен бота и код входа сюда не подходят.",
-            "Ввести параметры");
-        if !start {self.busy.set(false);return false;}
-        let Some(mut id)=modal::prompt(self.hwnd,"Шаг 1 из 2 · API ID",
-            "Введи числовой API ID из my.telegram.org.",false,10) else {self.busy.set(false);return false;};
-        let Some(mut hash)=modal::prompt(self.hwnd,"Шаг 2 из 2 · API hash",
-            "Вставь API hash (32 шестнадцатеричных символа). Поле скрыто; секрет не будет сохранён в логах.",true,32) else {
-                config::wipe(&mut id);self.busy.set(false);return false;
-            };
-        if self.locked.get(){config::wipe(&mut id);config::wipe(&mut hash);self.busy.set(true);return false;}
-        let result=credentials::provision_pair(&id,&hash);
-        config::wipe(&mut id);config::wipe(&mut hash);
-        self.busy.set(self.locked.get());
-        if self.locked.get(){return false;}
-        match result {
-            Ok(())=>true,
-            Err(windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS) if credentials::exists()=>true,
-            Err(windows_sys::Win32::Foundation::ERROR_INVALID_DATA)=>{self.alert("API ID или API hash неверного формата. Проверь параметры и повтори вход.");false},
-            Err(_)=>{self.alert("Не удалось безопасно сохранить параметры. Проверь диспетчер учётных данных Windows; существующая запись не заменена.");false},
-        }
+    pub unsafe fn ensure_api_credentials(&self) -> bool {
+        if self.locked.get() { return false; }
+        if credentials::exists() { return true; }
+        let epoch = self.account_ui.epoch.get();
+        let allowed = || !self.locked.get() && self.account_ui.epoch.get() == epoch;
+        let prior = self.busy.replace(true);
+        let saved = dialog::api(self.hwnd, &allowed);
+        self.busy.set(prior || self.locked.get());
+        saved && allowed()
     }
     pub unsafe fn connect(&self, p: Profile) {
-        if !self.ensure_api_credentials(){return;}
-        if !self.leave_for_retire() {
-            return;
-        }
-        if !self.disconnect(){return}
+        if self.ensure_api_credentials() { self.connect_profile(p, None); }
+    }
+
+    unsafe fn connect_profile(&self, p: Profile, method: Option<SignIn>) {
+        let epoch = self.account_ui.epoch.get();
+        if self.locked.get() || !self.leave_for_retire() ||
+            self.locked.get() || self.account_ui.epoch.get() != epoch || !self.disconnect() { return; }
         self.reset_model(&p.name, p.bot, false);
         crate::startup_timing::connect();
         if !p.bot{match profiles::qr_proxy_backup(&p,None){Ok(mut backup)=>{if let Some(rows)=backup.as_array_mut(){self.account_ui.qr_restore.replace(std::mem::take(rows));self.account_ui.qr_restore_boot.set(!self.account_ui.qr_restore.borrow().is_empty());}config::clear_value(&mut backup);},Err(e)=>self.alert(&format!("Не удалось прочитать защищённую резервную копию прокси. {e}"))}}
         match Session::spawn(self.hwnd as isize, p, &self.retiring) {
             Ok(session) => {
                 self.session.replace(Some(session));
+                self.account_ui.first_login.set(method);
             }
             Err(e) => self.alert(&e),
         }
@@ -219,49 +213,91 @@ impl App {
     pub unsafe fn accounts(&self) {
         self.show_settings(settings::ACCOUNTS);
     }
-    pub unsafe fn account_action(&self, action: u8) {
-        if self.busy.get() {
-            return;
-        }
-        match action {
-            1 | 2 => {
-                if !self.ensure_api_credentials(){return;}
-                let bot = action == 2;
-                let title = if bot {
-                    "Новый бот"
-                } else {
-                    "Новый аккаунт"
-                };
-                self.busy.set(true);
-                let name = modal::prompt(
-                    self.hwnd,
-                    title,
-                    "Придумай имя для этого профиля в Hadal. Например, «Личный» или «Проекты».",
-                    false,
-                    48,
-                );
-                self.busy.set(false);
-                let Some(name) = name else {
-                    return;
-                };
-                if profiles::list()
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|p| p.name.to_lowercase() == name.trim().to_lowercase())
-                {
-                    self.alert(
-                        "Профиль с таким именем уже есть. Его можно выбрать в меню «Аккаунты».",
-                    );
-                    return;
+    unsafe fn add_profile(&self, bot: bool) {
+        let epoch = self.account_ui.epoch.get();
+        let stream = self.model.borrow().stream;
+        let allowed = || !self.locked.get() && self.account_ui.epoch.get() == epoch
+            && self.model.try_borrow().is_ok_and(|m| m.stream == stream);
+        if stream && !self.approve("Добавить профиль во время стрима?",
+            "В окне входа будут видны введённое имя и номер телефона или QR-код. В новом профиле режим стрима может быть выключен.",
+            "Продолжить") { return; }
+        let profiles = match profiles::list() {
+            Ok(list) => list,
+            Err(e) => { self.alert(&e); return; }
+        };
+        let prior = self.busy.replace(true);
+        let choice = dialog::profile(self.hwnd, bot, &profiles, &allowed);
+        self.busy.set(prior || self.locked.get());
+        if !allowed() { return; }
+        match choice {
+            Some(dialog::Answer::ChooseExisting) => self.accounts(),
+            Some(dialog::Answer::Existing(profile)) => {
+                if self.profile().as_ref() != Some(&profile) || !self.model.borrow().ready {
+                    self.connect(profile);
                 }
+            }
+            Some(dialog::Answer::Create(name, method)) => {
+                if !self.ensure_api_credentials() || !allowed() { return; }
                 match profiles::create(&name, bot) {
-                    Ok(p) => self.connect(p),
+                    Ok(p) => self.connect_profile(p, Some(method)),
                     Err(e) => self.alert(&e),
                 }
             }
+            _ => {}
+        }
+    }
+
+    unsafe fn logout(&self, bot_choice: impl FnOnce(HWND, &dyn Fn() -> bool) -> Option<bool>) {
+        let Some(profile) = self.profile() else { return; };
+        let epoch = self.account_ui.epoch.get();
+        let allowed = || !self.locked.get() && self.account_ui.epoch.get() == epoch
+            && self.model.try_borrow().is_ok_and(|m| m.ready && m.bot == profile.bot)
+            && self.session.try_borrow().is_ok_and(|s| s.as_ref().is_some_and(|s| s.profile == profile));
+        if !allowed() { return; }
+        let delete = if profile.bot {
+            let prior = self.busy.replace(true);
+            let decision = bot_choice(self.hwnd, &allowed);
+            self.busy.set(prior || self.locked.get());
+            let Some(delete) = decision else { return; };
+            delete
+        } else {
+            if !self.approve_danger("Выйти из Telegram",
+                "Завершить сеанс на этом компьютере? Для открытия профиля потребуется войти заново. Другие устройства останутся подключены.",
+                "Выйти") { return; }
+            false
+        };
+        if !allowed() || !self.leave_ready() || !allowed() { return; }
+        let Ok(suspended) = self.background_suspend_consent() else {
+            self.alert("Не удалось отключить фоновые уведомления этого аккаунта. Повтори выход.");
+            return;
+        };
+        self.call_stop();
+        if allowed() && self.send(json!({"@type":"logOut","@extra":"logout"})) {
+            self.resume.borrow_mut().delete_bot_on_logout = delete;
+            self.targets.borrow_mut().clear();
+            let mut m = self.model.borrow_mut();
+            m.ready = false;
+            m.status = "Выход из Telegram…".into();
+            drop(m);
+            self.input_visible();
+            self.redraw();
+        } else if allowed() {
+            if suspended && self.background_restore_consent().is_err() {
+                self.alert("Команда выхода не отправлена. Включи фоновые уведомления заново в настройках.");
+            } else {
+                self.alert("Команда выхода не отправлена. Проверь подключение и повтори выход.");
+            }
+        }
+    }
+
+    pub unsafe fn account_action(&self, action: u8) {
+        if self.busy.get() || self.locked.get() { return; }
+        match action {
+            1 | 2 => self.add_profile(action == 2),
             3 => self.accounts(),
             4 | 7 => {
-                if !self.leave_for_retire() {
+                let epoch = self.account_ui.epoch.get();
+                if !self.leave_for_retire() || self.locked.get() || self.account_ui.epoch.get() != epoch {
                     return;
                 }
                 if !self.disconnect(){return}
@@ -277,29 +313,16 @@ impl App {
             }
             6 => { let open={let m=self.model.borrow();m.ready&&!m.bot&&!m.stream};if open{self.open_contacts();}else{self.refresh();} },
             9 => self.cancel_qr_to_phone(),
-            8 => {
-                self.busy.set(true);
-                let wanted=modal::confirm(self.hwnd,"Выйти из Telegram","Завершить активный сеанс в Hadal? Чтобы снова открыть этот профиль, потребуется войти заново. Другие устройства не затрагиваются.","Выйти");
-                self.busy.set(false);
-                if wanted && self.leave_ready() {
-                    let bot = self.model.borrow().bot;
-                    let delete = if bot {
-                        self.busy.set(true);
-                        let yes = modal::confirm(self.hwnd, "История бота",
-                            "Удалить локальную историю этого бота из Hadal после выхода? Сообщения в Telegram не удаляются. «Отмена» сохранит историю для следующего входа.",
-                            "Удалить историю");
-                        self.busy.set(false);
-                        yes
-                    } else { false };
-                    if self.background_suspend_consent().is_err(){self.alert("Не удалось отключить фоновые уведомления этого аккаунта. Повтори выход.");return}
-                    self.call_stop();
-                    if self.send(json!({"@type":"logOut","@extra":"logout"})) {
-                        self.resume.borrow_mut().delete_bot_on_logout = delete;
-                        self.targets.borrow_mut().clear();
-                        self.model.borrow_mut().ready = false;
-                        self.input_visible();
-                    }
-                }
+            8 => self.logout(|owner, allowed| dialog::bot_logout(owner, allowed)),
+            crate::welcome::DETAILS => {
+                let text = {
+                    let m = self.model.borrow();
+                    if m.ready || m.demo || m.profile.is_empty() || self.account_ui.qr_active() { return; }
+                    crate::welcome::sign_in_status(&m.status, m.stream).to_owned()
+                };
+                let prior = self.busy.replace(true);
+                modal::notice(self.hwnd, "Сведения о входе", &text);
+                self.busy.set(prior || self.locked.get());
             }
             _ => {}
         }
@@ -307,6 +330,8 @@ impl App {
     pub unsafe fn enter_auth(&self) {
         let kind = self.login.get();
         if self.locked.get()||kind.is_empty()||self.busy.get(){return;}
+        let epoch = self.account_ui.epoch.get();
+        let current = || !self.locked.get() && self.login.get() == kind && self.account_ui.epoch.get() == epoch;
         if kind=="qr"{self.request_qr();return;}
         if kind=="phone"&&self.account_ui.qr_restore_failed.get(){
             match self.account_menu(&[(1,"Повторить восстановление прокси".into()),(2,"Настроить прокси вручную".into()),(3,"Продолжить с текущими прокси".into())]){
@@ -314,19 +339,44 @@ impl App {
                 2=>{self.proxy_settings();return;},3=>{if !self.approve("Продолжить без оставшихся прокси?","Не все старые записи были восстановлены. Продолжить только с текущими настройками соединения?","Продолжить"){return}self.account_ui.qr_restore_failed.set(false);if let Some(p)=self.profile(){if profiles::qr_proxy_backup(&p,Some(&Value::Null)).is_err(){self.alert("Не удалось удалить резервную копию прокси. Повтори действие.");return}}for mut v in self.account_ui.qr_restore.take(){config::clear_value(&mut v);}if let Some(mut v)=self.account_ui.qr_restore_inflight.take(){config::clear_value(&mut v);}self.account_ui.force_phone.set(true);},_=>return,
             }
         }
-        // Offer QR sign-in and proxy setup before a phone number is provided.
-        if kind=="phone"&&!self.account_ui.force_phone.replace(false) {
-            match self.account_menu(&[(1,"Войти по номеру телефона".into()),(2,"Войти через QR-код".into()),(3,"Настроить прокси Telegram".into())]) {
-                1=>{},2=>{self.request_qr();return;},3=>{self.proxy_settings();return;},_=>return,
+        // Consume a new profile's selection once. After cancellation the same
+        // profile can use any sign-in method without creating a second one.
+        if kind == "phone" && !self.account_ui.force_phone.replace(false) {
+            let choice = match self.account_ui.first_login.take() {
+                Some(SignIn::Phone) => 1,
+                Some(SignIn::Qr) => 2,
+                Some(SignIn::Proxy) => 3,
+                _ => self.account_menu(&[(1,"Войти по номеру телефона".into()),(2,"Войти через QR-код".into()),(3,"Настроить прокси Telegram".into())]),
+            };
+            if !current() { return; }
+            match choice {
+                1 => {}
+                2 => { self.request_qr(); return; }
+                3 => {
+                    self.model.borrow_mut().status = "После настройки прокси нажми «Продолжить вход» и выбери телефон или QR-код.".into();
+                    self.redraw();
+                    self.proxy_settings();
+                    return;
+                }
+                _ => return,
             }
-            if self.login.get()!=kind{return;}
         }
+        if kind == "bot" { self.account_ui.first_login.set(None); }
         if kind=="password" {
             match self.account_menu(&[(1,"Ввести облачный пароль".into()),(2,"Восстановить через резервную почту".into())]){
-                1=>{},2=>{if let Some(p)=self.profile(){if self.approve("Восстановление пароля","Telegram отправит код на резервную почту, если она была настроена. Продолжить?","Запросить код"){self.account_request(&p,"auth_recovery",json!({"@type":"requestAuthenticationPasswordRecovery"}),false);}}return;},_=>return,
+                1 if current() => {},
+                2 if current() => {
+                    if let Some(p)=self.profile(){
+                        if self.approve("Восстановление пароля","Telegram отправит код на резервную почту, если она была настроена. Продолжить?","Запросить код") && current(){
+                            self.account_request(&p,"auth_recovery",json!({"@type":"requestAuthenticationPasswordRecovery"}),false);
+                        }
+                    }
+                    return;
+                }
+                _=>return,
             }
         }
-        if self.busy.replace(true) {return;}
+        if !current() || self.busy.replace(true) {return;}
         let (title,note,secret,max)=match kind{
             "phone"=>("Вход в Telegram","Номер телефона с кодом страны, например +7… Код придёт способом, выбранным Telegram.",false,24),
             "bot"=>("Вход бота","Вставь токен бота из @BotFather. Он будет передан в TDLib на этом компьютере.",true,200),
@@ -337,11 +387,11 @@ impl App {
             _=>{self.busy.set(false);return;}
         };
         let answer = modal::prompt(self.hwnd, title, note, secret, max);
-        self.busy.set(false);
+        self.busy.set(self.locked.get());
         let Some(mut text) = answer else {
             return;
         };
-        if self.locked.get() || self.login.get() != kind || text.is_empty() {
+        if !current() || text.is_empty() {
             config::wipe(&mut text);
             return;
         }
@@ -365,7 +415,7 @@ impl App {
             "authorizationStateWaitPhoneNumber" if bot => {
                 ("bot", "Нужен токен бота из @BotFather.")
             }
-            "authorizationStateWaitPhoneNumber" => ("phone", "Укажи номер телефона для входа."),
+            "authorizationStateWaitPhoneNumber" => ("phone", "Выбери телефон или QR-код. При необходимости сначала настрой прокси."),
             "authorizationStateWaitCode" => ("code", "Telegram ожидает код входа."),
             "authorizationStateWaitPassword" => ("password", "Для входа нужен облачный пароль."),
             "authorizationStateWaitEmailAddress" => {
@@ -395,7 +445,11 @@ impl App {
             _ => return,
         };
         if self.model.borrow().ready {
-            let _ = self.checkpoint();
+            // The final close or switch waits on the writer. Queue the current
+            // draft now so a normal logout needn't rewrite a large archive twice.
+            if let Err(e) = self.checkpoint_later() {
+                self.alert(&format!("Не удалось сохранить данные профиля. Черновики остаются в окне. {e}"));
+            }
             self.model.borrow_mut().ready = false;
             self.input_visible();
         }
@@ -409,6 +463,8 @@ impl App {
 /// Account-only transient UI state. Never persisted, never exported via MCP.
 #[derive(Default)]
 pub struct AccountUi {
+    epoch: Cell<u64>,
+    pub(crate) welcome_hot: Cell<u8>,
     pub qr:RefCell<Option<crate::account_data::QrMatrix>>,
     qr_mode:Cell<bool>,
     pending:Cell<u64>,
@@ -418,6 +474,7 @@ pub struct AccountUi {
     pub(crate) worker_failed:Cell<bool>,
     auth_recovery_pattern:RefCell<String>,
     force_phone:Cell<bool>,
+    first_login: Cell<Option<crate::account_data::SignIn>>,
     qr_switch:Cell<bool>,
     qr_restoring:Cell<bool>,
     qr_restore:RefCell<Vec<Value>>,
@@ -427,9 +484,15 @@ pub struct AccountUi {
     qr_restore_login:Cell<bool>,
 }
 impl AccountUi {
+    pub(crate) fn session_epoch(&self) -> u64 { self.epoch.get() }
     pub fn qr_active(&self)->bool{self.qr_mode.get()}
     pub fn connection(&self)->&'static str{if self.worker_failed.get(){return "Переподключить"}let s=self.connection.get();if s.is_empty(){"Подключение…"}else{s}}
-    fn clear(&self){self.qr.replace(None);self.qr_mode.set(false);self.pending.set(0);self.qr_pending.set(0);self.connection.set("");self.proxy_anchor.set(None);self.worker_failed.set(false);config::wipe(&mut self.auth_recovery_pattern.borrow_mut());self.auth_recovery_pattern.replace(String::new());self.force_phone.set(false);self.qr_switch.set(false);self.qr_restoring.set(false);self.qr_restore_failed.set(false);self.qr_restore_boot.set(false);self.qr_restore_login.set(false);if let Some(mut v)=self.qr_restore_inflight.take(){config::clear_value(&mut v);}for mut v in self.qr_restore.take(){config::clear_value(&mut v);}}
+    fn clear(&self){
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        self.welcome_hot.set(0);
+        self.first_login.set(None);
+        self.qr.replace(None);self.qr_mode.set(false);self.pending.set(0);self.qr_pending.set(0);self.connection.set("");self.proxy_anchor.set(None);self.worker_failed.set(false);config::wipe(&mut self.auth_recovery_pattern.borrow_mut());self.auth_recovery_pattern.replace(String::new());self.force_phone.set(false);self.qr_switch.set(false);self.qr_restoring.set(false);self.qr_restore_failed.set(false);self.qr_restore_boot.set(false);self.qr_restore_login.set(false);if let Some(mut v)=self.qr_restore_inflight.take(){config::clear_value(&mut v);}for mut v in self.qr_restore.take(){config::clear_value(&mut v);}
+    }
 }
 static ACCOUNT_TOKEN:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
 impl App {
@@ -440,7 +503,10 @@ impl App {
     }
     unsafe fn account_menu(&self,items:&[(usize,String)])->usize{
         let g=self.geo.get();let old=self.busy.replace(true);
-        let i=popup::show(self.hwnd,items,g.s((g.side+g.w-260)/2),g.s(HEAD+20));
+        let ready=self.model.borrow().ready;
+        let x=if ready{(g.side+g.w-260)/2}else{(g.w-260)/2};
+        let y=if ready{HEAD+20}else{(g.h-144).max(0)/2};
+        let i=popup::show(self.hwnd,items,g.s(x),g.s(y));
         self.busy.set(old||self.locked.get());if self.locked.get(){0}else{i}
     }
     unsafe fn account_prompt(&self,p:&Profile,title:&str,hint:&str,secret:bool,max:usize)->Option<String>{
@@ -458,7 +524,13 @@ impl App {
         if self.send(req){if action.starts_with("qr_"){self.account_ui.qr_pending.set(token);}else{self.account_ui.pending.set(token);}true}else{self.alert("Не удалось отправить запрос Telegram. Проверь подключение.");false}
     }
     pub unsafe fn proxy_settings(&self){
-        let g=self.geo.get();self.proxy_settings_at(crate::sidebar_layout::RAIL,g.h-80);
+        let g = self.geo.get();
+        let (x,y) = if self.model.borrow().ready {
+            (crate::sidebar_layout::RAIL, g.h - 80)
+        } else {
+            ((g.w - 320) / 2, (g.h - 200) / 2)
+        };
+        self.proxy_settings_at(x,y);
     }
     pub unsafe fn proxy_settings_at(&self,x:i32,y:i32){
         let Some(p)=self.profile()else{self.alert("Сначала выбери профиль Telegram.");return;};
@@ -618,6 +690,33 @@ impl App {
             self.account_request(p,"add",json!({"@type":"addProxy","proxy":proxy,"enable":false,"comment":""}),false);
         }
         config::clear_value(&mut proxy);
+    }
+}
+
+#[test]
+fn new_profile_method_is_scoped_to_its_session_and_consumed_once() {
+    unsafe {
+        let _apartment = crate::accessibility::Apartment::new();
+        let _graphics = crate::rich_layout::ThreadGraphics;
+        let app = crate::create().unwrap();
+        for (method, request) in [(SignIn::Qr, "requestQrCodeAuthentication"), (SignIn::Proxy, "getProxies")] {
+            let (session, commands, _events) = network::memory_session();
+            app.session.replace(Some(session));
+            app.reset_model("Тест",false,false);
+            app.login.set("phone");
+            app.account_ui.first_login.set(Some(method));
+            app.enter_auth();
+            let rows: Vec<_> = commands.try_iter().collect();
+            assert!(rows.iter().any(|v| v["@type"] == request && v["@extra"]["profile"] == "synthetic"));
+            assert!(app.account_ui.first_login.get().is_none());
+            app.account_ui.first_login.set(Some(SignIn::Qr));
+            let epoch = app.account_ui.epoch.get();
+            assert!(app.disconnect());
+            assert_ne!(app.account_ui.epoch.get(),epoch);
+            assert!(app.account_ui.first_login.get().is_none());
+        }
+        assert_eq!(IsWindowVisible(app.hwnd),0);
+        DestroyWindow(app.hwnd);
     }
 }
 impl App {

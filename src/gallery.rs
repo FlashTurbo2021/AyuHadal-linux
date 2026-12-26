@@ -3,10 +3,18 @@
 use super::*;
 use crate::{dialogs::Message, media::Attachment, player::Player, transfers::Goal};
 const READY: u32 = WM_APP + 185;
-const SURFACE: u32 = 0x171717;
-const FG: u32 = 0xf5f5f5;
-const MUTED: u32 = 0xbcbcbc;
-const BAR: i32 = 72;
+mod controls;
+mod draft;
+mod layout;
+mod pages;
+mod paint;
+#[cfg(test)]
+mod tests;
+pub(crate) use layout::Command;
+use layout::{contains, px, Layout, Zoom, ORDER};
+use pages::Pages;
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+use Command::*;
 #[link(name = "ole32")]
 extern "system" {
     fn CoInitializeEx(p: *mut std::ffi::c_void, mode: u32) -> i32;
@@ -18,20 +26,40 @@ pub struct Gallery {
     win: Cell<HWND>,
     video: Cell<HWND>,
     pub file: Cell<i64>,
-    identity:RefCell<Option<(i64,i64,String,bool,bool,u64)>>,
-    pub audio:RefCell<crate::audio_ui::Inline>,
-    pub voice_rate:Cell<crate::audio_speed::Rate>,pub voice_chain:Cell<bool>,
+    identity: RefCell<Option<(i64, i64, String, bool, bool, u64)>>,
+    pub audio: RefCell<crate::audio_ui::Inline>,
+    pub voice_rate: Cell<crate::audio_speed::Rate>,
+    pub voice_chain: Cell<bool>,
     player: RefCell<Option<Player>>,
-    gif:RefCell<Option<crate::gif_player::GifPlayer>>,
+    gif: RefCell<Option<crate::gif_player::GifPlayer>>,
     com: Cell<bool>,
     muted: Cell<bool>,
     error: RefCell<String>,
-    original:RefCell<Option<String>>,
-    fallback:RefCell<Option<crate::tgs::codec::PlaybackJob>>,
-    converted:RefCell<Option<std::sync::Arc<crate::paste::Temporary>>>,
-    fallback_tried:Cell<bool>,
-    started:Cell<Option<std::time::Instant>>,
+    original: RefCell<Option<String>>,
+    fallback: RefCell<Option<crate::tgs::codec::PlaybackJob>>,
+    converted: RefCell<Option<std::sync::Arc<crate::paste::Temporary>>>,
+    fallback_tried: Cell<bool>,
+    started: Cell<Option<std::time::Instant>>,
     bounds: Cell<[i32; 4]>,
+    pages: RefCell<Pages>,
+    generation: Cell<u64>,
+    status: RefCell<String>,
+    layout: Cell<Layout>,
+    photo: RefCell<pictures::GalleryImage>,
+    zoom: Cell<Zoom>,
+    drag: Cell<Option<(i32, i32)>>,
+    wheel: Cell<(bool, i32)>,
+    focus: Cell<Option<Command>>,
+    hover: Cell<Option<Command>>,
+    caption: RefCell<paint::CaptionText>,
+    expanded: Cell<bool>,
+    scroll: Cell<i32>,
+    maximum: Cell<i32>,
+    backing: RefCell<BackBuffer>,
+    position: Cell<Option<(bool, i64)>>,
+    screen_status: RefCell<String>,
+    announce_status: Cell<bool>,
+    thumbnail_pending: Cell<bool>,
 }
 impl Gallery {
     pub fn owner(&self, parent: HWND) -> HWND {
@@ -52,44 +80,69 @@ impl Gallery {
             PostMessageW(self.win.get(), READY, 0, 0);
         }
     }
-    unsafe fn close_video(&self){
-        self.player.take();self.converted.take();self.started.set(None);
-        let child=self.video.replace(null_mut());if !child.is_null(){DestroyWindow(child);}
-        if self.com.replace(false){CoUninitialize();}
+    pub(crate) unsafe fn thumbnail_ready(&self) {
+        let h = self.win.get();
+        if !h.is_null() && self.thumbnail_pending.replace(false) {
+            InvalidateRect(h, &px(geometry(h), self.layout.get().stage), 0);
+        }
     }
-    unsafe fn stop(&self){
-        if !self.win.get().is_null(){KillTimer(self.win.get(),crate::timer_ids::GALLERY);}
-        self.gif.take();self.fallback.take();self.close_video();
-        self.original.take();self.fallback_tried.set(false);
+    unsafe fn close_video(&self) {
+        self.player.take();
+        self.converted.take();
+        self.started.set(None);
+        let child = self.video.replace(null_mut());
+        if !child.is_null() {
+            DestroyWindow(child);
+        }
+        if self.com.replace(false) {
+            CoUninitialize();
+        }
+    }
+    unsafe fn stop(&self) {
+        if !self.win.get().is_null() {
+            KillTimer(self.win.get(), crate::timer_ids::GALLERY);
+        }
+        if !self.dim.get().is_null() {
+            KillTimer(self.dim.get(), crate::timer_ids::GALLERY);
+        }
+        self.thumbnail_pending.set(false);
+        self.gif.take();
+        self.fallback.take();
+        self.close_video();
+        self.original.take();
+        self.fallback_tried.set(false);
         self.error.borrow_mut().clear();
+        self.status.borrow_mut().clear();
+        self.screen_status.borrow_mut().clear();
+        self.announce_status.set(false);
+        self.photo.take();
+        self.zoom.set(Zoom::default());
+        self.caption.take();
+        self.expanded.set(false);
+        self.scroll.set(0);
+        self.maximum.set(0);
+        self.focus.set(None);
+        self.hover.set(None);
+        self.position.set(None);
+        if self.drag.take().is_some() && GetCapture() == self.win.get() {
+            ReleaseCapture();
+        }
+        self.wheel.set((false, 0));
     }
 }
-fn fit(g: Geo, media: &Attachment) -> [i32; 4] {
-    let (w, h) = if media.width > 0 && media.height > 0 {
+fn video_bounds(stage: [i32; 4], media: &Attachment) -> [i32; 4] {
+    let [x, y, w, h] = stage;
+    let (a, b) = if media.width > 0 && media.height > 0 {
         (media.width as f64, media.height as f64)
     } else {
         (16., 9.)
     };
-    let scale = (((g.w - 132).max(1) as f64 / w).min((g.h - 2 * BAR).max(1) as f64 / h)).min(
-        if media.is_video() {
-            f64::INFINITY
-        } else {
-            96. / g.dpi as f64
-        },
+    let scale = (w as f64 / a).min(h as f64 / b);
+    let (cw, ch) = (
+        ((a * scale).round() as i32).max(1),
+        ((b * scale).round() as i32).max(1),
     );
-    let (w, h) = (
-        (w * scale).round().max(1.) as i32,
-        (h * scale).round().max(1.) as i32,
-    );
-    [(g.w - w) / 2, (g.h - h) / 2, w, h]
-}
-fn gallery_ids(a:&App,m: &Model) -> Vec<i64> {
-    m.selected()
-        .into_iter()
-        .flat_map(|c| c.recent.iter())
-        .filter(|r| r.data.attachment.as_deref().is_some_and(Attachment::viewable)&&a.media_visible(&r.data))
-        .map(|r| r.data.id)
-        .collect()
+    [x + (w - cw) / 2, y + (h - ch) / 2, cw, ch]
 }
 fn timestamp(t: f64) -> String {
     let secs = t as u64;
@@ -102,7 +155,10 @@ unsafe fn geometry(h: HWND) -> Geo {
 impl App {
     pub unsafe fn hide_gallery(&self) {
         let v = &self.gallery;
-        let old = v.file.replace(0);v.identity.take();
+        let old = v.file.replace(0);
+        v.identity.take();
+        v.pages.take();
+        v.backing.borrow_mut().release();
         if old != 0 {
             self.forget_view(old);
         }
@@ -144,7 +200,7 @@ impl App {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | ex,
                 class,
-                w!("Hadal"),
+                w!("Просмотр медиа в Hadal"),
                 WS_POPUP | WS_CLIPCHILDREN,
                 r.left,
                 r.top,
@@ -162,7 +218,16 @@ impl App {
         }
         v.dim.set(dim);
         SetWindowLongPtrW(dim, GWLP_USERDATA, self as *const _ as isize);
-        SetLayeredWindowAttributes(dim, 0, 230, LWA_ALPHA);
+        SetLayeredWindowAttributes(
+            dim,
+            0,
+            if crate::visual_system::high_contrast() {
+                255
+            } else {
+                246
+            },
+            LWA_ALPHA,
+        );
         let h = make(dim, 0);
         if h.is_null() {
             self.hide_gallery();
@@ -173,9 +238,15 @@ impl App {
         true
     }
     pub unsafe fn show_gallery(&self, msg: &Message, media: &Attachment) -> bool {
-        if self.locked.get()||self.model.borrow().stream{return false}
+        if self.locked.get() || self.model.borrow().stream || !self.open_pages(msg) {
+            return false;
+        }
+        self.present_gallery(msg, media)
+    }
+    unsafe fn present_gallery(&self, msg: &Message, media: &Attachment) -> bool {
         let v = &self.gallery;
         if v.win.get().is_null() && !self.create_gallery() {
+            v.pages.take();
             self.alert("Не удалось открыть просмотр.");
             return false;
         }
@@ -183,416 +254,468 @@ impl App {
         if old != 0 && old != media.file.id {
             self.forget_view(old);
         }
+        let nav = v.focus.get().filter(|c| matches!(c, Previous | Next));
         v.stop();
-        let private=self.model.borrow().selected().is_some_and(|c|c.private);v.identity.replace(Some((msg.chat_id,msg.id,media.kind.clone(),msg.protected,private,self.transfer_revision(msg.chat_id,msg.id))));
+        let private = self.model.borrow().selected().is_some_and(|c| c.private);
+        v.identity.replace((!v.pages.borrow().is_draft()).then(|| {
+            (
+                msg.chat_id,
+                msg.id,
+                media.kind.clone(),
+                msg.protected,
+                private,
+                self.transfer_revision(msg.chat_id, msg.id),
+            )
+        }));
+        v.generation.set(v.generation.get().wrapping_add(1));
+        v.caption
+            .replace(paint::CaptionText::new(&media.caption, &msg.format));
         self.ui.borrow_mut().zoom = Some(msg.id);
         self.sync_motion();
         self.input_visible();
         let h = v.win.get();
-        let g = geometry(h);
-        let bounds = fit(g, media);
-        v.bounds.set(bounds);
-        let [x, y, w, height] = bounds;
-        let r = g.rect(x, y, w, height);
-        let region = CreateRectRgnIndirect(&r);
-        let ids = gallery_ids(self,&self.model.borrow());
-        let pos = ids.iter().position(|&id| id == msg.id).unwrap_or_default();
-        let add = |x, y, w, h, r| {
-            let b = g.rect(x, y, w, h);
-            let extra =
-                CreateRoundRectRgn(b.left, b.top, b.right + 1, b.bottom + 1, g.s(r), g.s(r));
-            CombineRgn(region, region, extra, RGN_OR);
-            DeleteObject(extra);
-        };
-        add(0, g.h - BAR, g.w + 2, BAR + 2, 0);
-        add(g.w - 54, 12, 40, 40, 40);
-        if pos > 0 {
-            add(12, g.h / 2 - 24, 44, 48, 44);
-        }
-        if pos + 1 < ids.len() {
-            add(g.w - 56, g.h / 2 - 24, 44, 48, 44);
-        }
-        if SetWindowRgn(h, region, 1) == 0 {
-            DeleteObject(region);
-        }
+        self.layout_gallery(msg);
         if IsWindowVisible(self.hwnd) != 0 {
             ShowWindow(v.dim.get(), SW_SHOWNA);
             ShowWindow(h, SW_SHOW);
             SetFocus(h);
         }
         v.repaint();
+        self.gallery_event_notify(0x8004, None);
+        if let Some(command) = nav.filter(|&command| self.gallery_enabled(command)) {
+            self.gallery_access(command, false);
+        }
         true
     }
-    pub(crate) unsafe fn gallery_reconcile(&self){if !self.gallery.win.get().is_null()&&self.gallery_message().is_none(){let file=self.gallery.file.get();self.ui.borrow_mut().zoom=None;self.gallery.stop();ShowWindow(self.gallery.win.get(),SW_HIDE);ShowWindow(self.gallery.dim.get(),SW_HIDE);self.cancel_gallery_view(file);self.hide_gallery();self.refresh_ui();}}
+    unsafe fn close_from_gallery(&self, restore: bool) {
+        let Some(id) = self.ui.borrow().zoom else {
+            return;
+        };
+        let origin = self.gallery.pages.borrow().origin;
+        let draft = self.gallery.pages.borrow().is_draft();
+        let allowed = self.gallery_message().is_some();
+        let restore_id = if origin != 0 { origin } else { id };
+        self.ui.borrow_mut().zoom = None;
+        self.hide_gallery();
+        self.refresh_ui();
+        if draft {
+            if allowed && restore && self.show_editor() {
+                SetFocus(self.editor);
+            }
+            return;
+        }
+        self.viewed();
+        if allowed && restore {
+            crate::accessibility::restore_gallery_focus(self, restore_id);
+        }
+    }
+    pub(crate) unsafe fn gallery_reconcile(&self) {
+        if self.gallery.win.get().is_null() {
+            return;
+        }
+        if self.inspect_gallery(|_| ()).is_some() {
+            self.refresh_gallery_index();
+            return;
+        }
+        self.revoke_gallery();
+    }
+    unsafe fn revoke_gallery(&self) {
+        if self.gallery.win.get().is_null() {
+            return;
+        }
+        let file = self.gallery.file.get();
+        self.ui.borrow_mut().zoom = None;
+        self.gallery.stop();
+        ShowWindow(self.gallery.win.get(), SW_HIDE);
+        ShowWindow(self.gallery.dim.get(), SW_HIDE);
+        if file != 0 {
+            self.cancel_gallery_view(file);
+        }
+        self.hide_gallery();
+        self.refresh_ui();
+    }
     fn gallery_message(&self) -> Option<Message> {
-        let id = self.ui.borrow().zoom?;
-        let m = self.model.borrow();
-        if self.locked.get()||m.stream{return None}
-        let msg = &m.row(id)?.data;
-        if !self.media_visible(msg)||msg.attachment.as_ref().is_some_and(|a|self.files.borrow().secret_excluded(a.file.id)){return None;}
-        msg.attachment
-            .as_ref()
-            .filter(|a| a.file.id == self.gallery.file.get() && a.viewable()&&self.gallery.identity.borrow().as_ref().is_some_and(|(chat,id,kind,protected,private,revision)|*chat==msg.chat_id&&*id==msg.id&&kind==&a.kind&&*protected==msg.protected&&*private==m.selected().is_some_and(|c|c.private)&&*revision==self.transfer_revision(msg.chat_id,msg.id)))
-            .map(|_| msg.clone())
+        self.inspect_gallery(Clone::clone)
     }
-    fn ordinary_gallery(&self,msg:&Message)->bool{
-        if self.gallery.win.get().is_null()||self.ui.borrow().zoom!=Some(msg.id)||self.locked.get()||msg.protected||msg.restricted||!msg.archive_safe{return false}
-        let m=self.model.borrow();
-        m.current_id()==Some(msg.chat_id)&&!m.stream&&m.selected().is_some_and(|c|!c.private&&c.real.as_ref().is_some_and(|d|d.kind!="secret"))
-            &&msg.attachment.as_ref().is_some_and(|a|a.is_video()&&!self.files.borrow().secret_excluded(a.file.id))&&self.media_visible(msg)
-    }
-    unsafe fn open_gallery_player(&self,path:&str)->Result<(),String>{
-        if self.gallery_message().is_none(){return Err("Доступ к медиа изменился.".into())}
-        let v=&self.gallery;let expected=v.identity.borrow().clone();let expected_file=v.file.get();v.close_video();
-        let h=v.win.get();if h.is_null(){return Err("Окно просмотра закрыто.".into())}
-        let [x,y,w,height]=v.bounds.get();let b=geometry(h).rect(x,y,w,height);
-        let child=CreateWindowExW(0,w!("Hadal.Media"),null(),WS_CHILD,b.left,b.top,b.right-b.left,b.bottom-b.top,h,null_mut(),GetModuleHandleW(null()),null());
-        if child.is_null(){return Err("Не удалось создать окно видео".into())}
-        SetWindowLongPtrW(child,GWLP_USERDATA,self as *const _ as isize);v.video.set(child);
-        v.com.set(CoInitializeEx(null_mut(),2)>=0);
-        match Player::open(child,std::path::Path::new(path)){
-            Ok(p)=>{
-                if v.video.get()!=child||v.win.get()!=h||v.file.get()!=expected_file||*v.identity.borrow()!=expected||self.gallery_message().is_none(){
-                    drop(p);
-                    if v.video.get()==child&&v.win.get()==h&&*v.identity.borrow()==expected{v.close_video();}
-                    return Err("Доступ к медиа или окно просмотра изменились.".into())
-                }
-                p.mute(v.muted.get());v.player.replace(Some(p));v.started.set(Some(std::time::Instant::now()));v.error.borrow_mut().clear();ShowWindow(child,SW_SHOWNA);SetTimer(h,crate::timer_ids::GALLERY,200,None);Ok(())}
-            Err(e)=>{if v.video.get()==child&&v.win.get()==h&&*v.identity.borrow()==expected{v.close_video();}Err(e)}
-        }
-    }
-    unsafe fn gallery_fallback(&self,ordinary:bool,why:String){
-        let v=&self.gallery;
-        if !ordinary||v.fallback_tried.replace(true){v.error.replace(why);return}
-        let Some(path)=v.original.borrow().clone()else{v.error.replace(why);return};
-        v.close_video();
-        match crate::tgs::codec::PlaybackJob::start(path,true,ordinary){
-            Ok(job)=>{v.fallback.replace(Some(job));v.error.replace("Подготовка нативного воспроизведения…".into());SetTimer(v.win.get(),crate::timer_ids::GALLERY,200,None);},
-            Err(e)=>{v.error.replace(e);}
-        }
-        v.repaint();
-    }
-    unsafe fn media_ready(&self){
-        let v=&self.gallery;v.repaint();
-        let Some(msg)=self.gallery_message()else{return};
-        let identity=v.identity.borrow().clone();
-        let Some(media)=msg.attachment.as_ref().filter(|a|a.is_video())else{return};
-        if !v.video.get().is_null()||v.gif.borrow().is_some()||v.original.borrow().is_some(){return}
-        let path=self.files.borrow().latest(&media.file).path.clone();if path.is_empty(){return}
-        v.original.replace(Some(path.clone()));
-        if media.kind=="animation"&&crate::gif_player::is_gif(&path){
-            match crate::gif_player::GifPlayer::open(&path,crate::visual_system::motion_enabled(self.preferences.get().effective_motion())){
-                Ok(player)=>{let play=player.playing();v.gif.replace(Some(player));if play{SetTimer(v.win.get(),crate::timer_ids::GALLERY,20,None);}v.repaint();},
-                Err(e)=>{v.error.replace(e);v.repaint();}
-            }return
-        }
-        if let Err(err)=self.open_gallery_player(&path){
-            if *v.identity.borrow()==identity&&self.gallery_message().is_some(){self.gallery_fallback(self.ordinary_gallery(&msg),err);}
-        }
-    }
-    unsafe fn gallery_playback_tick(&self){
-        let v=&self.gallery;
-        if self.files.borrow().secret_excluded(v.file.get()){self.dismiss();return}
-        let Some(msg)=self.gallery_message()else{self.gallery_reconcile();return};let ordinary=self.ordinary_gallery(&msg);
-        if !ordinary&&(v.fallback.borrow().is_some()||v.converted.borrow().is_some()){
-            v.fallback.take();v.close_video();v.error.replace("Доступ к медиа изменился.".into());KillTimer(v.win.get(),crate::timer_ids::GALLERY);v.repaint();return
-        }
-        let result=v.fallback.borrow().as_ref().and_then(|job|job.poll());
-        if let Some(result)=result{
-            v.fallback.take();
-            match result{
-                Ok(file)=>{let path=file.0.to_str().unwrap_or_default().to_owned();
-                    let identity=v.identity.borrow().clone();
-                    match self.open_gallery_player(&path){Ok(())=>{v.converted.replace(Some(file));},Err(e)=>{if *v.identity.borrow()==identity{v.error.replace(e);}}}
-                },Err(e)=>{v.error.replace(e);}
-            }
-            v.repaint();
-        }
-        let failed=v.player.borrow().as_ref().is_some_and(|p|{
-            let (now,len)=p.time();
-            if p.playing()||now>0.&&len>0.{v.started.set(None);false}
-            else{v.started.get().is_some_and(|t|t.elapsed()>std::time::Duration::from_secs(8))}
-        });
-        if failed{v.close_video();self.gallery_fallback(ordinary,"Windows не поддерживает видеокодек.".into());v.repaint();}
-        if v.player.borrow().is_none()&&v.fallback.borrow().is_none(){KillTimer(v.win.get(),crate::timer_ids::GALLERY);}
-    }
-    unsafe fn move_gallery(&self, delta: isize) {
-        if self.gallery_message().is_none(){self.gallery_reconcile();return}
-        let ids = gallery_ids(self,&self.model.borrow());
-        let Some(at) = ids.iter().position(|&id| Some(id) == self.ui.borrow().zoom) else {
-            return;
-        };
-        let Some(id) = at.checked_add_signed(delta).and_then(|i| ids.get(i)) else {
-            return;
-        };
-        let next = self.model.borrow().row(*id).map(|r| r.data.clone());
-        if let Some(msg) = next {
-            self.attachment_action(&msg, Goal::View);
-        }
-    }
-    unsafe fn gallery_save(&self, copy: bool) {
-        if let Some(msg) = self.gallery_message() {
-            let Some(a) = msg.attachment.as_ref() else {
-                return;
-            };
-            if self.transfer_state(&a.file).0 && !(copy && a.is_video()) {
-                self.attachment_action(&msg, if copy { Goal::Copy } else { Goal::Save });
-            }
-        }
-    }
-    pub unsafe fn gallery_key(&self, hwnd: HWND, key: u16) -> bool {
+    fn inspect_gallery<R>(&self, inspect: impl FnOnce(&Message) -> R) -> Option<R> {
         let v = &self.gallery;
-        if v.win.get().is_null()
-            || (hwnd != v.win.get() && hwnd != v.video.get() && hwnd != v.dim.get())
+        let id = self.ui.try_borrow().ok()?.zoom?;
+        let m = self.model.try_borrow().ok()?;
+        let c = m.selected()?;
+        let pages = v.pages.try_borrow().ok()?;
+        if self.locked.get()
+            || m.stream
+            || v.win.get().is_null()
+            || !pages.scope.as_ref()?.valid(&m, c)
+            || self.files.try_borrow().is_err()
         {
-            return false;
+            return None;
         }
-        if self.busy.get() {
-            return true;
+        let msg = pages.row(c, id)?;
+        let media = msg.attachment.as_deref()?;
+        if let Some(preview) = pages.draft.as_deref() {
+            let ui = self.ui.try_borrow().ok()?;
+            if id != 0
+                || v.file.get() != 0
+                || !preview.valid(&m, &ui.uploads)
+                || self
+                    .resume
+                    .try_borrow()
+                    .ok()?
+                    .dev_archive
+                    .policy
+                    .view_denied(msg.chat_id)
+            {
+                return None;
+            }
+            return Some(inspect(msg));
         }
-        if self.gallery_message().is_none(){self.gallery_reconcile();return true}
-        let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
-        match key {
-            VK_ESCAPE => {
-                self.dismiss();
-            }
-            VK_S if ctrl => self.gallery_save(false),
-            VK_C if ctrl => self.gallery_save(true),
-            VK_SPACE if v.gif.borrow().is_some()=>{
-                let mut gif=v.gif.borrow_mut();
-                let p=gif.as_mut().unwrap();p.toggle();
-                if p.playing(){SetTimer(v.win.get(),crate::timer_ids::GALLERY,20,None);}else{KillTimer(v.win.get(),crate::timer_ids::GALLERY);}
-                drop(gif);v.repaint();
-            }
-            VK_LEFT | VK_RIGHT if !ctrl => self.move_gallery(if key == VK_LEFT { -1 } else { 1 }),
-            _ => {
-                if let Some(p) = v.player.borrow().as_ref() {
-                    match key {
-                        VK_SPACE => {p.toggle();v.started.set(None);},
-                        VK_M => {
-                            v.muted.set(!v.muted.get());
-                            p.mute(v.muted.get());
-                        }
-                        VK_LEFT | VK_RIGHT => {
-                            let (t, len) = p.time();
-                            p.seek((t + if key == VK_LEFT { -5. } else { 5. }).clamp(0., len));
-                        }
-                        _ => {}
-                    }
-                }
-            }
+        if !self.available_media(msg, c)
+            || self
+                .resume
+                .try_borrow()
+                .ok()?
+                .dev_archive
+                .policy
+                .view_denied(msg.chat_id)
+            || media.file.id != v.file.get()
+        {
+            return None;
         }
-        true
+        let identity = v.identity.try_borrow().ok()?;
+        let (chat, mid, kind, protected, private, revision) = identity.as_ref()?;
+        if (*chat, *mid, kind.as_str(), *protected, *private, *revision)
+            != (
+                msg.chat_id,
+                msg.id,
+                media.kind.as_str(),
+                msg.protected,
+                c.private,
+                self.transfer_revision(msg.chat_id, msg.id),
+            )
+        {
+            return None;
+        }
+        Some(inspect(msg))
     }
-}
-
-impl App {
-    unsafe fn draw_gallery(&self, p: &Pen) {
-        let g = p.g;
+    unsafe fn layout_gallery(&self, msg: &Message) {
         let v = &self.gallery;
-        p.fill(0, 0, g.w + 2, g.h + 2, SURFACE);
-        let Some(msg) = self.gallery_message() else {
+        let Some(media) = msg.attachment.as_deref() else {
             return;
         };
-        let Some(a) = msg.attachment.as_ref() else {
-            return;
-        };
-        let (ready, _) = self.transfer_state(&a.file);
-        let [x, y, w, h] = v.bounds.get();
-        let bottom = g.h - BAR;
-        if RectVisible(p.dc, &g.rect(x, y, w, h)) != 0 && v.player.borrow().is_none() {
-            p.fill(x, y, w, h, 0x101010);
-            let mut label = String::new();
-            if !ready {
-                if let Some(t) = a
-                    .thumb
-                    .as_ref()
-                    .filter(|_| self.preferences.get().effective_thumbnails())
-                {
-                    self.preview(p, t, [x, y, w, h], 0);
-                }
-                label = self.file_status(&a.file);
-            } else if let Some(gif)=v.gif.borrow().as_ref(){
-                if !gif.draw(p.dc,g.rect(x,y,w,h)){label="GIF не удалось нарисовать".into();}
-            } else if a.is_video() {
-                label = v.error.borrow().clone();
-                if label.is_empty() {
-                    label = "Открываю видео…".into();
-                }
-            } else if !self.preview(p, &a.file, [x, y, w, h], 0) {
-                label = if self.decode_failed(&a.file) {
-                    "Формат фото недоступен"
-                } else {
-                    "Открываю фото…"
-                }
-                .into();
-            }
-            if !label.is_empty() {
-                let bw = w.min(450);
-                let left = (g.w - bw) / 2;
-                p.pill(left, g.h / 2 - 21, bw, 42, 12, 0x252525, 0x101010);
-                p.text(
-                    left + 5,
-                    g.h / 2 - 21,
-                    bw - 10,
-                    42,
-                    &label,
-                    SUB,
-                    FG,
-                    DT_CENTER,
-                );
-            }
-        }
-        let m = self.model.borrow();
-        let ids = gallery_ids(self,&m);
-        let pos = ids.iter().position(|&id| id == msg.id).unwrap_or_default();
-        let Some(chat) = m.selected() else { return };
-        let Some(row) = m.row(msg.id) else { return };
-        let title = format!(
-            "{}  {} из {}",
-            if a.kind=="animation"{"GIF"}else if a.is_video() {
-                "Видео"
-            } else {
-                "Фото"
-            },
-            pos + 1,
-            ids.len()
-        );
-        p.text(10, g.h / 2 - 24, 48, 48, "\u{e76b}", ICON, FG, DT_CENTER);
-        p.text(
-            g.w - 58,
-            g.h / 2 - 24,
-            48,
-            48,
-            "\u{e76c}",
-            ICON,
-            FG,
-            DT_CENTER,
-        );
-        p.text(g.w - 54, 12, 40, 40, "\u{e711}", ICON, FG, DT_CENTER);
-        p.text(20, bottom + 10, 215, 24, &title, BOLD, FG, 0);
-        p.text(
-            20,
-            bottom + 34,
-            215,
-            24,
-            &format!("{}  ·  {}", chat.name, row.time),
-            SUB,
-            MUTED,
-            0,
-        );
-        if ready && !msg.protected && !chat.private {
-            p.text(g.w - 65, bottom, 58, BAR, "\u{e896}", ICON, FG, DT_CENTER);
-        }
-        let caption = crate::rich_semantics::masked(&a.caption,&msg.format).replace(['\r', '\n'], " ");
-        if let Some(player) = v.player.borrow().as_ref() {
-            let (time, len) = player.time();
-            let start = 288;
-            let width = (g.w - 260 - start).max(1);
-            let cy = if caption.is_empty() {
-                bottom + 36
-            } else {
-                bottom + 24
-            };
-            let glyph = if player.playing() {
-                "\u{e769}"
-            } else {
-                "\u{e768}"
-            };
-            p.text(235, cy - 20, 48, 40, glyph, ICON, FG, DT_CENTER);
-            p.pill(start, cy - 2, width, 4, 2, 0x505050, SURFACE);
-            let dx = (width as f64 * (time / len.max(0.001)).min(1.0)) as i32;
-            if dx > 0 {
-                p.pill(start, cy - 2, dx, 4, 2, FG, SURFACE);
-            }
-            p.pill(start + dx - 5, cy - 5, 10, 10, 5, FG, SURFACE);
-            p.text(
-                g.w - 250,
-                cy - 15,
-                126,
-                30,
-                &format!("{} / {}", timestamp(time), timestamp(len)),
-                SUB,
-                MUTED,
-                DT_CENTER,
-            );
-            p.text(
-                g.w - 120,
-                cy - 20,
-                50,
-                40,
-                if v.muted.get() {
-                    "\u{e74f}"
-                } else {
-                    "\u{e767}"
-                },
-                ICON,
-                FG,
-                DT_CENTER,
-            );
-            p.text(
-                245,
-                bottom + 41,
-                g.w - 385,
-                23,
-                &caption,
-                SUB,
-                MUTED,
-                DT_CENTER,
-            );
-        } else if let Some(gif)=v.gif.borrow().as_ref(){
-            p.text(235,bottom+12,48,40,if gif.playing(){"\u{e769}"}else{"\u{e768}"},ICON,FG,DT_CENTER);
-            p.text(290,bottom+12,g.w-370,40,&caption,SUB,MUTED,DT_LEFT);
-        } else if !caption.is_empty() {
-            // DrawTextW can read the first WCHAR even with a zero length.
-            // Always give it a terminated string, including before video startup.
-            let text: Vec<u16> = caption.encode_utf16().take(500).chain([0]).collect();
-            SelectObject(p.dc, p.fonts.0[SUB]);
-            SetTextColor(p.dc, rgb(FG));
-            let mut area = g.rect(245, bottom + 9, g.w - 335, 54);
-            DrawTextW(
-                p.dc,
-                text.as_ptr(),
-                -1,
-                &mut area,
-                DT_NOPREFIX | DT_WORDBREAK | DT_END_ELLIPSIS | DT_CENTER,
-            );
-        }
-    }
-    unsafe fn gallery_click(&self, h: HWND, x: i32, y: i32) {
-        let v = &self.gallery;
-        if self.busy.get() {
-            return;
-        }
-        if self.gallery_message().is_none(){self.gallery_reconcile();return}
-        if h == v.dim.get() {
-            self.dismiss();
-            return;
-        }
-        if h == v.video.get() {
-            self.gallery_key(h, VK_SPACE);
+        let h = v.win.get();
+        if h.is_null() {
             return;
         }
         let g = geometry(h);
-        if y >= g.h - BAR {
-            if x > g.w - 70 {
-                self.gallery_save(false);
-            } else if x >= g.w - 125 {
-                self.gallery_key(h, VK_M);
-            } else if (235..283).contains(&x) {
-                self.gallery_key(h, VK_SPACE);
-            } else if (283..g.w - 254).contains(&x) {
-                if let Some(p) = v.player.borrow().as_ref() {
-                    let ratio = ((x - 288) as f64 / (g.w - 548).max(1) as f64).clamp(0., 1.);
-                    p.seek(p.time().1 * ratio);
+        let gif = v.gif.borrow().is_some();
+        let error = v.photo.borrow().error().is_some()
+            || !v.error.borrow().is_empty() && v.fallback.borrow().is_none();
+        let save = self.gallery_export(msg);
+        let source =
+            !v.pages.borrow().is_draft() && !msg.pending && !msg.failed && !msg.local_deleted;
+        let mut l = Layout::new(
+            g,
+            media.is_video(),
+            gif,
+            !v.caption.borrow().full.is_empty(),
+            v.expanded.get(),
+            save,
+            source,
+            error,
+            error,
+            crate::visual_system::text_scale(),
+        );
+        // Keyboard and MSAA queries may precede the next WM_PAINT.
+        let maximum = if v.expanded.get() {
+            v.caption
+                .borrow_mut()
+                .prepare(h, &self.fonts.borrow(), g, &mut l)
+        } else {
+            0
+        };
+        v.maximum.set(maximum);
+        v.scroll.set(v.scroll.get().clamp(0, maximum));
+        v.layout.set(l);
+        v.bounds.set(video_bounds(l.stage, media));
+        if !v.video.get().is_null() {
+            let r = px(g, v.bounds.get());
+            SetWindowPos(
+                v.video.get(),
+                null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if let Some(player) = v.player.borrow().as_ref() {
+                player.update();
+            }
+        }
+        let region = CreateRectRgn(0, 0, 0, 0);
+        if !region.is_null() {
+            let add = |r: [i32; 4], radius: i32| {
+                let b = px(g, r);
+                let extra = if radius == 0 {
+                    CreateRectRgnIndirect(&b)
+                } else {
+                    CreateRoundRectRgn(
+                        b.left,
+                        b.top,
+                        b.right + 1,
+                        b.bottom + 1,
+                        g.s(radius * 2),
+                        g.s(radius * 2),
+                    )
+                };
+                if !extra.is_null() {
+                    CombineRgn(region, region, extra, RGN_OR);
+                    DeleteObject(extra);
+                }
+            };
+            add(l.stage, 0);
+            add([0, 0, g.w + 2, 68], 0);
+            add(l.r(Previous), 24);
+            add(l.r(Next), 24);
+            add(l.panel, 20);
+            if SetWindowRgn(h, region, 1) == 0 {
+                DeleteObject(region);
+            }
+        }
+        v.repaint();
+    }
+    fn ordinary_gallery(&self, msg: &Message) -> bool {
+        if self.gallery.win.get().is_null()
+            || self.ui.borrow().zoom != Some(msg.id)
+            || self.locked.get()
+            || msg.protected
+            || msg.restricted
+            || msg.pending
+            || msg.failed
+            || !msg.archive_safe
+        {
+            return false;
+        }
+        let m = self.model.borrow();
+        m.current_id() == Some(msg.chat_id)
+            && !m.stream
+            && m.selected()
+                .is_some_and(|c| !c.private && c.real.as_ref().is_some_and(|d| d.kind != "secret"))
+            && msg
+                .attachment
+                .as_ref()
+                .is_some_and(|a| a.is_video() && !self.files.borrow().secret_excluded(a.file.id))
+            && self.media_visible(msg)
+    }
+    unsafe fn open_gallery_player(&self, path: &str) -> Result<(), String> {
+        if self.gallery_message().is_none() {
+            return Err("Доступ к медиа изменился.".into());
+        }
+        let v = &self.gallery;
+        let expected = v.identity.borrow().clone();
+        let expected_file = v.file.get();
+        v.close_video();
+        let h = v.win.get();
+        if h.is_null() {
+            return Err("Окно просмотра закрыто.".into());
+        }
+        let [x, y, w, height] = v.bounds.get();
+        let b = geometry(h).rect(x, y, w, height);
+        let child = CreateWindowExW(
+            0,
+            w!("Hadal.Media"),
+            null(),
+            WS_CHILD,
+            b.left,
+            b.top,
+            b.right - b.left,
+            b.bottom - b.top,
+            h,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if child.is_null() {
+            return Err("Не удалось создать окно видео".into());
+        }
+        SetWindowLongPtrW(child, GWLP_USERDATA, self as *const _ as isize);
+        v.video.set(child);
+        v.com.set(CoInitializeEx(null_mut(), 2) >= 0);
+        match Player::open(child, std::path::Path::new(path)) {
+            Ok(p) => {
+                if v.video.get() != child
+                    || v.win.get() != h
+                    || v.file.get() != expected_file
+                    || *v.identity.borrow() != expected
+                    || self.gallery_message().is_none()
+                {
+                    drop(p);
+                    if v.video.get() == child
+                        && v.win.get() == h
+                        && *v.identity.borrow() == expected
+                    {
+                        v.close_video();
+                    }
+                    return Err("Доступ к медиа или окно просмотра изменились.".into());
+                }
+                p.mute(v.muted.get());
+                v.player.replace(Some(p));
+                v.started.set(Some(std::time::Instant::now()));
+                v.error.borrow_mut().clear();
+                ShowWindow(child, SW_SHOWNA);
+                SetTimer(h, crate::timer_ids::GALLERY, 200, None);
+                Ok(())
+            }
+            Err(e) => {
+                if v.video.get() == child && v.win.get() == h && *v.identity.borrow() == expected {
+                    v.close_video();
+                }
+                Err(e)
+            }
+        }
+    }
+    unsafe fn gallery_fallback(&self, ordinary: bool, why: String) {
+        let v = &self.gallery;
+        if !ordinary || v.fallback_tried.replace(true) {
+            v.error.replace(why);
+            return;
+        }
+        let Some(path) = v.original.borrow().clone() else {
+            v.error.replace(why);
+            return;
+        };
+        v.close_video();
+        match crate::tgs::codec::PlaybackJob::start(path, true, ordinary) {
+            Ok(job) => {
+                v.fallback.replace(Some(job));
+                v.error
+                    .replace("Подготовка нативного воспроизведения…".into());
+                SetTimer(v.win.get(), crate::timer_ids::GALLERY, 200, None);
+            }
+            Err(e) => {
+                v.error.replace(e);
+            }
+        }
+        v.repaint();
+    }
+    unsafe fn media_ready(&self) {
+        let v = &self.gallery;
+        if v.pages.borrow().is_draft() {
+            return;
+        }
+        v.repaint();
+        let Some(msg) = self.gallery_message() else {
+            return;
+        };
+        let identity = v.identity.borrow().clone();
+        let Some(media) = msg.attachment.as_ref() else {
+            return;
+        };
+        if !media.is_video() {
+            let h = v.win.get();
+            let path = self.files.borrow().latest(&media.file).path.clone();
+            v.photo
+                .borrow_mut()
+                .open(h, &path, px(geometry(h), v.layout.get().stage));
+            return;
+        }
+        if !v.video.get().is_null() || v.gif.borrow().is_some() || v.original.borrow().is_some() {
+            return;
+        }
+        let path = self.files.borrow().latest(&media.file).path.clone();
+        if path.is_empty() {
+            return;
+        }
+        v.original.replace(Some(path.clone()));
+        if media.kind == "animation" && crate::gif_player::is_gif(&path) {
+            match crate::gif_player::GifPlayer::open(
+                &path,
+                crate::visual_system::motion_enabled(self.preferences.get().effective_motion()),
+            ) {
+                Ok(player) => {
+                    v.gif.replace(Some(player));
+                    self.gallery_arm_gif();
+                }
+                Err(e) => {
+                    v.error.replace(e);
+                    v.repaint();
                 }
             }
-        } else if (y - g.h / 2).abs() < 27 && (x < 60 || x > g.w - 60) {
-            self.move_gallery(if x < 60 { -1 } else { 1 });
-        } else if v.gif.borrow().is_some(){
-            self.gallery_key(h,VK_SPACE);
-        } else {
+            self.layout_gallery(&msg);
+            self.gallery_event_notify(0x8004, None);
+            return;
+        }
+        if let Err(err) = self.open_gallery_player(&path) {
+            if *v.identity.borrow() == identity && self.gallery_message().is_some() {
+                self.gallery_fallback(self.ordinary_gallery(&msg), err);
+            }
+        }
+        if *v.identity.borrow() == identity {
+            self.layout_gallery(&msg);
+            self.gallery_event_notify(0x8004, None);
+        }
+    }
+    unsafe fn gallery_playback_tick(&self) {
+        let v = &self.gallery;
+        if self.files.borrow().secret_excluded(v.file.get()) {
             self.dismiss();
+            return;
+        }
+        let Some(ordinary) = self.inspect_gallery(|msg| self.ordinary_gallery(msg)) else {
+            self.gallery_reconcile();
+            return;
+        };
+        if !ordinary && (v.fallback.borrow().is_some() || v.converted.borrow().is_some()) {
+            v.fallback.take();
+            v.close_video();
+            v.error.replace("Доступ к медиа изменился.".into());
+            KillTimer(v.win.get(), crate::timer_ids::GALLERY);
+            v.repaint();
+            return;
+        }
+        let result = v.fallback.borrow().as_ref().and_then(|job| job.poll());
+        if let Some(result) = result {
+            v.fallback.take();
+            match result {
+                Ok(file) => {
+                    let path = file.0.to_str().unwrap_or_default().to_owned();
+                    let identity = v.identity.borrow().clone();
+                    match self.open_gallery_player(&path) {
+                        Ok(()) => {
+                            v.converted.replace(Some(file));
+                        }
+                        Err(e) => {
+                            if *v.identity.borrow() == identity {
+                                v.error.replace(e);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    v.error.replace(e);
+                }
+            }
+            v.repaint();
+        }
+        let failed = v.player.borrow().as_ref().is_some_and(|p| {
+            let (now, len) = p.time();
+            if p.playing() || now > 0. && len > 0. {
+                v.started.set(None);
+                false
+            } else {
+                v.started
+                    .get()
+                    .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(8))
+            }
+        });
+        if failed {
+            v.close_video();
+            self.gallery_fallback(ordinary, "Windows не поддерживает видеокодек.".into());
+            v.repaint();
+        }
+        if v.player.borrow().is_none() && v.fallback.borrow().is_none() {
+            KillTimer(v.win.get(), crate::timer_ids::GALLERY);
         }
     }
 }
@@ -603,63 +726,98 @@ unsafe extern "system" fn window(h: HWND, msg: u32, wp: usize, lp: isize) -> isi
     }
     let a = &*raw;
     let v = &a.gallery;
+    let main = v.win.get();
     match msg {
+        WM_GETOBJECT if h == main => {
+            return crate::accessibility::gallery_object(a, h, wp, lp)
+                .unwrap_or_else(|| DefWindowProcW(h, msg, wp, lp));
+        }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(h, &mut ps);
             if h == v.dim.get() {
-                SetDCBrushColor(dc, rgb(0x191919));
+                SetDCBrushColor(dc, rgb(view::theme().wall));
                 FillRect(dc, &ps.rcPaint, GetStockObject(DC_BRUSH));
             } else if h == v.video.get() {
                 if let Some(p) = v.player.borrow().as_ref() {
                     p.update();
                 }
-            } else if h == v.win.get() {
+            } else if h == main {
                 let g = geometry(h);
-                paint_buffered(dc, ps.rcPaint, |dc| {
-                    a.draw_gallery(&Pen {
-                        dc,
-                        g,
-                        fonts: &a.fonts.borrow(),
-                        underlay: None,
-                    })
-                });
+                if let Ok(mut backing) = v.backing.try_borrow_mut() {
+                    backing.paint(dc, ps.rcPaint, |dc| {
+                        a.draw_gallery(&Pen {
+                            dc,
+                            g,
+                            fonts: &a.fonts.borrow(),
+                            underlay: None,
+                        })
+                    });
+                }
             }
             EndPaint(h, &ps);
+            if h == main {
+                a.gallery_notify_changes();
+            }
         }
         WM_ERASEBKGND => return 1,
-        WM_LBUTTONDOWN => {
-            let g = geometry(h);
-            a.gallery_click(
-                h,
-                g.unit(lp as i16 as i32),
-                g.unit((lp >> 16) as i16 as i32),
-            );
-        }
-        WM_MOUSEWHEEL => {
-            if !a.busy.get() {
-                a.move_gallery(if (wp >> 16) as i16 > 0 { -1 } else { 1 });
-            }
-        }
+        WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_MOUSEWHEEL
+        | WM_MOUSELEAVE => a.gallery_mouse(h, msg, wp, lp),
         WM_SETCURSOR if lp as u16 == HTCLIENT as u16 => {
-            SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+            SetCursor(LoadCursorW(null_mut(), a.gallery_cursor(h)));
             return 1;
         }
-        READY if h == v.win.get() => a.media_ready(),
-        WM_TIMER if h == v.win.get() && wp == crate::timer_ids::GALLERY => {
-            if a.gallery_message().is_none(){a.gallery_reconcile();return 0}
-            if let Some(gif)=v.gif.borrow_mut().as_mut(){
-                if gif.tick(){InvalidateRect(h,null(),0);}
-                if !gif.playing(){KillTimer(h,crate::timer_ids::GALLERY);}
+        READY if h == main => a.media_ready(),
+        pictures::READY if h == main => {
+            if let Some(msg) = a.gallery_message() {
+                let changed = v.photo.borrow_mut().drain();
+                if changed {
+                    if v.photo.borrow().error().is_some() {
+                        a.layout_gallery(&msg);
+                    } else {
+                        a.invalidate_gallery_stage();
+                    }
+                    a.gallery_event_notify(0x800a, None);
+                }
+            } else {
+                a.gallery_reconcile();
+            }
+        }
+        WM_TIMER if h == v.dim.get() && wp == crate::timer_ids::GALLERY => {
+            a.gallery_deadline();
+        }
+        WM_TIMER if h == main && wp == crate::timer_ids::GALLERY => {
+            if v.gif.borrow().is_some() {
+                if a.inspect_gallery(|_| ()).is_none() {
+                    a.gallery_reconcile();
+                    return 0;
+                }
+                let changed = v.gif.borrow_mut().as_mut().is_some_and(|p| p.tick());
+                a.gallery_arm_gif();
+                if changed {
+                    InvalidateRect(h, &px(geometry(h), v.bounds.get()), 0);
+                    a.invalidate_gallery_controls();
+                }
                 return 0;
             }
+            let retry = v.layout.get().visible(Retry);
             a.gallery_playback_tick();
-            let g = geometry(h);
-            InvalidateRect(h, &g.rect(230, g.h - BAR, g.w - 230, BAR), 0);
+            let error = !v.error.borrow().is_empty() && v.fallback.borrow().is_none();
+            if retry != error {
+                if let Some(msg) = a.gallery_message() {
+                    a.layout_gallery(&msg);
+                }
+            }
+            a.invalidate_gallery_controls();
+        }
+        WM_SIZE | WM_DPICHANGED if h == main => {
+            if let Some(msg) = a.gallery_message() {
+                a.layout_gallery(&msg);
+            }
         }
         WM_CLOSE | WM_DISPLAYCHANGE => {
             if !a.busy.get() {
-                a.dismiss();
+                a.close_from_gallery(true);
             }
         }
         WM_NCDESTROY => {
@@ -676,20 +834,7 @@ impl App {
     // Hidden test windows don't normally get WM_PAINT. Exercise the same
     // renderer before the first frame and again during playback.
     unsafe fn test_gallery_paint(&self) {
-        let h = self.gallery.win.get();
-        let dc = GetDC(h);
-        assert!(!dc.is_null());
-        let g = geometry(h);
-        assert!(g.w > 0 && g.h > 0);
-        paint_buffered(dc, client(h), |dc| {
-            self.draw_gallery(&Pen {
-                dc,
-                g,
-                fonts: &self.fonts.borrow(),
-                underlay: None,
-            })
-        });
-        ReleaseDC(h, dc);
+        tests::screenshot(self, "");
     }
     pub unsafe fn test_gallery(&self, video: std::path::PathBuf) {
         use serde_json::json;

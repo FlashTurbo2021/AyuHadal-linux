@@ -30,6 +30,35 @@ pub struct ArchiveSummary<'a> {
     pub exhausted: bool,
 }
 
+fn chat_noun(n: usize) -> &'static str {
+    match (n % 100, n % 10) {
+        (11..=14, _) => "чатов",
+        (_, 1) => "чат",
+        (_, 2..=4) => "чата",
+        _ => "чатов",
+    }
+}
+
+impl ArchiveSummary<'_> {
+    /// Only a completed traversal gives an exact local count. The server
+    /// estimate can lag behind a more recent, already loaded lower bound.
+    pub(crate) fn count_label(&self, short: bool) -> Option<String> {
+        let n = self.known_chats;
+        if self.exhausted {
+            if short { return Some(n.to_string()) }
+            return Some(format!("{n} {}", chat_noun(n)));
+        }
+        if let Some(total) = self.total.map(|v| v as usize).filter(|v| *v >= n) {
+            if short { return Some(format!("≈ {total}")) }
+            return Some(format!("≈ {total} {}", chat_noun(total)));
+        }
+        if n == 0 { return None }
+        if short { return Some(format!("≥ {n}")) }
+        let noun = if chat_noun(n) == "чат" { "чата" } else { "чатов" };
+        Some(format!("Не менее {n} {noun}"))
+    }
+}
+
 fn count(v: &Value) -> Option<u32> {
     // The fields are int32, not int64 strings. Reject malformed/negative
     // reports instead of interpreting them as an authoritative zero.
@@ -82,6 +111,8 @@ pub struct Folders {
     custom: Vec<(i32, String)>,
     icons: HashMap<i32,String>,
     main_at: usize,
+    // The viewport belongs to one profile. It never mutates folder order.
+    rail: std::cell::Cell<RailViewport>,
     archive_back: i32,
     pub restore: Option<(i32, usize)>,
     pub restore_first: Option<usize>,
@@ -100,7 +131,51 @@ pub struct Folders {
 
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct RailViewport {
+    start: usize,
+    capacity: usize,
+    selected: Option<usize>,
+}
+
 impl Folders {
+    pub(crate) fn rail_len(&self) -> usize { self.custom.len() + 1 }
+    pub(crate) fn archive_back_title(&self) -> &str {
+        let id = self.archive_back();
+        self.custom.iter().find(|row| row.0 == id).map_or("Все чаты", |row| row.1.as_str())
+    }
+    pub(crate) fn rail_item(&self, index: usize) -> Option<(i32, &str)> {
+        if index == self.main_at { return Some((MAIN, "Все чаты")) }
+        self.custom.get(index - usize::from(index > self.main_at))
+            .map(|(id, name)| (*id, name.as_str()))
+    }
+    pub(crate) fn rail_start(&self, capacity: usize) -> usize {
+        let mut view = self.rail.get();
+        let selected = match self.active {
+            MAIN => Some(self.main_at),
+            ARCHIVE => None,
+            id => self.custom.iter().position(|row| row.0 == id)
+                .map(|i| i + usize::from(i >= self.main_at)),
+        };
+        if view.selected != selected || view.capacity != capacity {
+            view.selected = selected;
+            view.capacity = capacity;
+            if let Some(i) = selected {
+                view.start = view.start.min(i).max((i + 1).saturating_sub(capacity));
+            }
+        }
+        view.start = view.start.min(self.rail_len().saturating_sub(capacity));
+        if view != self.rail.get() { self.rail.set(view); }
+        view.start
+    }
+    pub(crate) fn scroll_rail(&self, capacity: usize, delta: i32) -> bool {
+        let old = self.rail_start(capacity);
+        let start = old.saturating_add_signed(-delta.signum() as isize)
+            .min(self.rail_len().saturating_sub(capacity));
+        if old == start { return false }
+        self.rail.set(RailViewport { start, ..self.rail.get() });
+        true
+    }
     fn load_state_for(&self,id:i32)->LoadState{self.loads.get(&id).copied().unwrap_or_default()}
     pub fn load_state(&self)->LoadState{self.load_state_for(self.active)}
     pub fn archive_revision(&self)->u64{self.archive_revision}
@@ -208,6 +283,7 @@ impl Folders {
     /// This preserves the previous folder ID only. The ordinary switch code
     /// keeps its exact scroll/filter offsets as it already does for any folder.
     pub fn record_switch(&mut self,previous:i32,next:i32){
+        self.rail.set(RailViewport { capacity: 0, ..self.rail.get() });
         if next==ARCHIVE&&previous!=ARCHIVE&&self.valid_non_archive(previous){self.archive_back=previous;}
     }
 

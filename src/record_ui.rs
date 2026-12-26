@@ -147,28 +147,94 @@ pub struct Recorder{
     serial:u64,chat:i64,topic:i32,kind:Kind,
     commands:SyncSender<Command>,events:Receiver<Event>,
     phase:Phase,preview:Option<LocalPreview>,
+    shown_ready: std::cell::Cell<bool>,
 }
 impl Drop for Recorder{fn drop(&mut self){let _=self.commands.try_send(Command::Cancel);self.preview.take();}}
-impl Recorder{
-    pub fn status(&self)->(String,&'static str,&'static str){
-        let kind=if self.kind==Kind::Voice{"Голосовое"}else{"Видеосообщение"};
-        match &self.phase{
-            Phase::Waiting=>(format!("{kind} · разрешение устройства"),"","Отмена"),
-            Phase::Recording(start)=>(format!("{kind} · запись {:02}:{:02}",start.elapsed().as_secs()/60,start.elapsed().as_secs()%60),"Стоп","Отмена"),
-            Phase::Finishing=>("Завершение и обработка записи…".into(),"","Отмена"),
-            Phase::Ready(u)=>(format!("{kind} · {} с · готово к отправке",u.info.duration),if self.preview.is_some(){"Закрыть"}else{"Просмотр"},"Отправить"),
-            Phase::Error(e)=>(e.clone(),"","Закрыть"),
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RecordAction { Cancel, Stop, Preview, Send, Close }
+
+#[derive(Clone, Copy)]
+pub(crate) struct RecordButton {
+    pub rect: [i32; 4],
+    pub label: &'static str,
+    pub action: RecordAction,
+}
+
+fn controls(g: Geo, phase: &Phase, preview: bool) -> [Option<RecordButton>; 4] {
+    use RecordAction::*;
+    // Use the entire chat width even in compact, centred channels. The send
+    // slot is never reused, including while the encoder is still running.
+    let width = (g.w - g.side - 16).clamp(0, 504);
+    let x = g.side + (g.w - g.side - width) / 2;
+    let third = (width - 12).max(0) / 3;
+    let button = |i, label, action| Some(RecordButton {
+        label, action, rect: [x + i * (third + 6), g.h - 44, third, 36],
+    });
+    let middle = match phase {
+        Phase::Recording(_) => button(1, "Стоп", Stop),
+        Phase::Ready(_) => button(1, if preview { "Закрыть" } else { "Просмотр" }, Preview),
+        _ => None,
+    };
+    let send = if matches!(phase, Phase::Ready(_)) { button(2, "Отправить", Send) } else { None };
+    let close = RecordButton {
+        rect: [x + width - 34, g.h - BOTTOM - g.extra - 44, 34, 36],
+        label: "Закрыть запись", action: Close,
+    };
+    [button(0, "Отмена", Cancel), middle, send, Some(close)]
+}
+
+impl Recorder {
+    fn status(&self) -> (&str, String) {
+        let kind = if self.kind == Kind::Voice { "Голосовое" } else { "Видеосообщение" };
+        match &self.phase {
+            Phase::Waiting => (kind, "Ожидание разрешения устройства".into()),
+            Phase::Recording(start) => {
+                let elapsed = start.elapsed().as_secs();
+                (kind, format!("Запись · {:02}:{:02}", elapsed / 60, elapsed % 60))
+            }
+            Phase::Finishing => (kind, "Обработка записи…".into()),
+            Phase::Ready(u) => (kind, format!("Готово к отправке · {} с", u.info.duration)),
+            Phase::Error(e) => ("Ошибка записи", e.clone()),
         }
     }
-    pub unsafe fn paint(&self,p:&Pen,t:&view::Theme,y:i32){
-        let (title,first,second)=self.status();
-        let g=p.g;
-        p.fill(g.side,y,g.w-g.side+2,48,t.base);p.fill(g.side,y,g.w-g.side+2,1,t.line);
-        let x=g.side+12;
-        p.text(x,y+3,g.w-x-218,42,&title,SUB,t.ink,DT_LEFT);
-        if !first.is_empty(){p.pill(g.w-206,y+8,92,32,8,t.field,t.base);p.text(g.w-206,y+8,92,32,first,SUB,t.ink,DT_CENTER);}
-        p.pill(g.w-108,y+8,74,32,8,t.picked,t.base);p.text(g.w-108,y+8,74,32,second,SUB,t.ink,DT_CENTER);
-        p.text(g.w-32,y,32,48,"×",TITLE,t.secondary,DT_CENTER);
+
+    fn buttons(&self, g: Geo) -> impl Iterator<Item = RecordButton> {
+        controls(g, &self.phase, self.preview.is_some()).into_iter().flatten()
+    }
+
+    pub(crate) fn hit(&self, g: Geo, x: i32, y: i32) -> bool {
+        self.buttons(g).any(|b| crate::composer_geometry::contains(b.rect, x, y))
+    }
+
+    pub(crate) fn accessible(&self, g: Geo) -> impl Iterator<Item = (String, String, [i32; 4])> + '_ {
+        let (kind, status) = self.status();
+        self.buttons(g).map(move |b| {
+            let key = format!("record:{:?}:{}", b.action, self.serial);
+            let name = format!("{}. {kind}. {status}", b.label);
+            (key, name, b.rect)
+        })
+    }
+
+    pub unsafe fn paint(&self, p: &Pen, t: &view::Theme, y: i32) {
+        let (kind, status) = self.status();
+        let g = p.g;
+        let x = g.side + (g.w - g.side - 504).max(16) / 2;
+        let room = g.w - x - (x - g.side) - 38;
+        p.fill(g.side, y, g.w - g.side + 2, g.h - y, t.base);
+        p.fill(g.side, y, g.w - g.side + 2, 1, t.line);
+        p.text(x, y + 3, room, 22, kind, BOLD, t.ink, DT_LEFT);
+        p.text(x, y + 25, room, 23, &status, SUB, t.secondary, DT_LEFT);
+        for b in self.buttons(g) {
+            let [x, y, w, h] = b.rect;
+            if b.action == RecordAction::Close {
+                p.text(x, y, w, h, "×", TITLE, t.secondary, DT_CENTER);
+            } else {
+                let bg = if b.action == RecordAction::Send { t.picked } else { t.field };
+                p.pill(x, y, w, h, 8, bg, t.base);
+                p.text(x, y, w, h, b.label, SUB, t.ink, DT_CENTER);
+            }
+        }
+        self.shown_ready.set(matches!(self.phase, Phase::Ready(_)));
     }
 }
 impl App{
@@ -186,7 +252,9 @@ impl App{
 
         }
         if self.recent_attachments_available(){items.push((8,"Прикрепить ещё раз…".into()));}
-        if self.resume.borrow().missing_count()>0{items.push((91,"Повторить восстановление недоступных вложений".into()));items.push((92,"Удалить недоступные вложения…".into()));}
+        if self.resume.borrow().missing_count() > 0 {
+            items.insert(0, (90,"Недоступные вложения…".into()));
+        }
         self.busy.set(true);let n=popup::show(self.hwnd,&items,g.s(x),g.s(y));self.busy.set(self.locked.get());
         if self.locked.get()||self.profile()!=profile||self.current_topic()!=topic||self.model.borrow().current_id()!=current{return}
         match n{
@@ -198,7 +266,7 @@ impl App{
             6=>self.social_composer_menu(),
             7=>self.share_live_location(),
             8=>self.recent_attachments(),
-            91=>self.retry_missing_draft_files(),92=>self.discard_missing_draft_files(),
+            90 => self.missing_draft_menu(),
             _=>{}
         }
     }
@@ -220,7 +288,7 @@ impl App{
             let _=etx.send(match result{Ok(Some(file))=>Event::Ready(file),Ok(None)=>Event::Cancelled,Err(e)=>Event::Error(e)});
         });
         if thread.is_err(){self.alert("Не удалось запустить запись.");return}
-        self.ui.borrow_mut().recording=Some(Recorder{serial:NEXT_RECORDER.fetch_add(1,std::sync::atomic::Ordering::Relaxed),chat,topic,kind,commands:tx,events:erx,phase:Phase::Waiting,preview:None});
+        self.ui.borrow_mut().recording=Some(Recorder{serial:NEXT_RECORDER.fetch_add(1,std::sync::atomic::Ordering::Relaxed),chat,topic,kind,commands:tx,events:erx,phase:Phase::Waiting,preview:None,shown_ready:std::cell::Cell::new(false)});
         SetTimer(self.hwnd,RECORD_TIMER,160,None);
         self.refresh_ui();
     }
@@ -243,10 +311,11 @@ impl App{
         if current!=Some(r.chat)||topic!=r.topic{
             drop(ui);self.record_cancel();return
         }
+        let mut announce = false;
         while let Ok(event)=r.events.try_recv(){
             match event{
                 Event::Started=>r.phase=Phase::Recording(Instant::now()),
-                Event::Ready(file)=>r.phase=Phase::Ready(file),
+                Event::Ready(file)=>{r.phase=Phase::Ready(file);announce=true;},
                 Event::Error(e)=>r.phase=Phase::Error(e),
                 Event::Cancelled=>{drop(ui);self.record_cancel();return}
             }
@@ -256,35 +325,34 @@ impl App{
         let done=matches!(r.phase,Phase::Ready(_)|Phase::Error(_))&&r.preview.is_none();
         drop(ui);drop(closed);
         if done{KillTimer(self.hwnd,RECORD_TIMER);}
+        if announce { crate::accessibility::record_ready(self); }
         self.redraw();
     }
-    pub unsafe fn record_click(&self,x:i32)->bool{
-        if self.ui.borrow().recording.is_none(){return false}
-        let g=self.geo.get();
-        if x>=g.w-32{self.record_cancel();return true}
-        let first=(g.w-206..g.w-114).contains(&x);
-        let second=(g.w-108..g.w-34).contains(&x);
-        let action={
-            let ui=self.ui.borrow();let r=ui.recording.as_ref().unwrap();
-            match (&r.phase,first,second){
-                (Phase::Recording(_),true,_)=>1,
-                (Phase::Ready(_),true,_)=>2,
-                (Phase::Ready(_),_,true)=>3,
-                (_,_,true)=>4,
-                _=>0,
-            }
+    pub unsafe fn record_request_close(&self) {
+        let ready = self.ui.borrow().recording.as_ref()
+            .is_some_and(|r| matches!(r.phase, Phase::Ready(_)));
+        if ready { self.record_confirm_leave(); } else { self.record_cancel(); }
+    }
+
+    pub unsafe fn record_click(&self, x: i32, y: i32) {
+        let action = {
+            let ui = self.ui.borrow();
+            let Some(r) = ui.recording.as_ref() else { return };
+            let button = r.buttons(self.geo.get()).find(|b| crate::composer_geometry::contains(b.rect, x, y));
+            button.filter(|b| b.action != RecordAction::Send || r.shown_ready.get()).map(|b| b.action)
         };
-        match action{
-            1=>{
-                let mut ui=self.ui.borrow_mut();let r=ui.recording.as_mut().unwrap();
-                if r.commands.try_send(Command::Stop).is_ok(){r.phase=Phase::Finishing;}
+        match action {
+            Some(RecordAction::Stop) => {
+                if let Some(r) = self.ui.borrow_mut().recording.as_mut() {
+                    if r.commands.try_send(Command::Stop).is_ok() { r.phase = Phase::Finishing; }
+                }
             }
-            2=>self.record_preview(),
-            3=>self.record_send(),
-            4=>self.record_cancel(),
-            _=>{}
+            Some(RecordAction::Preview) => self.record_preview(),
+            Some(RecordAction::Send) => self.record_send(),
+            Some(RecordAction::Cancel | RecordAction::Close) => self.record_request_close(),
+            None => return,
         }
-        self.redraw();true
+        self.redraw();
     }
     unsafe fn record_preview(&self){
         let profile=self.profile();
@@ -334,7 +402,30 @@ impl App{
         if let Err(e)=self.check_temp_budget(std::slice::from_ref(&file)){self.alert(&e);return}
         // A video note is a local square MP4; keep default private until the user
         // approves the exact recipient and full frame.
-        if file.kind==Kind::VideoNote && !self.approve("Отправить видеосообщение?","Проверь подготовленное видео и получателя. Вне круга кадр закрыт чёрной маской.","Отправить"){return}
+        let destination = || {
+            let m = self.model.borrow();
+            let c = m.selected()?;
+            if m.stream {
+                return Some("Профиль, чат и тема скрыты в режиме стрима.".to_owned());
+            }
+            let mut s = format!("Профиль — {}\nЧат — {}", m.profile, c.name);
+            if topic > 0 {
+                let name = c.forum.topics.iter().find(|t| t.id == topic)
+                    .map(|t| t.name.as_str()).unwrap_or("Тема");
+                s.push_str(&format!("\n{name} · №{topic}"));
+            }
+            if let Some(sender) = self.sender_label(&m) {
+                s.push('\n');
+                s.push_str(&sender);
+            }
+            Some(s)
+        };
+        if file.kind == Kind::VideoNote {
+            let Some(target) = destination() else { return };
+            let detail = format!("{target}\n\nВне круга кадр закрыт чёрной маской.");
+            if !self.approve("Отправить видеосообщение?", &detail, "Отправить")
+                || destination().as_ref() != Some(&target) { return }
+        }
         if self.locked.get()||self.profile()!=profile||self.model.borrow().current_id()!=Some(chat)||self.current_topic()!=topic||!self.model.borrow().can_media(file.kind)||{
             let ui=self.ui.borrow();ui.reply!=reply||ui.recording.as_ref().is_none_or(|r|r.serial!=serial||!matches!(&r.phase,Phase::Ready(f) if f.path==file.path))
         }{return}
@@ -349,5 +440,91 @@ impl App{
         if !self.send_mode_valid()||!self.send(req){self.book.borrow_mut().cancel(seq);self.alert("Telegram недоступен. Запись оставлена локально.");return}
         self.ui.borrow_mut().reply=None;
         self.record_cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ready() -> Phase {
+        Phase::Ready(Upload {
+            path: String::new(), name: "test.ogg".into(), photo: true, can_photo: true,
+            kind: Kind::Voice, info: media_input::Info { duration: 22, ..Default::default() },
+            spoiler: false, strip_metadata: false, conversion: None, caption: None,
+            temp: None, recent_lock: None, recent_digest: None,
+        })
+    }
+
+    #[test]
+    fn processing_cannot_turn_cancel_or_stop_into_send() {
+        for dpi in [96, 120, 144, 168, 192] {
+            for w in [710, 900, 1180, 1440, 1920] {
+                for side in [248, 308, w - 360] {
+                    let g = Geo { w, h: 465, side, dpi, extra: 0, counter: 0, channel_width: 590 };
+                    let cancel = controls(g, &Phase::Finishing, false)[0].unwrap();
+                    let done = controls(g, &ready(), false);
+                    assert_eq!(done[0].unwrap().rect, cancel.rect);
+                    assert_eq!(done[0].unwrap().action, RecordAction::Cancel);
+                    for state in [Phase::Waiting, Phase::Finishing, Phase::Recording(Instant::now())] {
+                        for b in controls(g, &state, false).into_iter().flatten() {
+                            assert_ne!(b.action, RecordAction::Send);
+                            let [x, y, w, h] = b.rect;
+                            for p in [[x, y], [x + w - 1, y + h - 1]] {
+                                assert!(!crate::composer_geometry::contains(done[2].unwrap().rect, p[0], p[1]));
+                            }
+                        }
+                    }
+                    assert!(done[2].unwrap().rect[2] >= 110);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "native Win32 layout test, no microphone, camera, Telegram or network"]
+    fn native_recording_controls_are_reachable() {
+        unsafe {
+            let _com = accessibility::Apartment::new();
+            let _graphics = rich_layout::ThreadGraphics;
+            let a = create().unwrap();
+            a.reset_model("", false, true);
+            let mut prefs = a.preferences.get();
+            prefs.text_scale = 130;
+            prefs.sidebar_width = 248;
+            a.preferences.set(prefs);
+            visual_system::refresh(prefs.theme);
+            let dpi = a.geo.get().dpi;
+            a.fonts.replace(Fonts::new(dpi));
+            let (mut width, mut height) = (710, 465);
+            for _ in 0..2 {
+                SetWindowPos(a.hwnd, null_mut(), 0, 0, scale(width, dpi), scale(height, dpi), SWP_NOMOVE | SWP_NOZORDER);
+                a.relayout();
+                width += 710 - a.geo.get().w;
+                height += 465 - a.geo.get().h;
+            }
+            SetWindowTextW(a.editor, w!("Черновик"));
+            let (tx, _commands) = mpsc::sync_channel(2);
+            let (_events, rx) = mpsc::sync_channel(3);
+            let mut r = Recorder {
+                serial: 42, chat: 1, topic: 0, kind: Kind::Voice, commands: tx, events: rx,
+                phase: Phase::Recording(Instant::now() - Duration::from_secs(22)),
+                preview: None, shown_ready: std::cell::Cell::new(false),
+            };
+            for (name, state) in [("voice-recording", None), ("voice-processing", Some(Phase::Finishing)),
+                ("voice-ready", Some(ready()))] {
+                if let Some(state) = state { r.phase = state; }
+                a.ui.borrow_mut().recording = Some(r);
+                a.refresh_ui();
+                assert!(!a.show_editor());
+                crate::check::frame(&a, name);
+                r = a.ui.borrow_mut().recording.take().unwrap();
+                let send = r.accessible(a.geo.get()).any(|(key, _, _)| key.starts_with("record:Send:"));
+                assert_eq!(send, name == "voice-ready");
+                assert_eq!(send, r.shown_ready.get());
+            }
+            assert_eq!(get_text(a.editor), "Черновик");
+            DestroyWindow(a.hwnd);
+        }
     }
 }

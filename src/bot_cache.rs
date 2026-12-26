@@ -12,12 +12,15 @@ const MAX_ROW: usize = 64 * 1024;
 const TTL: i64 = 7 * 86400;
 
 struct Entry {
+    revision: u64,
     message: Value,
     bytes: usize,
     date: i64,
 }
 #[derive(Default)]
 pub struct BotCache {
+    // Replacing, pruning or evicting any row advances the search watermark.
+    revision: u64,
     rows: BTreeMap<Key, Entry>,
     by_age: BTreeSet<Age>,
     // Only keep blocked chat IDs with actual updates; in unusual workloads the
@@ -75,7 +78,14 @@ impl BotCache {
     pub fn chats(&self) -> impl Iterator<Item = i64> + '_ {
         self.rows.keys().map(|k| k.0)
     }
+    pub(crate) fn revision(&self) -> u64 { self.revision }
+
+    pub(crate) fn unchanged(&self, key: Key, watermark: u64) -> bool {
+        !self.is_protected(key.0) && self.rows.get(&key).is_some_and(|e| e.revision <= watermark)
+    }
+
     pub fn clear(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         self.rows.clear();
         self.by_age.clear();
         self.bytes = 0;
@@ -86,6 +96,7 @@ impl BotCache {
     }
     fn remove(&mut self, k: Key) -> bool {
         if let Some(entry) = self.rows.remove(&k) {
+            self.revision = self.revision.wrapping_add(1);
             self.by_age.remove(&(entry.date, k));
             self.bytes -= entry.bytes;
             self.dirty = true;
@@ -125,6 +136,10 @@ impl BotCache {
     fn insert(&mut self, mut msg: Value, min: i64) -> bool {
         let k = key(&msg);
         let date = number(&msg["date"]);
+        let prior = self.rows.get(&k).filter(|e| {
+            e.message["content"] == msg["content"] && e.message["sender_id"] == msg["sender_id"]
+                && e.date == date
+        }).map(|e| e.revision);
         let existed = self.remove(k);
         if self.is_protected(k.0) || !eligible(&msg, min) {
             return existed;
@@ -142,7 +157,8 @@ impl BotCache {
             Ok(raw) if raw.len() <= MAX_ROW => raw.len() + 1,
             _ => return existed,
         };
-        self.rows.insert(k, Entry { message: msg, bytes, date });
+        let revision = prior.unwrap_or(self.revision);
+        self.rows.insert(k, Entry { revision, message: msg, bytes, date });
         self.by_age.insert((date, k));
         self.bytes += bytes;
         self.dirty = true;

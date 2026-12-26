@@ -1,6 +1,6 @@
 use super::*;
 use crate::live::number;
-use serde_json::{json, Value};
+use serde_json::Value;
 impl App {
     pub unsafe fn connection_mode_menu(&self){
         if self.locked.get()||self.busy.get(){return}

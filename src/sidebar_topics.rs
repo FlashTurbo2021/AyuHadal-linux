@@ -47,7 +47,10 @@ pub(super) fn rank(date:i64,order:i64,id:i32)->(bool,i64,i64,std::cmp::Reverse<i
 fn sort_rows(rows:&mut [Row]){rows.sort_unstable_by_key(|r|std::cmp::Reverse(r.rank()));}
 impl Topic{fn face(&self)->Option<SidebarTopic<'_>>{
     if self.id<=0||self.order<=0||self.sidebar_hidden||!self.sidebar_named||self.name.is_empty(){return None}
-    Some(SidebarTopic{id:self.id,name:&self.name,color:self.sidebar_icon.color,custom_emoji_id:self.sidebar_icon.custom_emoji_id,general:self.sidebar_icon.general,closed:self.closed,pinned:self.pinned})
+    Some(self.visual())
+}
+pub(crate) fn visual(&self)->SidebarTopic<'_>{
+    SidebarTopic{id:self.id,name:&self.name,color:self.sidebar_icon.color,custom_emoji_id:self.sidebar_icon.custom_emoji_id,general:self.sidebar_icon.general,closed:self.closed,pinned:self.pinned}
 }}
 #[derive(Default)]struct Entry{
     group:i64,rows:Vec<Row>,received:Option<Instant>,attempt:Option<Instant>,retry_after:Option<Instant>,
@@ -134,7 +137,7 @@ impl SidebarTopics{
     }
 }
 impl Model{
-    fn sidebar_eligible(&self,index:usize)->Option<(i64,i64,Instant)>{
+    pub(super) fn sidebar_eligible(&self,index:usize)->Option<(i64,i64,Instant)>{
         if !self.ready||self.demo||self.bot||self.stream||!self.is_forum(index){return None}
         let c=self.chats.get(index)?;let d=c.real.as_ref()?;
         if c.private||c.blocked||d.id==0||d.kind!="group"{return None}

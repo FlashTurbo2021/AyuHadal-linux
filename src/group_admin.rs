@@ -2,7 +2,80 @@
 //! refreshes own membership and checks the target snapshot before writing.
 use super::*;
 use crate::group_data::{all_permissions,permission_changes,event_label,event_filters,fresh_admin,page_has_more,join_request_present};
+use unicode_segmentation::UnicodeSegmentation;
 const PAGE:i32=25;
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn message(text:&str)->Value{
+        json!({"id":3,"chat_id":-777,"can_be_saved":true,"content":{"@type":"messageText","text":{"text":text,"entities":[]}}})
+    }
+    #[test]fn edit_past_one_thousand_shows_grapheme_context(){
+        let prefix="👩‍💻".repeat(1020);
+        let summary=edit_summary(&format!("{prefix}утро"),&format!("{prefix}вечер"));
+        assert!(summary.contains("Сокращено")&&summary.contains("1021"));
+        assert!(summary.contains("утро")&&summary.contains("вечер"));
+        assert!(summary.contains("…👩‍💻"));
+        assert!(edit_summary("а",&"б".repeat(1002)).ends_with('…'));
+    }
+    #[test]fn event_never_reveals_deleted_protected_or_spoiler_text(){
+        let mut a=json!({"@type":"chatEventMessageEdited","old_message":message("тайна"),"new_message":message("новое")});
+        assert!(admin_message_summary(&a,-777,true).is_none());
+        assert!(admin_message_summary(&a,-778,false).is_none());
+        a["old_message"]["can_be_saved"]=json!(false);
+        assert!(admin_message_summary(&a,-777,false).is_none());
+        a["old_message"]["can_be_saved"]=json!(true);
+        a["old_message"]["content"]["text"]["entities"]=json!([{"offset":0,"length":5,"type":{"@type":"textEntityTypeSpoiler"}}]);
+        let view=admin_message_summary(&a,-777,false).unwrap();
+        assert!(view.contains("новое")&&!view.contains("тайна"));
+        assert!(admin_message_summary(&json!({"@type":"chatEventMessageDeleted","message":message("тайна")}),-777,false).is_none());
+    }
+}
+
+fn excerpt(value:&str,start:usize,limit:usize)->(String,bool){
+    let mut parts=value.graphemes(true).skip(start);
+    let mut text=if start>0{"…".to_owned()}else{String::new()};
+    text.extend(parts.by_ref().take(limit));
+    let more=parts.next().is_some();
+    if more{text.push('…');}
+    (text,start>0||more)
+}
+
+/// Compare the two already-masked strings. Moving the window over raw text
+/// before masking would expose spoilers and invalidate UTF-16 offsets.
+fn edit_summary(old:&str,new:&str)->String{
+    if old==new{return "Видимый текст не изменился.".into()}
+    let same=old.graphemes(true).zip(new.graphemes(true)).take_while(|(a,b)|a==b).count();
+    let long=old.graphemes(true).nth(1000).is_some()||new.graphemes(true).nth(1000).is_some();
+    let start=if long{same.saturating_sub(64)}else{0};
+    let limit=if long{224}else{1000};
+    let (a,left)=excerpt(old,start,limit);
+    let (b,right)=excerpt(new,start,limit);
+    let note=if left||right{format!("Сокращено · первое отличие на позиции {}\n\n",same+1)}else{String::new()};
+    format!("{note}До\n{a}\n\nПосле\n{b}")
+}
+
+fn admin_message_summary(action:&Value,chat:i64,protected:bool)->Option<String>{
+    if protected||chat==0{return None}
+    let text=|v:&Value|dialogs::message(v)
+        .filter(|m|m.chat_id==chat&&!m.restricted&&!m.protected&&m.archive_safe&&!m.local_deleted)
+        .map(|m|rich_layout::masked(&m.text,&m.format));
+    match action["@type"].as_str()?{
+        "chatEventMessageEdited"=>{
+            let old=&action["old_message"];
+            let new=&action["new_message"];
+            if number(&old["id"])!=number(&new["id"]){return None}
+            Some(edit_summary(&text(old)?,&text(new)?))
+        },
+        "chatEventMessagePinned"|"chatEventMessageUnpinned"=>{
+            let (value,short)=excerpt(&text(&action["message"])?,0,1000);
+            Some(if short{format!("Сокращено\n{value}")}else{value})
+        },
+        // Deletions and unknown payloads never reveal message content.
+        _=>None,
+    }
+}
 fn local_stamp(ts:i64)->String{if ts==0{"—".into()}else{live::time(ts)+" · "+live::day(ts).map(|(y,m,d)|format!("{d:02}.{m:02}.{y}")).unwrap_or_default().as_str()}}
 fn invite_state(v:&Value)->&'static str{if v["is_revoked"]==true{"Отозвана"}else if number(&v["expiration_date"])>0&&number(&v["expiration_date"])<=date_ui::now(){"Истекла"}else{"Действует"}}
 impl App {
@@ -37,11 +110,16 @@ impl App {
     }
     fn admin_log(&self,chat:i64,query:&str,filter:&Value,from:i64){self.admin_checked(chat,"administrator",json!({"@type":"getChatEventLog","chat_id":chat,"query":query,"from_event_id":from.to_string(),"limit":PAGE,"filters":filter,"user_ids":[]}),"admin_event_page",json!({"chat":chat,"query":query,"filter":filter,"from":from}));}
     unsafe fn admin_event_detail(&self,event:&Value){
-        let a=&event["action"];let title=event_label(a);let who=sender(&event["member_id"]).map(|(c,id)|self.group_identity_title(c,id)).unwrap_or_else(||"Участник недоступен".into());let mut body=format!("{}\n{}\n{}",title,who,local_stamp(number(&event["date"])));let protected=self.model.borrow().selected().is_none_or(|c|c.private);let text=|v:&Value|dialogs::message(v).filter(|m|!protected&&!m.restricted&&!m.protected&&m.archive_safe).map(|m|rich_layout::masked(&m.text,&m.format));
+        let a=&event["action"];
+        let title=event_label(a);
+        let who=sender(&event["member_id"]).map(|(c,id)|self.group_identity_title(c,id)).unwrap_or_else(||"Участник недоступен".into());
+        let mut body=format!("{}\n{}",who,local_stamp(number(&event["date"])));
+        let Some(chat)=self.model.borrow().current_id()else{return};
+        let profile=self.profile();
+        let protected=||self.model.borrow().selected().is_none_or(|c|c.private);
+        let summary=admin_message_summary(a,chat,protected());
+        if let Some(text)=&summary{body.push_str("\n\n");body.push_str(text);}
         match a["@type"].as_str().unwrap_or(""){
-            "chatEventMessageEdited"=>if let (Some(old),Some(new))=(text(&a["old_message"]),text(&a["new_message"])){body.push_str(&format!("\nДо: {}\nПосле: {}",old.chars().take(1000).collect::<String>(),new.chars().take(1000).collect::<String>()));},
-            "chatEventMessageDeleted"=>{}, // label only: never reconstruct deleted payload
-            "chatEventMessagePinned"|"chatEventMessageUnpinned"=>if let Some(s)=text(&a["message"]){body.push_str(&format!("\n{}",s.chars().take(1000).collect::<String>()));},
             "chatEventSlowModeDelayChanged"=>body.push_str(&format!("\n{} → {} сек.",number(&a["old_slow_mode_delay"]),number(&a["new_slow_mode_delay"]))),
             "chatEventMessageAutoDeleteTimeChanged"=>body.push_str(&format!("\n{} → {} сек.",number(&a["old_message_auto_delete_time"]),number(&a["new_message_auto_delete_time"]))),
             "chatEventPermissionsChanged"=>for (key,label) in all_permissions(){if a["old_permissions"][key]!=a["new_permissions"][key]{body.push_str(&format!("\n{label}: {}",if a["new_permissions"][key]==true{"разрешено"}else{"запрещено"}));}},
@@ -60,7 +138,11 @@ impl App {
             "chatEventForumTopicEdited"|"chatEventForumTopicPinned"=>body.push_str(&format!("\n{} → {}",a["old_topic_info"]["name"].as_str().unwrap_or("—"),a["new_topic_info"]["name"].as_str().unwrap_or("—"))),
             "chatEventVideoChatParticipantVolumeLevelChanged"=>body.push_str(&format!("\nГромкость: {}",number(&a["volume_level"]))),
             _=>{}
-        }self.busy.set(true);modal::confirm(self.hwnd,"Действие Telegram",&body,"Закрыть");self.busy.set(self.locked.get());
+        }
+        let guard=||self.admin_current(chat)&&self.profile()==profile&&(summary.is_none()||!protected());
+        self.busy.set(true);
+        modal::guarded_text(self.hwnd,title,&body,"Закрыть",&guard);
+        self.busy.set(self.locked.get());
     }
     pub(super) unsafe fn admin_menu_action(&self,chat:i64,choice:usize,status:&Value){match choice{
         30=>self.admin_checked(chat,"can_restrict_members",json!({"@type":"getChat","chat_id":chat}),"admin_permissions",json!({"chat":chat})),

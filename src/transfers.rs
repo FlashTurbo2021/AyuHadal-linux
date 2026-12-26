@@ -13,6 +13,11 @@ use std::{
     collections::{HashMap, HashSet},
     sync::mpsc::Receiver,
 };
+mod gallery_save;
+mod queue;
+mod restart;
+mod clipboard;
+use clipboard::ClipboardJob;
 pub const SAVED: u32 = WM_APP + 143;
 pub const RETRY_TIMER:usize=crate::timer_ids::RETRY;
 use std::time::{Instant,Duration};
@@ -40,17 +45,16 @@ struct Waiting {
     id: i64,
     goal: Goal,
     initiated:bool,
+    clipboard_sequence: u32,
     key:u64,
     neutral:bool,
     created:i64,
     meta:Option<TransferRow>,
     since:Instant,
 }
-struct ClipboardJob{rx:Receiver<Result<Vec<u8>,String>>,message:Message,file:i64,path:String,revision:u64,profile:String,meta:Option<TransferRow>,cancel:Arc<AtomicBool>,_locked:Arc<crate::file_tools::LockedFile>}
-impl Drop for ClipboardJob{fn drop(&mut self){self.cancel.store(true,Ordering::Release);}}
 struct CopyJob{rx:Receiver<std::io::Result<PreparedSave>>,chat:i64,message:i64,file:i64,revision:u64,profile:String,key:u64,neutral:bool,created:i64,total:u64,meta:Option<TransferRow>,cancel:Arc<AtomicBool>,progress:Arc<AtomicU64>}
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub enum ManagerAction{Retry,Folder,Open,Preview}
+pub enum ManagerAction{Retry,Folder,Open,Preview,CopyPath,CheckLocal}
 struct ManagerRequest{row:TransferRow,action:ManagerAction,scope:(String,i64),started:Instant}
 struct FileTooltip{window:HWND,owner:HWND,key:(i64,i64),text:Vec<u16>}
 impl FileTooltip{
@@ -93,12 +97,16 @@ pub struct Files {
     retry: HashMap<i64,(Instant,u8,bool)>,
     paused: HashSet<i64>,
     manual: HashMap<i64, Waiting>,
+    backlog: std::collections::VecDeque<(i64, Waiting)>,
+    backlog_probe: Option<(u64, u64, Instant)>,
     manual_ack:HashSet<i64>,
     copies: Vec<CopyJob>,
     clipboard:Option<ClipboardJob>,
     tooltip:Option<FileTooltip>,
     cancel_pending:HashMap<i64,(Option<TransferRow>,Instant,u64)>,
     manager_timeout:bool,
+    playback: Option<restart::Playback>,
+    local_check: Option<restart::LocalCheck>,
     manager_requests:HashMap<u64,ManagerRequest>,
     revoked:HashMap<(i64,i64),u64>,
     revoke_serial:u64,
@@ -116,7 +124,7 @@ fn size(bytes: i64) -> String {
     }
 }
 impl Files {
-    pub fn cleanup_idle(&self)->bool{self.autos.is_empty()&&self.manual.is_empty()&&self.ready.is_empty()&&self.verifying.is_empty()&&self.queued.is_empty()&&self.copies.is_empty()&&self.clipboard.is_none()&&!self.current.values().any(|f|f.active||f.uploading)}
+    pub fn cleanup_idle(&self)->bool{self.autos.is_empty()&&self.manual.is_empty()&&self.backlog.is_empty()&&self.ready.is_empty()&&self.verifying.is_empty()&&self.queued.is_empty()&&self.copies.is_empty()&&self.clipboard.is_none()&&!self.current.values().any(|f|f.active||f.uploading)}
     pub fn secret_excluded(&self,id:i64)->bool{self.secret_ids.contains(&id)}
     /// Secret-window ownership is isolated. Purge early metadata from the
     /// ordinary transfer state; the secret window alone controls its transfers.
@@ -131,6 +139,8 @@ impl Files {
             if self.clipboard.as_ref().is_some_and(|c|c.file==*id){self.clipboard.take();}
             for c in &self.copies{if c.file==*id{c.cancel.store(true,Ordering::Release);}}
         }
+        self.backlog.retain(|(file, _)| !ids.contains(file));
+        self.clear_backlog_probe();
         self.ready.retain_mut(|(_,id,path)|{if ids.contains(id){crate::config::wipe(path);had_path=true;false}else{true}});
         self.verifying.retain(|_,(_,id,path)|{if ids.contains(id){crate::config::wipe(path);had_path=true;false}else{true}});
         self.manager_requests.retain(|_,r|!ids.contains(&r.row.file));
@@ -172,6 +182,10 @@ impl Files {
             if !f.path.is_empty(){self.note_evicted(victim);crate::config::wipe(&mut f.path);}
         }
         self.current_seen.remove(&victim);true
+    }
+    #[cfg(test)]
+    pub(crate) fn observed_bytes(&self, id:i64)->Option<i64>{
+        self.current.get(&id).map(|file|file.downloaded)
     }
     fn remember(&mut self, mut f: File) {
         if self.secret_excluded(f.id){crate::config::wipe(&mut f.path);return}
@@ -381,6 +395,43 @@ impl App {
             format!("{full}  ·  {state}")
         }
     }
+    pub(crate) fn attachment_label(&self, msg: &Message) -> String {
+        let neutral = || "Открыть вложение".to_owned();
+        if self.model.borrow().stream || msg.restricted || msg.protected || msg.local_deleted
+            || crate::secret_data::is_secret(msg.chat_id) {
+            return neutral();
+        }
+        let Some(a) = msg.attachment.as_ref().filter(|a| !a.spoiler) else {return neutral()};
+        if a.kind=="document" {
+            let (meta,action,_)=self.document_status(msg,a);
+            let name=crate::notice_data::safe_text(&a.name,512);
+            let safe=crate::preview_privacy::redact(msg.chat_id,0,&name,&name);
+            return format!("{action}. Документ {safe}. {meta}");
+        }
+        let kind=match a.kind.as_str(){
+            "photo"=>"Фотография","video"=>"Видео","audio"=>"Аудио","voice"=>"Голосовое сообщение",
+            "video_note"=>"Видеосообщение","animation"=>"Анимация","sticker"=>"Стикер",_=>"Вложение",
+        };
+        let Ok(files)=self.files.try_borrow() else {return kind.to_owned()};
+        let f=files.latest(&a.file);
+        let mut parts=vec![kind.to_owned()];
+        if a.duration>0 {parts.push(format!("{} мин. {} сек.",a.duration/60,a.duration%60));}
+        if f.size>0 {parts.push(size(f.size));}
+        let state=if files.cancel_pending.contains_key(&f.id) {"Отмена запрошена".into()}
+            else if f.active || f.uploading {
+                let (action,done)=if f.uploading {("Отправка",f.uploaded)} else {("Загрузка",f.downloaded)};
+                if f.size>0 {format!("{action} {}%",done.saturating_mul(100).checked_div(f.size).unwrap_or(0).clamp(0,99))}
+                else {action.into()}
+            } else if !f.path.is_empty() {"Загружено. Открыть".into()}
+            else if files.paused.contains(&f.id) {"Загрузка приостановлена".into()}
+            else if files.retry.contains_key(&f.id) {"Повторить загрузку".into()}
+            else if files.manual.contains_key(&f.id) || files.queued.contains_key(&f.id)
+                || files.backlog.iter().any(|(id,_)|*id==f.id) {"В очереди на загрузку".into()}
+            else {"Загрузить и открыть".into()};
+        parts.push(state);
+        parts.join(". ")
+    }
+
     pub(crate) fn document_status(&self,msg:&Message,a:&Attachment)->(String,String,bool){
         let f=self.files.borrow();let file=f.latest(&a.file);
         let ext=std::path::Path::new(&a.name).extension().and_then(|s|s.to_str()).filter(|s|s.len()<=12&&s.chars().all(|c|c.is_ascii_alphanumeric())).map(|s|s.to_ascii_uppercase()).unwrap_or_else(||"Файл".into());
@@ -399,11 +450,13 @@ impl App {
     pub(crate) unsafe fn file_tip_pointer(&self,x:i32,y:i32){
         let candidate=(||{
             if self.locked.get()||self.busy.get()||self.panel.open()||self.contact_is_open()||self.picker_contains(x,y){return None}
-            let g=self.geo.get();if crate::composer_geometry::contains(crate::sidebar_layout::account(g),x,y){let m=self.model.borrow();if m.ready&&!m.demo{let hidden=m.current_id().is_some_and(|id|self.invisible(id));return Some(((0,-881),format!("{}Telegram: {}\n{}\n{}\nНажми для выбора режима",if m.stream||m.profile.is_empty(){String::new()}else{format!("Профиль: {}\n",m.profile)},self.account_ui.connection(),if m.stream{"Стрим-маска включена"}else{"Обычный режим"},if hidden{"Не помечать прочитанным"}else{"Обычное чтение"})))}}
+            let g=self.geo.get();if crate::composer_geometry::contains(crate::sidebar_layout::account(g),x,y){let m=self.model.borrow();if m.ready && !m.demo {
+                return Some(((0, -881), crate::sidebar_layout::account_label(self, &m)))
+            }}
             if x<crate::sidebar_layout::RAIL{let m=self.model.borrow();if let Some(row)=crate::sidebar_layout::items(g,&m,self.update_button_visible()).into_iter().find(|r|crate::composer_geometry::contains(r.rect,x,y)){
                 if let crate::sidebar_layout::RailAction::Folder(id)=row.action{let count=if m.stream{None}else{m.folders.unread_chats(id)};return Some(((0,-9000-i64::from(id)),format!("{}{}",row.title,count.map(|n|format!(" · непрочитанных: {n}")).unwrap_or_default())))}
             }}
-            if crate::composer_geometry::contains(crate::sidebar_layout::search_clear(g),x,y)&&!self.nav.open.get(){let m=self.model.borrow();if m.query.is_empty()&&m.ready&&!m.stream&&!m.demo{return Some(((0,-882),format!("Команды Hadal · {}\nНажми или введи > в поиске",self.shortcut_label(crate::hotkey_data::Action::Palette))))}}
+            if crate::composer_geometry::contains(crate::sidebar_layout::search_clear(g),x,y)&&!self.nav.open.get(){let m=self.model.borrow();if crate::sidebar_layout::search_command(self,&m){return Some(((0,-882),format!("Команды Hadal · {}\nНажми или введи > в поиске",self.shortcut_label(crate::hotkey_data::Action::Palette))))}}
             if let Some(id)=self.ui.borrow().archive_hits.iter().find(|(r,_)|crate::composer_geometry::contains(*r,x,y)).map(|(_,id)|*id){let m=self.model.borrow();let chat=m.current_id()?;if !m.stream&&!m.demo&&!m.bot&&self.resume.borrow().dev_archive.policy.allowed(chat){return Some(((chat,id),"Удалено в Telegram · локальная копия
 Правая кнопка: локальные действия".into()))}return None}
             let hit=self.ui.borrow().hit(x,y)?;
@@ -504,6 +557,8 @@ impl App {
         let mut files = self.files.borrow_mut();
         if files.manual.get(&id).is_some_and(|x| x.goal == Goal::View&&x.meta.is_none()) {
             files.manual.remove(&id);files.manual_ack.remove(&id);
+            drop(files);
+            unsafe { self.wake_backlog(); }
         }
     }
     pub(crate) fn transfers_scope(&self)->Option<(String,i64)>{
@@ -526,7 +581,7 @@ impl App {
         crate::transfer_data::insert(&mut self.resume.borrow_mut().file_tools.data.transfer_history,row);
     }
     pub(crate) fn transfer_rows(&self)->Vec<TransferRow>{if self.transfers_scope().is_none(){return Vec::new()}self.transfer_rows_inner(true)}
-    pub(crate) fn transfer_snapshot_rows(&self)->Vec<TransferRow>{let m=self.model.borrow();if !m.ready||m.demo||m.bot||m.me<=0||!self.resume.borrow().loaded||self.profile().is_none(){return Vec::new()}drop(m);self.transfer_rows_inner(false).into_iter().filter(|r|!r.phase.terminal()).collect()}
+    pub(crate) fn transfer_snapshot_rows(&self)->Vec<TransferRow>{let m=self.model.borrow();if m.demo||m.bot||m.me<=0||!self.resume.borrow().loaded||self.profile().is_none(){return Vec::new()}drop(m);self.transfer_rows_inner(false).into_iter().filter(|r|!r.phase.terminal()).collect()}
     fn transfer_rows_inner(&self,live:bool)->Vec<TransferRow>{
         let r=self.resume.borrow();let f=self.files.borrow();let allowed=|row:&TransferRow|r.dev_archive.policy.allowed(row.chat)&&!f.secret_excluded(row.file);
         let mut rows=Vec::new();let mut add=|task:&Waiting,id:i64,phase:Phase|{
@@ -540,8 +595,13 @@ impl App {
                 (live&&task.neutral&&!r.dev_archive.policy.denied(task.chat)&&!f.secret_excluded(id)).then(||TransferRow{key:task.key,chat:task.chat,message:task.id,file:id,name:"Передача файла".into(),title:"Данные сообщения не сохранены".into(),date:task.created,goal:task.goal.key().into(),phase,path:String::new(),bytes:0,total:0})
             });
             if let Some(mut row)=meta{row.phase=phase;if let Some(file)=f.current.get(&id){row.bytes=file.downloaded.max(0)as u64;row.total=file.size.max(0)as u64}rows.push(row);}};
+        for (file, task) in &f.backlog { add(task, *file, Phase::Queued); }
         for (&id,t) in &f.manual{add(t,id,if f.cancel_pending.contains_key(&id){Phase::Cancelling}else if f.current.get(&id).is_some_and(|x|x.active){Phase::Download}else{Phase::Queued})}for (t,id,_) in &f.ready{add(t,*id,Phase::Verify)}for (t,id,_) in f.verifying.values(){add(t,*id,Phase::Verify)}
-        for c in &f.copies{if let Some(mut row)=c.meta.clone().filter(|x|allowed(x)).or_else(||(live&&c.neutral&&!r.dev_archive.policy.denied(c.chat)&&!f.secret_excluded(c.file)).then(||TransferRow{key:c.key,chat:c.chat,message:c.message,file:c.file,name:"Сохранение файла".into(),title:"Данные сообщения не сохранены".into(),date:c.created,goal:"save".into(),phase:Phase::Save,path:String::new(),bytes:0,total:c.total})){row.phase=if c.cancel.load(Ordering::Relaxed){Phase::Cancelling}else{Phase::Save};row.bytes=c.progress.load(Ordering::Relaxed);row.path.clear();rows.push(row)}}
+        if let Some(mut row) = f.clipboard.as_ref().and_then(|c| c.meta.clone()).filter(|row| allowed(row)) {
+            row.phase = Phase::Verify;
+            rows.push(row);
+        }
+        for c in &f.copies{if let Some(mut row)=c.meta.clone().filter(|x|allowed(x)).or_else(||(live&&c.neutral&&!r.dev_archive.policy.denied(c.chat)&&!f.secret_excluded(c.file)).then(||TransferRow{key:c.key,chat:c.chat,message:c.message,file:c.file,name:"Сохранение файла".into(),title:"Данные сообщения не сохранены".into(),date:c.created,goal:"save".into(),phase:Phase::Save,path:String::new(),bytes:0,total:c.total})){row.phase=if c.cancel.load(Ordering::Relaxed){Phase::Cancelling}else{Phase::Save};row.bytes=c.progress.load(Ordering::Relaxed);rows.push(row)}}
         for (id,(row,_,_)) in &f.cancel_pending{if !f.manual.contains_key(id){if let Some(mut row)=row.clone().filter(|r|allowed(r)){row.phase=Phase::Cancelling;rows.push(row);}}}
         rows.sort_by_key(|r|std::cmp::Reverse(r.key));rows.extend(r.file_tools.data.transfer_history.iter().filter(|x|allowed(x)).cloned());rows
     }
@@ -550,10 +610,20 @@ impl App {
         let mut f=self.files.borrow_mut();
         if f.manual.get(&row.file).is_some_and(|t|t.key==row.key&&t.chat==row.chat&&t.id==row.message){drop(f);self.cancel_file(row.file);return}
         let mut cancelled=None;let mut hit_task=false;
+        if f.clipboard.as_ref().and_then(|job| job.meta.as_ref()).is_some_and(|m| m.key == row.key) {
+            cancelled = f.clipboard.take().and_then(|mut job| job.meta.take());
+            hit_task = true;
+        }
+        f.backlog.retain(|(file, t)| {
+            let hit = t.key == row.key && t.chat == row.chat && t.id == row.message && *file == row.file;
+            if hit { hit_task = true; cancelled = t.meta.clone(); }
+            !hit
+        });
+        f.clear_backlog_probe();
         f.ready.retain(|(t,_,_)|{let hit=t.key==row.key&&t.chat==row.chat&&t.id==row.message;if hit{hit_task=true;cancelled=t.meta.clone()}!hit});
         f.verifying.retain(|_,(t,_,_)|{let hit=t.key==row.key&&t.chat==row.chat&&t.id==row.message;if hit{hit_task=true;cancelled=t.meta.clone()}!hit});
         if let Some(c)=f.copies.iter().find(|c|c.key==row.key&&c.chat==row.chat&&c.message==row.message&&c.file==row.file){c.cancel.store(true,Ordering::Relaxed);return}
-        drop(f);if hit_task{self.audio_fail(row.chat,row.message);}if cancelled.is_some(){self.terminal_transfer(cancelled,Phase::Cancelled,None);}
+        drop(f);if hit_task{self.audio_fail(row.chat,row.message);self.wake_backlog();}if cancelled.is_some(){self.terminal_transfer(cancelled,Phase::Cancelled,None);}
     }
     pub(crate) unsafe fn manager_clear_history(&self){
         if self.transfers_scope().is_none(){return}
@@ -561,19 +631,26 @@ impl App {
         if let Err(e)=self.persist_aux_durable(){self.alert(&format!("История скрыта; запись очистки не подтверждена: {e}"));}
     }
     pub(crate) unsafe fn manager_request(&self,row:TransferRow,action:ManagerAction){
-        let Some(scope)=self.transfers_scope()else{return};if !self.file_tools_allowed(row.chat)||self.files.borrow().secret_excluded(row.file)||!row.valid()||if action==ManagerAction::Retry{!row.phase.terminal()}else{row.phase!=Phase::Done}{return}
+        let Some(scope)=self.transfers_scope()else{return};if !self.file_tools_allowed(row.chat)||self.files.borrow().secret_excluded(row.file)||!row.valid()||match action { ManagerAction::Retry => !row.phase.terminal(), ManagerAction::CheckLocal => !row.can_check_local(), _ => row.phase != Phase::Done }{return}
         let token=TRANSFER_SERIAL.fetch_add(1,Ordering::Relaxed);
-        let mut f=self.files.borrow_mut();if f.cancel_pending.contains_key(&row.file)||f.manual.contains_key(&row.file)&&action==ManagerAction::Retry{drop(f);self.alert("Загрузка или отмена ещё не подтверждена.");return}if f.manager_requests.len()>=16||f.manager_requests.values().any(|q|q.row.file==row.file){drop(f);self.alert("Дождись проверки предыдущих файлов.");return}
+        let mut f=self.files.borrow_mut();if action == ManagerAction::Retry {
+            if let Some(key) = f.occupied(row.file) {
+                drop(f);
+                self.show_occupied(key);
+                return;
+            }
+        }
+        if f.manager_requests.len()>=16||f.manager_requests.values().any(|q|q.row.file==row.file){drop(f);self.alert("Дождись проверки предыдущих файлов.");return}
         if self.send(json!({"@type":"getMessage","chat_id":row.chat,"message_id":row.message,"@extra":{"op":"transfer_action","token":token}})){f.manager_requests.insert(token,ManagerRequest{row,action,scope,started:Instant::now()});SetTimer(self.hwnd,crate::timer_ids::TRANSFER_PROGRESS,250,None);}else{drop(f);self.alert("Не удалось проверить доступ к сообщению.");}
     }
     pub(crate) fn transfer_revision(&self,chat:i64,id:i64)->u64{let f=self.files.borrow();f.revoked.get(&(chat,id)).copied().unwrap_or(f.revoke_epoch)}
-    pub(crate) fn transfer_pending_count(&self)->usize{let f=self.files.borrow();f.manual.len()+f.ready.len()+f.verifying.len()+f.copies.len()+f.cancel_pending.keys().filter(|id|!f.manual.contains_key(id)).count()}
+    pub(crate) fn transfer_pending_count(&self)->usize{let f=self.files.borrow();f.manual.len()+f.backlog.len()+usize::from(f.clipboard.is_some())+f.ready.len()+f.verifying.len()+f.copies.len()+f.cancel_pending.keys().filter(|id|!f.manual.contains_key(id)).count()}
     pub(crate) fn transfer_retire_snapshot(&self){
-        let mut rows=self.transfer_snapshot_rows();let mut r=self.resume.borrow_mut();for row in &mut rows{if !row.phase.terminal(){row.phase=Phase::Unknown;row.path.clear();crate::transfer_data::insert(&mut r.file_tools.data.transfer_history,row.clone());}}
+        let mut rows=self.transfer_snapshot_rows();let mut r=self.resume.borrow_mut();for row in &mut rows{if !row.phase.terminal(){row.interrupted();crate::transfer_data::insert(&mut r.file_tools.data.transfer_history,row.clone());}}
         drop(r);self.transfer_cancel_exports();
     }
     pub(crate) fn transfer_cancel_exports(&self){
-        if let Ok(mut f)=self.files.try_borrow_mut(){for c in &f.copies{c.cancel.store(true,Ordering::Release);}f.clipboard.take();}
+        if let Ok(mut f)=self.files.try_borrow_mut(){for c in &f.copies{c.cancel.store(true,Ordering::Release);}f.clipboard.take();f.local_check.take();f.playback.take();}
     }
     pub(crate) unsafe fn transfer_maintenance(&self){
         let now=Instant::now();let mut unknown=Vec::new();let mut audio_unknown=Vec::new();let mut f=self.files.borrow_mut();
@@ -607,6 +684,8 @@ impl App {
         let task_denied=|t:&Waiting|if t.neutral||matches!(t.goal,Goal::Save|Goal::Copy|Goal::Preview){denied(t.chat,t.id)}else{r.dev_archive.policy.view_denied(t.chat)||edited.contains(&(t.chat,t.id))};
         let cancelled=f.manual.iter().filter_map(|(&file,t)|task_denied(t).then_some(file)).collect::<Vec<_>>();
         for file in &cancelled{f.manual.remove(file);f.manual_ack.remove(file);}
+        f.backlog.retain(|(_,t)|!task_denied(t));
+        f.clear_backlog_probe();
         f.ready.retain(|(t,_,_)|!task_denied(t));f.verifying.retain(|_,(t,_,_)|!task_denied(t));
         f.cancel_pending.retain(|file,(row,_,_)|!cancelled.contains(file)&&row.as_ref().is_none_or(|row|!bad(row)));let pending=f.manager_requests.len();f.manager_requests.retain(|_,q|!bad(&q.row));if f.manager_requests.len()!=pending{f.manager_timeout=true;}
         let before=r.file_tools.data.transfer_history.len();
@@ -615,7 +694,10 @@ impl App {
         if f.tooltip.as_ref().is_some_and(|tip|denied(tip.key.0,tip.key.1)){f.tooltip.take();}
         drop(f);drop(scoped);
         for id in cancelled{let _=self.send(media::cancel(id));}
-        unsafe{self.audio_reconcile();}
+        unsafe {
+            self.wake_backlog();
+            self.audio_reconcile();
+        }
     }
     pub unsafe fn attachment_action(&self, msg: &Message, goal: Goal) {
         let Some(media) = msg.attachment.as_ref() else {
@@ -631,21 +713,28 @@ impl App {
         if !file.path.is_empty()&&file_tools::fingerprint(&file.path).is_none(){file.path.clear();file.active=false;self.files.borrow_mut().remember(file.clone());}
         if self.files.borrow().secret_excluded(file.id){if goal==Goal::Listen{self.audio_fail(msg.chat_id,msg.id);}return}
         if goal==Goal::Preview&&(!msg.archive_safe||media.spoiler||!self.file_tools_allowed(msg.chat_id)||!crate::transfer_data::text_extension(&media.name)){return}
-        let meta=if file.path.is_empty()||goal==Goal::Save{self.transfer_meta(msg,goal,&file)}else{None};
+        let meta=if file.path.is_empty()||matches!(goal, Goal::Save | Goal::Copy | Goal::Preview){self.transfer_meta(msg,goal,&file)}else{None};
         let key=meta.as_ref().map_or_else(||TRANSFER_SERIAL.fetch_add(1,Ordering::Relaxed),|r|r.key);
         let neutral=!msg.protected&&!msg.restricted&&msg.archive_safe&&!msg.local_deleted&&!msg.pending&&!msg.failed&&!media.spoiler&&!secret_data::is_secret(msg.chat_id);
         if neutral&&meta.is_none(){let req=self.resume.borrow().dev_archive.policy.verification_request(msg.chat_id);if let Some(mut req)=req{req["@extra"]=json!({"op":"transfer_policy","chat":msg.chat_id});let _=self.send(req);}}
         if goal==Goal::Listen && !media.is_audio(){return;}
+        let clipboard_sequence = clipboard::sequence(goal);
         if goal == Goal::View && (!media.viewable() || !self.show_gallery(msg, media)) {
             return;
         }
         if !file.path.is_empty() {
             if matches!(goal, Goal::Save | Goal::Copy | Goal::Preview) && !self.model.borrow().demo {
+                let occupied = self.files.borrow().occupied(file.id);
+                if let Some(key) = occupied {
+                    self.show_occupied(key);
+                    return;
+                }
                 self.files.borrow_mut().ready.push((
                     Waiting {
                         chat: msg.chat_id,
                         id: msg.id,
                         goal,
+                        clipboard_sequence,
                         initiated:false,key,neutral,created:date_ui::now(),
                         meta,since:Instant::now(),
                     },
@@ -654,33 +743,35 @@ impl App {
                 ));
                 self.finish_waiting();
             } else {
-                self.finish_file(msg, media, goal, &file.path,meta);
+                self.finish_file(msg, media, goal, &file.path,meta,clipboard::sequence(goal));
             }
             return;
         }
         let mut files = self.files.borrow_mut();
+        if goal == Goal::View && files.waiting_for(file.id)
+            .is_some_and(|t| t.chat == msg.chat_id && t.id == msg.id
+                && matches!(t.goal, Goal::Save | Goal::View)) { return }
         if goal==Goal::Listen {
             if files.manual.get(&file.id).is_some_and(|t|t.chat==msg.chat_id&&t.id==msg.id){return}
             if files.ready.iter().any(|(t,id,_)|*id==file.id&&t.chat==msg.chat_id&&t.id==msg.id)||files.verifying.values().any(|(t,id,_)|*id==file.id&&t.chat==msg.chat_id&&t.id==msg.id){return}
         }
-        if files
-            .manual
-            .get(&file.id)
-            .is_some_and(|t| t.meta.is_some()||matches!(t.goal, Goal::Save | Goal::Copy | Goal::Preview))
-        {
+        if let Some(existing) = files.occupied(file.id) {
             drop(files);
-            if goal==Goal::View{self.dismiss();}
-            if goal==Goal::Listen{self.audio_fail(msg.chat_id,msg.id);}
-            self.alert("Для этого файла уже выполняется передача.");
+            if goal == Goal::View { self.dismiss(); }
+            if goal == Goal::Listen { self.audio_fail(msg.chat_id, msg.id); }
+            self.show_occupied(existing);
             return;
         }
-        if files.manual.len() >= 16 && !files.manual.contains_key(&file.id) {
+        if files.manual.len() >= queue::ACTIVE || !files.backlog.is_empty() {
             drop(files);
-            if goal == Goal::View {
-                self.dismiss();
+            let accepted = self.offer_queue(file.id, Waiting {
+                chat: msg.chat_id, id: msg.id, goal, initiated: false, key, clipboard_sequence,
+                neutral, created: date_ui::now(), meta, since: Instant::now(),
+            });
+            if !accepted {
+                if goal == Goal::View { self.dismiss(); }
+                if goal == Goal::Listen { self.audio_fail(msg.chat_id, msg.id); }
             }
-            if goal==Goal::Listen{self.audio_fail(msg.chat_id,msg.id);}
-            self.alert("Дождись завершения текущих загрузок.");
             return;
         }
         let joined=file.active&&!files.autos.contains_key(&file.id);
@@ -694,6 +785,7 @@ impl App {
                     chat: msg.chat_id,
                     id: msg.id,
                     goal,
+                    clipboard_sequence,
                     initiated:!joined,key,neutral,created:date_ui::now(),
                     meta,since:Instant::now(),
                 },
@@ -723,27 +815,36 @@ impl App {
             files.autos.remove(&id);files.queued.remove(&id);files.paused.insert(id);files.visible.remove(&id);files.retry.remove(&id);
         }else{self.alert("Не удалось отправить запрос отмены.");}
     }
-    unsafe fn finish_file(&self, msg: &Message, media: &Attachment, goal: Goal, path: &str,meta:Option<TransferRow>) {
+    unsafe fn finish_file(&self, msg: &Message, media: &Attachment, goal: Goal, path: &str,meta:Option<TransferRow>,clipboard_sequence:u32) {
         if !self.media_visible(msg){return;}
-        if goal==Goal::Preview{self.terminal_transfer(meta.clone(),Phase::Done,Some(path));self.preview_document(msg,media,path);return}
+        if goal == Goal::Preview {
+            let revision = self.transfer_revision(msg.chat_id, msg.id);
+            let scope = self.transfers_scope();
+            let ok = self.preview_document(msg, media, path);
+            if scope == self.transfers_scope() && self.transfer_revision(msg.chat_id, msg.id) == revision {
+                self.terminal_transfer(meta, if ok { Phase::Done } else { Phase::Error }, Some(path));
+            }
+            return;
+        }
         if matches!(goal,Goal::Fetch|Goal::View|Goal::Listen){self.terminal_transfer(meta.clone(),Phase::Done,Some(path));}
         if media.is_audio()&&self.audio_waiting(msg.chat_id,msg.id){self.start_audio(msg,media,path);}
         if goal==Goal::Listen{return;}
         if goal == Goal::Fetch {
             return;
         }
-        if goal == Goal::View {
-            if self.model.borrow().current_id().unwrap_or(0) != msg.chat_id {
+        if matches!(goal, Goal::View | Goal::Save) {
+            if goal == Goal::View && self.model.borrow().current_id().unwrap_or(0) != msg.chat_id {
                 return;
             }
-            if self.ui.borrow().zoom == Some(msg.id) && self.gallery.file.get() == media.file.id {
-                self.gallery.ready();
+            if self.ui.borrow().zoom == Some(msg.id) && self.gallery.file.get() == media.file.id
+                && self.model.borrow().current_id() == Some(msg.chat_id) {
+                if goal == Goal::View { self.gallery.ready(); } else { self.gallery.repaint(); }
             }
-            return;
+            if goal == Goal::View { return }
         }
         if msg.protected || !self.export_allowed(msg.chat_id) {return;}
         if goal==Goal::Copy{
-            if let Err(e)=self.copy_to_clipboard_async(msg,media,path,meta.clone()){self.terminal_transfer(meta,Phase::Error,None);self.alert(&e);}
+            if let Err(e)=self.copy_to_clipboard_async(msg,media,path,meta.clone(),clipboard_sequence){self.terminal_transfer(meta,Phase::Error,None);self.alert(&e);}
             return;
         }
         let profile=self.profile();let revision=self.transfer_revision(msg.chat_id,msg.id);
@@ -794,39 +895,9 @@ impl App {
             self.alert(&e);
         }
     }
-    unsafe fn copy_to_clipboard_async(&self,msg:&Message,media:&Attachment,path:&str,meta:Option<TransferRow>)->Result<(),String>{
-        if self.files.borrow().clipboard.is_some(){return Err("Уже готовится другое изображение для буфера обмена.".into())}
-        let locked=Arc::new(crate::file_tools::LockedFile::open(path).ok_or("Файл изображения недоступен или изменяется.")?);
-        if locked.len()>8*1024*1024{return Err("Изображение превышает лимит копирования 8 МиБ.".into())}
-        let source=path.to_owned();let held=locked.clone();let stop=Arc::new(AtomicBool::new(false));let cancel=stop.clone();
-        let (tx,rx)=std::sync::mpsc::sync_channel(1);let hwnd=self.hwnd as isize;
-        std::thread::Builder::new().name("hadal-clipboard-image".into()).spawn(move||{
-            if cancel.load(Ordering::Acquire){return}
-            let result=pictures::prepare_clipboard_image(&source);
-            if !cancel.load(Ordering::Acquire)&&tx.send(result).is_ok(){PostMessageW(hwnd as HWND,SAVED,0,0);}
-            drop(held);
-        }).map_err(|_|"Не удалось начать подготовку изображения.")?;
-        let revision=self.transfer_revision(msg.chat_id,msg.id);
-        self.files.borrow_mut().clipboard=Some(ClipboardJob{rx,message:msg.clone(),file:media.file.id,path:path.into(),revision,profile:self.profile().map(|p|p.id).unwrap_or_default(),meta,cancel:stop,_locked:locked});
-        Ok(())
-    }
-    unsafe fn clipboard_saved(&self){
-        let done={let mut f=self.files.borrow_mut();let Some(c)=f.clipboard.as_ref()else{return};
-            let result=match c.rx.try_recv(){Ok(result)=>result,Err(std::sync::mpsc::TryRecvError::Empty)=>return,Err(_)=>Err("Подготовка изображения прервана.".into())};
-            f.clipboard.take().map(|c|(c,result))
-        };
-        let Some((job,result))=done else{return};
-        let msg=&job.message;
-        let guard=||{
-            if self.profile().map(|p|p.id).unwrap_or_default()!=job.profile||self.locked.get()||!self.export_allowed(msg.chat_id)||self.transfer_revision(msg.chat_id,msg.id)!=job.revision||self.files.borrow().secret_excluded(job.file)||job.cancel.load(Ordering::Acquire){return false}
-            let m=self.model.borrow();m.current_id()==Some(msg.chat_id)&&m.row(msg.id).is_some_and(|r|r.data.chat_id==msg.chat_id&&!r.data.protected&&!r.data.restricted&&!r.data.local_deleted&&r.data.attachment.as_ref().is_some_and(|a|a.file.id==job.file)&&self.media_visible(&r.data))
-        };
-        if !guard(){return}
-        let result=result.and_then(|bytes|pictures::publish_clipboard_image(self.hwnd,&bytes,&guard));
-        if let Err(e)=result{self.terminal_transfer(job.meta.clone(),Phase::Error,None);if guard(){self.alert(&e);}}else{self.count_export(msg.chat_id);self.terminal_transfer(job.meta.clone(),Phase::Done,Some(&job.path));}
-    }
     pub unsafe fn saved(&self) {
         self.clipboard_saved();
+        self.local_check_tick();
         let mut results=Vec::new();
         self.files.borrow_mut().copies.retain(|c|match c.rx.try_recv(){
             Ok(result)=>{results.push((result,c.cancel.load(Ordering::Acquire),c.chat,c.message,c.file,c.revision,c.profile.clone(),c.meta.clone()));false},
@@ -843,16 +914,20 @@ impl App {
         }
         if failed{self.alert("Не удалось сохранить файл. Проверь свободное место и доступ к папке.");}
     }
-    fn export_allowed(&self, chat: i64) -> bool {
+    pub(crate) fn export_allowed(&self, chat: i64) -> bool {
         let m = self.model.borrow();
         !m.stream&&!self.locked.get()&&(m.demo || m.ready && !self.resume.borrow().dev_archive.policy.denied(chat) && m.ids.get(&chat).is_some_and(|&i| !m.chats[i].private))
     }
     pub unsafe fn finish_waiting(&self) {
         self.transfer_maintenance();
+        self.pump_backlog();
+        self.local_check_tick();
+        self.clipboard_saved();
         if self.busy.get() {
             SetTimer(self.hwnd, crate::timer_ids::TRANSFER_PROGRESS, 250, None);
             return;
         }
+        self.playback_tick();
         let mut files = self.files.borrow_mut();
         while let Some((mut task, file, path)) = files.ready.pop() {
             task.since=Instant::now();
@@ -870,6 +945,11 @@ impl App {
     pub unsafe fn file_event(&self, v: &Value) -> bool {
         if self.emoji_sound_event(v){return true}
         let op = v["@extra"]["op"].as_str().unwrap_or("");
+        if op == "queued_transfer" { self.backlog_checked(v); return true }
+        if op == "clipboard_check" {
+            self.clipboard_checked(v);
+            return true;
+        }
         if op=="transfer_action"{
             let token=v["@extra"]["token"].as_u64().unwrap_or_default();let req=self.files.borrow_mut().manager_requests.remove(&token);
             if let Some(req)=req{if self.busy.get(){self.files.borrow_mut().manager_timeout=true;SetTimer(self.hwnd,crate::timer_ids::TRANSFER_PROGRESS,250,None);return true}let scope=self.transfers_scope();let row=req.row;
@@ -877,7 +957,16 @@ impl App {
                 let Some(msg)=dialogs::message(v)else{return true};let Some(a)=msg.attachment.as_ref().filter(|a|a.file.id==row.file&&!a.spoiler)else{self.alert("Сообщение или вложение изменилось.");return true};
                 if self.files.borrow().secret_excluded(row.file){return true}
                 self.files.borrow_mut().remember_checked(a.file.clone());
-                match req.action{ManagerAction::Retry=>self.attachment_action(&msg,if row.goal=="save"{Goal::Save}else if row.goal=="preview"{Goal::Preview}else{Goal::Fetch}),
+                match req.action {
+                    ManagerAction::Retry => self.retry_transfer(&row, &msg, req.scope),
+                    ManagerAction::CheckLocal => self.check_interrupted(row, &msg, req.scope),
+                    ManagerAction::CopyPath => {
+                        if row.goal != "save" || row.path.is_empty() || file_tools::fingerprint(&row.path).is_none() {
+                            self.alert("Файл больше недоступен.");
+                        } else if let Err(e) = file_ui::clipboard(self.hwnd, &row.path) {
+                            self.alert(&e);
+                        }
+                    }
                     ManagerAction::Preview=>{let path=if row.goal=="save"&&row.phase==Phase::Done&&!row.path.is_empty(){row.path}else{self.files.borrow().latest(&a.file).path.clone()};self.preview_document(&msg,a,&path);},
                     ManagerAction::Folder|ManagerAction::Open=>{
                         let latest=self.files.borrow().latest(&a.file).path.clone();
@@ -907,12 +996,16 @@ impl App {
                         self.files.borrow_mut().remember_checked(media.file.clone());
                         let fresh=self.files.borrow().latest(&media.file).path.clone();
                         if fresh.is_empty()||file_tools::fingerprint(&fresh).is_none(){
-                            self.terminal_transfer(task.meta,Phase::Unknown,None);self.attachment_action(&msg,task.goal);return true;
+                            // Never replay an old clipboard request or a save dialog automatically.
+                            self.audio_fail(task.chat, task.id);
+                            self.terminal_transfer(task.meta, Phase::Error, None);
+                            self.alert("Файл удалён из кэша. Загрузи его ещё раз.");
+                            return true;
                         }
                         let path=fresh;
                         if task.initiated{self.count_download(&msg,&path);}
                         let meta=task.meta.or_else(||self.transfer_meta(&msg,task.goal,&media.file).map(|mut row|{row.key=task.key;row}));
-                        self.finish_file(&msg, media, task.goal, &path,meta);
+                        self.finish_file(&msg, media, task.goal, &path,meta,task.clipboard_sequence);
                         return true;
                     }
                 }
@@ -938,6 +1031,7 @@ impl App {
         }
         if op=="autoload_cancel"{return true}
         if op=="cancel_download"{
+            SetTimer(self.hwnd, crate::timer_ids::TRANSFER_PROGRESS, 250, None);
             let id=live::number(&v["@extra"]["file"]);let token=v["@extra"]["token"].as_u64().unwrap_or_default();let ok=v["@type"]=="ok";
             let mut f=self.files.borrow_mut();let pending=if f.cancel_pending.get(&id).is_some_and(|(_,_,t)|*t==token){f.cancel_pending.remove(&id)}else{None};
             if let Some((row,_,_))=pending{if ok{let task=f.manual.remove(&id);f.manual_ack.remove(&id);drop(f);if let Some(task)=task{self.audio_fail(task.chat,task.id);}self.terminal_transfer(row,Phase::Cancelled,None);}else{f.paused.remove(&id);let active=f.manual.contains_key(&id);drop(f);if !active{self.terminal_transfer(row,Phase::Unknown,None);}self.alert("Telegram не подтвердил отмену загрузки.");}}
@@ -957,6 +1051,7 @@ impl App {
             if self.gallery.file.get() == id && id > 0 {
                 self.dismiss();
             }
+            self.wake_backlog();
             let was_requested=requested.is_some();if let Some(t)=requested{self.audio_fail(t.chat,t.id);self.terminal_transfer(t.meta,Phase::Error,None);}
             if was_requested || op == "cancel_download" {
                 self.alert("Telegram не смог выполнить запрос к файлу.");
@@ -991,6 +1086,11 @@ impl App {
             self.gallery.repaint();
         }
         if let Some(task) = pending {
+            self.wake_backlog();
+            if done && task.goal == Goal::Save && self.gallery.file.get() == id
+                && self.ui.borrow().zoom == Some(task.id) && self.model.borrow().current_id() == Some(task.chat) {
+                self.gallery.ready();
+            }
             if manual_stopped {
                 if waiting_cancel{return true}
                 if task.goal == Goal::View {
@@ -1010,11 +1110,13 @@ impl App {
                 m.row(task.id)
                     .filter(|r| r.data.chat_id == task.chat)
                     .map(|r| r.data.clone())
-            };
+            }.or_else(|| if task.goal == Goal::View {
+                self.gallery_download_message(task.chat,task.id,id)
+            } else { None });
             if let Some(msg) = message {
                 if let Some(a) = msg.attachment.as_ref().filter(|a| a.file.id == id) {
                     if task.initiated{self.count_download(&msg,&path);}
-                    self.finish_file(&msg, a, task.goal, &path,task.meta);
+                    self.finish_file(&msg, a, task.goal, &path,task.meta,task.clipboard_sequence);
                 }
             }
         }
