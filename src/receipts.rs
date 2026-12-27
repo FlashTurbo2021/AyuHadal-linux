@@ -20,6 +20,7 @@ pub struct FailedSend {
     seq: u64,
 }
 struct Send {
+    article_locks: crate::article_media::Locks,
     mode: SendMode,
     format: Value,
     reply: Option<i64>,
@@ -63,6 +64,9 @@ impl Book {
         out.extend(self.active.iter().map(|s|s.topic).chain(self.failures.iter().map(|s|s.topic)).chain(self.failed_uploads.iter().map(|(_,s)|s.topic)).filter(|n|*n<0));
     }
     pub fn take_completed(&mut self)->Vec<(i64,bool)>{std::mem::take(&mut self.completed)}
+    pub(crate) fn hold_article(&mut self, seq:u64, files:crate::article_media::Locks) {
+        if let Some(s)=self.active.iter_mut().find(|s|s.seq==seq) {s.article_locks=files;}
+    }
     pub fn format(&mut self, seq: u64, fmt: Value) {
         if let Some(s) = self.active.iter_mut().find(|s| s.seq == seq) {
             s.format = fmt;
@@ -141,6 +145,7 @@ impl Book {
         }
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         self.active.push(Send {
+            article_locks:Default::default(),
             mode: SendMode::Normal,
             format: Value::Null,
             reply: None,

@@ -327,15 +327,28 @@ unsafe fn progress<T:Send+'static>(app:&App,text:&str,work:impl FnOnce(&AtomicBo
     progress_named(app,"Hadal · Локальное видео",text,&||true,work)
 }
 pub(crate) unsafe fn progress_named<T:Send+'static>(app:&App,title:&str,text:&str,guard:&dyn Fn()->bool,work:impl FnOnce(&AtomicBool)->Result<T,String>+Send+'static)->Result<T,String>{
+    progress_owned(app,app.hwnd,title,text,guard,work)
+}
+
+pub(crate) unsafe fn progress_owned<T:Send+'static>(
+    app:&App,owner:HWND,title:&str,text:&str,guard:&dyn Fn()->bool,
+    work:impl FnOnce(&AtomicBool)->Result<T,String>+Send+'static,
+)->Result<T,String>{
+    if IsWindow(owner)==0 || !guard() {return Err("Окно больше недоступно.".into())}
     let (tx,recv)=mpsc::sync_channel(1);let cancel=Arc::new(AtomicBool::new(false));let c=cancel.clone();
-    thread::Builder::new().name("Hadal local operation".into()).spawn(move||{let value=work(&c);let _=tx.send(value);}).map_err(|_|"Не удалось запустить кодек.")?;
+    thread::Builder::new().name("Hadal local operation".into()).spawn(move||{let value=work(&c);let _=tx.send(value);}).map_err(|_|"Не удалось запустить обработку файла.")?;
     let p=Progress{owner:app,recv,cancel,done:RefCell::new(None),title:title.into(),guard,text:text.into(),start:Instant::now()};
     let template=[(WS_POPUP|WS_CAPTION|WS_SYSMENU|WS_CLIPCHILDREN|DS_MODALFRAME as u32),0,0,0,0,0];
-    let enabled=IsWindowEnabled(app.hwnd)!=0;app.busy.set(true);
-    let n=DialogBoxIndirectParamW(GetModuleHandleW(null()),template.as_ptr().cast(),app.hwnd,Some(progress_proc::<T>),(&p as *const Progress<'_,T>)as isize);
-    p.cancel.store(true,Ordering::Release);app.busy.set(app.locked.get());
-    if enabled&&IsWindow(app.hwnd)!=0&&IsWindowEnabled(app.hwnd)==0{EnableWindow(app.hwnd,1);}
-    if n==IDOK as isize{p.done.into_inner().unwrap_or_else(||Err("Кодек не вернул результат.".into()))}else{Err("Локальная операция отменена; файл не изменён.".into())}
+    let enabled=IsWindowEnabled(owner)!=0;
+    let was_busy=app.busy.replace(true);
+    let n=DialogBoxIndirectParamW(GetModuleHandleW(null()),template.as_ptr().cast(),owner,
+        Some(progress_proc::<T>),(&p as *const Progress<'_,T>)as isize);
+    p.cancel.store(true,Ordering::Release);
+    app.busy.set(was_busy||app.locked.get());
+    if enabled&&IsWindow(owner)!=0&&IsWindowEnabled(owner)==0 {EnableWindow(owner,1);}
+    if n==IDOK as isize && guard() {
+        p.done.into_inner().unwrap_or_else(||Err("Обработка файла завершилась без результата.".into()))
+    }else{Err("Операция отменена. Файл не изменён.".into())}
 }
 struct Preview<'a>{
     owner:*const App,

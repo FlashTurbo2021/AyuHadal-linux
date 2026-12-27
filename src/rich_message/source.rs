@@ -61,18 +61,22 @@ fn media(b: &mut Value, ty: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn make_input(blocks: &mut Value) -> Result<()> {
+pub(super) fn make_input(blocks: &mut Value, fmt: &Value) -> Result<()> {
     for b in blocks
         .as_array_mut()
         .ok_or("Не удалось восстановить блоки статьи.")?
     {
+        if b.get(crate::article_media_data::TOKEN).is_some() {
+            *b = crate::article_media_data::input_block(b, fmt)?;
+            continue;
+        }
         let ty = kind(b)
             .strip_prefix("pageBlock")
             .ok_or("Неизвестный тип блока статьи.")?
             .to_owned();
         match ty.as_str() {
             "BlockQuote" | "ExpandableBlockQuote" | "Details" | "Collage" | "Slideshow" => {
-                make_input(&mut b["blocks"])?
+                make_input(&mut b["blocks"], fmt)?
             }
             "List" => {
                 let items = b["items"]
@@ -83,7 +87,7 @@ pub(super) fn make_input(blocks: &mut Value) -> Result<()> {
                     if let Some(o) = item.as_object_mut() {
                         o.remove("label");
                     }
-                    make_input(&mut item["blocks"])?;
+                    make_input(&mut item["blocks"], fmt)?;
                 }
             }
             "SectionHeading"
@@ -123,6 +127,36 @@ fn inline(v: &Value) -> Option<String> {
     let tag = kind(v);
     let s = match tag {
         "richTextPlain" => escape(v["text"].as_str()?),
+        "richTextButton" => {
+            let b = &v["button"];
+            if kind(&b["type"]) != "inlineKeyboardButtonTypeUrl"
+                || kind(&b["text"]) != "richTextPlain"
+            {
+                return None;
+            }
+            let url = b["type"]["url"].as_str()?;
+            let label = b["text"]["text"].as_str()?;
+            if !super::inline::valid_link(url)
+                || url.contains(['"', '<', '>'])
+                || label.contains(['\r', '\n'])
+                || label.trim().is_empty()
+            {
+                return None;
+            }
+            let style = match kind(&b["style"]) {
+                "buttonStyleDefault" | "" => "default",
+                "buttonStyleLink" => "link",
+                "buttonStylePrimary" => "primary",
+                "buttonStyleSuccess" => "success",
+                "buttonStyleDanger" => "danger",
+                _ => return None,
+            };
+            let url = url.replace('&', "&amp;");
+            format!(
+                "<tg-button type=\"url\" url=\"{url}\" style=\"{style}\">{}</tg-button>",
+                escape(label).replace('&', "&amp;")
+            )
+        }
         "richTexts" => v["texts"]
             .as_array()?
             .iter()
@@ -259,6 +293,14 @@ fn markdown(b: &Value) -> Option<String> {
             inline(&b["text"])?
         ),
         "pageBlockDivider" => "---".into(),
+        "pageBlockFooter" => format!("-# {}", inline(&b["footer"])?),
+        "pageBlockPullQuote" if b["credit"].is_null() => {
+            let text = inline(&b["text"])?;
+            if text.contains(['\n', '\r']) {
+                return None;
+            }
+            format!(">! {text}")
+        }
         "pageBlockPreformatted" if kind(&b["text"]) == "richTextPlain" => {
             let code = b["text"]["text"].as_str()?;
             let fence = code_fence(code, 3);
@@ -340,6 +382,7 @@ fn clean(v: &mut Value) -> Result<()> {
                     );
                 }
                 o.remove("@extra");
+                o.remove(crate::article_media_data::TOKEN);
                 for v in o.values_mut() {
                     clean(v)?
                 }
@@ -364,7 +407,7 @@ pub(crate) fn to_markdown(message: &Value) -> Result<(String, Value)> {
         } else {
             let mut item = block.clone();
             clean(&mut item)?;
-            make_input(&mut json!([item]))?;
+            make_input(&mut json!([item]), &Value::Null)?;
             let label = match kind(&item) {
                 "pageBlockPhoto" => "Фото",
                 "pageBlockVideo" => "Видео",

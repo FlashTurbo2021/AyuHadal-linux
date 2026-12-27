@@ -9,6 +9,8 @@ mod paste {
 mod media;
 #[path="../../src/articles/data.rs"]
 mod article_data;
+#[path="../../src/article_media_data.rs"]
+mod article_media_data;
 #[cfg(test)]
 #[path="../../src/rich_message.rs"]
 mod rich_message;

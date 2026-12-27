@@ -1,5 +1,5 @@
-//! Telegram Desktop folder masks in TDLib order. One top-down alpha DIB per
-//! UI thread, reused across paints and recreated only for a change of DPI.
+//! Telegram Desktop folder masks in TDLib order. The rail and the smaller
+//! chat-source marks have separate reusable slots on each UI thread.
 use crate::gdi::Pen;
 use std::{
     cell::RefCell,
@@ -183,14 +183,18 @@ impl Drop for Sheet {
         }
     }
 }
-thread_local! { static SHEET: RefCell<Option<Sheet>> = const { RefCell::new(None) }; }
+thread_local! {
+    static SHEET: RefCell<Option<Sheet>> = const { RefCell::new(None) };
+    static MARKS: RefCell<Option<Sheet>> = const { RefCell::new(None) };
+}
 
 pub unsafe fn draw(p: &Pen, name: &str, [x, y, w, h]: [i32; 4], ink: u32, bg: u32, selected: bool) {
     let r = p.g.rect(x, y, w, h);
     if RectVisible(p.dc, &r) == 0 {
         return;
     }
-    let cell = p.g.s(24).clamp(1, 96) as usize;
+    let small = w.min(h) <= 16;
+    let cell = p.g.s(if small { 16 } else { 24 }).clamp(1, 96) as usize;
     let side = (r.right - r.left).min(r.bottom - r.top).min(cell as i32);
     if side < 1 {
         return;
@@ -205,7 +209,8 @@ pub unsafe fn draw(p: &Pen, name: &str, [x, y, w, h]: [i32; 4], ink: u32, bg: u3
         .swap_bytes()
             >> 8;
     }
-    SHEET.with(|cache| {
+    let sheet = if small { &MARKS } else { &SHEET };
+    sheet.with(|cache| {
         let Ok(mut sheet) = cache.try_borrow_mut() else {
             return;
         };
@@ -256,7 +261,7 @@ mod tests {
                     assert!((6..SIDE - 6).contains(&(p % SIDE)));
                 }
             }
-            for side in [22, 24, 28, 30, 33, 36, 42, 48, 96] {
+            for side in [16, 20, 22, 24, 28, 30, 32, 33, 36, 42, 48, 96] {
                 let mut partial = false;
                 raster(i, side, 0xb8cdef, |x, y, pixel| {
                     assert!(x < side && y < side);

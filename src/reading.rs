@@ -47,9 +47,19 @@ impl App {
         let r = self.resume.borrow();
         !r.loaded || r.overrides.get(&id).copied().unwrap_or(r.ghost)
     }
+    // A linked discussion must honor the privacy choices for both peers.
+    pub(crate) fn discussion_invisible(&self, chat:&Chat)->bool {
+        chat.forum.scope.as_ref().is_some_and(|s|
+            !s.saved && s.origin_chat!=0 && self.invisible(s.origin_chat))
+    }
+
+    pub(crate) fn reading_hidden(&self,m:&Model,id:i64)->bool {
+        self.invisible(id) || (m.current_id()==Some(id) && m.selected().is_some_and(|c|self.discussion_invisible(c)))
+    }
+
     pub unsafe fn configure_read(&self, chat: Option<i64>, value: Option<bool>) {
         let active = self.model.borrow().current_id();
-        let old = active.is_some_and(|id| self.invisible(id));
+        let old = active.is_some_and(|id| self.reading_hidden(&self.model.borrow(),id));
         let mut r = self.resume.borrow_mut();
         let previous = (r.ghost, r.overrides.clone());
         match (chat, value) {
@@ -73,7 +83,7 @@ impl App {
             return;
         }
         if let Some(id) = active {
-            let now = self.invisible(id);
+            let now = self.reading_hidden(&self.model.borrow(),id);
             if old != now {self.sync_open_chat(Some(id));}
         }
         self.redraw();

@@ -3,6 +3,9 @@
 use serde_json::{json,Value};
 use crate::hotkey_data::Bindings;
 pub const MAX_BYTES:usize=16*1024;
+// Stable file IDs, independent of the order of the appearance cards.
+pub const WALLPAPER_DEPTH: u8 = 3;
+pub const MAX_WALLPAPER: u8 = WALLPAPER_DEPTH;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct View{pub wallpaper:u8,pub theme:u8,pub wide_channel:bool,pub minimize_to_tray:bool,pub close_to_tray:bool,pub text_scale:Option<u16>,pub sidebar_width:Option<u16>,pub compact_density:Option<bool>,pub center_chats:Option<bool>}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -112,7 +115,7 @@ impl Bundle{
         let profile=if modern{Some(enum8(r,"profile",3)?)}else{None};
         exact(k,&["ctrl_enter","hotkeys"])?;
         let ctrl_enter=opt(k,"ctrl_enter")?;
-        Ok(Self{view:View{wallpaper:enum8(w,"wallpaper",2)?,theme:enum8(w,"theme",2)?,wide_channel:opt(w,"wide_channel")?,minimize_to_tray:opt(w,"minimize_to_tray")?,close_to_tray:opt(w,"close_to_tray")?,text_scale,sidebar_width,compact_density,center_chats},
+        Ok(Self{view:View{wallpaper:enum8(w,"wallpaper",MAX_WALLPAPER)?,theme:enum8(w,"theme",2)?,wide_channel:opt(w,"wide_channel")?,minimize_to_tray:opt(w,"minimize_to_tray")?,close_to_tray:opt(w,"close_to_tray")?,text_scale,sidebar_width,compact_density,center_chats},
             resource:Resource{avatars:opt(r,"avatars")?,thumbnails:opt(r,"thumbnails")?,motion:opt(r,"motion")?,profile},
             keyboard:Keyboard{ctrl_enter,hotkeys:Bindings::parse(&k["hotkeys"],ctrl_enter)?}})
     }
@@ -144,6 +147,17 @@ impl Bundle{
         for key in ["profile","token","dpapi","chats","session","mcp","stream","secrets"]{let mut bad=p.value();bad[key]=json!("private");assert!(Bundle::parse(&serde_json::to_vec(&bad).unwrap()).is_err());}
         let mut bad=p.value();bad["resource"]["limits"]=json!([1,2,3]);assert!(Bundle::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
         let mut bad=p.value();bad["keyboard"]["hotkeys"]["secret"]=json!(42);assert!(Bundle::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
+    }
+    #[test]fn wallpaper_packet_preserves_stable_ids_and_rejects_unknown_kinds(){
+        let mut p=fixture();
+        p.view.compact_density=Some(false);
+        p.view.center_chats=Some(false);
+        for id in [0,1,2,3]{
+            p.view.wallpaper=id;
+            assert_eq!(Bundle::parse(&p.bytes().unwrap()).unwrap(),p);
+        }
+        let mut bad=p.value();bad["view"]["wallpaper"]=json!(4);
+        assert!(Bundle::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
     }
     #[test]fn rejects_invalid_types_and_conflicts(){
         let mut bad=fixture().value();bad["view"]["wallpaper"]=json!(999);assert!(Bundle::parse(&serde_json::to_vec(&bad).unwrap()).is_err());

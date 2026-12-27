@@ -25,6 +25,8 @@ impl App {
     }
     #[cfg(test)]
     pub unsafe fn change_wall(&self) {
+        // The animation smoke fixture compares waves, stars and a bare wall.
+        // The static pattern has a separate fixture with a stopped clock.
         let kind = self.model.borrow().wallpaper;
         self.set_wall((kind + 1) % 3);
     }
@@ -41,7 +43,7 @@ impl App {
             && crate::visual_system::motion_enabled(self.preferences.get().effective_motion())
             && self.ui.borrow().zoom.is_none()&&!self.picker_open()&&!self.reading_scene_active()
             && self.model.borrow().selected().is_some()
-            && crate::visual_system::wallpaper_allowed() && self.model.borrow().wallpaper != 0
+            && crate::visual_system::wallpaper_allowed() && wall::animated(self.model.borrow().wallpaper)
             && (self.bench_motion.get()
                 || (self.active.get()
                     && IsWindowVisible(self.hwnd) != 0
@@ -77,6 +79,7 @@ impl App {
         let updated = self.frame.borrow_mut().animate_area(
             dc,
             area,
+            self.geo.get().dpi,
             self.model.borrow().wallpaper,
             self.clock.borrow().time,
         );

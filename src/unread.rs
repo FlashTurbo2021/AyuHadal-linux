@@ -111,7 +111,7 @@ impl App{
         let matching=self.ui.borrow().unread_mark==Some((chat,topic,id));
         if !matching{return}
         self.ui.borrow_mut().unread_mark=None;
-        if stream || self.invisible(chat){return}
+        if stream || self.reading_hidden(&self.model.borrow(),chat){return}
         self.send(json!({"@type":"viewMessages","chat_id":chat,"message_ids":[id],
             "source":{"@type":"messageSourceSearch"},"force_read":false,"@extra":{"op":"unread_mark","chat":chat,"id":id}}));
     }

@@ -42,7 +42,7 @@ impl App{
     pub fn sync_open_chat(&self,chat:Option<i64>){
         if self.locked.get(){return}
         let (profile,account,desired)={let m=self.model.borrow();if m.demo||m.bot||!m.ready||m.me<=0{return}
-            let desired=chat.filter(|id|!crate::secret_data::is_secret(*id)&&!self.invisible(*id));(m.profile.clone(),m.me,desired)};
+            let desired=chat.filter(|id|!crate::secret_data::is_secret(*id)&&!self.reading_hidden(&m,*id));(m.profile.clone(),m.me,desired)};
         let now=std::time::Instant::now();let op=self.ui.borrow_mut().reaction_sync.open.plan(&profile,account,desired,now);
         if let Some(op)=op{if !self.send(reaction_sync::open_request(op)){self.ui.borrow_mut().reaction_sync.open.complete(op.token,false,false,now);}}
     }
@@ -53,7 +53,7 @@ impl App{
         let scope={let m=self.model.borrow();if m.demo||m.bot||!m.ready||!m.connected||m.stream||m.me<=0{return}
             let Some(c)=m.selected()else{return};let Some(d)=c.real.as_ref()else{return};
             // Existing ghost mode intentionally keeps TDLib's chat closed.
-            if crate::secret_data::is_secret(d.id)||self.invisible(d.id){return}
+            if crate::secret_data::is_secret(d.id)||self.reading_hidden(&m,d.id){return}
             Scope{profile:m.profile.clone(),account:m.me,chat:d.id,topic:c.forum.target()}};
         let now=std::time::Instant::now();let ids={let ui=self.ui.borrow();if !ui.reaction_sync.open.is_open(scope.chat){return}ui.reaction_sync.due(&scope,now)};
         if let Some(ids)=ids{if self.send(reaction_sync::request(scope.chat,&ids)){self.ui.borrow_mut().reaction_sync.sent(scope,ids,now);}}

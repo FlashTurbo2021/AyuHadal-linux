@@ -126,7 +126,7 @@ impl Preview {
     }
     pub(super) fn telegram_article(message: &Value) -> Self {
         let mut body = Body(Vec::new());
-        if message["is_full"] != true
+        if !message["is_full"].is_boolean()
             || !message["blocks"].is_array()
             || serde_json::to_writer(&mut body, message).is_err()
         {
@@ -176,7 +176,11 @@ mod tests {
             content["message"]
         );
         content["message"]["is_full"] = json!(false);
-        assert!(Preview::parse(&content).unwrap().rich.unwrap().is_empty());
+        let partial = Preview::parse(&content).unwrap().rich.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&partial).unwrap(),
+            content["message"]
+        );
         content["message"]["is_full"] = json!(true);
         content["message"]["blocks"][1]["text"]["texts"][0]["url"] =
             json!("a".repeat(INLINE_BYTES));

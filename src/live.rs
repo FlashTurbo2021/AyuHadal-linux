@@ -79,7 +79,7 @@ fn layout_value_equal(a:&Value,b:&Value)->bool{
 /// message on every paint; they do not change the measured row extent.
 fn same_layout(a:&Message,b:&Message)->bool{
  a.id==b.id&&a.chat_id==b.chat_id&&a.out==b.out&&a.date==b.date&&a.sender==b.sender&&a.sender_is_chat==b.sender_is_chat&&a.sender_is_user==b.sender_is_user&&a.channel_post==b.channel_post&&a.channel==b.channel&&a.signature==b.signature&&a.sender_tag==b.sender_tag&&
- a.text==b.text&&a.forwarded==b.forwarded&&layout_value_equal(&a.format,&b.format)&&a.article==b.article&&a.special==b.special&&a.album_id==b.album_id&&a.card==b.card&&a.attachment==b.attachment&&a.reply==b.reply&&a.pending==b.pending&&a.failed==b.failed&&a.protected==b.protected&&a.plain==b.plain&&a.edited==b.edited&&a.pinned==b.pinned&&a.reactions.is_empty()==b.reactions.is_empty()&&(a.views>0)==(b.views>0)&&a.topic==b.topic&&a.restricted==b.restricted&&a.archive_safe==b.archive_safe&&a.local_deleted==b.local_deleted&&a.local_article_preview.is_empty()==b.local_article_preview.is_empty()
+ a.text==b.text&&a.forwarded==b.forwarded&&layout_value_equal(&a.format,&b.format)&&a.article==b.article&&a.special==b.special&&a.album_id==b.album_id&&a.card==b.card&&a.attachment==b.attachment&&a.reply==b.reply&&a.pending==b.pending&&a.failed==b.failed&&a.protected==b.protected&&a.plain==b.plain&&a.edited==b.edited&&a.pinned==b.pinned&&a.has_comments()==b.has_comments()&&crate::history::reaction_key(&a.reactions)==crate::history::reaction_key(&b.reactions)&&(a.views>0)==(b.views>0)&&a.topic==b.topic&&a.restricted==b.restricted&&a.archive_safe==b.archive_safe&&a.local_deleted==b.local_deleted&&a.local_article_preview.is_empty()==b.local_article_preview.is_empty()
 }
 fn scope_accepts_raw(c:&Chat,v:&Value)->bool{let topic=&v["topic_id"];let id=number(&v["id"]);c.forum.scope.as_ref().map_or_else(||c.forum.active==0||topic["@type"]=="messageTopicForum"&&number(&topic["forum_topic_id"])==i64::from(c.forum.active),|s|s.matches(topic,id))}
 impl Model {
@@ -100,6 +100,25 @@ impl Model {
         let next=order_data::merge(&self.order,changed,|i|self.order_entry(i));
         if self.order!=next{self.order=next;self.invalidate_chat_filter();}
     }
+    fn update_verification(&mut self, group: bool, id: i64, data: &Value) {
+        let status = &data["verification_status"];
+        let verified = status["is_verified"] == true && status["is_fake"] != true
+            && status["is_scam"] != true;
+        let changed = if verified {
+            self.verified_peers.insert((group, id))
+        } else {
+            self.verified_peers.remove(&(group, id))
+        };
+        if !changed { return }
+        // TDLib can announce a peer before the first chat, or change it later.
+        for c in &mut self.chats {
+            if (if group { c.supergroup } else { c.peer_user }) == id {
+                c.verified = verified;
+                self.verified_revision = self.verified_revision.wrapping_add(1);
+            }
+        }
+    }
+
     pub fn chat_update(&mut self, v: &Value) {
         let Some(mut d) = dialogs::dialog(v, self.me) else {
             return;
@@ -143,6 +162,8 @@ impl Model {
         c.peer_user = number(&v["type"]["user_id"]);
         c.supergroup = number(&v["type"]["supergroup_id"]);
         c.basic_group = number(&v["type"]["basic_group_id"]);
+        c.verified = self.verified_peers.contains(&(true, c.supergroup))
+            || self.verified_peers.contains(&(false, c.peer_user));
         c.permissions = SendRights::permissions(&v["permissions"]);
         // A bot may receive chat metadata for a forwarded source, unrelated
         // user, etc. Only an explicit lookup or a real conversation opts it in.
@@ -169,11 +190,12 @@ impl Model {
             return;
         };
         if bump&&self.bot&&!msg.out&&i!=self.active&&self.chats[i].unread==0&&!self.chats[i].marked&&(self.stream||!self.chats[i].events.any()){self.invalidate_unread_projection();}
+        let guest = i == self.active && self.discussion_guest(msg.chat_id).is_some();
         let chat = &mut self.chats[i];
         let d = chat.real.as_mut().unwrap();
         let item = line(msg);
         let id = item.data.id;
-        if item.data.date >= d.date {
+        if !guest && item.data.date >= d.date {
             d.preview = crate::notice::preview(d.id, &crate::rich::preview_message(&item.data));
             d.date = item.data.date;
             chat.tag = item.time.clone();
@@ -242,7 +264,15 @@ impl Model {
             "updateMessageContent"=>cid==active&&c.recent.iter().any(|r|r.data.id==number(&v["message_id"])),
             "updateMessageEdited"=>cid==active&&c.recent.iter().any(|r|r.data.id==number(&v["message_id"])&&(r.data.edited!=(number(&v["edit_date"])>0)||r.data.format["markup"]!=v["reply_markup"])),
             "updateMessageIsPinned"=>cid==active&&c.recent.iter().any(|r|r.data.id==number(&v["message_id"])&&r.data.pinned!=(v["is_pinned"]==true)),
-            "updateMessageInteractionInfo"=>cid==active&&c.recent.iter().any(|r|r.data.id==number(&v["message_id"])&&(r.data.reactions.is_empty()!=crate::social::counts(&v["interaction_info"]).is_empty()||(r.data.views>0)!=(number(&v["interaction_info"]["view_count"])>0))),
+            "updateMessageInteractionInfo" => cid == active && c.recent.iter().any(|r| {
+                let info = &v["interaction_info"];
+                r.data.id == number(&v["message_id"]) && (
+                    crate::history::reaction_key(&r.data.reactions) != crate::history::reaction_key(&crate::social::counts(info))
+                    || (r.data.views > 0) != (number(&info["view_count"]) > 0)
+                    || (r.data.channel_post && !r.data.restricted
+                        && r.data.comments.is_some() != dialogs::Comments::available(info))
+                )
+            }),
             "updateUser"=>{let u=&v["user"];let id=number(&u["id"]);related(id,true)&&self.users.get(&id).is_none_or(|old|*old!=dialogs::person(u))},
             "updateChatTitle"=>{(cid==active||related(cid,false))&&self.ids.get(&cid).and_then(|i|self.chats.get(*i)).is_none_or(|c|Some(c.name.as_str())!=v["title"].as_str())},
             "chat"|"updateNewChat"=>{let raw=if ty=="chat"{v}else{&v["chat"]};let id=number(&raw["id"]);(id==active||related(id,false))&&self.ids.get(&id).and_then(|i|self.chats.get(*i)).is_none_or(|c|Some(c.name.as_str())!=raw["title"].as_str())},
@@ -309,6 +339,7 @@ impl Model {
                 let u = &v["user"];
                 let id = number(&u["id"]);
                 if id > 0 {
+                    self.update_verification(false, id, u);
                     self.users.insert(id, dialogs::person(u));
                     if u["type"]["@type"]=="userTypeBot"{self.bot_users.insert(id);}else{self.bot_users.remove(&id);}
                     if u["is_premium"]==true{self.premium_users.insert(id);}else{self.premium_users.remove(&id);}
@@ -336,6 +367,7 @@ impl Model {
                 if key.1 == 0 {
                     return;
                 }
+                if is_super { self.update_verification(true, key.1, g); }
                 let status = &g["status"];
                 if is_super {
                     if status["@type"] == "chatMemberStatusCreator"
@@ -441,6 +473,9 @@ impl Model {
                                 _ => {
                                     row.data.views =
                                         number(&v["interaction_info"]["view_count"]).max(0);
+                                    if row.data.channel_post && !row.data.restricted {
+                                        row.data.comments = dialogs::Comments::parse(&v["interaction_info"]);
+                                    }
                                     row.data.reactions =
                                         crate::social::counts(&v["interaction_info"]);
                                     if !row.data.restricted{row.data.format["reactors"]=v["interaction_info"]["reactions"]["can_get_added_reactions"].clone();}
@@ -481,6 +516,7 @@ impl Model {
                     }
                     "updateChatIsMarkedAsUnread" => c.marked = v["is_marked_as_unread"] == true,
                     "updateChatPosition" if v["position"]["list"]["@type"] == "chatListMain" => {
+                        c.positions.change(&v["position"]);
                         d.order = dialogs::order(&v["position"])
                     }
                     "updateChatPosition" => c.positions.change(&v["position"]),
@@ -520,7 +556,7 @@ impl Model {
                             }
                             if v["new_content"]["is_secret"]==true{
                                 row.data.restricted=true;
-                                row.data.attachment=None;row.data.card=None;row.data.article=None;
+                                row.data.attachment=None;row.data.card=None;row.data.article=None;row.data.comments=None;
                                 row.data.format=serde_json::Value::Null;
                                 row.data.text="Скрытое одноразовое медиа".into();
                                 row.body=row.data.text.clone();row.data.plain=false;

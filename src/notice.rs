@@ -227,6 +227,11 @@ unsafe extern "system" fn banner_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize,id:usi
 }
 impl App {
     fn notice_allowed(&self)->bool{let Ok(m)=self.model.try_borrow()else{return false};let Ok(r)=self.resume.try_borrow()else{return false};!self.account_ui.worker_failed.get()&&!self.locked.get()&&!self.banner.session_locked.get()&&m.ready&&!m.bot&&!m.stream&&!m.demo&&r.loaded&&r.notices.active()&&self.profile().is_some()}
+    pub(crate) fn chat_muted(&self, chat: i64) -> bool {
+        self.resume.try_borrow().is_ok_and(|r| r.notices.mode(chat) != 0)
+            || self.banner.rules.try_borrow().is_ok_and(|r| r.muted(chat, Instant::now()))
+    }
+
     pub unsafe fn sync_notices(&self){
         self.hide_notice();let r=self.resume.borrow();let mut m=self.model.borrow_mut();m.stream=r.notices.stream||self.reading_scene_active();let stream=m.stream;
         if stream{if let Ok(mut ui)=self.ui.try_borrow_mut(){ui.revealed.clear();ui.media_revealed.clear();}}
@@ -234,7 +239,9 @@ impl App {
         let on=!m.bot&&m.ready&&r.notices.active()&&!stream&&!self.account_ui.worker_failed.get()&&!self.locked.get()&&!self.banner.session_locked.get();
         if !m.bot&&m.ready{self.send(json!({"@type":"setOption","name":"notification_group_count_max","value":{"@type":"optionValueInteger","value":if on{10}else{0}}}));}
         if on&&r.notices.system{let registered=std::env::current_exe().ok().is_some_and(|exe|crate::toast_shell::register(&exe).is_ok());if registered&&!self.banner.native_registered.replace(true){crate::toast_native::clear();}else if !registered{self.banner.native_registered.set(false);}}
-        self.banner.tray.notice_enabled.set(r.loaded&&!m.bot&&m.ready&&r.notices.grouped_tray&&self.profile().is_some());drop(m);drop(r);if discard_center&&!self.banner.center.borrow().rows.is_empty(){self.banner.center.borrow_mut().rows.clear();self.banner.center_dirty.set(true);self.notice_center_save();}if on{for scope in notice_data::Scope::ALL{self.send(notice_data::scope_request(scope));}}
+        self.banner.tray.notice_enabled.set(r.loaded&&!m.bot&&m.ready&&r.notices.grouped_tray&&self.profile().is_some());drop(m);drop(r);
+        self.pins_start();
+        if discard_center&&!self.banner.center.borrow().rows.is_empty(){self.banner.center.borrow_mut().rows.clear();self.banner.center_dirty.set(true);self.notice_center_save();}if on{for scope in notice_data::Scope::ALL{self.send(notice_data::scope_request(scope));}}
         if stream{self.audio_stop();self.gallery_reconcile();self.transfer_cancel_exports();self.file_tip_hide();self.settings_tip_hide();}
         if on{self.center_restore();if !self.banner.native_rows.borrow().is_empty()||self.banner.center.borrow().rows.values().any(|r|r.restore)&&(self.banner.center_snapshot.borrow().is_some()||self.banner.center_until.get().is_some_and(|t|t>Instant::now())){SetTimer(self.hwnd,TIMER,1000,None);}}
         self.background_sync();self.tray_sync();self.tray_refresh(true);

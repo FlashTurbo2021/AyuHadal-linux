@@ -36,14 +36,32 @@ pub struct Composer {
 }
 impl Composer {
     pub fn new(w:i32,h:i32,side:i32,extra:i32)->Self{
-        let y=h-48;
+        // The visible 40-unit circle has the same 8-unit outer inset as
+        // the field. Its 44-unit hit target stays fixed on the last line.
+        let y=h-HEIGHT+4;
+        // Keep the text area stable as the draft gains links or wraps.
+        // A 360-unit pane gets 200 units of native editing width even with
+        // all four controls present. RichEdit can also reserve a scrollbar.
+        // Grow the two outer gutters on alternating steps. Making the
+        // window wider must never reduce the text area and rewrap a line.
+        let spare = (w-side-360).max(0);
+        let send=w-50;
+        let emoji=send-36-(spare/8).min(8);
+        let preview=emoji-32;
+        let editor=side+40+((spare+4)/8).min(12);
         Self {
-            editor:[side+52,h-40-extra,(w-side-180).max(1),28+extra],
-            attach:[side+8,y,40,44],
-            preview:[w-124,y,36,44],
-            emoji:[w-88,y,40,44],
-            send:[w-48,y,44,44],
+            editor:[editor,y+8-extra,(preview-editor-2).max(1),28+extra],
+            attach:[side+8,y,(editor-side-8).min(40),44],
+            preview:[preview,y,32,44],
+            emoji:[emoji,y,send-emoji,44],
+            send:[send,y,44,44],
         }
+    }
+    // The edit, reply/attachment and sender rows share one solid surface.
+    // Counter and wrapped lines only change its upper edge.
+    pub fn field(&self, top:i32)->[i32;4] {
+        let [x,y,_,h]=self.attach;
+        [x,top+4,(self.send[0]-x-4).max(1),(y+h-top-4).max(1)]
     }
     // The total extra height includes both wrapped lines and the optional
     // limit hint. The native control must only receive the wrapped lines.
@@ -59,6 +77,26 @@ impl Composer {
     pub fn at_scale(mut self,scale:u16)->Self {
         self.editor[1]+=editor_inset(scale);
         self
+    }
+
+    // At the five-line panel cap, a small font can fit a sixth full
+    // line in the existing space. Never reserve a fraction of a line.
+    pub fn visible_rows(&self, scale:u16, available:i32, advance:i32)->i32 {
+        let step = (22 * i32::from(scale) + 50) / 100;
+        let lines = 1 + (self.editor[3] - 28) / step;
+        if lines < 5 || advance <= 0 { lines } else { (available / advance).max(5) }
+    }
+
+    // RESIZE_INPUT derives the wrapped height from RichEdit's visual line
+    // count. with_counter() already removed any hint rows. Use the existing
+    // right gutter, so showing the button never reflows the fourth line.
+    pub fn article(&self, scale:u16)->Option<[i32;4]> {
+        let advance = (20 * i32::from(scale) + 50) / 100;
+        let lines = self.visible_rows(scale, self.editor[3], advance);
+        if lines < 4 { return None }
+        let first = self.editor[1] - editor_inset(scale) + (self.editor[3] - (lines-1)*advance + 1)/2;
+        let width=(self.send[0]-self.preview[0]-8).min(66);
+        Some([self.preview[0], first-15, width, 30])
     }
 
     pub fn counter_height(&self, side:i32, scale:u16, caption:bool, over:bool, digits:usize)->i32 {
@@ -114,7 +152,7 @@ mod tests{
         for requested in [590,850] {
             assert_eq!(axis(710,350,requested),(350,710));
             let c=Composer::new(710,465,350,0);
-            assert_eq!(c.editor[2],180);
+            assert_eq!(c.editor[2],200);
         }
     }
     #[test]fn every_fractional_dpi_pixel_is_in_the_drawn_half_open_cell(){
@@ -126,7 +164,7 @@ mod tests{
         }
     }
     #[test]fn composer_has_disjoint_editor_and_controls(){
-        for (w,h,side) in [(710,465,265),(1351,800,345),(2048,1152,345)] {
+        for (w,h,side) in [(710,465,350),(710,465,265),(1351,800,345),(2048,1152,345)] {
             for extra in [0,22,44,88]{
                 let c=Composer::new(w,h,side,extra);
                 assert!(c.attach[0]+c.attach[2]<=c.editor[0]);
@@ -141,6 +179,94 @@ mod tests{
             }
         }
     }
+    #[test]
+    fn narrow_editor_grows_monotonically_without_shifting_the_send_button() {
+        let mut previous=0;
+        for width in 360..=600 {
+            let c=Composer::new(350+width,465,350,116);
+            assert!(c.editor[2]>=200 && c.editor[2]>=previous);
+            assert!(c.attach[2]>=32 && c.emoji[2]>=36 && c.preview[2]>=32);
+            assert_eq!(c.send[0]+50,350+width);
+            assert!(c.article(130).unwrap()[2]>=60);
+            previous=c.editor[2];
+        }
+    }
+
+    #[test]
+    fn field_and_action_keep_equal_margins_and_one_last_line_axis() {
+        for width in [360, 402, 590, 850, 1439] {
+            let left = 350;
+            let right = left + width;
+            for percent in [90, 100, 110, 125, 130] {
+                for extra in [0, 24, 48, 88, 132] {
+                    let bands = Bands::new(465, extra, true, true);
+                    let c = Composer::new(right, 465, left, extra).at_scale(percent);
+                    let [x, y, w, h] = c.field(bands.sender_top);
+                    assert_eq!(x - left, right - (c.send[0] + c.send[2] - 2));
+                    assert_eq!(x + w + 6, c.send[0] + 2);
+                    assert_eq!(y - bands.sender_top, 465 - y - h);
+                    assert!(c.editor[0] > x && c.editor[1] > bands.body_top);
+                    assert!(c.editor[1] + c.editor[3] <= y + h);
+                    for r in [c.attach, c.preview, c.emoji, c.send] {
+                        assert_eq!(r[1] + r[3] / 2, 465 - HEIGHT / 2);
+                    }
+                    let [reply, cancel, files, remove] = combined_bar(left, right, bands.context_top);
+                    assert!(reply[2] >= 100 && files[2] >= 100);
+                    assert!(reply[0] + reply[2] <= cancel[0]);
+                    assert!(files[0] + files[2] <= x + w);
+                    assert_eq!(remove[0] + remove[2] / 2, c.send[0] + c.send[2] / 2);
+                    assert!(remove[1] + remove[3] <= c.send[1]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn article_uses_visual_lines_and_never_occupies_the_link_or_counter_slot() {
+        for percent in [90, 100, 110, 125, 130] {
+            let step = (22 * i32::from(percent) + 50) / 100;
+            for lines in 1..=5 {
+                for hint in [0, 24, 48] {
+                    let extra = (lines-1)*step + hint;
+                    let c = Composer::new(710, 465, 350, extra).with_counter(hint).at_scale(percent);
+                    assert_eq!(c.article(percent).is_some(), lines >= 4);
+                    if let Some([x, y, w, h]) = c.article(percent) {
+                        assert!(x > c.editor[0] + c.editor[2]);
+                        assert!(x + w <= c.send[0] - 8);
+                        assert!(y >= 465 - HEIGHT - extra + hint);
+                        assert!(y + h < c.preview[1] && y + h < c.emoji[1]);
+                        let advance=(20*i32::from(percent)+50)/100;
+                        let visible=c.visible_rows(percent,c.editor[3],advance);
+                        assert_eq!(visible, if lines==5 && percent==90 { 6 } else { lines });
+                        let center=2*465-HEIGHT-(lines-1)*step-(visible-1)*advance;
+                        assert!((2*y+h-center).abs()<=1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn notifications_have_a_centered_and_exact_hit_target_at_fractional_dpi() {
+        for width in [360, 401, 590, 850, 1777] {
+            for percent in [90, 100, 110, 125, 130] {
+                let area = notification_rect(350, 350 + width, 413, percent);
+                let [x, y, w, h] = area;
+                assert!((x * 2 + w - 700 - width).abs() <= 1);
+                assert!(x >= 358 && x + w <= 350 + width - 8);
+                assert_eq!(y + h / 2, 413 + HEIGHT / 2);
+                for dpi in [96, 120, 144, 168, 192] {
+                    let hit = |a, b| contains(area, hit_unit(a, dpi), hit_unit(b, dpi));
+                    let (l, t) = (scale(x, dpi), scale(y, dpi));
+                    let (r, b) = (scale(x + w, dpi), scale(y + h, dpi));
+                    assert!(hit(l, t) && hit(r - 1, b - 1));
+                    assert!(!hit(l - 1, t) && !hit(l, t - 1));
+                    assert!(!hit(r, b - 1) && !hit(r - 1, b));
+                }
+            }
+        }
+    }
+
     #[test]
     fn limit_hint_never_moves_the_native_editor_or_covers_its_tools() {
         for width in [360,402,710,1280,1920] {
@@ -176,6 +302,20 @@ pub fn retry_rect(w:i32,side:i32,top:i32)->[i32;4]{
     let width=(w-side-40).clamp(1,448);
     [side+(w-side-width)/2,top+8,width,44]
 }
-pub fn selection_cells(right:i32,y:i32)->[[i32;4];4]{std::array::from_fn(|i|[right-16-192+i as i32*48,y,48,HEIGHT])}
-pub fn combined_bar(left:i32,right:i32,y:i32)->[[i32;4];4]{let mid=left+(right-left)/2;[[left+8,y,(mid-left-40).max(1),48],[mid-32,y,32,48],[mid+5,y,(right-mid-38).max(1),48],[right-32,y,32,48]]}
+pub fn selection_cells(right:i32,y:i32)->[[i32;4];4] {
+    std::array::from_fn(|i|[right-4-192+i as i32*48,y,48,HEIGHT])
+}
+pub fn combined_bar(left:i32,right:i32,y:i32)->[[i32;4];4] {
+    let mid=left+(right-left-42)/2;
+    [
+        [left+16,y,(mid-left-32).max(1),48],
+        [mid-16,y,32,48],
+        [mid+22,y,(right-mid-84).max(1),48],
+        [right-50,y,44,48],
+    ]
+}
+pub fn notification_rect(left:i32,right:i32,y:i32,scale:u16)->[i32;4] {
+    let width=(72+156*i32::from(scale)/100).min((right-left-16).max(1));
+    [left+(right-left-width)/2,y+6,width,40]
+}
 #[test]fn context_cells_are_disjoint(){for (l,r) in [(265,710),(665,1515)]{let a=combined_bar(l,r,100);for i in 0..3{assert!(a[i][0]+a[i][2]<=a[i+1][0]);}let s=selection_cells(r,200);for i in 0..3{assert_eq!(s[i][0]+s[i][2],s[i+1][0]);}assert_eq!(retry_rect(r,l,100)[1],108);}}

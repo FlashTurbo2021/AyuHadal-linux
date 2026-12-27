@@ -47,6 +47,7 @@ pub struct Message {
     pub edited: bool,
     pub pinned: bool,
     pub reactions: Vec<(String, i64, bool)>,
+    pub comments: Option<Box<Comments>>,
     pub topic: Value,
     pub restricted: bool,
     pub archive_safe: bool,
@@ -55,6 +56,54 @@ pub struct Message {
     pub local_fallback: std::sync::Arc<[u8]>,
     pub local_article_preview: std::sync::Arc<[u8]>,
     pub local_receipt: Option<bool>,
+}
+
+/// A channel with no discussion has no reply_info. Zero replies still
+/// presents a link to start the discussion.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Comments {
+    pub count: i64,
+    pub recent: Vec<i64>,
+    pub unread: bool,
+}
+
+impl Comments {
+    pub fn available(info: &Value) -> bool {
+        number(&info["reply_info"]["reply_count"]).is_some_and(|n| (0..=i32::MAX as i64).contains(&n))
+    }
+
+    pub fn parse(info: &Value) -> Option<Box<Self>> {
+        if !Self::available(info) { return None }
+        let reply = &info["reply_info"];
+        let count = number(&reply["reply_count"])?;
+        let mut recent = Vec::new();
+        if count > 0 {
+            for sender in reply["recent_replier_ids"].as_array().into_iter().flatten().take(8) {
+                let id = match tag(sender) {
+                    "messageSenderUser" => number(&sender["user_id"]).filter(|id| *id > 0),
+                    "messageSenderChat" => number(&sender["chat_id"]).filter(|id| *id < 0),
+                    _ => None,
+                };
+                if let Some(id) = id.filter(|id| !recent.contains(id)) {
+                    recent.push(id);
+                    if recent.len() == 3 || recent.len() as i64 == count { break }
+                }
+            }
+        }
+        let read = number(&reply["last_read_inbox_message_id"]).unwrap_or(0)
+            .max(number(&reply["last_read_outbox_message_id"]).unwrap_or(0));
+        let last = number(&reply["last_message_id"]).unwrap_or(0);
+        // Zero read markers can mean "unknown" for threads we have never opened.
+        let unread = count > 0 && read > 0 && last > read;
+        Some(Box::new(Self { count, recent, unread }))
+    }
+}
+
+impl Message {
+    pub fn has_comments(&self) -> bool {
+        self.channel_post && self.comments.is_some() && self.id > 0 && !self.restricted
+            && !self.pending && !self.failed && !self.local_deleted
+    }
 }
 
 // TDLib emits int53 as numbers and int64 as decimal strings. In particular,
@@ -287,6 +336,9 @@ pub fn message(v: &Value) -> Option<Message> {
         edited: number(&v["edit_date"]).unwrap_or(0) > 0,
         pinned: v["is_pinned"] == true,
         reactions: crate::social::counts(&v["interaction_info"]),
+        comments: if v["is_channel_post"] == true && !restricted {
+            Comments::parse(&v["interaction_info"])
+        } else { None },
         topic: v["topic_id"].clone(),
         id,
         chat_id,

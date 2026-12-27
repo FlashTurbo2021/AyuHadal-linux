@@ -16,7 +16,8 @@ pub struct Preview {
     pub above: bool,
     pub instant: bool,
     pub instant_version:i64,
-    /// Full Telegram article bytes, or an empty buffer for a server excerpt.
+    /// A bounded copy of received blocks, including the original is_full flag.
+    /// The reader always fetches a complete copy before editing an excerpt.
     /// Ordinary web previews never allocate this buffer.
     pub rich: Option<std::sync::Arc<[u8]>>,
 }
@@ -174,6 +175,11 @@ impl Rich{
         self.metadata+=url.len();
         Some(json!({"@type":"textEntityTypeTextUrl","url":url}))
     }
+    pub(super) fn whole_button(&self)->bool {
+        self.buttons && !self.truncated && self.entities.iter().any(|e|
+            e["offset"]==0 && e["length"].as_u64()==Some(self.units as u64)
+            && matches!(field(&e["type"],"@type"),"textEntityTypeTextUrl"|"textEntityTypeMentionName"))
+    }
     fn button(&mut self,b:&Value,level:usize,limit:usize){
         self.buttons=true;
         let start=self.units;
@@ -185,6 +191,12 @@ impl Rich{
             e["offset"].as_u64().unwrap_or_default()<start as u64 ||
                 !matches!(field(&e["type"],"@type"),"textEntityTypeTextUrl"|"textEntityTypeMention"|"textEntityTypeMentionName")
         });
+        if b["type"]["@type"]=="inlineKeyboardButtonTypeUser"{
+            if let Some(id)=b["type"]["user_id"].as_i64().filter(|n|*n>0){
+                self.entity(start,json!({"@type":"textEntityTypeMentionName","user_id":id}));
+                return
+            }
+        }
         if b["type"]["@type"]=="inlineKeyboardButtonTypeUrl"{
             if let Some(kind)=self.link_kind(field(&b["type"],"url")){
                 self.entity(start,kind);return
@@ -465,8 +477,8 @@ impl Block{
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind { Title, Heading, Section(u8), Body, Quote, Code, Formula, Detail, Divider, Actions }
-pub(super) struct Page { blocks: Vec<Block>, chars: usize, nodes:usize, cell_budget:usize,truncated:bool,message:bool }
-impl Default for Page{fn default()->Self{Self{blocks:Vec::new(),chars:0,nodes:0,cell_budget:1024,truncated:false,message:false}}}
+pub(super) struct Page { inline:bool,drafts:std::collections::BTreeMap<String,crate::reader_media_data::Item>,blocks: Vec<Block>, chars: usize, nodes:usize, cell_budget:usize,truncated:bool,message:bool }
+impl Default for Page{fn default()->Self{Self{inline:false,drafts:Default::default(),blocks:Vec::new(),chars:0,nodes:0,cell_budget:1024,truncated:false,message:false}}}
 
 fn list_marker(item:&Value)->String{
     if item["has_checkbox"]==true{return (if item["is_checked"]==true{"☑"}else{"☐"}).into()}
@@ -493,10 +505,20 @@ fn list_marker(item:&Value)->String{
 }
 impl Page {
     pub(super) fn parse(v: &Value) -> Vec<Block> {
+        Self::parse_draft(v, Default::default())
+    }
+    pub(super) fn parse_draft(v:&Value,drafts:std::collections::BTreeMap<String,crate::reader_media_data::Item>)->Vec<Block>{
+        Self::parse_blocks(v, drafts, false)
+    }
+    // A feed excerpt already has a dedicated button for the full article.
+    pub(super) fn inline(v:&Value)->Vec<Block>{
+        Self::parse_blocks(v, Default::default(), true)
+    }
+    fn parse_blocks(v:&Value,drafts:std::collections::BTreeMap<String,crate::reader_media_data::Item>,inline:bool)->Vec<Block>{
         let message=match field(v,"@type"){"webPageInstantView"=>false,"richMessage"=>true,_=>return Vec::new()};
-        let mut p = Self{message,..Default::default()};
+        let mut p = Self{message,drafts,inline,..Default::default()};
         p.list(&v["blocks"], 0, 0);
-        if p.truncated||v["is_full"]==false {
+        if p.truncated || (!inline && v["is_full"]==false) {
             let notice=match (p.truncated,message){
                 (true,true)=>"Достигнут безопасный лимит просмотра. Показана часть статьи.",
                 (true,false)=>"Достигнут безопасный лимит просмотра. Полный текст доступен в оригинале.",
@@ -606,7 +628,14 @@ impl Page {
             },
             "pageBlockKicker" => self.rich(&v["kicker"],Kind::Detail,depth),
             "pageBlockFooter" => self.rich(&v["footer"],Kind::Detail,depth),
-            "pageBlockParagraph" => self.rich(&v["text"],Kind::Body,depth),
+            "pageBlockParagraph" => {
+                if let Some(item) = self.drafts.remove(field(v,crate::article_media_data::TOKEN)) {
+                    let caption=field(v,"_hadal_caption");
+                    let visual=Visual{item,thumb:None,spoiler:false,caption:Rich::plain(caption),url:None};
+                    self.blocks.push(Block::Media{visual,depth});
+                    if !caption.is_empty(){self.text(caption,Kind::Detail,depth);}
+                }else{self.rich(&v["text"],Kind::Body,depth);}
+            }
             "pageBlockThinking"=>{
                 if v["text"].is_null(){self.text("Подготовка ответа…",Kind::Detail,depth);}
                 else{self.rich(&v["text"],Kind::Detail,depth);}
@@ -697,6 +726,26 @@ impl Page {
             }
             "pageBlockMathematicalExpression"=>self.text(field(v,"expression"),Kind::Formula,depth),
             "pageBlockButtonRow"=>{
+                if let Some(buttons)=v["buttons"].as_array().filter(|b|self.inline && (2..=4).contains(&b.len()) && self.cell_budget>=b.len()) {
+                    // Individual cells keep disabled buttons and neighbouring
+                    // links separate, including in a partially visible row.
+                    let mut cells=Vec::with_capacity(buttons.len());
+                    let mut truncated=false;
+                    for (col,b) in buttons.iter().enumerate() {
+                        let mut rich=Rich::default();
+                        rich.button(b,0,self.run_limit().min(1024));
+                        self.chars+=rich.units;
+                        truncated|=rich.truncated;
+                        cells.push(TableCell{rich,row:0,col,span_x:1,span_y:1,header:false,
+                            align:"pageBlockHorizontalAlignmentCenter".into(),
+                            valign:"pageBlockVerticalAlignmentMiddle".into()});
+                    }
+                    self.cell_budget-=cells.len();
+                    self.truncated|=truncated;
+                    let table=Table{cells,rows:1,cols:buttons.len(),border:false,striped:false,compact:true,truncated};
+                    self.blocks.push(Block::Table{table,depth});
+                    return
+                }
                 if v["buttons"].as_array().is_some_and(|a|a.len()>20){self.truncated=true;}
                 let mut content=Rich::default();
                 content.align=match field(&v["align"],"@type"){

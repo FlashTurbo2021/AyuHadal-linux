@@ -213,3 +213,107 @@ fn telegram_details_reject_malformed_or_excessive_nesting() {
     );
     assert!(parse(&deep, Limits::default(), false, &Value::Null).is_err());
 }
+
+#[test]
+fn quote_footer_and_unicode_survive_edited_source() {
+    let source = ">! **Заметка** 🧭\n\n-# [Подпись](https://telegram.org/)";
+    let article = page(source);
+    assert_eq!(article["blocks"][0]["@type"], "pageBlockPullQuote");
+    assert_eq!(article["blocks"][1]["@type"], "pageBlockFooter");
+    let (rendered, format) = to_markdown(&article).unwrap();
+    assert_eq!(
+        parse(&rendered, Limits::default(), false, &format).unwrap(),
+        article
+    );
+    let request = input(source, article, true, &Value::Null).unwrap();
+    let blocks = &request["message"]["source"];
+    assert_eq!(blocks["@type"], "richMessageSourceBlocks");
+    assert_eq!(blocks["blocks"][1]["@type"], "inputPageBlockFooter");
+    assert_eq!(
+        page(r"\-# текст")["blocks"][0]["@type"],
+        "pageBlockParagraph"
+    );
+    assert_eq!(
+        page(r"> \! Цитата")["blocks"][0]["@type"],
+        "pageBlockBlockQuote"
+    );
+    assert!(parse(
+        &format!("{source}\n\n![Фото](https://example.org/a.jpg)"),
+        Limits::default(),
+        true,
+        &Value::Null
+    )
+    .is_err());
+}
+
+#[test]
+fn attachments_are_bound_to_the_draft_and_never_serialize_its_private_fields() {
+    use crate::article_media_data::LOCAL;
+    let key = "1234567890abcdef1234567890abcdef";
+    let token = format!("![Фото](hadal-media:{key} \"Снимок 🌊\")");
+    for bot in [true, false] {
+        assert!(parse(&token, Limits::default(), bot, &Value::Null).is_err());
+        let mut fmt = format(&token, &Value::Null);
+        fmt[LOCAL][key] = json!({"kind":"photo","path":"private/selected.jpg","info":{},"scope":[7,31],"hash":"local-only"});
+        let page = parse(&token, Limits::default(), bot, &fmt).unwrap();
+        assert!(!page.to_string().contains("private/"));
+        let request = input(&token, page, bot, &fmt).unwrap();
+        let body = &request["message"]["source"];
+        assert_eq!(body["@type"], "richMessageSourceBlocks");
+        let photo = &body["blocks"][0];
+        assert_eq!(photo["@type"], "inputPageBlockPhoto");
+        assert_eq!(photo["photo"]["@type"], "inputPhoto");
+        assert_eq!(photo["photo"]["photo"]["@type"], "inputFileLocal");
+        assert_eq!(photo["photo"]["photo"]["path"], "private/selected.jpg");
+        assert_eq!(photo["caption"]["text"]["text"], "Снимок 🌊");
+        for private in [key, "local-only", "_hadal_", "hadal-media", "scope"] {
+            assert!(!request.to_string().contains(private));
+        }
+        let with_text = format!("До {token} после");
+        let body = parse(&with_text, Limits::default(), bot, &fmt).unwrap();
+        assert_eq!(body["blocks"].as_array().unwrap().len(), 3);
+        assert!(body["blocks"][1][crate::article_media_data::TOKEN] == key);
+        for damaged in [
+            format!("{token}\n\n{token}"),
+            format!("код `{token}`"),
+            format!("~~~\n{token}\n~~~"),
+            "Утеряно".into(),
+        ] {
+            assert!(
+                parse(&damaged, Limits::default(), bot, &fmt).is_err(),
+                "{damaged}"
+            );
+        }
+    }
+}
+
+#[test]
+fn editable_typed_url_buttons_do_not_accept_callbacks_or_label_actions() {
+    let source = r#"<tg-button type="url" url="https://example.org/a?x=1&amp;y=2" style="primary">Маршрут 🌊</tg-button>"#;
+    let message = page(source);
+    let rich = &message["blocks"][0]["text"];
+    assert_eq!(rich["@type"], "richTextButton");
+    assert_eq!(
+        rich["button"]["type"]["url"],
+        "https://example.org/a?x=1&y=2"
+    );
+    assert_eq!(rich["button"]["style"]["@type"], "buttonStylePrimary");
+    let (text, fmt) = to_markdown(&message).unwrap();
+    assert_eq!(
+        parse(&text, Limits::default(), false, &fmt).unwrap(),
+        message
+    );
+    assert_eq!(
+        input(source, message, true, &fmt).unwrap()["message"]["source"]["@type"],
+        "richMessageSourceBlocks"
+    );
+    for damaged in [
+        source.replace("type=\"url\"", "type=\"callback_data\""),
+        source.replace("https://", "file://"),
+        source.replace("Маршрут 🌊", "[вход](https://other.invalid)"),
+        source.replace("</tg-button>", ""),
+        source.replace("style=\"primary\"", "url=\"https://other.invalid\""),
+    ] {
+        assert!(parse(&damaged, Limits::default(), false, &Value::Null).is_err());
+    }
+}

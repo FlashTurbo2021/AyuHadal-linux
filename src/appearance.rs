@@ -4,10 +4,24 @@ use std::cell::RefCell;
 use windows_sys::Win32::Graphics::Gdi::*;
 
 const GAP: i32 = 12;
-pub const TILE: i32 = 128;
+const TILE: i32 = 128;
 const IMAGE: i32 = 88;
 pub const COMPARISON: i32 = 104;
-pub const CHOICES: [(u8, &str); 3] = [(1, "Волны"), (2, "Звёзды"), (0, "Без обоев")];
+// Command 303 belongs to the animation switch, even when the wallpaper is still.
+pub const CHOICES: [(usize, u8, &str); 4] = [
+    (301, 1, "Волны"),
+    (302, 2, "Звёзды"),
+    (304, wall::DEPTH, "Глубина"),
+    (300, 0, "Без обоев"),
+];
+
+pub fn wallpaper(id: usize) -> Option<u8> {
+    CHOICES.iter().find(|c| c.0 == id).map(|c| c.1)
+}
+
+pub fn wallpaper_name(kind: u8) -> &'static str {
+    CHOICES.iter().find(|c| c.1 == kind).map_or("", |c| c.2)
+}
 pub const THEME: usize = 430;
 pub const POSTS: usize = 431;
 pub const SCALE: usize = 432;
@@ -124,26 +138,44 @@ pub fn motion_detail(s: Settings) -> &'static str {
         "Анимацию отключил профиль расхода ресурсов"
     } else if !crate::visual_system::motion_enabled(true) {
         "Анимацию ограничивают настройки Windows или экономия заряда"
+    } else if s.wallpaper == wall::DEPTH {
+        "Для стикеров и эффектов. Обои «Глубина» остаются неподвижными"
     } else {
         "Только в активном окне, если разрешено в Windows"
     }
 }
 
-pub fn bounds(x: i32, w: i32, i: i32) -> (i32, i32) {
-    let start = (w + GAP) * i / 3;
-    let end = (w + GAP) * (i + 1) / 3 - GAP;
-    (x + start, end - start)
+// At 130% text, keep enough room for both the label and the checked state.
+// The measured page, hit tests and paint pass use these same card rectangles.
+pub fn bounds(w: i32, i: usize) -> [i32; 4] {
+    let columns = if w >= 4 * 112 + 3 * GAP { 4 } else { 2 };
+    let col = i as i32 % columns;
+    let row = i as i32 / columns;
+    let start = (w + GAP) * col / columns;
+    let end = (w + GAP) * (col + 1) / columns - GAP;
+    [start, row * (TILE + GAP), end - start, TILE]
 }
 
-// Two small DIBs in logical units. DPI and hover changes only affect their blits.
+pub fn cards_height(w: i32) -> i32 {
+    bounds(w, CHOICES.len() - 1)[1] + TILE
+}
+
+// Keep the vector sample at device resolution. Only a resize, DPI change or
+// palette change needs a new sample. Hover and selection reuse the same DIB.
+#[derive(Default)]
+struct Still {
+    key: (i32, i32, u32),
+    pixels: Vec<u32>,
+}
 thread_local! {
-    static STILLS: RefCell<[(u32,Vec<u32>); 2]> = const { RefCell::new([(0, Vec::new()), (0, Vec::new())]) };
+    static STILLS: RefCell<[Still; CHOICES.len() - 1]> = RefCell::new(Default::default());
 }
 
-fn still(width: usize, kind: u8, card: u32) -> Vec<u32> {
-    let height = IMAGE as usize;
+fn still(width: usize, height: usize, kind: u8, card: u32) -> Vec<u32> {
     let mut px = vec![0; width * height];
-    if kind == 2 {
+    if kind == wall::DEPTH {
+        wall::depth::preview(&mut px, width, height);
+    } else if kind == 2 {
         // Keep a full scene's density. Retain peak luminance when shrinking
         // single-pixel stars, which would otherwise disappear at this scale.
         let stride = width * 3;
@@ -159,7 +191,7 @@ fn still(width: usize, kind: u8, card: u32) -> Vec<u32> {
         wall::render(&mut px, width, height, 2.4, kind);
     }
     // Blend each RGB channel once into the resolved card colour.
-    let radius = 10.min(width / 2);
+    let radius = ((10 * height + IMAGE as usize / 2) / IMAGE as usize).min(width / 2);
     for y in 0..radius {
         for x in 0..radius {
             let dx = (radius - x) as f32 - 0.5;
@@ -205,18 +237,26 @@ unsafe fn preview(p: &Pen, x: i32, y: i32, w: i32, kind: u8) {
         p.pill(x, y, w, IMAGE, 10, t.wall, t.base);
         return;
     }
+    let (sw, sh) = if kind == wall::DEPTH {
+        (
+            (rect.right - rect.left).clamp(1, w * 2),
+            (rect.bottom - rect.top).clamp(1, IMAGE * 2),
+        )
+    } else {
+        (w, IMAGE)
+    };
     let mut info: BITMAPINFO = std::mem::zeroed();
     info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-    info.bmiHeader.biWidth = w;
-    info.bmiHeader.biHeight = -IMAGE;
+    info.bmiHeader.biWidth = sw;
+    info.bmiHeader.biHeight = -sh;
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
     STILLS.with_borrow_mut(|cache| {
-        let (bg, px) = &mut cache[(kind - 1) as usize];
+        let sample = &mut cache[(kind - 1) as usize];
         let color = crate::visual_system::resolve(t.base);
-        if px.len() != (w * IMAGE) as usize || *bg != color {
-            *px = still(w as usize, kind, color);
-            *bg = color;
+        if sample.key != (sw, sh, color) {
+            sample.pixels = still(sw as usize, sh as usize, kind, color);
+            sample.key = (sw, sh, color);
         }
         let saved = SaveDC(p.dc);
         if saved != 0 && p.g.dpi != 96 {
@@ -231,9 +271,9 @@ unsafe fn preview(p: &Pen, x: i32, y: i32, w: i32, kind: u8) {
             rect.bottom - rect.top,
             0,
             0,
-            w,
-            IMAGE,
-            px.as_ptr().cast(),
+            sw,
+            sh,
+            sample.pixels.as_ptr().cast(),
             &info,
             DIB_RGB_COLORS,
             SRCCOPY,
@@ -244,32 +284,21 @@ unsafe fn preview(p: &Pen, x: i32, y: i32, w: i32, kind: u8) {
     });
 }
 
-/// All three wallpapers share the exact same label and bubble geometry.
+/// The same miniature conversation leaves the upper half of each sample clear.
 pub unsafe fn draw(p: &Pen, x: i32, y: i32, w: i32, s: Settings, hot: usize) {
     let t = theme();
     let p = &Pen {
         underlay: None,
         ..*p
     };
-    let (_, min_card) = bounds(0, w, 0);
-    let sample = if min_card < 120 {
-        ["Да?", "Да!"]
-    } else {
-        ["Как ты?", "Хорошо"]
-    };
-    let text_w = sample
-        .iter()
-        .map(|txt| p.label_width(txt, SUB, 28))
-        .max()
-        .unwrap_or(0);
-    let bubble = (text_w + 20).min(min_card - 32);
-    for (i, (kind, name)) in CHOICES.into_iter().enumerate() {
-        let (left, width) = bounds(x, w, i as i32);
+    for (i, (id, kind, name)) in CHOICES.into_iter().enumerate() {
+        let [dx, dy, width, _] = bounds(w, i);
+        let (left, y) = (x + dx, y + dy);
         if RectVisible(p.dc, &p.g.rect(left, y, width, TILE)) == 0 {
             continue;
         }
         let selected = s.wallpaper == kind;
-        let hover = hot == 300 + usize::from(kind);
+        let hover = hot == id;
         let edge = if selected {
             t.accent
         } else if hover {
@@ -279,9 +308,7 @@ pub unsafe fn draw(p: &Pen, x: i32, y: i32, w: i32, s: Settings, hot: usize) {
         };
         card(p, left, y, width, if selected { 2 } else { 1 }, edge);
         preview(p, left + 8, y + 8, width - 16, kind);
-        // The two animated wallpapers only run in dark mode. Keep their
-        // sample bubbles and corner compositing in that same palette even
-        // when the surrounding settings window is light.
+        // Wallpapers use the dark palette even in a light settings window.
         let sample_color = |c| {
             if kind != 0 && !crate::visual_system::high_contrast() {
                 crate::visual_system::fixed_rgb(c)
@@ -290,31 +317,27 @@ pub unsafe fn draw(p: &Pen, x: i32, y: i32, w: i32, s: Settings, hot: usize) {
             }
         };
         let background = sample_color(t.wall);
-        if bubble > text_w {
-            for (dx, dy, txt, fill) in [
-                (16, 34, sample[0], t.bubble),
-                (width - 16 - bubble, 62, sample[1], t.own),
-            ] {
-                p.pill(
-                    left + dx,
-                    y + dy,
-                    bubble,
-                    24,
-                    10,
-                    sample_color(fill),
-                    background,
-                );
-                p.text(
-                    left + dx,
-                    y + dy,
-                    bubble,
-                    24,
-                    txt,
-                    SUB,
-                    sample_color(t.ink),
-                    DT_CENTER,
-                );
-            }
+        let incoming = ((width - 28) * 55 / 100).min(84);
+        let outgoing = incoming * 3 / 4;
+        if incoming > 12 {
+            p.pill(
+                left + 15,
+                y + 49,
+                incoming,
+                17,
+                8,
+                sample_color(t.bubble),
+                background,
+            );
+            p.pill(
+                left + width - 15 - outgoing,
+                y + 70,
+                outgoing,
+                17,
+                8,
+                sample_color(t.own),
+                background,
+            );
         }
         if selected {
             let badge = left + width - 34;
@@ -407,6 +430,40 @@ pub unsafe fn comparison(p: &Pen, x: i32, y: i32, w: i32, s: Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallpaper_cards_keep_command_and_file_ids_separate() {
+        assert_eq!(wallpaper(303), None);
+        for (command, kind) in [(300, 0), (301, 1), (302, 2), (304, 3)] {
+            assert_eq!(wallpaper(command), Some(kind));
+            assert!(!wallpaper_name(kind).is_empty());
+        }
+        for w in [323, 483, 484, 580, 678, 960] {
+            let rects: Vec<_> = (0..CHOICES.len()).map(|i| bounds(w, i)).collect();
+            for (i, &[x, y, width, h]) in rects.iter().enumerate() {
+                assert!(x >= 0 && width >= 112 && x + width <= w);
+                assert!(y >= 0 && y + h <= cards_height(w));
+                for &[other_x, other_y, other_w, other_h] in &rects[..i] {
+                    assert!(other_x + other_w + GAP <= x || other_y + other_h + GAP <= y);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn depth_thumbnail_has_ink_and_blends_into_both_card_colours() {
+        for (w, h) in [(96, 88), (185, 110), (247, 132), (329, 154), (430, 176)] {
+            for card in [0x191c20, 0xf9faff] {
+                let px = still(w, h, wall::DEPTH, card);
+                assert_eq!(px.len(), w * h);
+                assert_eq!((px[0], px[px.len() - 1]), (card, card));
+                let wall = crate::visual_system::tone::WALL;
+                let inside = &px[w * h / 4..w * h * 3 / 4];
+                assert!(inside.iter().filter(|&&c| c != wall).count() > inside.len() / 20);
+            }
+        }
+    }
+
     #[test]
     fn appearance_selections_are_explicit_and_cancel_is_a_no_op() {
         let s = Settings {

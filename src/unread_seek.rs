@@ -59,7 +59,7 @@ impl UnreadSeek {
             && m.current_id() == Some(self.key.chat)
             && m.selected().is_some_and(|c| {
                 c.forum.active == self.key.topic
-                    && unread_boundary(c)
+                    && unread_boundary(&m)
                         .is_some_and(|(boundary, count)| count > 0 && boundary == self.boundary)
             })
     }
@@ -71,7 +71,7 @@ impl App {
             let m = self.model.borrow();
             let Some(c) = m.selected() else { return };
             (
-                unread_boundary(c).is_some_and(|(_, n)| n > 0),
+                unread_boundary(&m).is_some_and(|(_, n)| n > 0),
                 self.history_leave_position(&m).is_some(),
                 self.scroll.get() > 0 || c.newer,
             )
@@ -148,7 +148,7 @@ impl App {
         let m = self.model.borrow();
         let Some(c) = m.selected() else { return };
         let Some(chat) = m.current_id() else { return };
-        let Some((boundary, count)) = unread_boundary(c) else {
+        let Some((boundary, count)) = unread_boundary(&m) else {
             return;
         };
         if count == 0 {

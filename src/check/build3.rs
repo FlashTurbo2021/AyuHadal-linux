@@ -1,6 +1,8 @@
 //! Native integration fixtures. All network traffic ends at memory_session.
 //! Storage or visibility cases are opt-in and run in separate processes.
 use super::*;
+#[path="build4.rs"]
+mod build4;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, SyncSender};
@@ -21,7 +23,7 @@ fn isolated() -> PathBuf {
 fn chat() -> Value {
     json!({"@type":"chat","id":CHAT,"title":"Тестовый чат","type":{"@type":"chatTypePrivate","user_id":CHAT},
         "has_protected_content":false,"message_auto_delete_time":0,"permissions":{"can_send_basic_messages":true,
-        "can_send_photos":true,"can_send_documents":true},"positions":[{"list":folders::list(0),"order":"900"}]})
+        "can_send_photos":true,"can_send_documents":true,"can_send_voice_notes":true},"positions":[{"list":folders::list(0),"order":"900"}]})
 }
 fn msg(id: i64) -> Value {
     json!({"@type":"message","id":id,"chat_id":CHAT,"sender_id":{"@type":"messageSenderUser","user_id":CHAT},
@@ -211,17 +213,8 @@ fn native_markdown_article_draft_queue_and_late_reply() {
             m.premium_users.insert(700);
             m.ingest(dialogs::message(&reply).unwrap(), false);
             m.ingest(dialogs::message(&article).unwrap(), false);
-            assert!(m
-                .row(88)
-                .unwrap()
-                .data
-                .article
-                .as_ref()
-                .unwrap()
-                .rich
-                .as_ref()
-                .unwrap()
-                .is_empty());
+            let excerpt=m.row(88).unwrap().data.article.as_ref().unwrap().rich.as_ref().unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(excerpt).unwrap()["is_full"],false);
         }
         let text = format!(
             "# Публикация\n\n**Пример** 🦀\n\n{}",
@@ -591,7 +584,7 @@ fn visibility_exception_and_ack() {
         settle(&a);
         assert!(a.ui.borrow().hits.iter().any(|h| h.id == 87));
         let button = || accessibility::submit_for_test(&a).expect("MSAA submit");
-        assert!(button().1);
+        assert_eq!(button(), (crate::compose_view::Submit::Voice.label().to_owned(), false));
         a.update_input(&accounts::wide("   \n"));
         assert!(button().1);
         a.update_input(&accounts::wide("Строка 🪸"));

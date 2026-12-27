@@ -52,6 +52,10 @@ impl Rules{
     pub(crate) fn background_cache_full(&self)->bool{self.policy.notice_cache_size().saturating_add(self.chats.len()).saturating_add(self.topics.len())>8192}
     pub fn denied(&self,chat:i64)->bool{self.policy.denied(chat)}
     pub fn access(&self,chat:i64)->bool{self.policy.allowed(chat)}
+    pub(crate) fn muted(&self, chat: i64, now: Instant) -> bool {
+        matches!(self.effective(chat, None), Some((Some(until), _)) if until > now)
+    }
+
     fn effective(&self,chat:i64,topic:Option<i32>)->Option<(Option<Instant>,bool)>{
         let c=self.chats.get(&chat)?;let base=self.scopes.get(&c.scope);
         let topic=match topic{Some(t)=>Some(self.topics.get(&(chat,t))?),None=>None};

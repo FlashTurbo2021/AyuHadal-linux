@@ -53,7 +53,7 @@ fn manual_location_request_stays_bound_to_the_same_keyboard_cell() {
 #[derive(Clone,Debug)]
 pub enum Action {
     Inline(data::Button), PollOption(i32,String), PollSubmit, PollReset, PollExplanation, PollVoters,
-    Reaction(String), ReactionsMore, DicePlay,
+    Reaction(String), ReactionsMore, DicePlay, Comments,
 
 }
 #[derive(Clone)]
@@ -694,6 +694,15 @@ impl App {
         let hit=self.ui.borrow().bot_social.hits.iter().find(|h|hit(h.rect,x,y)).cloned();
         let Some(h)=hit else{return false};
         let chat=self.model.borrow().current_id().unwrap_or_default();
+        if matches!(h.action, Action::Comments) {
+            let available = {
+                let m = self.model.borrow();
+                !m.bot && !m.stream && m.ready && m.row(h.id).is_some_and(|r|
+                    r.data.chat_id == chat && r.data.has_comments())
+            };
+            if available { self.discussion(h.id); }
+            return true;
+        }
         let Some(msg)=self.social_message(chat,h.id) else{return true};
         if self.ui.borrow().bot_social.pending.contains_key(&h.id){return true}
         match h.action{
@@ -705,6 +714,7 @@ impl App {
                 if msg.reactions.iter().any(|(s,_,_)|s==&key)&&!self.model.borrow().bot{self.react_choice(chat,msg.id,&key);}
             }
             Action::ReactionsMore=>self.reaction_summary(chat,msg.id),
+            Action::Comments => {}
             Action::DicePlay=>{
                 if self.preferences.get().effective_motion()&&msg.format["dice"].is_object()&&!msg.protected
                     &&self.model.borrow().selected().is_some_and(|c|!c.private){

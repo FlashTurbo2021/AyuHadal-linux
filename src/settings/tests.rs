@@ -52,6 +52,62 @@ pub(super) unsafe fn synthetic_settings() -> Box<App> {
 }
 
 #[test]
+fn depth_wallpaper_native_preview_and_chat() {
+    // The native window starts with Model::new()'s bundled demo conversation.
+    // Do not open an account or persist the temporary choice.
+    unsafe {
+        let _apartment = accessibility::Apartment::new();
+        let _graphics = rich_layout::ThreadGraphics;
+        let a = create().unwrap();
+        assert_eq!(IsWindowVisible(a.hwnd), 0);
+        assert!(a.model.borrow().demo && a.model.borrow().selected().is_some());
+        let old = a.preferences.get();
+        let s = Settings { theme: 1, wallpaper: wall::DEPTH, motion: true, ..old };
+        a.preferences.set(s);
+        crate::visual_system::refresh(s.theme);
+        a.update_fonts();
+        a.bench_motion.set(true);
+        a.set_wall(s.wallpaper);
+        assert!(a.clock.borrow().last.is_none());
+        a.bench_motion.set(false);
+        let dpi = GetDpiForWindow(a.hwnd).max(96) as i32;
+        let resize = |w: i32, h: i32| {
+            let mut r = RECT { left: 0, top: 0, right: scale(w, dpi), bottom: scale(h, dpi) };
+            AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, dpi as u32);
+            SetWindowPos(a.hwnd, null_mut(), 0, 0, r.right - r.left, r.bottom - r.top,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER);
+            a.relayout();
+        };
+        resize(1240, 785);
+        crate::check::frame(&a, "depth-chat");
+        a.panel.tab.set(LOOK);
+        let draw = |name| {
+            a.panel.offset.set(0);
+            let rows = a.accessible_settings();
+            let cards: Vec<_> = rows.iter().filter(|r| appearance::wallpaper(r.0).is_some()).collect();
+            assert_eq!(cards.len(), 4);
+            assert_eq!(cards.iter().filter(|r| r.3).count(), 1);
+            let selected = cards.iter().find(|r| r.3).unwrap();
+            assert_eq!(selected.0, 304);
+            assert!(selected.1.contains("Глубина"));
+            let [x, y, w, h] = selected.2;
+            assert_eq!(a.settings_hit(x + w / 2, y + h / 2), 304);
+            assert!(rows.iter().any(|r| r.0 == 303 && r.3));
+            crate::check::frame(&a, name);
+        };
+        draw("depth-settings");
+        a.preferences.set(Settings { text_scale: 130, ..s });
+        a.update_fonts();
+        resize(710, 465);
+        draw("depth-settings-compact");
+        assert_eq!(IsWindowVisible(a.hwnd), 0);
+        assert_ne!(DestroyWindow(a.hwnd), 0);
+        crate::visual_system::refresh(old.theme);
+        crate::visual_system::set_text_scale(old.text_scale);
+    }
+}
+
+#[test]
 fn settings_use_identical_paint_hit_and_accessibility_rects() {
     unsafe {
         let a = synthetic_settings();

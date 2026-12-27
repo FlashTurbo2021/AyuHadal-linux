@@ -2,6 +2,7 @@
 use super::*;
 use crate::{dialogs::Message,text_data};
 use serde_json::{json,Value};
+use std::cell::Ref;
 use std::sync::atomic::{AtomicU64,Ordering};
 static NEXT:AtomicU64=AtomicU64::new(1);
 
@@ -10,26 +11,42 @@ fn format_of(msg:&Message)->Value{
     crate::rich::adjust(&msg.format,text)
 }
 fn accessible(m:&Model,msg:&Message)->bool{
-    !msg.restricted&&!msg.protected&&!m.ids.get(&msg.chat_id).is_some_and(|&i|m.chats[i].private)
+    !msg.restricted&&!msg.protected&&!msg.local_deleted&&!m.ids.get(&msg.chat_id).is_some_and(|&i|m.chats[i].private)
 }
 fn target(msg:&Message)->Option<(i64,i64)>{
     let q=msg.reply.as_ref()?;
     (q.id!=0).then_some((q.chat,q.id))
 }
-pub unsafe fn source(a:&App,m:&Model,reply:&Message)->(Option<Message>,bool){
+/// A quote can refer to an entire article or a media album. Keep a read-only
+/// reference just for painting, including replies resolved outside this page.
+pub(crate) enum Source<'a> {
+    History(&'a Message),
+    Resolved(Ref<'a, Message>),
+}
+impl std::ops::Deref for Source<'_> {
+    type Target = Message;
+    fn deref(&self) -> &Message {
+        match self { Self::History(msg) => msg, Self::Resolved(msg) => msg }
+    }
+}
+pub(crate) unsafe fn source<'m>(a:&'m App,m:&'m Model,reply:&Message)->(Option<Source<'m>>,bool){
     let Some((chat,id))=target(reply)else{return(None,false)};
-    if reply.restricted||reply.protected{return(None,false)}
+    if m.stream||a.locked.get()||!accessible(m,reply){return(None,false)}
     // Unknown reply chat cannot be resolved by guessing the current chat.
     let local=if chat==reply.chat_id&&(chat!=0||m.demo)&&!a.ui.borrow().quote_invalid.contains(&(chat,id))&&!a.ui.borrow().quote_revalidate.contains(&(chat,id)){
-        m.row(id).map(|r|&r.data).filter(|msg|accessible(m,msg)).cloned()
+        m.row(id).map(|r|&r.data).filter(|msg|msg.chat_id==chat&&accessible(m,msg)).map(Source::History)
     }else{None};
     if local.is_some(){return(local,false)}
     if m.demo||m.bot||reply.id<=0||id<=0{return(None,false)}
     if a.ui.borrow().quote_invalid.contains(&(chat,id)){return(None,false)}
     {
         let ui=a.ui.borrow();
-        if let Some(slot)=ui.quotes.get(&reply.id){
-            return(slot.as_ref().filter(|msg|accessible(m,msg)).cloned(),ui.quote_pending.contains_key(&reply.id))
+        if ui.quotes.contains_key(&reply.id){
+            let pending = ui.quote_pending.contains_key(&reply.id);
+            let src = Ref::filter_map(ui, |ui| ui.quotes.get(&reply.id)?.as_ref().filter(|msg|
+                msg.id == id && (chat == 0 || msg.chat_id == chat) && accessible(m,msg)
+            )).ok().map(Source::Resolved);
+            return (src,pending)
         }
     }
     let token=NEXT.fetch_add(1,Ordering::Relaxed);
@@ -46,19 +63,47 @@ pub unsafe fn source(a:&App,m:&Model,reply:&Message)->(Option<Message>,bool){
 /// A stored quote is displayed only when its current source still contains it.
 /// If edited/deleted/protected, show a neutral label rather than stale content.
 pub fn snippet(reply:&crate::actions::Reply,source:&Message)->String{
-    if crate::rich::preview_sensitive(source){return crate::preview_privacy::HIDDEN.into()}
-    let f=format_of(source);let text=text_data::source_text(&f);
-    if !reply.quote.is_empty(){
-        let masked=crate::rich_layout::masked(text,&f);
-        if masked.contains(&reply.quote){return crate::rich::preview_excerpt(source,&reply.quote)}
-        return "Цитата изменена".into()
+    if reply.quote.is_empty() {
+        if source.attachment.as_ref().is_some_and(|m|m.kind=="photo"&&m.caption.is_empty()) {
+            return if crate::rich::preview_sensitive(source){crate::preview_privacy::HIDDEN.into()}else{"Фотография".into()};
+        }
+        return crate::rich::preview_message(source)
     }
-    if source.attachment.as_ref().is_some_and(|m|m.kind=="photo")&&text.is_empty(){"Фотография".into()}
-    else{crate::rich::preview_message(source)}
+    if crate::rich::preview_sensitive(source){return crate::preview_privacy::HIDDEN.into()}
+    let text=source.attachment.as_ref().map(|a|a.caption.as_str()).filter(|s|!s.is_empty()).unwrap_or(&source.text);
+    let matches=if crate::rich_layout::has_spoiler(&source.format) {
+        let adjusted;
+        let fmt=if source.format["text"].as_str()==Some(text){&source.format}
+            else{adjusted=format_of(source);&adjusted};
+        crate::rich_layout::masked(text,fmt).contains(&reply.quote)
+    }else{text.contains(&reply.quote)};
+    if !matches{return "Цитата изменена".into()}
+    crate::preview_privacy::redact(source.chat_id,source.sender,&reply.quote,&reply.quote)
 }
 pub fn verified_quote_data(msg:&Message,q:&Value)->bool{
     !msg.protected&&!msg.restricted&&text_data::num(&q["id"])==Some(msg.id)&&text_data::num(&q["chat"])==Some(msg.chat_id)
     &&q["fingerprint"].as_str()==Some(crate::rich_layout::fingerprint(&format_of(msg)).to_string().as_str())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn selected_quote_requires_live_visible_text_without_spoilers() {
+        let text = "Вид на озеро";
+        let mut source = Message { id: 8, chat_id: 7, text: text.into(),
+            format: json!({"text":text,"entities":[{"offset":7,"length":5,
+                "type":{"@type":"textEntityTypeSpoiler"}}]}), ..Default::default() };
+        let mut selected = crate::actions::Reply { quote: "Вид".into(), ..Default::default() };
+        assert_eq!(snippet(&selected,&source), "Вид");
+        selected.quote="озеро".into();
+        assert_eq!(snippet(&selected,&source), "Цитата изменена");
+        source.format["entities"]=json!([]);
+        assert_eq!(snippet(&selected,&source), "озеро");
+        source.text="Вид на залив".into();
+        assert_eq!(snippet(&selected,&source), "Цитата изменена");
+        source.chat_id=777000;
+        assert_eq!(snippet(&selected,&source), crate::preview_privacy::HIDDEN);
+    }
 }
 pub fn valid_draft_quote(m:&Model,ui:&crate::interaction::State,id:i64)->bool{
     let q=&ui.format["reply_quote"];

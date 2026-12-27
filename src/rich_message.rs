@@ -30,6 +30,7 @@ pub(crate) fn format(text: &str, previous: &Value) -> Value {
     format
 }
 
+#[derive(Clone)]
 struct Node<'a> {
     event: Event<'a>,
     children: Vec<Node<'a>>,
@@ -182,6 +183,31 @@ fn region<'a>(
     Ok((root, ""))
 }
 
+// Pulldown can split punctuation and words into adjacent text runs.
+// Consume only a literal prefix at the start of a paragraph. Code spans
+// and escaped punctuation stay ordinary content.
+fn marked<'a>(nodes: &[Node<'a>], mut prefix: &str) -> Option<Vec<Node<'a>>> {
+    for (i, node) in nodes.iter().enumerate() {
+        let Event::Text(s) = &node.event else {
+            return None;
+        };
+        if node.escaped {
+            return None;
+        }
+        if let Some(tail) = s.strip_prefix(prefix) {
+            let mut out = nodes[i + 1..].to_vec();
+            if !tail.is_empty() {
+                let mut first = node.clone();
+                first.event = Event::Text(tail.to_string().into());
+                out.insert(0, first);
+            }
+            return (!out.is_empty()).then_some(out);
+        }
+        prefix = prefix.strip_prefix(s.as_ref())?;
+    }
+    None
+}
+
 fn plain(text: &str) -> Value {
     json!({"@type":"richTextPlain","text":text})
 }
@@ -203,6 +229,8 @@ struct Article<'a> {
     media: usize,
     nested: usize,
     kept: &'a [Value],
+    format: &'a Value,
+    local: std::collections::BTreeSet<String>,
     reused: Vec<bool>,
     bot: bool,
     footnotes: Vec<String>,
@@ -250,7 +278,12 @@ impl Article<'_> {
             nodes = &nodes[1..];
             let sub = &node.children;
             if matches!(node.event, Event::Start(Tag::Paragraph)) {
-                out.extend(self.paragraphs(sub)?);
+                if let Some(rest) = marked(sub, "-# ") {
+                    self.count(1)?;
+                    out.push(json!({"@type":"pageBlockFooter","footer":self.inline(&rest)?}));
+                } else {
+                    out.extend(self.paragraphs(sub)?);
+                }
                 continue;
             }
             self.count(1)?;
@@ -281,11 +314,21 @@ impl Article<'_> {
                 }
                 Event::Rule => json!({"@type":"pageBlockDivider"}),
                 Event::Start(Tag::BlockQuote(_)) => {
-                    let blocks = self.blocks(sub)?;
-                    if blocks.is_empty() {
-                        return Err("В цитате нет текста.".into());
+                    let pull = match sub.as_slice() {
+                        [line] if matches!(line.event, Event::Start(Tag::Paragraph)) => {
+                            marked(&line.children, "! ")
+                        }
+                        _ => None,
+                    };
+                    if let Some(rest) = pull {
+                        json!({"@type":"pageBlockPullQuote","text":self.inline(&rest)?,"credit":null})
+                    } else {
+                        let blocks = self.blocks(sub)?;
+                        if blocks.is_empty() {
+                            return Err("В цитате нет текста.".into());
+                        }
+                        json!({"@type":"pageBlockBlockQuote","blocks":blocks,"credit":null})
                     }
-                    json!({"@type":"pageBlockBlockQuote","blocks":blocks,"credit":null})
                 }
                 Event::Start(Tag::List(start)) => {
                     self.count(sub.len())?;
@@ -442,6 +485,16 @@ impl Article<'_> {
                 self.limits.media
             ));
         }
+        if let Some(key) = url.strip_prefix("hadal-media:") {
+            if !self.local.insert(key.to_owned()) {
+                return Err("Файл повторяется. Для второй копии выбери его повторно.".into());
+            }
+            self.text(title)?;
+            return crate::article_media_data::draft_block(self.format, key, title);
+        }
+        if crate::article_media_data::attached(self.format) {
+            return Err("Вложение по адресу нельзя объединить с локальными файлами. Выбери файл с компьютера.".into());
+        }
         if !self.kept.is_empty() {
             return Err("Нельзя смешивать новые медиа по ссылке с сохранёнными блоками.".into());
         }
@@ -492,6 +545,15 @@ impl Article<'_> {
     }
 }
 
+fn use_markdown(text: &str, bot: bool, format: &Value) -> bool {
+    bot && !crate::article_media_data::attached(format)
+        && format[KEEP].as_array().is_none_or(|a| a.is_empty())
+        && !text.contains("<tg-button ")
+        && !text
+            .lines()
+            .any(|s| s.trim_start().starts_with(">! ") || s.trim_start().starts_with("-# "))
+}
+
 pub(crate) fn parse(text: &str, limits: Limits, bot: bool, format: &Value) -> Result<Value> {
     let nodes = tree(text, limits)?;
     let kept = format[KEEP]
@@ -503,8 +565,10 @@ pub(crate) fn parse(text: &str, limits: Limits, bot: bool, format: &Value) -> Re
     }
     let mut parser = Article {
         limits,
-        bot,
+        bot: use_markdown(text, bot, format),
         kept,
+        format,
+        local: Default::default(),
         reused: vec![false; kept.len()],
         chars: 0,
         blocks: 0,
@@ -516,6 +580,16 @@ pub(crate) fn parse(text: &str, limits: Limits, bot: bool, format: &Value) -> Re
     if blocks.is_empty() {
         return Err("В статье нет содержимого.".into());
     }
+    if parser.local.len()
+        != format[crate::article_media_data::LOCAL]
+            .as_object()
+            .map_or(0, |m| m.len())
+        || text.matches("hadal-media:").count() != parser.local.len()
+    {
+        return Err(
+            "Ссылка на вложение статьи повреждена. Открой редактор и выбери файл заново.".into(),
+        );
+    }
     if parser.reused.iter().any(|&v| !v) {
         return Err("В статье пропал сохранённый блок. Верни его через отмену изменения.".into());
     }
@@ -525,11 +599,11 @@ pub(crate) fn parse(text: &str, limits: Limits, bot: bool, format: &Value) -> Re
 }
 
 pub(crate) fn input(text: &str, mut page: Value, bot: bool, format: &Value) -> Result<Value> {
-    let source = if bot && format[KEEP].as_array().is_none_or(|a| a.is_empty()) {
+    let source = if use_markdown(text, bot, format) {
         json!({"@type":"richMessageSourceMarkdown","text":text,"media":[]})
     } else {
         let mut blocks = page["blocks"].take();
-        source::make_input(&mut blocks)?;
+        source::make_input(&mut blocks, format)?;
         json!({"@type":"richMessageSourceBlocks","blocks":blocks})
     };
     Ok(

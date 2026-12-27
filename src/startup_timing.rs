@@ -84,7 +84,7 @@ pub(crate) unsafe fn painted(app:&App,area:RECT){
  let Ok(m)=app.model.try_borrow()else{return};
  if !m.ready || m.demo || !app.resume.try_borrow().is_ok_and(|r|r.loaded&&!r.load_failed) {return}
  let g=app.geo.get();
- if !m.order.is_empty() && area.left<g.s(g.side) && area.bottom>g.s(TOP) {
+ if !m.order.is_empty() && area.left<g.s(g.side) && area.bottom>g.s(m.chat_list_top()) {
     TRACE.with(|t|if let Some(r)=t.borrow_mut().run.as_mut() {
         if r.first_list.is_none() && r.restore_ok==Some(true) {r.first_list=Some(ms(r.started,Instant::now()));}
     });

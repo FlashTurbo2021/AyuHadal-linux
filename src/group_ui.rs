@@ -5,6 +5,7 @@ use crate::{group_data::{telegram_link,status_allows,sender,limited_admin,member
 use serde_json::{json,Value};
 #[path="group_admin.rs"] mod admin;
 #[path="group_invites.rs"] mod invites;
+#[path="discussion.rs"] pub(crate) mod discussion;
 use crate::group_data::MemberFailure;
 
 #[derive(Default)]
@@ -12,6 +13,8 @@ pub struct GroupState {
     pub saved: std::collections::BTreeMap<i64,Value>,
     pub saved_done:bool,
     pub member_generation:u64,
+    pub(crate) guest:Option<discussion::Guest>,
+    pub(crate) thread_read:Option<discussion::ThreadRead>,
     pub sender_pending: Option<i64>,
     pub sender_choices:std::collections::BTreeMap<i64,(usize,std::time::Instant)>,
     pub sender_probe_pending:std::collections::BTreeMap<i64,std::time::Instant>,
@@ -164,10 +167,7 @@ impl App {
         if !self.group_request(json!({"@type":"getInternalLinkType","link":url}),"link",json!({})){self.alert("Не удалось запросить ссылку.");}
         true
     }
-    pub unsafe fn discussion(&self,id:i64){
-        let Some(chat)=self.model.borrow().current_id() else{return};
-        self.group_request(json!({"@type":"getMessageProperties","chat_id":chat,"message_id":id}),"thread_rights",json!({"chat":chat,"id":id}));
-    }
+
     pub unsafe fn open_scope(&self,scope:crate::group_data::Scope){
         self.open_scope_at(scope,0);
     }
@@ -177,10 +177,10 @@ impl App {
         self.prune_scopes(Some(key),true);
         let idx=self.model.borrow().ids.get(&scope.chat).copied();
         if let Some(idx)=idx{
-            if self.model.borrow().current_id()!=Some(scope.chat){self.select(idx);}
+            if self.model.borrow().current_id()!=Some(scope.chat){self.select_target(idx,Some(key));}
             self.show_topics(false);
             if self.model.borrow().current_id()==Some(scope.chat){
-                self.switch_topic(key);
+                if self.current_topic()!=key{self.switch_topic(key);}
                 if anchor!=0 && self.current_topic()==key{
                     self.nav_apply_view(crate::nav_data::View{key:crate::nav_data::Key{chat:scope.chat,topic:key},row:anchor,y:HEAD+64,offset:0,latest:false});
                 }
@@ -371,6 +371,10 @@ impl App {
     pub unsafe fn group_event(&self,v:&Value)->bool{
         let ex=&v["@extra"];if ex["op"]!="group_ui"{return false}
         let Some(me)=self.group_account()else{return true};if number(&ex["me"])!=me||ex["profile"].as_str()!=self.profile().as_ref().map(|p|p.id.as_str()){return true}
+        if ex["kind"] == "discussion" {
+            self.discussion_reply(v);
+            return true;
+        }
         if ex["kind"]=="sender_probe"{
             let chat=number(&ex["chat"]);let mut m=self.model.borrow_mut();m.group_state.sender_probe_pending.remove(&chat);
             if v["@type"]=="chatMessageSenders"{
@@ -594,17 +598,10 @@ impl App {
                 }else{self.alert("Не удалось сменить отправителя.");}
             },
             "sender_set"=>{if v["@type"]=="ok"{let mut m=self.model.borrow_mut();m.group_state.sender_pending=None;if let Some(&i)=m.ids.get(&chat){m.chats[i].send_as=ex["sender"].clone();}drop(m);self.redraw();}},
-            "thread_rights"=>{if v["can_get_message_thread"]==true&&self.model.borrow().current_id()==Some(chat){self.group_request(json!({"@type":"getMessageThread","chat_id":chat,"message_id":ex["id"]}),"thread",json!({"chat":chat,"id":ex["id"]}));}else{self.alert("Обсуждение этого сообщения недоступно.");}},
             "linked_thread"=>{
                 let target=number(&v["chat_id"]);let root=number(&v["message_thread_id"]);let post=number(&ex["id"]);
                 if target==0||root==0{self.alert("Обсуждение недоступно.");return true}
                 self.open_scope_at(crate::group_data::Scope{chat:target,id:root,saved:false,title:"Комментарии".into(),origin_chat:chat,origin_message:post},post);
-            },
-            "thread"=>{
-                let target=number(&v["chat_id"]);let root=number(&v["message_thread_id"]);
-                if target==0||root==0{self.alert("Обсуждение недоступно.");return true}
-                if self.model.borrow().current_id()!=Some(chat){return true}
-                self.open_scope(crate::group_data::Scope{chat:target,id:root,saved:false,title:"Комментарии к публикации".into(),origin_chat:chat,origin_message:number(&ex["id"])});
             },
             "scope_chat"=>{
                 let key=number(&ex["scope"]) as i32;

@@ -72,6 +72,24 @@ impl Mosaic{
         self.tiles[..self.len].iter().map(move |&[dx,dy,w,h]|[x+dx,y+dy,w,h])
     }
 }
+/// A landscape video followed by three photos gets its own row. Preserve
+/// the video frame and distribute integer remainders over the square tiles.
+pub fn video_album(dimensions:&[(i32,i32)],room:i32)->Mosaic{
+    let [(w,h),_,_,_]=dimensions else{return mosaic(dimensions,room)};
+    if w<=h||*h<=0{return mosaic(dimensions,room)}
+    const GAP:i32=2;
+    let width=room.clamp(24,850);
+    let video_h=((i64::from(width)*i64::from(*h)+i64::from(*w)/2)/i64::from(*w)).max(1) as i32;
+    let usable=width-2*GAP;
+    let strip_h=(usable+1)/3;
+    let mut result=Mosaic{width,height:video_h+GAP+strip_h,tiles:[[0;4];10],len:4};
+    result.tiles[0]=[0,0,width,video_h];
+    for i in 0..3 {
+        let tile_w=(i+1)*usable/3-i*usable/3;
+        result.tiles[i as usize+1]=[i*usable/3+i*GAP,video_h+GAP,tile_w,strip_h];
+    }
+    result
+}
 pub fn mosaic(dimensions:&[(i32,i32)],room:i32)->Mosaic{
     const GAP:i32=4;
     let width=room.clamp(24,850);
@@ -142,6 +160,24 @@ mod tests{
         assert_eq!(photo_size(100,800,500),(100,800));
         assert_eq!(photo_size(0,0,300),(300,225));
         assert_eq!(photo_size(1,i32::MAX,400),(1,920));
+    }
+    #[test]fn video_album_keeps_the_full_frame_above_three_equal_photos(){
+        let mut dims=[(1920,1080),(800,1200),(1200,800),(400,400)];
+        for width in [24,96,257,344,431,590,850]{
+            let m=video_album(&dims,width);
+            let r:Vec<_>=m.at(12,21).collect();
+            assert_eq!(r.len(),4);
+            assert_eq!(r[0],[12,21,width,(width*9+8)/16]);
+            let top=r[0][1]+r[0][3]+2;
+            assert!(r[1..].iter().all(|tile|tile[1]==top&&(tile[2]-tile[3]).abs()<=1&&tile[1]+tile[3]==21+m.height));
+            assert_eq!(r[1][0],12);
+            assert!(r[1..].windows(2).all(|pair|pair[0][0]+pair[0][2]+2==pair[1][0]));
+            assert_eq!(r[3][0]+r[3][2],12+width);
+        }
+        for shape in [(1080,1920),(0,0),(1024,1024)] {
+            dims[0]=shape;
+            assert_eq!(video_album(&dims,590).tiles,mosaic(&dims,590).tiles);
+        }
     }
     #[test]fn album_tiles_fill_each_row_and_never_overlap(){
         for n in 2..=10{

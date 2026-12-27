@@ -160,24 +160,29 @@ pub(crate) struct RecordButton {
     pub action: RecordAction,
 }
 
+fn record_band(g: Geo) -> (i32, i32) {
+    let width = (g.w - g.side - 16).clamp(0, 504);
+    (g.side + (g.w - g.side - width) / 2, width)
+}
+
 fn controls(g: Geo, phase: &Phase, preview: bool) -> [Option<RecordButton>; 4] {
     use RecordAction::*;
     // Use the entire chat width even in compact, centred channels. The send
     // slot is never reused, including while the encoder is still running.
-    let width = (g.w - g.side - 16).clamp(0, 504);
-    let x = g.side + (g.w - g.side - width) / 2;
+    let (x, width) = record_band(g);
     let third = (width - 12).max(0) / 3;
     let button = |i, label, action| Some(RecordButton {
         label, action, rect: [x + i * (third + 6), g.h - 44, third, 36],
     });
     let middle = match phase {
         Phase::Recording(_) => button(1, "Стоп", Stop),
-        Phase::Ready(_) => button(1, if preview { "Закрыть" } else { "Просмотр" }, Preview),
+        Phase::Ready(file) => button(1, if preview { "Закрыть" }
+            else if file.kind == Kind::Voice { "Слушать" } else { "Просмотр" }, Preview),
         _ => None,
     };
     let send = if matches!(phase, Phase::Ready(_)) { button(2, "Отправить", Send) } else { None };
     let close = RecordButton {
-        rect: [x + width - 34, g.h - BOTTOM - g.extra - 44, 34, 36],
+        rect: [x + width - 44, g.h - BOTTOM - g.extra - 44, 44, 44],
         label: "Закрыть запись", action: Close,
     };
     [button(0, "Отмена", Cancel), middle, send, Some(close)]
@@ -187,7 +192,7 @@ impl Recorder {
     fn status(&self) -> (&str, String) {
         let kind = if self.kind == Kind::Voice { "Голосовое" } else { "Видеосообщение" };
         match &self.phase {
-            Phase::Waiting => (kind, "Ожидание разрешения устройства".into()),
+            Phase::Waiting => (kind, "Жду разрешения на запись…".into()),
             Phase::Recording(start) => {
                 let elapsed = start.elapsed().as_secs();
                 (kind, format!("Запись · {:02}:{:02}", elapsed / 60, elapsed % 60))
@@ -218,42 +223,64 @@ impl Recorder {
     pub unsafe fn paint(&self, p: &Pen, t: &view::Theme, y: i32) {
         let (kind, status) = self.status();
         let g = p.g;
-        let x = g.side + (g.w - g.side - 504).max(16) / 2;
-        let room = g.w - x - (x - g.side) - 38;
-        p.fill(g.side, y, g.w - g.side + 2, g.h - y, t.base);
-        p.fill(g.side, y, g.w - g.side + 2, 1, t.line);
-        p.text(x, y + 3, room, 22, kind, BOLD, t.ink, DT_LEFT);
-        p.text(x, y + 25, room, 23, &status, SUB, t.secondary, DT_LEFT);
+        let (x, width) = record_band(g);
+        let live = matches!(self.phase, Phase::Recording(_));
+        let error = matches!(self.phase, Phase::Error(_));
+        let ink = if live || error { t.danger } else { t.accent };
+        let icon = if error { "\u{e783}" } else if self.kind == Kind::Voice { "\u{e720}" } else { "\u{e714}" };
+        p.pill(x, y + 4, width, 44, 22, t.base, t.wall);
+        p.text(x, y + 4, 44, 44, icon, ICON, ink, DT_CENTER);
+        p.text(x + 44, y + 5, width - 88, 22, kind, BOLD, ink, DT_LEFT);
+        p.text(x + 44, y + 26, width - 88, 22, &status, SUB, t.secondary, DT_LEFT);
         for b in self.buttons(g) {
             let [x, y, w, h] = b.rect;
             if b.action == RecordAction::Close {
-                p.text(x, y, w, h, "×", TITLE, t.secondary, DT_CENTER);
+                p.text(x, y, w, h, "\u{e711}", TINY_ICON, t.secondary, DT_CENTER);
             } else {
-                let bg = if b.action == RecordAction::Send { t.picked } else { t.field };
-                p.pill(x, y, w, h, 8, bg, t.base);
-                p.text(x, y, w, h, b.label, SUB, t.ink, DT_CENTER);
+                let (bg, ink) = match b.action {
+                    RecordAction::Send => (t.accent, t.on_accent),
+                    RecordAction::Stop => (visual_system::tone::DANGER_CONTAINER, t.danger),
+                    RecordAction::Preview => (t.picked, t.accent),
+                    _ => (t.field, t.ink),
+                };
+                p.pill(x, y, w, h, h / 2, bg, t.wall);
+                p.text(x, y, w, h, b.label, SUB, ink, DT_CENTER);
             }
         }
         self.shown_ready.set(matches!(self.phase, Phase::Ready(_)));
     }
 }
 impl App{
+    fn recorder_available(&self) -> bool {
+        let ui = self.ui.borrow();
+        let resume = self.resume.borrow();
+        self.show_editor() && ui.edit.is_none() && ui.uploads.is_empty()
+            && !self.attachment_pending() && !resume.restoring_files() && resume.missing_count() == 0
+    }
+
     pub unsafe fn attach_actions(&self,x:i32,y:i32){
         let current=self.model.borrow().current_id();let profile=self.profile();let topic=self.current_topic();
         let g=self.geo.get();
-        let mut items=vec![(1,"Файл / фото / видео".into()),(6,"Боты, опросы и игровые эмодзи…".into())];
+        let mut items = Vec::with_capacity(11);
+        if self.resume.borrow().missing_count() > 0 {
+            items.extend([(90, "Недоступные вложения…".into()), (0, String::new())]);
+        }
+        items.push((1, "Фото, видео или файл…".into()));
+        if self.recent_attachments_available() {
+            items.push((8, "Прикрепить ещё раз…".into()));
+        }
         {
             let m=self.model.borrow();
-            if m.can_media(Kind::Voice){items.push((2,"Записать голосовое".into()));}
-            if m.can_media(Kind::VideoNote){items.push((3,"Записать видеосообщение".into()));}
+            let record = current.is_some() && self.recorder_available();
+            if record && (m.can_media(Kind::Voice) || m.can_media(Kind::VideoNote)) {
+                items.push((0, String::new()));
+                if m.can_media(Kind::Voice) { items.push((2, "Записать голосовое…".into())); }
+                if m.can_media(Kind::VideoNote) { items.push((3, "Записать видеосообщение…".into())); }
+            }
+            items.extend([(0, String::new()), (6, "Боты, опросы и игровые эмодзи…".into())]);
             if m.may_send(m.active){items.extend([(4,"Отправить свой контакт…".into()),(5,"Отправить координаты…".into())]);}
             if self.live_location_active(){items.push((7,"Остановить живую геопозицию".into()));}
             else if m.ready&&!m.bot&&!m.stream&&m.may_send(m.active){items.push((7,"Поделиться живой геопозицией…".into()));}
-
-        }
-        if self.recent_attachments_available(){items.push((8,"Прикрепить ещё раз…".into()));}
-        if self.resume.borrow().missing_count() > 0 {
-            items.insert(0, (90,"Недоступные вложения…".into()));
         }
         self.busy.set(true);let n=popup::show(self.hwnd,&items,g.s(x),g.s(y));self.busy.set(self.locked.get());
         if self.locked.get()||self.profile()!=profile||self.current_topic()!=topic||self.model.borrow().current_id()!=current{return}
@@ -275,13 +302,14 @@ impl App{
         let (chat,allowed)={let m=self.model.borrow();(m.current_id(),m.can_media(kind))};
         let Some(chat)=chat.filter(|_|allowed) else{self.alert("Запись в этом чате недоступна.");return};
         let topic=self.current_topic();let profile=self.profile();
-        {
-            let ui=self.ui.borrow();
-            if ui.recording.is_some()||ui.edit.is_some()||!ui.uploads.is_empty()||!ui.selected.is_empty()||!ui.forward.is_empty(){return}
-        }
-        let message=if kind==Kind::Voice{"Включить микрофон для записи? Пока не нажмёшь «Отправить», файл остаётся на компьютере."}
-        else{"Включить камеру и микрофон для записи до 58 секунд? После записи будет подготовлено круговое видео; файл остаётся на компьютере."};
-        if !self.approve("Начать запись",message,"Записать")||self.locked.get()||self.profile()!=profile||self.model.borrow().current_id()!=Some(chat)||self.current_topic()!=topic||!self.model.borrow().can_media(kind)||self.ui.borrow().recording.is_some(){return}
+        if !self.recorder_available() { return }
+        let message=if kind==Kind::Voice{"Включить микрофон для записи до 5 минут? Файл останется на компьютере, пока ты не нажмёшь «Отправить»."}
+        else{"Включить камеру и микрофон для записи до 58 секунд? Круговое видео останется на компьютере, пока ты не нажмёшь «Отправить»."};
+        // The confirmation pumps window messages. Recheck the composer and
+        // destination before creating either the worker or a capture device.
+        if !self.approve("Начать запись",message,"Записать") || !self.recorder_available()
+            || self.profile()!=profile || self.model.borrow().current_id()!=Some(chat)
+            || self.current_topic()!=topic || !self.model.borrow().can_media(kind) { return }
         let (tx,rx)=mpsc::sync_channel(2);let (etx,erx)=mpsc::sync_channel(3);
         let thread=std::thread::Builder::new().name("hadal-capture".into()).spawn(move||{
             let result=run(kind,rx,etx.clone());

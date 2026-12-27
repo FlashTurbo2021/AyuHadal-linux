@@ -204,7 +204,9 @@ impl App{
         if !manual||key.is_some(){return Err("MCP требует отдельный защищённый маршрут и журнал.".into())}
         let target=self.composition_target(chat,self.ui.borrow().reply)?;
         let fmt=crate::rich::adjust(&self.ui.borrow().format,body);
-        let rich_input=if article{Some(self.article_input(body,&fmt)?)}else{None};
+        let rich_input=if article {
+            Some((self.article_input(body,&fmt)?,self.article_locks(&fmt)?))
+        }else{None};
         let seq = self
             .book
             .borrow_mut()
@@ -213,7 +215,8 @@ impl App{
         if manual {
             if !self.send_mode_valid(){self.book.borrow_mut().cancel(seq);return Err("Время отправки прошло.".into())}
             self.apply_send_mode(&mut request);
-            if let Some(content)=rich_input{
+            if let Some((content,locks))=rich_input{
+                self.book.borrow_mut().hold_article(seq,locks);
                 request["input_message_content"]=content;
             }else{
                 request["input_message_content"]["text"]["entities"] = fmt["entities"].clone();

@@ -88,6 +88,7 @@ struct Perm {
 #[derive(Default)]
 pub struct State {
     pub reaction_sync:crate::reaction_sync::State,
+    pub(crate) discussion: Option<crate::group_ui::discussion::Pending>,
     pub send_mode:crate::text_data::SendMode,
     pub recovered_mode: Option<crate::text_data::SendMode>,
     pub scheduled_token:u64,
@@ -107,6 +108,8 @@ pub struct State {
     pub unread_mark:Option<(i64,i32,i64)>,
     pub unread_hits:Vec<([i32;4],crate::unread::Kind)>,
     pub article_hits: Vec<([i32; 4], i64)>,
+    pub(crate) article_parts: Vec<crate::post_body::Hit>,
+    pub(crate) article_locks: crate::article_media::Locks,
     pub speech_hits:Vec<([i32;4],i64)>,
     pub article_pending: Option<(u64, i64, i64, String, u64, String)>,
     pub(crate) rich_pending: Option<crate::article_compose::Pending>,
@@ -161,7 +164,7 @@ impl State {
         self.archive_hits.clear();
         self.unread_hits.clear();
         self.bot_social.hits.clear();
-        self.article_hits.clear();self.speech_hits.clear();
+        self.article_hits.clear();self.article_parts.clear();self.speech_hits.clear();
         self.quote_hits.clear();
         self.day_hits.clear();
         self.origin_hits.clear();
@@ -1008,6 +1011,7 @@ impl App {
                         .edit
                         .as_ref()
                         .is_some_and(|e| e.id == id && e.sending);
+                if editing {self.ui.borrow_mut().article_locks.clear();}
                 if err && v["message"] != "MESSAGE_NOT_MODIFIED" {
                     if editing {
                         if let Some(e) = &mut self.ui.borrow_mut().edit {
@@ -1099,7 +1103,7 @@ impl App {
         // The history renderer registers only clipped plaintext rectangles.
         // Explicit hit tests still disallow interactive overlays that may
         // overlap that rectangle (e.g. floating unread button).
-        let pixel=(px,py);if ui.link_at_pixels(px,py).is_some()||ui.spoiler_hits.iter().any(|(r,_,_,_)|(r.left..r.right).contains(&pixel.0)&&(r.top..r.bottom).contains(&pixel.1))||ui.date_hits.iter().any(|h|(h.rect.left..h.rect.right).contains(&pixel.0)&&(h.rect.top..h.rect.bottom).contains(&pixel.1))||ui.archive_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.bot_social.hits.iter().any(|h|contains(h.rect,x,y))||ui.unread_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.day_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.quote_hits.iter().any(|(r,_,_)|contains(*r,x,y))||ui.origin_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.article_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.forward_at(x,y).is_some(){return None}
+        let pixel=(px,py);if ui.link_at_pixels(px,py).is_some()||ui.spoiler_hits.iter().any(|(r,_,_,_)|(r.left..r.right).contains(&pixel.0)&&(r.top..r.bottom).contains(&pixel.1))||ui.date_hits.iter().any(|h|(h.rect.left..h.rect.right).contains(&pixel.0)&&(h.rect.top..h.rect.bottom).contains(&pixel.1))||ui.archive_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.bot_social.hits.iter().any(|h|contains(h.rect,x,y))||ui.unread_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.day_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.quote_hits.iter().any(|(r,_,_)|contains(*r,x,y))||ui.origin_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.article_parts.iter().any(|h|contains(h.rect,x,y))||ui.article_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.forward_at(x,y).is_some(){return None}
         let id=ui.quick_text_hits.iter().find(|(r,_)|contains(*r,x,y)).map(|(_,id)|*id)?;let msg=&m.row(id)?.data;if msg.chat_id!=chat_id||!Self::quick_plain(msg){return None}
         Some(QuickPress{profile,chat:chat_id,topic:chat.forum.target(),id,version:crate::rich_layout::fingerprint(&msg.format)})
     }
@@ -1112,7 +1116,7 @@ impl App {
         let ui=self.ui.borrow();if ui.recording.is_some()||ui.edit.is_some()||!ui.forward.is_empty()||!ui.selected.is_empty()||ui.zoom.is_some()||ui.batch.is_some()||ui.menu.is_some(){return None}
         let hit=ui.hit(x,y)?;if hit.media.is_some(){return None}
         if !mouse_reply_edge(hit.rect,x,y){return None}
-        if ui.quick_text_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.link_at_pixels(px,py).is_some()||ui.spoiler_hits.iter().any(|(r,_,_,_)|(r.left..r.right).contains(&px)&&(r.top..r.bottom).contains(&py))||ui.date_hits.iter().any(|r|(r.rect.left..r.rect.right).contains(&px)&&(r.rect.top..r.rect.bottom).contains(&py))||ui.bot_social.hits.iter().any(|r|contains(r.rect,x,y))||ui.unread_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.day_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.quote_hits.iter().any(|(r,_,_)|contains(*r,x,y))||ui.origin_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.article_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.forward_at(x,y).is_some(){return None}
+        if ui.quick_text_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.link_at_pixels(px,py).is_some()||ui.spoiler_hits.iter().any(|(r,_,_,_)|(r.left..r.right).contains(&px)&&(r.top..r.bottom).contains(&py))||ui.date_hits.iter().any(|r|(r.rect.left..r.rect.right).contains(&px)&&(r.rect.top..r.rect.bottom).contains(&py))||ui.bot_social.hits.iter().any(|r|contains(r.rect,x,y))||ui.unread_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.day_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.quote_hits.iter().any(|(r,_,_)|contains(*r,x,y))||ui.origin_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.article_parts.iter().any(|h|contains(h.rect,x,y))||ui.article_hits.iter().any(|(r,_)|contains(*r,x,y))||ui.forward_at(x,y).is_some(){return None}
         let msg=&m.row(hit.id)?.data;if msg.chat_id!=chat_id||!Self::quick_reply_mouse_plain(msg){return None}
         Some(QuickPress{profile,chat:chat_id,topic:chat.forum.target(),id:hit.id,version:crate::rich_layout::fingerprint(&msg.format)})
     }
@@ -1181,27 +1185,34 @@ impl App {
 
             if x >= g.axis().1 - 58 {
                 self.dismiss();
-            } else if !self.ui.borrow().uploads.is_empty()
-                && self.ui.borrow().edit.is_none()
-                && x < g.axis().1 - 162
-            {
-                self.files_menu(x, y);
-            } else if x >= g.axis().1 - 162 && self.ui.borrow().edit.is_none() {
-                self.files_menu(x,y);
+            } else {
+                let (files, reply) = {
+                    let ui = self.ui.borrow();
+                    (!ui.uploads.is_empty() && ui.edit.is_none(),
+                     ui.reply.filter(|_| ui.edit.is_none() && ui.forward.is_empty()))
+                };
+                if files {
+                    self.files_menu(x, y);
+                } else if let Some(id) = reply {
+                    let chat = self.model.borrow().current_id();
+                    if let Some(chat) = chat { self.jump_same_topic(chat, id, self.current_topic()); }
+                }
             }
             return true;
         }
         if y >= g.h - BOTTOM - g.extra {
-            if (g.h-48..g.h-4).contains(&y) && crate::composer_geometry::contains(g.composer().preview,x,y) && self.model.borrow().can_write() && crate::compose_view::link_control_visible(self,&self.ui.borrow()) {
-                self.toggle_link_preview(); return true;
+            let notifications = crate::compose_view::channel_notifications(g, &self.model.borrow(), &self.ui.borrow());
+            if notifications.is_some_and(|r| contains(r, x, y)) {
+                let chat = self.model.borrow().current_id();
+                if let Some(chat) = chat { self.notice_menu(chat, x, y); }
+                return true;
             }
-            if (g.h-48..g.h-4).contains(&y) && crate::composer_geometry::contains(g.composer().preview,x,y)&&self.inline_input_ready(){
-                self.inline_search();return true;
+            let tool: Option<crate::compose_view::Tool> = crate::compose_view::tool_at(self, x, y);
+            if let Some(tool) = tool {
+                tool.invoke(self);
+                return true;
             }
-            if (g.h-48..g.h-4).contains(&y) && crate::composer_geometry::contains(g.composer().preview,x,y)&&self.reply_keyboard_available(){
-                self.reply_keyboard();return true;
-            }
-            if crate::composer_geometry::contains(g.composer().attach,x,y) && self.model.borrow().can_write() {
+            if crate::composer_geometry::contains(g.composer().attach,x,y) && self.show_editor() {
                 self.attach_actions(x,y);
                 return true;
             }
@@ -1211,7 +1222,7 @@ impl App {
         if y >= HEAD && self.ui.borrow().selected.is_empty() && GetKeyState(VK_CONTROL as i32) >= 0
         {
             if self.social_history_click(x,y) {return true;}
-            if self.unread_click(x,y) || self.article_click(x,y) { return true; }
+            if self.unread_click(x,y) || self.article_part_click(x,y) || self.article_click(x,y) { return true; }
             let day=self.ui.borrow().day_hits.iter().find(|(r,_)|contains(*r,x,y)).map(|(_,d)|*d);
             if let Some(day)=day{self.history_calendar(day);return true;}
             let origin=self.ui.borrow().origin_hits.iter().find(|(r,_)|contains(*r,x,y)).map(|(_,o)|o.clone());

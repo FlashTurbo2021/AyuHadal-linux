@@ -81,16 +81,25 @@ impl App {
         let bot = self.model.borrow().bot;
         let _=old; // Open/close ownership is centralised; refresh is not a new open.
         if !bot{self.sync_open_chat(new);}
-        let Some(id) = new else { return };if !bot&&self.resume.borrow().dev_archive.policy.access_revoked(id){return}
+        let Some(id) = new else { return };if !bot && self.resume.borrow().dev_archive.policy.access_revoked(id)
+            && self.model.borrow().discussion_guest(id).is_none() {return}
         if !bot{self.sender_probe(id);}
         let mut m = self.model.borrow_mut();
         let idx = m.active;
+        let thread=m.thread_read();
         let c = &mut m.chats[idx];
         c.read_error = false;c.read_retry_at=None;c.read_failures=0;
-        c.divider=if c.forum.active==0{(c.unread>0).then_some(c.boundary)}else if c.forum.active>0{c.forum.topics.iter().find(|t|t.id==c.forum.active&&t.unread>0).map(|t|t.read)}else{None};
+        c.divider=if let Some(t)=thread{
+            c.last_seen=c.last_seen.max(t.boundary);
+            (t.count>0 && c.last_seen==t.boundary).then_some(t.boundary)
+        }else if c.forum.active==0{(c.unread>0).then_some(c.boundary)}
+        else if c.forum.active>0{c.forum.topics.iter().find(|t|t.id==c.forum.active&&t.unread>0).map(|t|t.read)}
+        else{None};
         if use_cache&&!bot{
             let key=crate::nav_data::Key{chat:id,topic:c.forum.active};let view=self.nav_saved_view(key).unwrap_or_else(||c.position.map(|(row,y)|crate::nav_data::View{key,row,y,offset:0,latest:false}).unwrap_or(crate::nav_data::View::latest(key)));
-            if self.nav_apply_cached(c,view){drop(m);self.pins_start();return}
+            // The latest cached slice might not span the first unseen comment.
+            let seek_thread = thread.is_some() && c.divider.is_some() && view.latest;
+            if !seek_thread && self.nav_apply_cached(c,view){drop(m);self.pins_start();return}
             if c.position.is_none()&&!view.latest{c.position=view.anchor();}
         }
         if !bot&&c.position.is_none(){if let Some(boundary)=c.divider.filter(|b|*b>0){c.position=Some((boundary,HEAD-35));}}
@@ -229,9 +238,12 @@ impl App {
         let reset = ex["reset"] == true;
         let layout_anchor=self.nav_scroll_anchor();
         let mut m = self.model.borrow_mut();
-        if self.resume.borrow().dev_archive.policy.access_revoked(id)||m.current_id() != Some(id) {
+        if m.current_id() != Some(id) { return; }
+        let guest = m.discussion_guest(id);
+        if self.resume.borrow().dev_archive.policy.access_revoked(id) && guest.is_none() {
             return;
         }
+        let guest = guest.is_some();
         let idx = m.active;
         let c = &mut m.chats[idx];
         if i64::from(c.forum.active) != number(&ex["topic"]) {
@@ -240,6 +252,7 @@ impl App {
         if reset && ex["target"].is_number() && c.position.map_or(0, |p| p.0) != from {
             return;
         }
+        if guest && (!c.loading || ex["page_token"].as_u64()!=Some(c.page_token)) {return}
         if ex["page_token"].as_u64().is_some_and(|t| t != c.page_token) {
             return;
         }
@@ -266,15 +279,22 @@ impl App {
         if reset&&!overlap{c.recent.clear();}
         let old = c.recent.len();
         c.paging = true;
+        if guest {
+            if let Some(g)=m.group_state.guest.as_mut(){g.loaded=true;}
+        }
         m.handle(v);
+        let thread=m.thread_read();
+        let viewport_top=if reset && from>0 {
+            HEAD+self.pinned_height(&m)+self.chat_tabs_height(&m)+self.reading_filter_height(&m)
+        } else {HEAD};
         let c = &mut m.chats[idx];
         c.paging = false;
         if reset&&from>0&&c.divider==Some(from)&&c.highlight==0&&ex["nav_exact"]!=true {
             if let Some(row) = c.recent.iter().find(|r| !r.data.out && r.data.id > from) {
-                anchor = Some((row.data.id, HEAD + 45));
+                anchor = Some((row.data.id, viewport_top + 45));
             }
         }
-        let known_tail=if c.forum.scope.is_some(){0}else if c.forum.active>0{c.forum.topics.iter().find(|t|t.id==c.forum.active).map_or(0,|t|t.last)}else{c.server_last_message};
+        let known_tail=if c.forum.scope.is_some(){thread.map_or(0,|t|t.last)}else if c.forum.active>0{c.forum.topics.iter().find(|t|t.id==c.forum.active).map_or(0,|t|t.last)}else{c.server_last_message};
         let reached_tail=known_tail>0&&c.recent.last().is_some_and(|r|r.data.id==known_tail);
         if reset{c.newer=from!=0&&!reached_tail;if from==0{anchor=None;self.scroll.set(0);self.nav.suppress_read.set(false);}}
         if forward {
@@ -317,6 +337,7 @@ impl App {
             || c.marked
             || c.read_pending.is_some()
             || c.read_error&&c.read_retry_at.is_none_or(|at|at>std::time::Instant::now())
+            || self.discussion_invisible(c)
             || c.real.as_ref().is_some_and(|d| self.invisible(d.id))
         {
             return;
@@ -353,7 +374,7 @@ impl App {
         let Some(chat) = m.current_id() else {
             return;
         };
-        if self.invisible(chat)
+        if self.reading_hidden(&m,chat)
             || chat == m.me
             || m.selected()
                 .is_some_and(|c| c.real.as_ref().is_some_and(|d| d.kind == "channel"))
@@ -435,6 +456,21 @@ impl App {
         if retry&&self.resume.borrow().loaded{self.recall();}
     }
     unsafe fn event(&self, mut v: Value) {
+        if v["@type"]=="updateSupergroup" {self.discussion_membership(&v["supergroup"]);}
+        if v["@extra"]["op"]=="group_ui" && v["@extra"]["kind"]=="discussion" && v["@type"]=="supergroup" {
+            // The one-shot guest check must not overwrite live membership or archive metadata.
+            self.group_event(&v);
+            return;
+        }
+        if matches!(v["@extra"]["op"].as_str(),Some("history"|"nav_first_unread")) && number(&v["@extra"]["topic"]) < 0 {
+            let m=self.model.borrow();
+            if let Some(scope)=m.selected().and_then(|c|c.forum.scope.as_ref()).filter(|s|s.discussion()) {
+                if scope.chat != number(&v["@extra"]["chat"]) || m.selected().is_none_or(|c|i64::from(c.forum.active)!=number(&v["@extra"]["topic"])) {return}
+                if let Some(rows)=v["messages"].as_array_mut(){
+                    rows.retain(|row|number(&row["chat_id"])==scope.chat && scope.matches(&row["topic_id"],number(&row["id"])));
+                }
+            }
+        }
         if v["@extra"]["op"]=="sidebar_topics"{
             self.model.borrow_mut().topic_update(&v);
             config::clear_value(&mut v);
@@ -465,7 +501,19 @@ impl App {
         self.dev_archive_event(&v);
         self.file_tools_event(&v);
         self.transfer_policy_event(&v);
-        if matches!(v["@type"].as_str(),Some("updateNewMessage"|"updateMessageSendSucceeded"|"updateMessageSendFailed"))&&self.resume.borrow().dev_archive.policy.access_revoked(number(&v["message"]["chat_id"])){config::clear_value(&mut v);return}
+        if matches!(v["@type"].as_str(),Some("updateNewMessage"|"updateMessageSendSucceeded"|"updateMessageSendFailed")) ||
+            (v["@type"]=="message" && v["@extra"]["op"]=="send") {
+            let raw=if v["@type"]=="message"{&v}else{&v["message"]};
+            let chat=number(&raw["chat_id"]);
+            if self.resume.borrow().dev_archive.policy.access_revoked(chat) &&
+                !self.model.borrow().discussion_guest(chat).is_some_and(|g|g.accepts(raw)) {
+                // A late receipt still belongs to the original queue, even
+                // after the person has left a transient discussion.
+                if v["@type"]!="updateNewMessage" { self.book.borrow_mut().update(&v); self.flush_receipt_changes(); }
+                config::clear_value(&mut v);
+                return;
+            }
+        }
 
         if self.last_download_event(&v)||self.local_stats_event(&v){return;}
         self.draft_event(&v);
@@ -682,12 +730,7 @@ impl App {
         if op == "send" && extra["sticker"] == true && ty == "error" && !self.busy.get() {
             self.alert(error_text(&v));
         }
-        let (failed, failed_files, completed) = {
-            let mut book = self.book.borrow_mut();
-            book.update(&v);
-            (book.take_failures(), book.take_failed_uploads(),book.take_completed())
-        };
-        for (chat,upload) in completed{self.count_send(chat,upload);}
+        self.book.borrow_mut().update(&v);
         let reconnect = ty == "updateConnectionState"
             && !self.model.borrow().connected
             && v["state"]["@type"] == "connectionStateReady";
@@ -698,6 +741,14 @@ impl App {
             self.retry_page();
             self.load_archive_preview(true);
         }
+        self.flush_receipt_changes();
+    }
+    unsafe fn flush_receipt_changes(&self) {
+        let (failed, failed_files, completed) = {
+            let mut book = self.book.borrow_mut();
+            (book.take_failures(), book.take_failed_uploads(),book.take_completed())
+        };
+        for (chat,upload) in completed{self.count_send(chat,upload);}
         if !failed.is_empty() || !failed_files.is_empty() {
             self.resume.borrow_mut().store_failures(failed, failed_files);
             let _ = self.checkpoint_later();
@@ -762,7 +813,7 @@ impl App {
         let g=self.geo.get();let m=self.model.borrow();
         if paint.left{InvalidateRect(self.hwnd,&g.rect(0,0,g.side,g.h),0);}else{
             if paint.unread{InvalidateRect(self.hwnd,&g.rect(crate::sidebar_layout::RAIL,crate::sidebar_layout::FILTER_Y,g.side-crate::sidebar_layout::RAIL,crate::sidebar_layout::FILTER_H),0);}
-            if !paint.rows.is_empty()&&!self.nav.open.get()&&!m.find.active{let visible=((g.h-TOP).max(0)/crate::model::chat_row_height()+1)as usize;for (n,i) in m.filtered().skip(m.first).take(visible).enumerate(){if m.chats[i].real.as_ref().is_some_and(|d|paint.rows.contains(&d.id)){let y=TOP+n as i32*crate::model::chat_row_height();InvalidateRect(self.hwnd,&g.rect(0,y,g.side,crate::model::chat_row_height()),0);}}}
+            if !paint.rows.is_empty()&&!self.nav.open.get()&&!m.find.active{let top=m.chat_list_top();let visible=((g.h-top).max(0)/crate::model::chat_row_height()+1)as usize;for (n,i) in m.filtered().skip(m.first).take(visible).enumerate(){if m.chats[i].real.as_ref().is_some_and(|d|paint.rows.contains(&d.id)){let y=top+n as i32*crate::model::chat_row_height();InvalidateRect(self.hwnd,&g.rect(0,y,g.side,crate::model::chat_row_height()),0);}}}
         }
         if paint.right{InvalidateRect(self.hwnd,&g.rect(g.side,0,g.w-g.side,g.h),0);return}
         if paint.header{InvalidateRect(self.hwnd,&g.rect(g.side,0,g.w-g.side,HEAD),0);}

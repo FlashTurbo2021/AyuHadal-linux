@@ -1,5 +1,5 @@
-//! Channel-specific native profile. Server data and permissions are authoritative;
-//! the single layout is also used for hit testing, scrolling and accessibility.
+//! Channel actions and the shared native profile card. The same layout drives
+//! paint, pointer input, keyboard navigation and accessibility.
 use super::*;
 
 pub(super) const CHANNEL_MEDIA:[(&str,&str);7]=[
@@ -68,6 +68,9 @@ pub(super) fn channel_rows(s:&State)->Vec<Row>{
     if let Some(bio)=s.group["description"].as_str().filter(|x|!x.is_empty()){r.push(row("Описание",bio,Action::Detail(bio.to_owned())));}
     r.push(row("Открыть канал","",Action::ChannelOpen(id)));
     if let Some(counts)=s.context["channel_counts"].as_array().filter(|a|a.len()==CHANNEL_MEDIA.len()){
+        if counts.iter().all(|count|known_count(count)==Some(0)){
+            r.push(row("Фото и видео","0",Action::List(id,"searchMessagesFilterPhotoAndVideo")));
+        }
         for ((filter,label),count) in CHANNEL_MEDIA.iter().zip(counts){
             match known_count(count){Some(0)=>{},Some(n)=>r.push(row(*label,n.to_string(),Action::List(id,filter))),None=>r.push(row(*label,"",Action::List(id,filter)))}
         }
@@ -77,7 +80,7 @@ pub(super) fn channel_rows(s:&State)->Vec<Row>{
         for (f,l) in CHANNEL_MEDIA.iter().skip(2){r.push(row(*l,"",Action::List(id,f)));}
     }
     if admin{
-        if s.group["can_get_members"]==true{r.push(row("Подписчики",known_count(&s.group["member_count"]).map(|n|n.to_string()).unwrap_or_default(),Action::Members(id)));}
+        if s.group["can_get_members"]==true{r.push(row("Подписчики",s.total_members().map(|n|n.to_string()).unwrap_or_default(),Action::Members(id)));}
         if let Some(n)=known_count(&s.group["administrator_count"]){r.push(row("Администраторы",n.to_string(),Action::Admins(id)));}
         if s.group["can_get_star_revenue_statistics"]==true{
             if let Some(value)=stars(&s.context["channel_stars"]){r.push(row("Баланс",value,Action::None));}
@@ -133,25 +136,24 @@ pub(super) unsafe fn draw_channel_qr(p:&Pen,s:&State,area:[i32;4]){
 }
 pub(super) fn qr_copy_rect([x,y,w,h]:[i32;4])->[i32;4]{[x+20,y+h-64,w-40,48]}
 
-pub(super) struct ChannelItem{
+pub(super) struct ProfileItem{
     pub key:&'static str,
     pub row:Row,
     pub rect:[i32;4],
 }
-pub(super) struct ChannelPanel{
+pub(super) struct ProfilePanel{
     pub area:[i32;4],
     pub columns:usize,
     pub tiles:usize,
     pub scroll:usize,
     pub visible:usize,
     pub total:usize,
-    pub items:Vec<ChannelItem>,
+    pub items:Vec<ProfileItem>,
     list_top:i32,
     row_height:i32,
-    avatar:i32,
 }
 
-fn channel_key(action:&Action,tile:bool)->&'static str{
+fn profile_key(action:&Action,tile:bool)->&'static str{
     match action{
         Action::Mute=>"sound",
         Action::ChannelDiscussion(_)=>"discussion",
@@ -168,31 +170,60 @@ fn channel_key(action:&Action,tile:bool)->&'static str{
         Action::ChannelLeave(_)=>"leave",
         Action::ChannelJoin(_)=>"join",
         Action::Report(_)=>"report",
+        Action::Write(_)=>"write",
+        Action::VoiceCall(_)=>"voice",
+        Action::VideoCall(_)=>"video",
+        Action::GroupCall(_)=>"room",
+        Action::Search=>"search",
+        Action::Stories(_)|Action::StoryIndex=>"stories",
+        Action::Photos(_)=>"photos",
+        Action::SecretChat(_)=>"secret",
+        Action::Add(_)=>"add",
+        Action::Remove(_)=>"remove",
+        Action::Block|Action::BlockChat(_)=>"block",
+        Action::LocalLabel(_)=>"label",
+        Action::LocalNote(_)=>"note",
+        Action::Pin=>"pin",
+        Action::Sound(SoundTarget::Chat(_,true))=>"story-sound",
+        Action::Sound(_)=>"chat-sound",
+        Action::MuteDefault=>"default",
+        Action::ChatTtl=>"ttl",
+        Action::Name=>"name",
+        Action::Bio=>"bio",
+        Action::Username=>"username",
+        Action::Avatar=>"avatar",
+        Action::Server=>"server",
+        Action::EmojiStatus=>"emoji",
+        Action::Privacy(t)=>t,
+        Action::RetryProfile=>"retry",
         _=>"balance",
     }
 }
 
-impl ChannelPanel{
+impl ProfilePanel{
     pub fn new(g:Geo,s:&State,fonts:&Fonts)->Self{
-        let tiles=channel_tiles(s);
-        let rows=channel_rows(s);
+        Self::build(g,s,fonts,channel_tiles(s),channel_rows(s))
+    }
+    pub fn build(g:Geo,s:&State,fonts:&Fonts,tiles:Vec<Row>,mut rows:Vec<Row>)->Self{
+        if s.context["profile_retry"]==true{
+            rows.insert(0,row("Повторить","Обновить профиль",Action::RetryProfile));
+        }
         let total=rows.len();
         let tile_count=tiles.len();
         let width=(g.w-40).clamp(280,480);
         let usable=width-32;
-        let gap=8;
-        let one=(usable-gap*(tile_count as i32-1))/tile_count as i32;
-        let widths=s.tile_widths.get();
+        let gap=6;
+        let one=(usable-gap*tile_count.saturating_sub(1)as i32)/tile_count.max(1)as i32;
         let font_key=(g.dpi,crate::visual_system::text_scale(),fonts.0[BOLD] as usize);
-        let labels=match widths{
+        let labels=match s.tile_widths.get(){
             Some((key,widths)) if key==font_key=>widths,
             _=>{
-                // Warm the four constant labels once per active native font.
+                // Warm the finite set of toolbar labels once per active native font.
                 let widths=unsafe{
                     let dc=CreateCompatibleDC(null_mut());
-                    if dc.is_null(){[i32::MAX;4]}else{
+                    if dc.is_null(){[i32::MAX;TILE_LABELS.len()]}else{
                         let p=Pen{dc,g,fonts,underlay:None};
-                        let widths=["Звук","Обсуждение","Управление","Ещё"].map(|v|p.label_width(v,BOLD,24));
+                        let widths=TILE_LABELS.map(|v|p.label_width(v,BOLD,24));
                         DeleteDC(dc);
                         widths
                     }
@@ -202,20 +233,20 @@ impl ChannelPanel{
             }
         };
         let single=tiles.iter().all(|tile|{
-            let index=match tile.action{Action::Mute=>0,Action::ChannelDiscussion(_)=>1,Action::ChannelManage(_)=>2,_=>3};
-            labels[index]>0&&labels[index]<=one-16
+            TILE_LABELS.iter().position(|label| *label==tile_title(tile))
+                .is_some_and(|index|labels[index]>0&&labels[index]<=one-16)
         });
-        let columns=if single{tile_count}else{tile_count.min(2)};
+        let columns=if single{tile_count.max(1)}else{tile_count.min(2).max(1)};
         let lines=tile_count.div_ceil(columns);
-        let avatar=48;
-        let tile_top=if s.note.is_empty(){72}else{96};
-        let tile_height=if lines>1{36}else{52};
-        let list_top=tile_top+lines as i32*(tile_height+gap)-gap+8;
+        let tile_top=if s.note.is_empty(){76}else{100};
+        let tile_height=if lines>1||tile_count<=2{36}else{52};
+        let list_top=tile_top+lines as i32*(tile_height+gap);
         let row_height=profile_row();
-        let height=(list_top+16+row_height*total as i32).min(g.h-32);
+        // Keep only whole rows and equal outer padding at both scroll ends.
+        let visible=(((g.h-32-list_top-12)/row_height).max(1)as usize).min(total);
+        let height=list_top+if total==0{if tile_count==0{0}else{6}}else{12+visible as i32*row_height};
         let area=[(g.w-width)/2,(g.h-height)/2,width,height];
-        let [x,y,w,h]=area;
-        let visible=((h-list_top-12)/row_height).max(1)as usize;
+        let [x,y,w,_]=area;
         let scroll=s.scroll.min(total.saturating_sub(visible));
         let mut items=Vec::with_capacity(tile_count+visible+1);
         for (i,row) in tiles.into_iter().enumerate(){
@@ -225,20 +256,20 @@ impl ChannelPanel{
             let left=x+16+(usable+gap)*col/count;
             let right=x+16+(usable+gap)*(col+1)/count-gap;
             let rect=[left,y+tile_top+line as i32*(tile_height+gap),right-left,tile_height];
-            items.push(ChannelItem{key:channel_key(&row.action,true),row,rect});
+            items.push(ProfileItem{key:profile_key(&row.action,true),row,rect});
         }
         for (i,r) in rows.into_iter().skip(scroll).take(visible).enumerate(){
             let top=y+list_top+i as i32*row_height;
-            let key=channel_key(&r.action,false);
+            let key=profile_key(&r.action,false);
             if let Action::ChannelCopy(link)=&r.action{
                 let qr=row("QR-код","",Action::ChannelQr(link.clone()));
-                items.push(ChannelItem{key,row:r,rect:[x+16,top,w-92,row_height]});
-                items.push(ChannelItem{key:"qr",row:qr,rect:[x+w-72,top,56,row_height]});
+                items.push(ProfileItem{key,row:r,rect:[x+16,top,w-92,row_height]});
+                items.push(ProfileItem{key:"qr",row:qr,rect:[x+w-72,top,56,row_height]});
             }else{
-                items.push(ChannelItem{key,row:r,rect:[x+16,top,w-32,row_height]});
+                items.push(ProfileItem{key,row:r,rect:[x+16,top,w-32,row_height]});
             }
         }
-        Self{area,columns,tiles:tile_count,scroll,visible,total,items,list_top,row_height,avatar}
+        Self{area,columns,tiles:tile_count,scroll,visible,total,items,list_top,row_height}
     }
 }
 
@@ -250,6 +281,10 @@ fn section(a:&Action)->u8{match a{
 }}
 fn glyph(a:&Action)->&'static str{match a{
     Action::Mute=>"\u{e767}",Action::ChannelDiscussion(_)=>"\u{e8bd}",Action::ChannelManage(_)=>"\u{e713}",Action::ChannelMore(_)=>"\u{e712}",
+    Action::StoryIndex=>"\u{e8b1}",Action::Photos(_)=>"\u{eb9f}",Action::RetryProfile=>"\u{e72c}",
+    Action::Avatar=>"\u{e722}",
+    Action::Sound(_)=>"\u{e767}",Action::SecretChat(_)=>"\u{e72e}",Action::BlockChat(_)=>"\u{e72e}",
+    Action::List(_,"searchMessagesFilterAnimation")=>"\u{e714}",Action::EmojiStatus=>"\u{e899}",
     Action::Stories(_)=>"\u{e8b1}",Action::ChannelCopy(_)=>"\u{e71b}",Action::ChannelQr(_)=>"\u{ed14}",Action::ChannelOpen(_)=>"\u{e8a7}",Action::ChannelLeave(_)=>"\u{e8ac}",
     Action::ChannelJoin(_)=>"\u{e710}",Action::Report(_)=>"\u{e783}",Action::Admins(_)=>"\u{e72e}",Action::Members(_)=>"\u{e716}",
     Action::List(_,"searchMessagesFilterPhoto")=>"\u{eb9f}",Action::List(_,"searchMessagesFilterVideo")=>"\u{e714}",
@@ -257,41 +292,32 @@ fn glyph(a:&Action)->&'static str{match a{
     Action::None=>"★",Action::Detail(_)=>"\u{e946}",_=>row_glyph(a),
 }}
 impl App{
-    pub(super) unsafe fn draw_channel_profile(&self,p:&Pen,s:&State,panel:&ChannelPanel){
+    pub(super) unsafe fn draw_profile_card(&self,p:&Pen,m:&Model,s:&State,panel:&ProfilePanel){
         let t=view::theme();
         let [x,y,w,_]=panel.area;
-        let title=s.chat["title"].as_str().unwrap_or("Канал");
-        let d=panel.avatar;
-        let pic=profile_photo(x,y,s);
-        p.pill(pic[0],pic[1],d,d,d/2,t.picked,t.base);
-        if !self.preferences.get().effective_avatars()||!media::avatar(&s.chat["photo"]).is_some_and(|f|self.avatar_preview(p,&f,pic)){
-            p.text(pic[0],pic[1],d,d,&live::initials(title),NAME,t.accent,DT_CENTER);
-        }
-        let tx=pic[0]+60;
-        let tw=x+w-56-tx;
-        p.text(tx,y+10,tw,26,title,NAME,t.ink,0);
-        let count=known_count(&s.group["member_count"]).or_else(||known_count(&s.group_meta["member_count"]));
-        let role=&s.group_meta["status"];
-        let label=if role["@type"]=="chatMemberStatusCreator"&&channel_member(role){" · Владелец"}else if channel_admin(role){" · Администратор"}else{""};
-        let sub=count.map(|n|{let noun=if n%100>=11&&n%100<=14{"подписчиков"}else{match n%10{1=>"подписчик",2..=4=>"подписчика",_=>"подписчиков"}};format!("{n} {noun}{label}")}).unwrap_or_else(||format!("Канал{label}"));
-        p.text(tx,y+36,tw,22,&sub,SMALL,t.secondary,0);
-        if !s.note.is_empty(){p.text(x+16,y+64,w-32,24,&s.note,SMALL,t.secondary,DT_CENTER);}
+        self.draw_identity(p,m,s,panel.area);
+        let channel=is_channel_profile(s);
         let mut previous=None;
         for (i,item) in panel.items.iter().enumerate(){
             let [l,top,rw,rh]=item.rect;
             let r=&item.row;
             let hot=!s.pending&&!matches!(r.action,Action::None)&&s.button(item.rect);
             if i<panel.tiles{
-                let icon=if matches!(r.action,Action::Mute)&&r.detail=="Выключен"{"\u{e74f}"}else{glyph(&r.action)};
-                p.pill(l,top,rw,rh,16,if hot{t.picked}else{t.field},t.base);
+                let label=tile_title(r);
+                let muted=matches!(r.action,Action::Mute)&&effective_mute(&s.chat["notification_settings"],&s.scope);
+                let icon=if muted{"\u{e74f}"}else{glyph(&r.action)};
+                let primary=matches!(r.action,Action::Write(_))||matches!(s.page,Some(Page::Chat(_)))&&matches!(r.action,Action::List(..));
+                let bg=if hot{t.hover}else if primary{t.picked}else{t.field};
+                let ink=if primary{t.accent}else{t.ink};
+                p.pill(l,top,rw,rh,12,bg,t.base);
                 if rh==36{
-                    let span=p.label_width(&r.name,BOLD,rh)+32;
-                    let begin=l+(rw-span)/2;
+                    let span=p.label_width(label,BOLD,rh)+30;
+                    let begin=l+((rw-span)/2).max(4);
                     p.text(begin,top,24,rh,icon,ICON,t.accent,DT_CENTER);
-                    p.text(begin+32,top,l+rw-begin-36,rh,&r.name,BOLD,t.ink,0);
+                    p.text(begin+30,top,l+rw-begin-34,rh,label,BOLD,ink,0);
                 }else{
-                    p.text(l,top+3,rw,22,icon,ICON,t.accent,DT_CENTER);
-                    p.text(l+6,top+25,rw-12,24,&r.name,BOLD,t.ink,DT_CENTER);
+                    p.text(l,top+4,rw,22,icon,ICON,t.accent,DT_CENTER);
+                    p.text(l+6,top+25,rw-12,24,label,BOLD,ink,DT_CENTER);
                 }
                 continue
             }
@@ -300,18 +326,25 @@ impl App{
                 p.text(l,top,rw,rh,"QR",BOLD,t.accent,DT_CENTER);
                 continue
             }
-            let group=section(&r.action);
+            let group=if channel{section(&r.action)}else{profile_section(&r.action)};
             if previous.is_some_and(|v|v!=group){p.fill(x+24,top,w-48,1,t.line);}
             previous=Some(group);
-            if hot{p.pill(l,top,rw,rh,14,t.hover,t.base);}
-            let destructive=matches!(r.action,Action::Report(_)|Action::ChannelLeave(_));
-            let ink=if destructive{t.danger}else if matches!(r.action,Action::ChannelCopy(_)|Action::ChannelOpen(_)|Action::ChannelJoin(_)){t.accent}else{t.ink};
-            p.text(l+4,top,32,rh,glyph(&r.action),ICON,if destructive{ink}else{t.secondary},DT_CENTER);
-            if matches!(r.action,Action::ChannelCopy(_)|Action::Detail(_)){
+            if hot{p.pill(l,top+1,rw,rh-2,12,t.hover,t.base);}
+            let destructive=matches!(r.action,Action::Report(_)|Action::ChannelLeave(_)|Action::Remove(_))
+                ||matches!(r.action,Action::Block|Action::BlockChat(_))&&r.name.starts_with("Заблокировать");
+            let ink=if destructive{t.danger}else if matches!(r.action,Action::ChannelCopy(_)|Action::ChannelOpen(_)|Action::ChannelJoin(_)|Action::RetryProfile|Action::Add(_)){t.accent}else{t.ink};
+            let icon=if destructive{ink}else if matches!(r.action,Action::List(..)|Action::RetryProfile|Action::Add(_)){t.accent}else{t.secondary};
+            if !self.extra_row_icon(p,s,r,[l+4,top+(rh-32)/2,32,32]){
+                p.text(l+4,top,32,rh,glyph(&r.action),ICON,icon,DT_CENTER);
+            }
+            let stacked=matches!(r.action,Action::ChannelCopy(_)|Action::Detail(_)|Action::LocalNote(_)
+                |Action::Name|Action::Username|Action::Bio|Action::Add(_)|Action::Pin|Action::MuteDefault|Action::SecretChat(_));
+            if stacked&&!r.detail.is_empty(){
                 p.text(l+44,top+1,rw-76,rh/2,&r.name,BOLD,ink,0);
                 p.text(l+44,top+rh/2,rw-64,rh/2-1,&r.detail,SMALL,t.secondary,0);
             }else{
-                let detail=if r.detail.is_empty(){0}else{(p.label_width(&r.detail,SUB,rh)+12).min(rw/3)};
+                let trailing=matches!(r.action,Action::List(..)|Action::Members(_)|Action::Admins(_)|Action::None|Action::ChatTtl|Action::LocalLabel(_));
+                let detail=if !trailing||r.detail.is_empty(){0}else{(p.label_width(&r.detail,SUB,rh)+12).min(rw/3)};
                 p.text(l+44,top,rw-76-detail,rh,&r.name,BOLD,ink,0);
                 if detail>0{p.text(l+rw-32-detail,top,detail,rh,&r.detail,SUB,t.secondary,DT_RIGHT);}
             }
@@ -363,7 +396,7 @@ mod tests{
                 let g=Geo::from_pixels(scale(710,dpi),scale(465,dpi),dpi);
                 let fonts=Fonts::new(dpi);
                 let p=Pen{dc,g,fonts:&fonts,underlay:None};
-                let panel=ChannelPanel::new(g,&s,&fonts);
+                let panel=ProfilePanel::new(g,&s,&fonts);
                 assert_eq!(panel.tiles,4);
                 if percent==130{assert_eq!(panel.columns,2);}
                 for item in &panel.items[..panel.tiles]{
@@ -397,7 +430,7 @@ mod tests{
                 let g=Geo::from_pixels(w,h,96);
                 s.scroll=usize::MAX/2;
                 let fonts=unsafe{Fonts::new(96)};
-                let panel=ChannelPanel::new(g,&s,&fonts);
+                let panel=ProfilePanel::new(g,&s,&fonts);
                 let area=panel.area;
                 for (i,item) in panel.items.iter().enumerate(){
                     let r=item.rect;

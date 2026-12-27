@@ -168,6 +168,9 @@ pub struct Scope {
     pub chat:i64, pub id:i64, pub saved:bool, pub title:String, pub origin_chat:i64, pub origin_message:i64,
 }
 impl Scope {
+    pub fn discussion(&self)->bool {
+        !self.saved && self.origin_chat<0 && self.origin_chat!=self.chat && self.origin_message>0
+    }
     pub fn target(&self)->Value {
         if self.saved{json!({"@type":"messageTopicSavedMessages","saved_messages_topic_id":self.id})}
         else{json!({"@type":"messageTopicThread","message_thread_id":self.id})}

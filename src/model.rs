@@ -36,6 +36,7 @@ pub struct Chat {
     pub recent: Vec<Line>,
     pub private: bool,
     pub peer_user: i64,
+    pub verified: bool,
     pub supergroup: i64,
     pub basic_group: i64,
     pub permissions: SendRights,
@@ -135,6 +136,10 @@ pub struct Model {
     pub users: HashMap<i64, String>,
     pub bot_users: std::collections::HashSet<i64>,
     pub premium_users: std::collections::HashSet<i64>,
+    // Peer metadata often arrives before updateNewChat. TDLib identifies
+    // users and supergroups in separate namespaces.
+    pub(crate) verified_peers: std::collections::HashSet<(bool, i64)>,
+    pub(crate) verified_revision: u64,
     pub user_photos: HashMap<i64, crate::media::File>,
     pub user_accents: HashMap<i64, u64>,
     // Keep basic group and supergroup identifiers in separate namespaces.
@@ -171,6 +176,8 @@ impl Model {
             users: HashMap::new(),
             bot_users: Default::default(),
             premium_users: Default::default(),
+            verified_peers: Default::default(),
+            verified_revision: 0,
             user_photos: HashMap::new(),
             user_accents: HashMap::new(),
             managers: Default::default(),
@@ -226,6 +233,10 @@ impl Model {
     pub fn selected(&self) -> Option<&Chat> {
         self.chats.get(self.active)
     }
+    pub(crate) fn verified_chat(&self, id: i64) -> bool {
+        !self.stream && self.author_chat(id).is_some_and(|c| c.verified)
+    }
+
     fn author_id(msg: &Message) -> i64 {
         if msg.sender_is_chat||msg.sender_is_user {msg.sender}
         else if msg.channel != 0 {msg.channel}
@@ -300,6 +311,7 @@ impl Model {
         match self.selected() {
             Some(c) if c.blocked => "Чат заблокирован",
             Some(c) if self.closed(c) => "Тема закрыта",
+            Some(_) if self.current_id().and_then(|id|self.discussion_guest(id)).is_some_and(|g|g.join_required) => "Для ответа нужно вступить в группу",
             _ if !self.ready => "Нет активного сеанса",
             _ => "Нет права отправлять сообщения",
         }
@@ -307,6 +319,11 @@ impl Model {
     fn rights(&self, i: usize) -> SendRights {
         if self.chats.get(i).is_some_and(|c| self.closed(c)) {
             return SendRights::default();
+        }
+        if i==self.active && self.group_state.guest.is_some() {
+            if let Some(guest)=self.current_id().and_then(|id|self.discussion_guest(id)) {
+                return if guest.loaded&&!guest.join_required {self.chats[i].permissions} else {SendRights::default()};
+            }
         }
         self.chat_rights(i)
     }
@@ -376,8 +393,18 @@ impl Model {
         FilteredChats{indices:result,at:0}
     }
 
+    /// Only personal accounts have an archive tile. Keep all list consumers
+    /// on the same origin when the tile disappears for a bot or the demo.
+    pub fn chat_list_top(&self) -> i32 {
+        if self.ready && !self.demo && !self.bot {
+            TOP
+        } else {
+            crate::sidebar_layout::FILTER_Y + crate::sidebar_layout::FILTER_H + 6
+        }
+    }
+
     pub fn more_y(&self, height: i32) -> i32 {
-        let visible = ((height - TOP - crate::sidebar_layout::footer_height(self)) / chat_row_height()).max(1) as usize;
+        let visible = ((height - self.chat_list_top() - crate::sidebar_layout::footer_height(self)) / chat_row_height()).max(1) as usize;
         if self.folders.load_state().failed() || self.filtered().count() <= self.first + visible {
             height - crate::sidebar_layout::footer_height(self)
         } else {
@@ -386,7 +413,7 @@ impl Model {
     }
     pub fn clamp_scroll(&mut self, height: i32) {
         let visible = ((height
-            - TOP
+            - self.chat_list_top()
             - if self.ready && !self.bot && (self.only_unread || !self.query.is_empty() || self.folders.load_state().failed()) {
                 crate::sidebar_layout::footer_height(self)
             } else {

@@ -315,7 +315,7 @@ struct Placed {
     last: bool,
 }
 fn wallpaper(id: usize) -> bool {
-    (300..=302).contains(&id)
+    appearance::wallpaper(id).is_some()
 }
 impl Placed {
     unsafe fn measure(p: &Pen, item: &Item, y: i32, w: i32, first: bool, last: bool) -> Self {
@@ -485,13 +485,12 @@ impl Layout {
         let w = key.1;
         for (i, r) in items.iter().enumerate() {
             if wallpaper(r.id) {
-                let (x, width) = appearance::bounds(0, w, i as i32);
                 placed.push(Placed {
-                    rect: [x, y, width, appearance::TILE],
+                    rect: appearance::bounds(w, i),
                     ..Default::default()
                 });
                 if i + 1 == appearance::CHOICES.len() {
-                    y += appearance::TILE + 8
+                    y += appearance::cards_height(w) + 8
                 }
                 continue;
             }
@@ -606,7 +605,7 @@ pub(super) unsafe fn draw(p: &Pen, a: &App) {
     let rect = g.rect(x, START, w, g.h - START - 10);
     IntersectClipRect(p.dc, rect.left, rect.top, rect.right, rect.bottom);
     let origin = START - offset;
-    if tab == LOOK && offset < appearance::TILE {
+    if tab == LOOK && offset < appearance::cards_height(w) {
         appearance::draw(p, x, origin, w, a.preferences.get(), hot);
     }
     for (r, pos) in page.items.iter().zip(&page.placed) {

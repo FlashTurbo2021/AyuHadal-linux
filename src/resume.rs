@@ -218,6 +218,7 @@ impl Resume {
         use unicode_segmentation::UnicodeSegmentation;
         if text.trim().is_empty(){return if files>0{format!("Черновик: вложений {files}")}else{"Черновик".into()}}
         if crate::preview_privacy::sensitive(chat,me,text){return "Черновик: код скрыт".into()}
+        if crate::rich_message::active(fmt) {return "Черновик статьи".into()}
         let display=if crate::rich_semantics::has_spoiler(fmt){crate::rich_semantics::masked(text,fmt)}else{text.to_owned()};
         let mut out=String::from("Черновик: ");let mut space=false;let mut clusters=0;
         for g in display.graphemes(true){if g.chars().all(|c|c.is_whitespace()||c.is_control()){space=true;continue}if clusters>=64{out.push('…');break}if space&&clusters>0{out.push(' ')}space=false;for ch in g.chars().filter(|c|!c.is_control()&&!matches!(*c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){out.push(ch);}clusters+=1;}

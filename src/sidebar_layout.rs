@@ -44,7 +44,7 @@ pub fn search_clear(g: Geo) -> [i32; 4] {
     [g.side - 8 - w, SEARCH_Y, w, SEARCH_H]
 }
 pub fn search_field(g: Geo) -> [i32; 4] {
-    let x = RAIL + 38;
+    let x = RAIL + 40;
     let h = if text_scale() >= 125 { 26 } else { 22 };
     [x, SEARCH_Y + (SEARCH_H - h) / 2, (search_clear(g)[0] - x - 2).max(24), h]
 }
@@ -98,7 +98,9 @@ pub fn filter_all() -> [i32; 4] {
     [RAIL + 8, FILTER_Y, 46, FILTER_H]
 }
 pub fn filter_unread(g: Geo) -> [i32; 4] {
-    [RAIL + 58, FILTER_Y, (g.side - RAIL - 66).max(1), FILTER_H]
+    // Keep the filters together when the sidebar is dragged wide.
+    let limit = (154 * i32::from(text_scale()) + 99) / 100;
+    [RAIL + 58, FILTER_Y, (g.side - RAIL - 66).clamp(1, limit), FILTER_H]
 }
 pub fn archive(g: Geo) -> [i32; 4] {
     [RAIL + 6, ARCHIVE_Y, g.side - RAIL - 12, ARCHIVE_H]
@@ -178,15 +180,26 @@ pub(crate) fn find_top(f: &crate::find::Search) -> i32 {
         96
     }
 }
+pub(crate) struct FindLines {
+    pub title: i32,
+    pub line: i32,
+    pub separate_date: bool,
+}
+pub(crate) fn find_lines(g: Geo) -> FindLines {
+    let large = text_scale() >= 125;
+    FindLines {
+        title: if large { 24 } else { 22 },
+        line: if large { 22 } else { 19 },
+        separate_date: g.side - RAIL < if large { 286 } else { 242 },
+    }
+}
 pub(crate) fn find_row_height(g: Geo, f: &crate::find::Search) -> i32 {
     if !f.has_context() {
         return crate::model::chat_row_height();
     }
-    let compact = crate::visual_system::compact_density();
-    let large = text_scale() >= 125;
-    let two = g.side - RAIL >= if large { 286 } else { 242 };
-    let line = if large { 22 } else { 19 };
-    (if two { 3 } else { 4 }) * line + if compact { 4 } else { 10 }
+    let rows = find_lines(g);
+    let padding = if crate::visual_system::compact_density() { 4 } else { 8 };
+    rows.title + rows.line * (2 + i32::from(rows.separate_date)) + padding
 }
 pub(crate) fn find_hit(g: Geo, f: &crate::find::Search, x: i32, y: i32) -> Option<FindHit> {
     if !f.active || !(RAIL..g.side).contains(&x) || y >= g.h {
@@ -210,13 +223,15 @@ pub(crate) fn find_hit(g: Geo, f: &crate::find::Search, x: i32, y: i32) -> Optio
 pub(crate) struct HeaderButtons {
     pub topic: Option<[i32; 4]>,
     pub menu: Option<[i32; 4]>,
+    pub search: Option<[i32; 4]>,
+    pub info: Option<[i32; 4]>,
     pub history: Option<[i32; 4]>,
     pub filter: Option<[i32; 4]>,
     pub transfer: [i32; 4],
 }
 
 impl HeaderButtons {
-    fn new(g: Geo, call: bool, forum: bool, menu: bool, history: bool, filter: bool) -> Self {
+    pub(super) fn new(g: Geo, call: bool, forum: bool, menu: bool, history: bool, filter: bool) -> Self {
         let topic = (!call && forum).then(|| {
             let width = if g.w - g.side < 520 { 72 } else { 96 };
             [g.w - 12 - width, 10, width, 36]
@@ -234,6 +249,8 @@ impl HeaderButtons {
         Self {
             topic,
             menu: (!call && menu).then(&mut button),
+            search: None,
+            info: None,
             history: history.then(&mut button),
             filter: filter.then(&mut button),
             transfer: button(),
@@ -252,14 +269,16 @@ impl App {
         let forum = selected.is_some_and(|c| {
             c.forum.scope.is_some() || (!m.bot && m.ready && m.is_forum(m.active))
         });
+        let g = self.geo.get();
+        let call = self.call_control_visible();
+        let active = m.ready && !m.demo && !m.stream && m.current_id().is_some();
         HeaderButtons::new(
-            self.geo.get(),
-            self.call_control_visible(),
-            forum,
-            selected.is_some() && m.ready && !m.demo && !m.bot,
-            self.history_header_available(m),
+            g, call, forum, active && !m.bot,
+            self.history_header_available(m)
+                && !(forum && !call && self.nav_can_back() && !self.nav_seek_active()
+                    && selected.and_then(|c|c.forum.scope.as_ref()).is_some_and(|s|s.discussion())),
             self.reading_filter_button(m),
-        )
+        ).with_commands(g, active && !call, active && !m.bot)
     }
 
     pub(crate) fn header_content_end(&self, m: &Model) -> i32 {
@@ -267,45 +286,46 @@ impl App {
     }
 }
 
-/// The same title bounds are used for both ellipsis and hover detection.
-/// Drop the timestamp before shrinking the avatar or the title margin.
+/// Two distinct baselines. An unread counter consumes only preview space,
+/// so a three-digit value never shifts the title or the avatar.
 #[derive(Clone, Copy, Debug)]
 pub struct ChatLayout {
     pub avatar: [i32; 3],
     pub title: [i32; 4],
+    pub preview: [i32; 4],
     pub time: Option<[i32; 4]>,
     pub right: i32,
 }
-pub fn chat_layout(g: Geo, y: i32, height: i32, forum: bool, has_time: bool) -> ChatLayout {
+pub fn chat_layout(g: Geo, y: i32, height: i32, has_time: bool) -> ChatLayout {
     let w = g.side - RAIL;
-    let (pad, diameter, gap) = if w < 212 {
+    let (pad, diameter, gap): (i32, i32, i32) = if w < 212 {
         (12, 32, 8)
     } else if w < 268 {
         (12, 36, 8)
     } else {
-        (12, 40, 10)
+        (14, 42, 10)
     };
-    let diameter = diameter.min(height - 10);
+    let diameter = diameter.min(height - 8).min(crate::model::chat_row_height() - 8);
     let x = RAIL + pad + diameter + gap;
     let right = g.side - pad;
     let scale = i32::from(text_scale());
-    let tw = (40 * scale + 99) / 100 + 4;
-    let ty = y + if forum && height >= 56 { 1 } else { (height - 46) / 2 };
-    let title_h = if forum && (56..60).contains(&height) { 20 } else { 24 };
-    let time = (has_time && right - x - tw - 8 >= 132 * scale / 100).then_some([right - tw, ty, tw, title_h]);
+    let tw = (35 * scale + 99) / 100 + 2;
+    let (title_h, preview_h) = if scale >= 125 { (24, 22) } else { (22, 20) };
+    let ty = y + (height - title_h - preview_h) / 2;
+    let time = (has_time && right - x - tw - 8 >= 112).then_some([right - tw, ty, tw, title_h]);
     let end = time.map_or(right, |r| r[0] - 8);
     ChatLayout {
         avatar: [RAIL + pad, y + (height - diameter) / 2, diameter],
         title: [x, ty, (end - x).max(1), title_h],
+        preview: [x, ty + title_h, right - x, preview_h],
         time,
         right,
     }
 }
 
-pub(crate) fn no_preview(m: &Model, i: usize, forum: bool) -> bool {
+pub(crate) fn no_preview(m: &Model, i: usize) -> bool {
     let c = &m.chats[i];
     !m.stream
-        && !forum
         && !c.events.any()
         && c.tag.is_empty()
         && c.real.as_ref().is_some_and(|d| d.preview.is_empty())
@@ -326,6 +346,20 @@ pub fn chat_label(m: &Model, i: usize) -> String {
     }
     let c = &m.chats[i];
     let mut label = c.name.clone();
+    if let Some(d) = &c.real {
+        match d.kind.as_str() {
+            "group" => label.push_str(" · группа"),
+            "channel" => label.push_str(" · канал"),
+            "private" if m.bot_users.contains(&c.peer_user) => label.push_str(" · бот"),
+            _ => {}
+        }
+        if m.verified_chat(d.id) {
+            label.push_str(" · подтверждено");
+        }
+        if c.positions.pinned(m.folders.active) {
+            label.push_str(" · закреплён");
+        }
+    }
     let time = chat_time(m, i);
     if !time.is_empty() {
         label.push_str(" · ");
@@ -361,7 +395,7 @@ pub fn account_label(a: &App, m: &Model) -> String {
     };
     title.push_str("\nTelegram · ");
     title.push_str(a.account_ui.connection());
-    title.push_str(if m.current_id().is_some_and(|id| a.invisible(id)) {
+    title.push_str(if m.current_id().is_some_and(|id| a.reading_hidden(m,id)) {
         "\nНе помечать прочитанным"
     } else {
         "\nОбычное чтение"
@@ -402,6 +436,9 @@ pub(crate) unsafe fn detail(a: &App, x: i32, y: i32, key: Option<&str>) -> Optio
         return None;
     }
     if x >= g.side {
+        if let Some((cmd, [x, ..])) = a.header_command(x, y) {
+            return Some(([x, crate::model::HEAD], cmd.label(a)));
+        }
         if m.selected().is_some()
             && (0..crate::model::HEAD).contains(&y)
             && x < a.header_content_end(&m)
@@ -435,10 +472,10 @@ pub(crate) unsafe fn detail(a: &App, x: i32, y: i32, key: Option<&str>) -> Optio
         let item = m.find.rows.get(m.find.first + row)?;
         return Some(([RAIL + 8, top + (row as i32 + 1) * find_row_height(g, &m.find)], item.accessible_name(&m)));
     }
-    if y < TOP {
-        return None;
-    }
     if a.nav.open.get() {
+        if y < TOP {
+            return None;
+        }
         let h = crate::navigation::topic_row_height();
         if key.is_some_and(|k| !k.starts_with("topic:")) {
             return None;
@@ -463,9 +500,13 @@ pub(crate) unsafe fn detail(a: &App, x: i32, y: i32, key: Option<&str>) -> Optio
         }
         return Some(([RAIL + 12, TOP + (index as i32 + 1) * h], label));
     }
-    if empty_query(&m) && (TOP..TOP + 96).contains(&y) {
+    let top = m.chat_list_top();
+    if y < top {
+        return None;
+    }
+    if empty_query(&m) && (top..top + 96).contains(&y) {
         let label = format!("В папке «{}» нет совпадений.\nПоиск в Telegram", m.folders.title());
-        return Some(([RAIL + 8, TOP + 96], label));
+        return Some(([RAIL + 8, top + 96], label));
     }
     if key.is_some_and(|k| !k.starts_with("chat:")) {
         return None;
@@ -478,39 +519,31 @@ pub(crate) unsafe fn detail(a: &App, x: i32, y: i32, key: Option<&str>) -> Optio
         return None;
     }
     let h = chat_row_height();
-    let row = (y - TOP) / h;
+    let row = (y - top) / h;
     let i = m.filtered().nth(m.first + row as usize)?;
     let time = chat_time(&m, i);
-    let forum = m.sidebar_topic_previews(i).iter().any(Option::is_some);
-    let mut layout = chat_layout(g, TOP + row * h, h, forum, !time.is_empty());
+    let mut layout = chat_layout(g, top + row * h, h, !time.is_empty());
     if key.is_none() {
         if !(layout.title[0]..layout.right).contains(&x) {
             return None;
         }
-        let single = no_preview(&m, i, forum)
-            && a.contact_draft(&m, i).is_none()
-            && m.chats[i].real.as_ref().is_some_and(|d| !a.resume.borrow().draft_sync.has_conflict(d.id));
-        if !single && !contains(layout.title, x, y) {
+        if !no_preview(&m, i) && !contains(layout.title, x, y) {
             return None;
         }
-        let measure = g.side - RAIL >= 212 && (time.is_empty() || layout.time.is_some());
-        if single || measure {
-            let dc = GetDC(a.hwnd);
-            if dc.is_null() {
-                return None;
-            }
-            let fonts = a.fonts.borrow();
-            let p = Pen { dc, g, fonts: &fonts, underlay: None };
-            if single {
-                layout.title = crate::view::empty_chat_title(&p, &m.chats[i], layout.title, TOP + row * h, h)
-            }
-            let [_, _, tw, th] = layout.title;
-            let name = &m.chats[i].name;
-            let clipped = !measure || name.encode_utf16().nth(96).is_some() || p.label_width(name, NAME, th) > tw;
-            ReleaseDC(a.hwnd, dc);
-            if !clipped || !contains(layout.title, x, y) {
-                return None;
-            }
+        let dc = GetDC(a.hwnd);
+        if dc.is_null() {
+            return None;
+        }
+        let fonts = a.fonts.borrow();
+        let p = Pen { dc, g, fonts: &fonts, underlay: None };
+        let title = crate::view::chat_title(&p, a, &m, i, layout);
+        layout.title = title.bounds;
+        let name = &m.chats[i].name;
+        let clipped = title.time_hidden || name.encode_utf16().nth(96).is_some()
+            || p.label_width(name, NAME, title.bounds[3]) > title.name_width;
+        ReleaseDC(a.hwnd, dc);
+        if !clipped || !contains(layout.title, x, y) {
+            return None;
         }
     }
     let [tx, ty, _, th] = layout.title;
@@ -529,7 +562,7 @@ pub fn footer_height(m: &Model) -> i32 {
         + if m.query.is_empty() || empty_query(m) { 0 } else { 34 }
 }
 pub fn footer_primary(g: Geo, m: &Model) -> [i32; 4] {
-    let top = if empty_query(m) { crate::model::TOP + 102 } else { m.more_y(g.h) };
+    let top = if empty_query(m) { m.chat_list_top() + 102 } else { m.more_y(g.h) };
     [RAIL, top, g.side - RAIL, if m.folders.load_state().failed() { 80 } else { 40 }]
 }
 pub fn global_search(g: Geo, m: &Model) -> Option<[i32; 4]> {
@@ -537,7 +570,7 @@ pub fn global_search(g: Geo, m: &Model) -> Option<[i32; 4]> {
         return None;
     }
     if empty_query(m) {
-        Some([RAIL + 8, crate::model::TOP + 60, g.side - RAIL - 16, 36])
+        Some([RAIL + 8, m.chat_list_top() + 60, g.side - RAIL - 16, 36])
     } else {
         (m.more_y(g.h) < g.h).then_some([RAIL, g.h - 34, g.side - RAIL, 34])
     }
@@ -744,8 +777,11 @@ mod tests {
                         assert!(short_search(g, false) && short_search(g, true));
                     }
                     for row_h in [46, 52, 56, 62] {
-                        let r = chat_layout(g, 144, row_h, true, true);
+                        let r = chat_layout(g, 144, row_h, true);
                         assert!(r.title[2] >= 112);
+                        assert_eq!(r.title[0], r.preview[0]);
+                        assert_eq!(r.title[1] + r.title[3], r.preview[1]);
+                        assert!(r.title[1] >= 144 && r.preview[1] + r.preview[3] <= 144 + row_h);
                         assert!(r.title[0] >= r.avatar[0] + r.avatar[2] + 8);
                         if let Some(time) = r.time {
                             assert!(r.title[0] + r.title[2] <= time[0] - 8);
@@ -759,6 +795,23 @@ mod tests {
             }
         }
         crate::visual_system::set_text_scale(100);
+    }
+
+    #[test]
+    fn chat_list_origin_follows_archive_availability() {
+        let demo = Model::new();
+        let mut bot = Model::login("Тест", true, 0);
+        bot.ready = true;
+        let mut personal = Model::login("Тест", false, 0);
+        personal.ready = true;
+        for m in [&demo, &bot] {
+            assert!(m.chat_list_top() > FILTER_Y + FILTER_H);
+            assert!(m.chat_list_top() + 46 <= crate::model::TOP);
+        }
+        assert_eq!(personal.chat_list_top(), crate::model::TOP);
+        assert!(personal.chat_list_top() > ARCHIVE_Y + ARCHIVE_H);
+        personal.folders.active = -1;
+        assert_eq!(personal.chat_list_top(), crate::model::TOP);
     }
 
     #[test]

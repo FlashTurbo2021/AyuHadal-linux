@@ -103,6 +103,18 @@ impl Layout {
         Glyphs { layout, effects:&self.effects, concealed:&self.concealed_effects, color, bg, color_font:self.color_font }
     }
     pub fn disable_raster_cache(&mut self){self.cacheable=false;}
+    /// Last whole line that fits a shortened article paragraph, in pixels.
+    pub(crate) unsafe fn complete_lines(&self, limit: i32) -> i32 {
+        if limit >= self.height { return self.height }
+        let Some(layout) = &self.native else { return 0 };
+        let mut hit = DWRITE_HIT_TEST_METRICS::default();
+        let (mut trailing, mut inside) = (Default::default(), Default::default());
+        if limit <= 0 || layout.HitTestPoint(0., limit as f32 - 0.5,
+            &mut trailing, &mut inside, &mut hit).is_err() { return 0 }
+        let bottom = (hit.top + hit.height).ceil() as i32;
+        if bottom <= limit { bottom } else { (hit.top.floor() as i32).clamp(0,limit) }
+    }
+
     /// Ask DirectWrite for the visual rightmost cluster on the last line.
     /// A logical end position can be somewhere in the middle of a bidi line.
     /// Query only a measured, wrapped row with a potentially crowded footer.

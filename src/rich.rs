@@ -124,7 +124,7 @@ impl App {
         if self.markdown_available() {
             rows.push(row(31,if article{"Открыть статью · Markdown…"}else{"Статья · Markdown…"},true));
         }
-        if article&&self.ui.borrow().edit.is_none()&&!self.ui.borrow().format[crate::rich_message::KEEP].is_array(){
+        if article&&self.ui.borrow().edit.is_none()&&!self.ui.borrow().format[crate::rich_message::KEEP].is_array()&&!crate::article_media_data::attached(&self.ui.borrow().format){
             rows.push(row(32,"Вернуть обычный текст",true));
         }
         let quick=if selected&&!article{

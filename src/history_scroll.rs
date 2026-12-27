@@ -153,7 +153,7 @@ impl App{
     #[cfg(test)] pub fn history_scroll_dragging(&self)->bool{self.nav.scroll.borrow().drag.is_some()}
     #[cfg(test)] pub fn history_test_thumb(&self)->(i32,i32){self.nav.scroll.borrow().track_range().thumb(THUMB_MIN)}
     pub fn history_retry_rect(&self,m:&Model)->Option<[i32;4]>{let c=m.selected()?;if c.retry.is_none()||c.loading{return None}let g=self.geo.get();let top=HEAD+self.pinned_height(m)+self.chat_tabs_height(m)+self.reading_filter_height(m);Some(crate::composer_geometry::retry_rect(g.w,g.side,top))}
-    pub fn history_header_available(&self,m:&Model)->bool{let Some(c)=m.selected()else{return false};let g=self.geo.get();g.w-g.side>=365&&(self.nav_seek_active()||self.nav_can_back()||self.nav_can_forward()||crate::navigation::unread_boundary(c).is_some_and(|(_,n)|n>0)||c.newer||self.scroll.get()>12||self.history_leave_position(m).is_some())}
+    pub fn history_header_available(&self,m:&Model)->bool{let Some(c)=m.selected()else{return false};let g=self.geo.get();g.w-g.side>=365&&(self.nav_seek_active()||self.nav_can_back()||self.nav_can_forward()||crate::navigation::unread_boundary(m).is_some_and(|(_,n)|n>0)||c.newer||self.scroll.get()>12||self.history_leave_position(m).is_some())}
     pub fn history_header_hit(&self,m:&Model,x:i32,y:i32)->bool{
         (10..46).contains(&y) && self.header_buttons(m).history.is_some_and(|rect|contains(rect,x,y))
     }

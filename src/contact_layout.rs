@@ -216,14 +216,9 @@ impl App {
             }
             _ => {
                 let rows = self.contact_rows(m, s);
-                let skip = profile_skip(page);
-                let total = rows.len().saturating_sub(skip);
+                let total = rows.len();
                 let first = viewport(total);
-                (
-                    total,
-                    first,
-                    rows.into_iter().skip(skip + first).take(visible).collect(),
-                )
+                (total, first, rows.into_iter().skip(first).take(visible).collect())
             }
         };
         ContactWindow {
@@ -316,28 +311,31 @@ impl App {
                 .clamp((row + 1).saturating_sub(layout.visible), row);
             return Some(format!("{prefix}media:{j}"));
         }
-        if let Some(key) = local.strip_prefix("channel:") {
-            if !is_channel_profile(&s) {
-                return None;
-            }
-            let panel = ChannelPanel::new(g, &s, &self.fonts.borrow());
+        let section = if is_channel_profile(&s) { "channel:" } else { "card:" };
+        if let Some(key) = local.strip_prefix(section) {
+            let m = self.model.borrow();
+            let fonts = self.fonts.borrow();
+            let panel = self.contact_card(g, &m, &s, &fonts)?;
             let i = panel.items.iter().position(|v| v.key == key)?;
-            let id = |name: &str| format!("{prefix}channel:{name}");
+            let id = |name: &str| format!("{prefix}{section}{name}");
             if i < panel.tiles {
-                if matches!(vk, VK_UP | VK_DOWN) && panel.columns < panel.tiles {
+                if matches!(vk, VK_UP | VK_DOWN) {
                     let j = if back {
                         i.checked_sub(panel.columns)?
                     } else {
                         (i + panel.columns).min(panel.tiles)
                     };
-                    return panel.items.get(j).map(|v| id(v.key));
+                    return panel.items[j..]
+                        .iter()
+                        .find(|v| !matches!(v.row.action, Action::None))
+                        .map(|v| id(v.key));
                 }
                 return None;
             }
             if matches!(vk, VK_LEFT | VK_RIGHT) {
                 return None;
             }
-            let actionable = |v: &ChannelItem| !matches!(v.row.action, Action::None);
+            let actionable = |v: &ProfileItem| !matches!(v.row.action, Action::None);
             if !page {
                 if back && panel.items[panel.tiles..i].iter().any(actionable) {
                     return None;
@@ -359,7 +357,7 @@ impl App {
                     break;
                 }
                 s.scroll = next;
-                let layout = ChannelPanel::new(g, &s, &self.fonts.borrow());
+                let layout = self.contact_card(g, &m, &s, &fonts)?;
                 let list = &layout.items[layout.tiles..];
                 let candidate = if back {
                     list.iter().find(|r| actionable(r))
@@ -483,25 +481,19 @@ impl App {
             };
             if named {
                 let d = if h > 42 { 34 } else { 32 };
-                p.pill(
-                    x + 10,
-                    y + (h - d) / 2,
-                    d,
-                    d,
-                    d / 2,
-                    t.picked,
-                    if hot { t.hover } else { t.field },
-                );
-                p.text(
-                    x + 10,
-                    y + (h - d) / 2,
-                    d,
-                    d,
-                    &live::initials(&r.name),
-                    BOLD,
-                    t.accent,
-                    DT_CENTER,
-                );
+                let pic = [x + 10, y + (h - d) / 2, d, d];
+                let photo = match r.action {
+                    Action::User(id) => m.user_photos.get(&id),
+                    Action::ChatIdentity(id) => m.ids.get(&id).and_then(|&i| m.chats.get(i)).and_then(|c| c.photo.as_ref()),
+                    _ => None,
+                };
+                if !self.preferences.get().effective_avatars()
+                    || !photo.is_some_and(|file| self.avatar_preview(p, file, pic))
+                {
+                    p.pill(pic[0], pic[1], d, d, d / 2, t.picked, if hot { t.hover } else { t.field });
+                    let font = if visual_system::text_scale() > 110 { SMALL } else { BOLD };
+                    p.text(pic[0], pic[1], d, d, &live::initials(&r.name), font, t.accent, DT_CENTER);
+                }
             } else if !matches!(r.action, Action::None)
                 && !self.extra_row_icon(p, s, r, [x + 10, y + (h - 32) / 2, 32, 32])
             {

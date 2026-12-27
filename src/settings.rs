@@ -211,8 +211,13 @@ impl App {
             }
             LOOK => {
                 let s=self.preferences.get();
-                for (kind,label) in appearance::CHOICES {
-                    rows.push(row(300+kind as usize,"",label,"Фон переписки"));
+                for (id,kind,label) in appearance::CHOICES {
+                    let detail = match kind {
+                        wall::DEPTH => "Обои для переписки без анимации",
+                        0 => "Однотонный фон переписки",
+                        _ => "Обои для переписки с анимацией",
+                    };
+                    rows.push(row(id,"",label,detail));
                 }
                 let mut motion=row(303,"\u{e768}","Анимация",appearance::motion_detail(s));
                 motion.checked=Some(s.motion);
@@ -661,7 +666,7 @@ impl App {
                 }
             }
             430..=434 | 436 => self.settings_select_value(id),
-            300..=303 | 435 | 448 | 460 | 401 | 402 | 405 | 416 | 417 | 780 => {
+            300..=304 | 435 | 448 | 460 | 401 | 402 | 405 | 416 | 417 | 780 => {
                 let mut s = self.preferences.get();
                 match id {
                     303 => s.motion = !s.motion,
@@ -673,7 +678,10 @@ impl App {
                     416=>s.minimize_to_tray=!s.minimize_to_tray,417=>s.close_to_tray=!s.close_to_tray,
                     401 => s.avatars = !s.avatars,
                     402 => s.thumbnails = !s.thumbnails,
-                    _ => s.wallpaper = (id - 300) as u8,
+                    _ => {
+                        let Some(kind) = appearance::wallpaper(id) else { return };
+                        s.wallpaper = kind;
+                    }
                 }
                 if s==self.preferences.get(){return}
                 if let Err(e) = profiles::save_settings(s) {
@@ -761,8 +769,8 @@ impl App {
         }
         let page=self.settings_layout(true);
         for (item,rect) in page.visible(g,page.offset(self)) {
-            let selected=if (300..=302).contains(&item.id){
-                self.preferences.get().wallpaper as usize==item.id-300
+            let selected=if let Some(kind)=appearance::wallpaper(item.id){
+                self.preferences.get().wallpaper==kind
             }else{item.checked.unwrap_or(false)};
             let mut label=format!("{} · {}",item.label,item.detail);
             if let Some(on)=item.checked {label.push_str(if on {" · включено"} else {" · выключено"});}

@@ -53,8 +53,20 @@ impl App{
         if !valid{if k.topic>0{let nonce=next_token();self.resume.borrow_mut().tab_pending=Some((nonce,k));if !self.send(json!({"@type":"getForumTopic","chat_id":k.chat,"forum_topic_id":k.topic,"@extra":{"op":"chat_tab_topic","token":nonce}})){self.resume.borrow_mut().tab_pending=None;self.alert("Не удалось запросить тему.");}}else{self.alert("Ветка недоступна.");}return false}
         self.resume.borrow_mut().tab_pending=None;
         if current(&self.model.borrow())==Some(k){self.redraw();return true}
+        if self.resume.borrow().dev_archive.policy.access_revoked(k.chat) {
+            let post = self.model.borrow().group_state.scopes.get(&k.topic)
+                .is_some_and(|s| s.discussion());
+            self.alert(if post {
+                "Открой комментарии заново из публикации в канале."
+            } else {
+                "Нет доступа к этому чату."
+            });
+            return false;
+        }
         self.reading_filter_leave_for_tab();
-        if self.model.borrow().current_id()!=Some(k.chat){self.select(i);}
+        if self.model.borrow().current_id() != Some(k.chat) {
+            self.select_target(i, Some(k.topic));
+        }
         if self.model.borrow().current_id()!=Some(k.chat){return false}
         if self.current_topic()!=k.topic{self.switch_topic(k.topic);}
         let ok=current(&self.model.borrow())==Some(k);self.redraw();ok

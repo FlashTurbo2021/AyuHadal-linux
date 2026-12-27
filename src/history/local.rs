@@ -77,7 +77,7 @@ impl Row {
         self.header - self.names_height()
     }
     pub(super) fn names_height(&self) -> i32 {
-        (i32::from(self.author.is_some()) + i32::from(self.forward_label.is_some())) * NAME_H
+        (i32::from(self.author.is_some()) + i32::from(self.forward_label.is_some())) * name_height()
     }
 }
 

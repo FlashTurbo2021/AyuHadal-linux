@@ -337,7 +337,9 @@ impl Folders {
 // chats that actually belong to an archive or custom folder.
 #[derive(Default)]
 pub struct Positions {
-    other: Vec<(i32, i64)>,
+    main_pinned: bool,
+    // The flag fits the alignment gap in the existing rank entry.
+    other: Vec<(i32, bool, i64)>,
     // TDLib can display a chat in a list that it doesn't belong to (and
     // vice versa). Use membership for editing and positions for sorting.
     membership: Option<Vec<i32>>,
@@ -345,7 +347,12 @@ pub struct Positions {
 
 impl Positions {
     fn order(&self, id: i32) -> i64 {
-        self.other.iter().find(|p| p.0 == id).map_or(0, |p| p.1)
+        self.other.iter().find(|p| p.0 == id).map_or(0, |p| p.2)
+    }
+
+    pub fn pinned(&self, id: i32) -> bool {
+        if id == MAIN { self.main_pinned }
+        else { self.other.iter().any(|p| p.0 == id && p.1) }
     }
 
     pub fn set_membership(&mut self, lists: &Value) {
@@ -368,6 +375,7 @@ impl Positions {
 
     pub fn replace(&mut self, v: &Value) {
         self.other.clear();
+        self.main_pinned = false;
         if let Some(items) = v.as_array() {
             for position in items {
                 self.change(position);
@@ -376,16 +384,17 @@ impl Positions {
     }
 
     pub fn change(&mut self, p: &Value) {
-        let Some(id) = list_id(&p["list"]).filter(|id| *id != MAIN) else {
-            return;
-        };
+        let Some(id) = list_id(&p["list"]) else { return };
         let order = number(&p["order"]);
-        if order <= 0 {
+        let pinned = order > 0 && p["is_pinned"] == true;
+        if id == MAIN {
+            self.main_pinned = pinned;
+        } else if order <= 0 {
             self.other.retain(|p| p.0 != id);
         } else if let Some(old) = self.other.iter_mut().find(|p| p.0 == id) {
-            old.1 = order;
+            *old = (id, pinned, order);
         } else {
-            self.other.push((id, order));
+            self.other.push((id, pinned, order));
         }
     }
 }

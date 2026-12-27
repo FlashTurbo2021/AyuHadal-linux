@@ -48,6 +48,7 @@ fn observe_history(a:&App,m:&Model,c:&Chat,ui:&crate::interaction::State)->u64{
     for (r,day) in &ui.day_hits{targets.push((1,*r,format!("{day:?}")));}
     for (r,kind) in &ui.unread_hits{targets.push((2,*r,format!("{kind:?}")));}
     for (r,id) in &ui.article_hits{targets.push((3,*r,id.to_string()));}
+    for hit in &ui.article_parts {targets.push((18,hit.rect,format!("{}:{}",hit.id,hit.label())));}
     for (r,id) in &ui.speech_hits{targets.push((4,*r,id.to_string()));}
     for (r,chat,id) in &ui.quote_hits{targets.push((5,*r,format!("{chat}:{id}")));}
     for (r,origin) in &ui.origin_hits{targets.push((6,*r,format!("{origin:?}")));}
@@ -97,7 +98,11 @@ unsafe fn nodes(a:&App)->Vec<Node>{nodes_with_detail(a,true)}
 
 #[cfg(test)]
 pub(crate) unsafe fn submit_for_test(a:&App) -> Option<(String,bool)> {
-    nodes(a).into_iter().find(|n|n.key=="send").map(|n|(n.name,n.unavailable))
+    nodes(a).into_iter().find(|n|matches!(n.key.as_str(), "send" | "record-voice")).map(|n|(n.name,n.unavailable))
+}
+#[cfg(test)]
+pub(crate) unsafe fn composer_tool_for_test(a:&App, key:&str) -> Option<(String,[i32;4])> {
+    nodes(a).into_iter().find(|n|n.key == key).map(|n|(n.name,n.rect))
 }
 pub(crate) unsafe fn focused_message(a:&App)->Option<i64>{
     if GetFocus()!=a.hwnd{return None}
@@ -181,20 +186,31 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
         }
     }else{
         add(&mut out,"all","Все чаты",sl::filter_all(),ITEM,!m.only_unread);
-        let unread=m.unread_count();add(&mut out,"unread",format!("Непрочитанные чаты · {unread}"),sl::filter_unread(g),ITEM,m.only_unread);
-        if m.ready&&!m.bot{
+        let unread = if !detail {
+            String::new()
+        } else if m.stream {
+            "Непрочитанные чаты".to_owned()
+        } else {
+            format!("Непрочитанные чаты · {}", m.unread_count())
+        };
+        add(&mut out,"unread",unread,sl::filter_unread(g),ITEM,m.only_unread);
+        if m.chat_list_top() == TOP {
             add(&mut out,"archive",if m.folders.active==-1{"Назад из архива"}else{"Архив"},sl::archive(g),BUTTON,m.folders.active==-1);
         }
         let end = if m.ready && !m.bot && (m.only_unread || !m.query.is_empty() || m.folders.load_state().failed()) {
             m.more_y(g.h)
         } else { g.h };
         for (n,i) in m.filtered().skip(m.first).enumerate() {
-            let y = TOP + n as i32 * crate::model::chat_row_height();
+            let y = m.chat_list_top() + n as i32 * crate::model::chat_row_height();
             if y >= end { break }
             let c = &m.chats[i];
             let rect = sl::chat_rect(g, y, crate::model::chat_row_height().min(end - y));
+            let mut label = if detail { sl::chat_label(&m, i) } else { String::new() };
+            if detail && !m.stream && c.real.as_ref().is_some_and(|d| a.chat_muted(d.id)) {
+                label.push_str(" · без звука");
+            }
             add(&mut out, format!("chat:{}:{:?}:{i}", m.profile, c.real.as_ref().map(|d| d.id)),
-                sl::chat_label(&m, i), rect, ITEM, m.active == i);
+                label, rect, ITEM, m.active == i);
         }
         if m.ready&&!m.bot&&(m.only_unread||!m.query.is_empty()||m.folders.load_state().failed())&&m.more_y(g.h)<g.h{
             add(&mut out, "chats-more", sl::footer_label(&m), sl::footer_primary(g, &m), BUTTON, false);
@@ -211,7 +227,14 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
     if let Some(c)=m.selected(){
         if a.accessible_chat_profile(){add(&mut out,"profile",crate::view::header_label(a,&m),[g.side+8,8,(a.header_content_end(&m)-g.side-8).max(0),HEAD-16],BUTTON,false);}
         let buttons = a.header_buttons(&m);
-        if let Some(rect) = buttons.menu { add(&mut out,"group-menu","Действия чата",rect,BUTTON,false); }
+        for (command, rect) in buttons.commands() {
+            let key = match command {
+                crate::header::Command::Search => "header-search",
+                crate::header::Command::Profile => "header-profile",
+                crate::header::Command::Menu => "group-menu",
+            };
+            add(&mut out, key, command.label(a), rect, BUTTON, false);
+        }
         if let Some(rect) = buttons.topic {
             if c.forum.scope.is_some(){add(&mut out,"scope-back","Назад",rect,BUTTON,false);}
             else {add(&mut out,"topics","Темы",rect,BUTTON,a.nav.open.get());}
@@ -220,9 +243,8 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
         for (key,label,rect,selected) in a.reading_filter_accessible(&m){add(&mut out,key,label,rect,BUTTON,selected);}
         if let Some(rect)=buttons.history{out.push(Node::new("history-nav",if a.nav_can_back(){"Переход по истории; доступен возврат назад"}else if a.nav_can_forward(){"Переход по истории; доступен переход вперёд"}else{"Переход по истории"},rect,BUTTON,false,Action::HistoryNav));}
         if let Some(rect)=a.history_jump_rect(){out.push(Node::new("history-latest","К последнему сообщению",rect,BUTTON,false,Action::HistoryNav));}
-        let pin=a.pin_strip_height(&m);
-        if pin>0{
-            for (id,label,r) in [(0,"Перейти к закреплённому сообщению",[g.side+12,HEAD,g.w-g.side-123,pin]),(1,"Предыдущее закреплённое",[g.w-111,HEAD,34,pin]),(2,"Следующее закреплённое",[g.w-77,HEAD,34,pin]),(3,"Список закреплённых",[g.w-43,HEAD,36,pin])]{add(&mut out,format!("pin:{id}:{:?}",m.current_id()),label,r,BUTTON,false);}
+        for (key, label, rect, selected) in a.pinned_accessible(&m) {
+            add(&mut out, key, label, rect, BUTTON, selected);
         }
         if c.retry.is_some()&&!c.loading{add(&mut out,"retry",crate::history::retry_name(c),crate::composer_geometry::retry_rect(g.w,g.side,HEAD+a.pinned_height(&m)+a.chat_tabs_height(&m)+a.reading_filter_height(&m)),BUTTON,false);}
         if ui.zoom.is_none(){
@@ -265,6 +287,12 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
             }
             for (n,(r,_)) in ui.unread_hits.iter().enumerate(){add(&mut out,format!("unread-jump:{n}:{:?}",m.current_id()),"Перейти к непрочитанному событию",*r,BUTTON,false);}
             if !m.stream {
+                for (i,hit) in ui.article_parts.iter().enumerate().filter(|(_,h)|h.matches(&m)) {
+                    let key=format!("article-part:{i}:{}:{:?}:{}",hit.id,m.current_id(),hit.label());
+                    let mut node=Node::new(key,hit.label(),hit.rect,BUTTON,false,Action::Click);
+                    node.unavailable=!ui.selected.is_empty() || ui.recording.is_some();
+                    out.push(node);
+                }
                 for (n,(rect,id)) in ui.article_hits.iter().enumerate(){
                     let Some(row)=m.row(*id) else {continue};
                     let msg=&row.data;
@@ -302,7 +330,14 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
                         B::Inline(button)=>button.label.clone(),B::PollOption(_,text)=>text.clone(),B::PollSubmit=>"Отправить голос".into(),
                         B::PollReset=>"Отменить голос".into(),B::PollExplanation=>"Пояснение к опросу".into(),B::PollVoters=>"Участники опроса".into(),
                         B::Reaction(r)=>format!("Реакция {r}"),B::ReactionsMore=>"Другие реакции".into(),B::DicePlay=>"Повторить анимацию".into(),
-                    };add(&mut out,format!("social:{n}:{}:{:?}",h.id,m.current_id()),label,h.rect,BUTTON,false);
+                        B::Comments => {
+                            let Some(comments) = m.row(h.id).filter(|r| r.data.has_comments())
+                                .and_then(|r| r.data.comments.as_ref()) else { continue };
+                            crate::history::comment_label(comments.count)
+                        }
+                    };
+                    let key = format!("social:{:?}:{n}:{}:{:?}", std::mem::discriminant(&h.action), h.id, m.current_id());
+                    add(&mut out, key, label, h.rect, BUTTON, false);
                 }
                 for (n,(r,_,_,_)) in ui.spoiler_hits.iter().enumerate(){add(&mut out,format!("spoiler:{n}:{:?}",m.current_id()),"Раскрыть скрытый текст",from_px(g,*r),BUTTON,false);}
                 // Do not count links hidden by spoilers. The only context
@@ -333,6 +368,9 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
         } else if ui.reply.is_some()&&!ui.uploads.is_empty()&&ui.edit.is_none()&&ui.forward.is_empty(){let [r,cr,f,cf]=crate::composer_geometry::combined_bar(left,right,y-48);add(&mut out,"reply-jump","Перейти к цели ответа",r,BUTTON,false);add(&mut out,"reply-close","Отменить ответ, оставить вложения",cr,BUTTON,false);add(&mut out,"files","Настройки вложений",f,BUTTON,false);add(&mut out,"bar-close","Убрать последнее вложение",cf,BUTTON,false);}
         else if ui.bar(){add(&mut out,"bar-close","Закрыть панель ответа или вложений",[right-58,y-48,58,48],BUTTON,false);
             if !ui.uploads.is_empty()&&ui.edit.is_none(){add(&mut out,"files","Настройки вложений",[left+10,y-48,right-left-70,48],BUTTON,false);}
+            else if ui.reply.is_some() && ui.edit.is_none() && ui.forward.is_empty() {
+                add(&mut out, "reply-jump", "Перейти к цели ответа", [left,y-48,right-left-58,48], BUTTON, false);
+            }
         }
         if a.sender_label(&m).is_some(){add(&mut out,"sender","Выбрать отправителя",[left+8,y-if ui.bar(){48}else{0}-26,right-left-16,26],BUTTON,false);}
         if !ui.selected.is_empty(){
@@ -351,14 +389,18 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
                     }
                 }
             }
-            if crate::compose_view::link_control_visible(a,&ui){add(&mut out,"preview",if ui.markdown(){"Открыть редактор статьи Markdown"}else{"Переключить предпросмотр ссылки"},controls.preview,BUTTON,false);}
-            else if a.inline_input_ready(){add(&mut out,"inline","Поиск inline-бота",controls.preview,BUTTON,false);}
-            else if a.reply_keyboard_available(){add(&mut out,"reply-keyboard","Клавиатура бота",controls.preview,BUTTON,false);}
+            for (tool, rect) in crate::compose_view::tools(a, &ui).into_iter().flatten() {
+                add(&mut out, tool.key(), tool.label(), rect, BUTTON, false);
+            }
             add(&mut out,"emoji","Эмодзи и стикеры",controls.emoji,BUTTON,false);
             let status=crate::compose_view::Submit::current(a,&m,&ui);
-            let mut send=Node::new("send",status.label(),controls.send,BUTTON,false,Action::Click);
+            let key = if matches!(status, crate::compose_view::Submit::Voice) { "record-voice" } else { "send" };
+            let mut send=Node::new(key,status.label(),controls.send,BUTTON,false,Action::Click);
             send.unavailable=!status.enabled();
             out.push(send);
+        } else if let Some(rect) = crate::compose_view::channel_notifications(g, &m, &ui) {
+            add(&mut out, format!("channel-notifications:{:?}", m.current_id()),
+                crate::compose_view::NOTIFICATIONS_LABEL, rect, BUTTON, false);
         }
     }else{
         history_epoch(None);
@@ -511,7 +553,7 @@ thread_local! {
 // Use the current child number only after the reorder notification. Emitting
 // these events must not move keyboard focus away from the editor or IME.
 unsafe fn notify_submit(hwnd: HWND, list:&[Node]) {
-    let Some((index,node))=list.iter().enumerate().find(|(_,n)|n.key=="send") else {
+    let Some((index,node))=list.iter().enumerate().find(|(_,n)|matches!(n.key.as_str(), "send" | "record-voice")) else {
         LAST_SUBMIT.with(|s|s.borrow_mut().take());
         return;
     };
@@ -834,7 +876,7 @@ unsafe extern "system" fn hit(p:A,x:i32,y:i32,out:*mut Variant)->i32{
     if out.is_null(){return POINTER}*out=Variant::empty();
     let Some(g)=(*p).geo()else{return DISCONNECTED};
     let mut pt=POINT{x,y};ScreenToClient((*p).hwnd,&mut pt);
-    let (x,y)=if (*p).gallery(){(g.hit_unit(pt.x),g.hit_unit(pt.y))}else{(g.unit(pt.x),g.unit(pt.y))};if x<0||y<0||x>=g.w||y>=g.h{return FALSE}
+    let (x,y)=if (*p).gallery() || (*p).popup {(g.hit_unit(pt.x),g.hit_unit(pt.y))}else{(g.unit(pt.x),g.unit(pt.y))};if x<0||y<0||x>=g.w||y>=g.h{return FALSE}
     let Some(nodes)=(*p).nodes()else{return DISCONNECTED};
     let node=nodes.iter().rev().find(|n|n.contains(x,y));
     if let Some(Node{action:Action::Native(hwnd),..})=node{

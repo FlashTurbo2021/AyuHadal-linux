@@ -12,6 +12,7 @@ pub const CARD_H: i32 = 126;
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 mod data;
+#[path="articles/post_body.rs"] pub(crate) mod post_body;
 #[path="articles/direct_fetch.rs"] mod direct_fetch;
 #[path="articles/webp_anim.rs"] pub(crate) mod webp_anim;
 pub use data::{Preview, preview_options};
@@ -70,7 +71,7 @@ impl Preview {
     const TITLE_TOP: i32 = 2;
     const SUMMARY_GAP: i32 = 3;
     const READ_GAP: i32 = 6;
-    const READ_HEIGHT: i32 = 30; // Shares its centre with the history timestamp.
+    pub(crate) const READ_HEIGHT: i32 = 30; // Shares its centre with the history timestamp.
     pub(crate) fn read_width() -> i32 {
         44 + (52 * i32::from(crate::visual_system::text_scale()) + 99) / 100
     }
@@ -187,7 +188,10 @@ impl Preview {
         if summary_h > 0 {
             Self::card_lines(p, self.rich_summary(), SUB, [x, top, w, summary_h], Some(t.soft));
         }
-        let height = Self::READ_HEIGHT;
+        Self::read_button(p,t,[x,button_y,w,Self::READ_HEIGHT],bg,interactive);
+    }
+
+    unsafe fn read_button(p:&Pen,t:&view::Theme,[x,button_y,w,height]:[i32;4],bg:u32,interactive:bool) {
         if interactive {
             let width = w.min(Self::read_width());
             let (fill, ink) = Self::read_colors(t, bg);
@@ -230,10 +234,13 @@ impl Preview {
 }
 
 impl App {
-    pub(crate) unsafe fn show_markdown_page(&self, page:&Value)->Result<(),String> {
-        let blocks=Page::parse(page);
+    pub(crate) unsafe fn show_markdown_page(&self,page:&Value,session:&crate::article_media::Session,fmt:&Value)->Result<(),String> {
+        let (draft,photos)=session.preview(self,ReaderMode::Preview.owner(self.hwnd),fmt)?;
+        let blocks=Page::parse_draft(page,draft);
         if blocks.is_empty(){return Err("В статье нет блоков для просмотра.".into())}
-        Reader::run(self,blocks,"",true,0,0);
+        let mut reader=Reader::new(self,blocks,"",true,0,0);
+        reader.local_photos=photos;
+        reader.open_reader();
         Ok(())
     }
 
@@ -436,6 +443,47 @@ struct Row{top:i32,h:i32,measure:Measured}
 struct GridCell{layout:Layout,rect:[i32;4],text_x:i32,text_y:i32}
 struct Grid{cells:Vec<GridCell>,width:i32,height:i32,columns:Vec<i32>,pad:i32}
 impl Grid {
+    fn measured(g:Geo,table:&data::Table,columns:Vec<i32>,pad:i32,vertical:i32,
+        mut layout:impl FnMut(usize,&data::TableCell,Kind,i32,f32)->Layout) -> Self {
+        let mut heights=vec![20+2*vertical;table.rows];
+        let mut cells=Vec::with_capacity(table.cells.len());
+        for (i,c) in table.cells.iter().enumerate(){
+            let start=columns[c.col];
+            let w=columns[c.col+c.span_x]-start;
+            let kind=if c.header{Kind::Section(6)}else{Kind::Detail};
+            let size=if table.compact{14.}else{15.};
+            let l=layout(i,c,kind,w-2*pad,size);
+            let h=Reader::logical_height(g,&l)+2*vertical;
+            if c.span_y==1{heights[c.row]=heights[c.row].max(h);}
+            cells.push(GridCell{layout:l,rect:[start,0,w,h],text_x:pad,text_y:vertical});
+        }
+        // Satisfy multi-row rectangular cells after single-row measurements.
+        for (i,c) in table.cells.iter().enumerate().filter(|(_,c)|c.span_y>1){
+            let h:i32=heights[c.row..c.row+c.span_y].iter().sum();
+            if cells[i].rect[3]>h{heights[c.row+c.span_y-1]+=cells[i].rect[3]-h;}
+        }
+        let mut ys=vec![0];
+        for h in heights{ys.push(ys.last().copied().unwrap_or(0)+h);}
+        for (i,c) in table.cells.iter().enumerate(){
+            let cell=&mut cells[i];
+            cell.rect[1]=ys[c.row];cell.rect[3]=ys[c.row+c.span_y]-ys[c.row];
+            let text_w=(cell.layout.width*96+g.dpi-1)/g.dpi;
+            let text_h=Reader::logical_height(g,&cell.layout);
+            cell.text_x=match c.align.as_str(){
+                "pageBlockHorizontalAlignmentCenter"=>(cell.rect[2]-text_w)/2,
+                "pageBlockHorizontalAlignmentRight"=>cell.rect[2]-text_w-pad,
+                "pageBlockHorizontalAlignmentLeft"=>pad,
+                _ if c.rich.rtl=>cell.rect[2]-text_w-pad,_=>pad,
+            }.max(pad);
+            cell.text_y=match c.valign.as_str(){
+                "pageBlockVerticalAlignmentMiddle"=>(cell.rect[3]-text_h)/2,
+                "pageBlockVerticalAlignmentBottom"=>cell.rect[3]-text_h-vertical,
+                _=>vertical,
+            }.max(vertical);
+        }
+        Grid{cells,width:columns.last().copied().unwrap_or(0),height:*ys.last().unwrap_or(&0),columns,pad}
+    }
+
     // Natural widths for short labels, with a reading floor for long prose.
     // Spread integer remainders across the grid. A fitting grid must end at
     // the exact viewport edge, including at fractional DPI.
@@ -466,6 +514,10 @@ impl Grid {
         widths
     }
 }
+fn article_date(timestamp:i64)->String {
+    live::day(timestamp).map(|(yy,m,d)|format!("{d:02}.{m:02}.{yy} · {}",live::time(timestamp))).unwrap_or_default()
+}
+
 fn reader_tint(base:u32,overlay:u32,percent:u32)->u32{
     use crate::visual_system::{fixed_rgb,high_contrast,resolve};
     if high_contrast(){return base}
@@ -485,6 +537,8 @@ struct Target{r:RECT,action:Click}
 
 struct Reader<'a> {
     app: &'a App,
+    local_photos:crate::article_media::Locks,
+    local_pixels:RefCell<crate::pictures::Cache>,
     mode:ReaderMode,
     owner:HWND,
     blocks: Vec<Block>,
@@ -534,14 +588,18 @@ impl<'a> Reader<'a> {
         let protected=protected||mode==ReaderMode::Preview;
         let revision=if mode==ReaderMode::Preview{0}else{app.transfer_revision(chat,message)};
         let (model_profile,me)={let m=app.model.borrow();(m.profile.clone(),m.me)};
-        Self {app,mode,owner,blocks,url,protected,profile:app.profile().map(|p|p.id),model_profile,me,chat,message,revision,
+        Self {app,local_photos:Default::default(),local_pixels:Default::default(),mode,owner,blocks,url,protected,profile:app.profile().map(|p|p.id),model_profile,me,chat,message,revision,
             returns:Default::default(),rows:RefCell::new(Vec::new()),offset:Cell::new(0),total:Cell::new(0),
             size:Cell::new((0,0,0)),dirty:Cell::new(true),fonts:RefCell::new(None),result:RefCell::new(None),waiting:Cell::new(false),
             open:RefCell::new(open),disclosed:Default::default(),photos:Default::default(),slides:Default::default(),pending_map:Cell::new(None),
             direct_job:Default::default(),pans:Default::default(),targets:Default::default(),focus:Cell::new(None),jump:Cell::new(None)}
     }
     unsafe fn run(app: &'a App, blocks: Vec<Block>, url: &'a str, protected: bool,chat:i64,message:i64) -> Option<String> {
-        let reader=Self::new(app,blocks,url,protected,chat,message);
+        Self::new(app,blocks,url,protected,chat,message).open_reader()
+    }
+    unsafe fn open_reader(self)->Option<String>{
+        let reader=self;
+        let app=reader.app;
         let (mode,owner)=(reader.mode,reader.owner);
         if !reader.valid(){return None}
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_VSCROLL;
@@ -645,43 +703,9 @@ impl<'a> Reader<'a> {
             SelectObject(dc,previous);
         }
         let columns=Grid::columns(&natural,width,table.compact,scale);
-        let mut heights=vec![20+2*vertical;table.rows];
-        let mut cells=Vec::with_capacity(table.cells.len());
-        for (i,c) in table.cells.iter().enumerate(){
-            let start=columns[c.col];
-            let w=columns[c.col+c.span_x]-start;
-            let kind=if c.header{Kind::Section(6)}else{Kind::Detail};
-            let size=if table.compact{14.}else{15.};
-            let l=self.rich_sized(dc,g,&c.rich,kind,w-2*pad,(index,i),size);
-            let h=Self::logical_height(g,&l)+2*vertical;
-            if c.span_y==1{heights[c.row]=heights[c.row].max(h);}
-            cells.push(GridCell{layout:l,rect:[start,0,w,h],text_x:pad,text_y:vertical});
-        }
-        // Satisfy multi-row rectangular cells after single-row measurements.
-        for (i,c) in table.cells.iter().enumerate().filter(|(_,c)|c.span_y>1){
-            let h:i32=heights[c.row..c.row+c.span_y].iter().sum();
-            if cells[i].rect[3]>h{heights[c.row+c.span_y-1]+=cells[i].rect[3]-h;}
-        }
-        let mut ys=vec![0];
-        for h in heights{ys.push(ys.last().copied().unwrap_or(0)+h);}
-        for (i,c) in table.cells.iter().enumerate(){
-            let cell=&mut cells[i];
-            cell.rect[1]=ys[c.row];cell.rect[3]=ys[c.row+c.span_y]-ys[c.row];
-            let text_w=(cell.layout.width*96+g.dpi-1)/g.dpi;
-            let text_h=Self::logical_height(g,&cell.layout);
-            cell.text_x=match c.align.as_str(){
-                "pageBlockHorizontalAlignmentCenter"=>(cell.rect[2]-text_w)/2,
-                "pageBlockHorizontalAlignmentRight"=>cell.rect[2]-text_w-pad,
-                "pageBlockHorizontalAlignmentLeft"=>pad,
-                _ if c.rich.rtl=>cell.rect[2]-text_w-pad,_=>pad,
-            }.max(pad);
-            cell.text_y=match c.valign.as_str(){
-                "pageBlockVerticalAlignmentMiddle"=>(cell.rect[3]-text_h)/2,
-                "pageBlockVerticalAlignmentBottom"=>cell.rect[3]-text_h-vertical,
-                _=>vertical,
-            }.max(vertical);
-        }
-        Grid{cells,width:columns.last().copied().unwrap_or(0),height:*ys.last().unwrap_or(&0),columns,pad}
+        Grid::measured(g,table,columns,pad,vertical,|i,c,kind,w,size| {
+            self.rich_sized(dc,g,&c.rich,kind,w,(index,i),size)
+        })
     }
     unsafe fn layout(&self,hwnd: HWND,dc:HDC,g:Geo) {
         let size=(g.w,g.dpi,crate::visual_system::text_scale());
@@ -708,7 +732,8 @@ impl<'a> Reader<'a> {
             let (h,measure)=match b {
                 Block::Media{visual,..}=>{
                     let item=&visual.item;
-                    let h=if self.protected||matches!(item.kind,crate::reader_media_data::Kind::Audio|crate::reader_media_data::Kind::Voice|crate::reader_media_data::Kind::Document){72}
+                    let local=self.mode==ReaderMode::Preview && self.local_photos.contains_key(&item.file.path);
+                    let h=if self.protected && !local||matches!(item.kind,crate::reader_media_data::Kind::Audio|crate::reader_media_data::Kind::Voice|crate::reader_media_data::Kind::Document){72}
                         else if item.width>0&&item.height>0{(i64::from(width)*i64::from(item.height)/i64::from(item.width)).clamp(96,312)as i32+34}
                         else{(width*2/3).clamp(128,300)+34};
                     (h,Measured::Empty)
@@ -903,6 +928,15 @@ impl<'a> Reader<'a> {
             p.text(x+6,y+5,w-12,h-10,if self.protected{"Скрытое медиа"}else{"Показать спойлер"},BOLD,if self.protected{t.secondary}else{t.accent},DT_CENTER);
         }else{
             let mut painted=false;
+            if self.mode==ReaderMode::Preview && !heavy && v.item.file.id==0 {
+                let path=&v.item.file.path;
+                if let Some(guard)=self.local_photos.get(path) {
+                    let mut pixels=self.local_pixels.borrow_mut();
+                    painted=pixels.paint_locked(self.app.hwnd,p.dc,path,g.rect(x,y,w,h-34),
+                        crate::pictures::Shape::Image(g.s(12)),guard);
+                    waiting=!painted&&!pixels.failed(path);
+                }
+            }
             if !self.protected&&!heavy&&self.app.preferences.get().effective_thumbnails(){
                 if let Some(thumb)=v.thumb.as_ref(){painted=self.app.preview(p,thumb,[x,y,w,h-34],12);waiting=!painted&&!self.app.decode_failed(thumb);}
             }
@@ -912,7 +946,8 @@ impl<'a> Reader<'a> {
                 p.text(x+12,y+35,w-24,h-42,label,SUB,if self.protected{t.secondary}else{t.accent},DT_LEFT);
             }else{
                 if !painted{p.text(x+8,y+5,w-16,h-39,label,BOLD,t.secondary,DT_CENTER);}
-                let action=if self.mode==ReaderMode::Preview{"Без загрузки"}else if self.protected{"Защищено"}else{"Открыть"};
+                let action=if self.mode==ReaderMode::Preview && v.item.file.id==0 {v.item.name.as_str()}
+                    else if self.mode==ReaderMode::Preview{"Без загрузки"}else if self.protected{"Защищено"}else{"Открыть"};
                 p.text(x+6,y+h-34,w-12,32,action,SUB,if self.protected{t.secondary}else{t.accent},DT_CENTER);
             }
         }
@@ -1270,7 +1305,7 @@ impl<'a> Reader<'a> {
                     if !self.protected{Self::add_hit(&mut hits,g.rect(x,y,w,h),viewport,Click::Map(i));}
                 }
                 (Block::Date{timestamp,..},_)=>{
-                    let label=live::day(*timestamp).map(|(yy,m,d)|format!("{d:02}.{m:02}.{yy} · {}",live::time(*timestamp))).unwrap_or_default();
+                    let label=article_date(*timestamp);
                     p.text(x,y,w,h,&label,SUB,t.secondary,DT_LEFT);
                 }
                 (Block::Text{kind:Kind::Divider,..},_)=>{
@@ -1497,6 +1532,10 @@ unsafe extern "system" fn reader_proc(hwnd:HWND,msg:u32,wp:usize,lp:isize)->isiz
             // No paint polling when idle, but close immediately on lock, chat
             // switch or changed access even when there are no pending images.
             if !r.valid(){r.cancel_direct();EndDialog(hwnd,0);}
+            else if r.mode==ReaderMode::Preview && r.waiting.get() && !r.local_photos.is_empty(){
+                r.local_pixels.borrow_mut().drain();
+                InvalidateRect(hwnd,null(),0);
+            }
             else if !r.protected{r.map_result(hwnd);r.direct_result(hwnd);if r.waiting.get(){InvalidateRect(hwnd,null(),0);}}
         }
         WM_COMMAND if (wp&0xffff)==IDOK as usize=>{r.activate(hwnd,r.focus.get());}

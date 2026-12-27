@@ -16,6 +16,7 @@ mod audio_speed;
 mod translation;
 mod call_history;
 mod stats_chart;
+mod chat_preview;
 mod chat_stats;
 mod update_install;
 mod runtime_ownership;
@@ -35,9 +36,13 @@ mod actions;
 mod appearance;
 mod visual_system;
 mod visual_data;
+mod article_media;
+mod article_media_data;
 mod articles;
+use articles::post_body;
 mod rich_message;
 mod article_compose;
+mod editor_plain;
 mod markdown_editor;
 mod checklist;
 mod checklist_data;
@@ -92,6 +97,7 @@ mod gallery;
 mod gdi;
 mod group_data;
 mod group_ui;
+mod header;
 mod history;
 mod history_geometry;
 mod history_logic;
@@ -266,6 +272,7 @@ struct App {
     updating: Cell<bool>,
     resize_pending:Cell<bool>,
     sidebar_drag:Cell<Option<u16>>,
+    header_hot: Cell<Option<[i32; 4]>>,
     loading: Cell<bool>,
     done: Cell<bool>,
     hwnd: HWND,
@@ -331,6 +338,9 @@ unsafe extern "system" fn field_proc(
     let before=if id==TYPE&&matches!(msg,WM_KEYUP|WM_CHAR|WM_LBUTTONUP|WM_MOUSEWHEEL){Some(field_visual_position(hwnd))}else{None};
     let result = DefSubclassProc(hwnd, msg, wp, lp);
     if mutating{editor_snapshot::end_mutation(hwnd);}
+    if id == TYPE && msg == WM_SETFOCUS {
+        SendMessageW(hwnd, windows_sys::Win32::UI::Controls::EM_SCROLLCARET, 0, 0);
+    }
     if id==TYPE&&matches!(msg,WM_PAINT|WM_PRINTCLIENT)&&GetWindowTextLengthW(hwnd)>0{
         let ptr=GetWindowLongPtrW(GetParent(hwnd),GWLP_USERDATA)as *const App;
         if !ptr.is_null(){let own=msg==WM_PAINT;let dc=if own{GetDC(hwnd)}else{wp as HDC};if !dc.is_null(){if own{HideCaret(hwnd);}editor_art::draw(hwnd,dc,&*ptr);if own{ShowCaret(hwnd);ReleaseDC(hwnd,dc);}}}
@@ -363,6 +373,9 @@ unsafe extern "system" fn field_proc(
                     w!("Поиск")
                 } else if id == FIND && a.nav.open.get() {
                     w!("Поиск по темам")
+                } else if id==TYPE && a.model.try_borrow().is_ok_and(|m|
+                    m.selected().and_then(|c|c.forum.scope.as_ref()).is_some_and(|s|s.discussion())) {
+                    w!("Комментарий…")
                 } else {
                     hint as *const u16
                 },
@@ -462,7 +475,7 @@ impl App {
         self.geo.set(g);
         if let Ok(mut ui)=self.ui.try_borrow_mut(){ui.clear_hits();}
         self.model.borrow_mut().clamp_scroll(g.h);
-        for (window, rect) in [(self.search, g.search()), (self.editor, g.editor())] {
+        for (window, rect) in [(self.search, g.search()), (self.editor, compose_view::editor_rect(self.editor, g))] {
             MoveWindow(
                 window,
                 rect.left,
@@ -471,6 +484,9 @@ impl App {
                 rect.bottom - rect.top,
                 1,
             );
+        }
+        if GetFocus() == self.editor && !editor_art::is_composing() {
+            SendMessageW(self.editor, windows_sys::Win32::UI::Controls::EM_SCROLLCARET, 0, 0);
         }
         self.picker_layout_search();
         InvalidateRect(self.hwnd, null(), 0);
@@ -491,6 +507,14 @@ impl App {
     unsafe fn sidebar_release(&self)->bool{let Some(old)=self.sidebar_drag.replace(None)else{return false};if GetCapture()==self.hwnd{ReleaseCapture();}let mut p=self.preferences.get();if let Err(e)=profiles::save_settings(p){p.sidebar_width=old;self.preferences.set(p);self.relayout();self.alert(&e);}true}
     unsafe fn sidebar_reset(&self,x:i32,y:i32)->bool{if !self.sidebar_split_hit(x,y){return false}let mut p=self.preferences.get();p.sidebar_width=0;if let Err(e)=profiles::save_settings(p){self.alert(&e)}else{self.preferences.set(p);self.relayout();}true}
     unsafe fn select(&self, idx: usize) {
+        // A chat in the sidebar is the group itself. Comments are a separate
+        // destination even if this group's last visible row was in a thread.
+        let group = self.model.borrow().chats.get(idx)
+            .is_some_and(|c| c.forum.scope.as_ref().is_some_and(|s| s.discussion()));
+        self.select_target(idx, group.then_some(0));
+    }
+
+    unsafe fn select_target(&self, idx: usize, target: Option<i32>) {
         self.settings_tip_hide();let switching=self.model.borrow().active!=idx;if switching&&!self.attachment_wait(){return}if !switching&&self.ui.borrow().recording.is_some(){return}if switching&&!self.record_confirm_leave(){return}
         self.resume.borrow_mut().tab_pending=None;
         if !self.ui.borrow().forward.is_empty() {
@@ -501,6 +525,30 @@ impl App {
         if self.ui.borrow().edit.as_ref().is_some_and(|e| e.sending) {
             return;
         }
+        if let Some(key) = target.filter(|key| !switching && *key != self.current_topic()) {
+            self.switch_topic(key);
+            return;
+        }
+        // Resolve the destination before loading any draft or issuing openChat.
+        // Opening the group first would leak activity for a hidden discussion.
+        let destination = if let Some(key) = target.filter(|_| switching) {
+            let m = self.model.borrow();
+            let Some(chat) = m.chats.get(idx) else { return };
+            let scope = if key < 0 {
+                let Some(scope) = m.group_state.scopes.get(&key)
+                    .filter(|s| chat.real.as_ref().is_some_and(|d| d.id == s.chat))
+                else { return };
+                Some(scope.clone())
+            } else {
+                if key > 0 && (!m.is_forum(idx) || !chat.forum.topics.iter().any(|t| t.id == key)) {
+                    return;
+                }
+                None
+            };
+            Some((key, scope))
+        } else {
+            None
+        };
         if let Err(e) = self.stash() {
             self.alert(&e);
             return;
@@ -532,6 +580,27 @@ impl App {
                 chat.retain_recent_preview();
                 chat.loading = false;
                 chat.newer = false;
+            }
+            m.leave_discussion();
+        }
+        if let Some((key, scope)) = destination {
+            if key < 0 {
+                m.group_state.scopes.touch(key);
+            }
+            let chat = &mut m.chats[idx];
+            if chat.forum.active != key {
+                if !chat.draft.is_empty() {
+                    chat.topic_drafts.entry(chat.forum.active).or_default().text =
+                        std::mem::take(&mut chat.draft);
+                }
+                let cached = chat.enter_topic(key, scope);
+                let mut ui = self.ui.borrow_mut();
+                ui.reply = cached.reply;
+                ui.uploads = cached.files;
+            } else {
+                // Album posts may resolve to the same group thread, with a
+                // different origin message for the return link.
+                chat.forum.scope = scope;
             }
         }
         m.choose(idx, draft);
@@ -638,7 +707,7 @@ impl App {
             }
             return;
         }
-        if x < g.side && y >= TOP && !self.nav.open.get() {
+        if x < g.side && y >= self.model.borrow().chat_list_top() && !self.nav.open.get() {
             let action = {
                 let m = self.model.borrow();
                 m.ready
@@ -660,10 +729,7 @@ impl App {
         if self.topic_header_hit(x,y) && self.model.borrow().selected().is_some_and(|c|c.forum.scope.is_some()){
             self.scope_back();return;
         }
-        if (10..46).contains(&y) && self.header_buttons(&self.model.borrow()).menu
-            .is_some_and(|rect| composer_geometry::contains(rect, x, y)) {
-            self.group_menu();return;
-        }
+        if self.header_invoke(x,y) { return }
         if (g.axis().0..g.axis().1).contains(&x) && self.sender_strip()>0 {
             let bands=self.composer_bands(&self.model.borrow());
             if (bands.sender_top..bands.context_top).contains(&y){self.sender_menu();return;}
@@ -672,9 +738,10 @@ impl App {
             return;
         }
         if x < g.side {
-            if y >= TOP {
+            let top = self.model.borrow().chat_list_top();
+            if y >= top {
                 let m = self.model.borrow();
-                let idx = m.filtered().nth(m.first + ((y - TOP) / crate::model::chat_row_height()) as usize);
+                let idx = m.filtered().nth(m.first + ((y - top) / crate::model::chat_row_height()) as usize);
                 drop(m);
                 if let Some(i) = idx {
                     let forwarding=!self.ui.borrow().forward.is_empty();
@@ -699,11 +766,16 @@ impl App {
             };
             self.account_action(action);
         } else if !self.history_click_pixel(x, y,px,py)
-            && self.model.borrow().can_write()
+            && self.show_editor()
             && (g.h - 48..g.h - 4).contains(&y)
         {
             if crate::composer_geometry::contains(g.composer().send,x,y) {
-                self.local_send();
+                let status = crate::compose_view::Submit::current(self, &self.model.borrow(), &self.ui.borrow());
+                if matches!(status, crate::compose_view::Submit::Voice) {
+                    self.record_start(crate::media_input::Kind::Voice);
+                } else {
+                    self.local_send();
+                }
             } else if (g.axis().0..g.composer().emoji[0]).contains(&x) {
                 SetFocus(self.editor);
             }
@@ -732,7 +804,7 @@ impl App {
                 && !m.bot
                 && !m.folders.load_state().failed()
                 && delta < 0
-                && m.first + ((g.h - TOP) / crate::model::chat_row_height()).max(1) as usize >= m.filtered().count();
+                && m.first + ((g.h - m.chat_list_top()) / crate::model::chat_row_height()).max(1) as usize >= m.filtered().count();
             if old != m.first {
                 self.left_redraw();
             }
@@ -767,6 +839,7 @@ impl App {
         if self.social_key(key,focus){return true}
         if key == VK_ESCAPE && self.picker_open() { self.picker_close(); return true; }
         if self.picker_open() && focus==self.picker_input() {
+            if !ctrl && !shift && !alt && self.picker_page_key(key) { return true; }
             if key==VK_RETURN&&!ctrl&&!shift&&!alt{self.picker_search_commit();return true;}
             return false;
         }
@@ -823,6 +896,11 @@ impl App {
                 self.draw_call_control(&p);
                 return;
             }
+            if !self.contact_overlay() && self.picker_covers(area) {
+                self.draw_picker(&p);
+                self.draw_call_control(&p);
+                return;
+            }
             let model = self.model.borrow();
             if self.contact_is_open() && !model.stream && !self.contact_overlay() {
                 if RectVisible(dc,&geo.rect(0,0,geo.side,geo.h))!=0 {view::sidebar(&p,&model,&view::theme(),self);}
@@ -837,6 +915,7 @@ impl App {
             {
                 frame.update_area(
                     self.history_region(&model),
+                    geo.dpi,
                     model.wallpaper,
                     if visual_system::motion_enabled(self.preferences.get().effective_motion()) {
                         self.clock.borrow().time
@@ -1115,10 +1194,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_LBUTTONDOWN=>{a.file_tip_hide();a.settings_tip_hide();accessibility::mouse(a);let(x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));if !a.settings_scroll_press(x,y)&&!a.sidebar_press(x,y)&&!a.history_scroll_press(x,y){a.quick_reaction_press(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);a.click_pixel(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);}},
         WM_LBUTTONDBLCLK=>{let(x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));if !a.sidebar_reset(x,y)&&!a.chat_tabs_hit(x,y)&&!a.history_nav_hit(x,y){a.quick_reaction_double(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);}},
         WM_LBUTTONUP|WM_CAPTURECHANGED=>{if !a.settings_scroll_release()&&!a.sidebar_release()&&!a.history_scroll_release(){a.picker_end_drag();}},
-        windows_sys::Win32::UI::Controls::WM_MOUSELEAVE=>{a.login_hover(-1,-1);a.contact_pointer(-1,-1);a.settings_tip_hide();a.file_tip_hide();}
+        windows_sys::Win32::UI::Controls::WM_MOUSELEAVE=>{a.header_pointer(-1,-1);a.login_hover(-1,-1);a.contact_pointer(-1,-1);a.settings_tip_hide();a.file_tip_hide();}
         WM_MOUSEMOVE => {
             let (x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16) as i16 as i32));
             let mut track=windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT{cbSize:std::mem::size_of::<windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>()as u32,dwFlags:windows_sys::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,hwndTrack:hwnd,dwHoverTime:0};windows_sys::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut track);
+            a.header_pointer(x,y);
             if a.login_hover(x, y) { return 0 }
             if a.settings_scroll_move(y)||a.sidebar_move(x)||a.history_scroll_move(x,y){a.file_tip_hide();a.settings_tip_hide();return 0}
             if a.contact_pointer(x,y) { a.file_tip_hide();return 0; }
@@ -1148,15 +1228,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             } else if (crate::sidebar_layout::RAIL..g.side).contains(&x)
                 && !a.nav.open.get() && a.model.borrow().find.active {
                 crate::sidebar_layout::aux_hit(a, x, y)
-            } else if a.nav_hit(x, y) {
+            } else if a.header_hand(&a.model.borrow(),x,y) || a.nav_hit(x, y) {
                 true
             } else if x < g.side {
+                let top = a.model.borrow().chat_list_top();
                 crate::sidebar_layout::aux_hit(a, x, y)
                     || crate::sidebar_layout::hit(g,&a.model.borrow(),a.update_button_visible(),x,y).is_some()
                     || crate::composer_geometry::contains(crate::sidebar_layout::filter_all(),x,y)
                     || crate::composer_geometry::contains(crate::sidebar_layout::filter_unread(g),x,y)
-                    || (x>=crate::sidebar_layout::RAIL&&y >= TOP
-                        && ((y - TOP) / crate::model::chat_row_height())
+                    || (x>=crate::sidebar_layout::RAIL&&y >= top
+                        && ((y - top) / crate::model::chat_row_height())
                             < a.model
                                 .borrow()
                                 .filtered()
@@ -1169,13 +1250,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     let m = a.model.borrow();
                     m.selected().is_none()
                         && welcome::action(g, x, y, !m.profile.is_empty(), m.ready, a.account_ui.qr_active()) > 0
-                }) || (g.h - 48..g.h - 4).contains(&y)
-                    && ((g.composer().emoji[0]..g.axis().1-4).contains(&x)
-                        || crate::composer_geometry::contains(g.composer().preview,x,y) && crate::compose_view::link_control_visible(a,&a.ui.borrow())
-                        || crate::composer_geometry::contains(g.composer().attach,x,y)
-                        || !a.ui.borrow().selected.is_empty())
+                }) || crate::compose_view::pointer_hit(a, x, y)
                     || a.ui.borrow().hit(x, y).is_some_and(|h| h.media.is_some())
                     || a.ui.borrow().unread_hits.iter().any(|(r,_)|(r[0]..r[0]+r[2]).contains(&x)&&(r[1]..r[1]+r[3]).contains(&y))
+                    || a.ui.borrow().article_parts.iter().any(|h| composer_geometry::contains(h.rect,x,y))
                     || a.ui.borrow().article_hits.iter().any(|(r,_)|
                         (r[0]..r[0]+r[2]).contains(&x) && (r[1]..r[1]+r[3]).contains(&y))
                     || a.ui.borrow().link_at_pixels(pt.x,pt.y).is_some()
@@ -1184,7 +1262,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     || a.ui.borrow().date_hits.iter().any(|h|(h.rect.left..h.rect.right).contains(&pt.x)&&(h.rect.top..h.rect.bottom).contains(&pt.y))
                     || a.ui.borrow().spoiler_hits.iter().any(|(r,_,_,_)|(r.left..r.right).contains(&pt.x)&&(r.top..r.bottom).contains(&pt.y))
                     || a.ui.borrow().forward_at(x, y).is_some()
-                    || a.ui.borrow().bar() && y >= g.h - BOTTOM - g.extra - 48 && x > g.axis().1 - 165 && x < g.axis().1
             };
             SetCursor(LoadCursorW(
                 null_mut(),
@@ -1340,6 +1417,7 @@ unsafe fn create() -> Result<Box<App>, u32> {
         updating: Cell::new(false),
         resize_pending:Cell::new(false),
         sidebar_drag:Cell::new(None),
+        header_hot: Cell::new(None),
         loading: Cell::new(false),
         done: Cell::new(false),
         hwnd,
@@ -1371,7 +1449,7 @@ unsafe fn offscreen(a: &App, inspect: impl FnOnce(HDC, i32, i32)) {
     let old = SelectObject(mem, bitmap);
     a.render(mem, rc);
     let g = a.geo.get();
-    for (field, rect) in [(a.search, g.search()), (a.editor, g.editor())] {
+    for (field, rect) in [(a.search, g.search()), (a.editor, compose_view::editor_rect(a.editor, g))] {
         if a.panel.open() || (field == a.editor && !a.show_editor()) || (field==a.search&&!a.search_control_available()) {
             continue;
         }
@@ -1385,6 +1463,7 @@ unsafe fn offscreen(a: &App, inspect: impl FnOnce(HDC, i32, i32)) {
         );
         RestoreDC(mem, saved);
     }
+    if a.picker_open() { a.print_picker_input(mem); }
     GdiFlush();
     inspect(mem, rc.right, rc.bottom);
     SelectObject(mem, old);

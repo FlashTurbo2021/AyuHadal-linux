@@ -111,7 +111,7 @@ impl App {
         editor_end(self.editor);
     }
     pub unsafe fn pick_file(&self) {
-        if self.article_mode(){self.alert("Локальные файлы отправляются отдельно от статьи.");return}
+        if self.article_mode(){self.alert("Для вставки файла открой редактор статьи и нажми кнопку изображения.");return}
         if self.resume.borrow().load_failed||self.busy.get() || !self.model.borrow().can_write() {
             return;
         }
@@ -168,6 +168,12 @@ impl App {
         }
         let body = get_text(self.editor);
         let article=self.article_mode();
+        if article {
+            if let Err(error)=self.prepare_article_files(&body){
+                self.alert(&error);
+                return;
+            }
+        }
         if !article&&body.trim()=="/snippet"&&self.ui.borrow().edit.is_none(){self.snippet_menu(true);return}
 
         let (edit, uploads, reply) = {
@@ -241,7 +247,10 @@ impl App {
             }
             let mut request=self.edit_request(chat,e.id,&body,e.caption);
             if article{
-                let input=self.article_input(&body,&self.ui.borrow().editing);
+                let input={
+                    let ui=self.ui.borrow();
+                    self.article_locks(&ui.editing).and_then(|_|self.article_input(&body,&ui.editing))
+                };
                 match input{
                     Ok(content)=>request["input_message_content"]=content,
                     Err(error)=>{self.alert(&error);return}
@@ -332,6 +341,7 @@ impl App {
             ui.format = serde_json::Value::Null;
             ui.split_files = false;
             ui.recovered_mode = None;
+            ui.article_locks.clear();
             ui.uploads.clear();
         }
         self.update_input(&wide(""));

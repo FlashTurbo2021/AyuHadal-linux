@@ -196,7 +196,8 @@ fn win32_scenario() {
         assert_eq!(a.model.borrow().chats[1].unread, 0);
         a.key(VK_ESCAPE, a.search);
         assert!(a.model.borrow().query.is_empty());
-        a.click(119, TOP + 30);
+        let top = a.model.borrow().chat_list_top();
+        a.click(119, top + 30);
         assert_eq!(get_text(a.editor), "Тест черновика");
         a.key(VK_RETURN, a.editor);
         assert!(get_text(a.editor).is_empty());
@@ -296,7 +297,8 @@ fn win32_scenario() {
 
         let r=crate::sidebar_layout::filter_unread(a.geo.get());a.click(r[0]+r[2]/2,r[1]+r[3]/2);
         assert!(a.model.borrow().only_unread);
-        a.click(crate::sidebar_layout::RAIL+25, TOP+15);
+        let top = a.model.borrow().chat_list_top();
+        a.click(crate::sidebar_layout::RAIL+25, top+15);
         assert_eq!(a.model.borrow().active, 3);
         assert_eq!(a.scroll.get(), 0);
         let before = gdi_count();
@@ -567,6 +569,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
         assert!(model.may_send(model.ids[&222]));
         let app = App {
             resize_pending:Cell::new(false),
+            header_hot:Cell::new(None),
             sidebar_drag:Cell::new(None),
             reading: RefCell::default(),
             updater: RefCell::default(),
@@ -1375,8 +1378,8 @@ fn responsive_native_media_lane_and_album_tiles(){
             let g=a.geo.get();let ui=a.ui.borrow();
             let hit=ui.hits.iter().find(|h|h.id==id&&h.media.is_some()).expect("visible photo with a media hit");
             let tile=hit.media.unwrap();let lane=crate::history_geometry::Lane::new(g.w,g.side,g.channel_width,true);
-            assert_eq!(hit.rect[0],lane.left);assert_eq!(tile[0],lane.left+crate::history_geometry::PAD);
-            assert_eq!(tile[2],lane.width()-2*crate::history_geometry::PAD);
+            assert_eq!(hit.rect[0],lane.left);assert_eq!(tile[0],lane.left);
+            assert_eq!(tile[2],lane.width());
             let text=ui.hits.iter().find(|h|h.id==101).expect("text post");
             assert_eq!(text.rect[0],hit.rect[0]);assert_eq!(text.rect[2],hit.rect[2]);
             tile[2]

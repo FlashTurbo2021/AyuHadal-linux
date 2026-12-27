@@ -1,5 +1,11 @@
-//! Graphite and cool blue from the same chat surface, with no per-frame allocation.
+//! Graphite chat surfaces with no per-frame allocation.
 use crate::visual_system::tone::WALL;
+pub(crate) use crate::prefs_bundle::WALLPAPER_DEPTH as DEPTH;
+pub(crate) mod depth;
+
+pub fn animated(kind: u8) -> bool {
+    matches!(kind, 1 | 2)
+}
 
 // Blue carries the intensity, so adding a ribbon never requires a second buffer.
 // The table also prevents bright overlapping stars from carrying across channels.
@@ -137,6 +143,10 @@ pub fn render(buf: &mut [u32], width: usize, height: usize, time: f32, kind: u8)
         return;
     }
     let buf = &mut buf[..width * height];
+    if kind == DEPTH {
+        depth::tile(buf, width, height);
+        return;
+    }
     fn clear<const BG: u32>(buf: &mut [u32]) {
         let mut chunks = buf.chunks_exact_mut(16);
         for chunk in &mut chunks {
@@ -145,7 +155,7 @@ pub fn render(buf: &mut [u32], width: usize, height: usize, time: f32, kind: u8)
         chunks.into_remainder().fill(BG);
     }
     clear::<WALL>(buf);
-    if kind == 0 { return }
+    if !animated(kind) { return }
     if kind == 1 {
         silk(buf, width, height, time);
     }

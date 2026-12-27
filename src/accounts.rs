@@ -147,8 +147,15 @@ impl App {
             .replace('\n', "\r\n");
         if rich::is_rich_editor(self.editor){
             use windows::Win32::UI::Controls::RichEdit::*;
-            let req=SETTEXTEX{flags:ST_DEFAULT,codepage:1200};
-            SendMessageW(self.editor,EM_SETTEXTEX,(&req as *const SETTEXTEX)as usize,wide(&s).as_ptr()as isize);
+            if s.starts_with('{') {
+                // Markdown, code and remote drafts can start with a literal RTF signature.
+                if !crate::editor_plain::stream_plain(self.editor,&s.replace("\r\n","\n"),false){
+                    SetWindowTextW(self.editor,w!(""));
+                }
+            }else{
+                let req=SETTEXTEX{flags:ST_DEFAULT,codepage:1200};
+                SendMessageW(self.editor,EM_SETTEXTEX,(&req as *const SETTEXTEX)as usize,wide(&s).as_ptr()as isize);
+            }
         }else{SetWindowTextW(self.editor, wide(&s).as_ptr());}
         crate::editor_snapshot::invalidate(self.editor);self.schedule_resize();
         self.updating.set(false);

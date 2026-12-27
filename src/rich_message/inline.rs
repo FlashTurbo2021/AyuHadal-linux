@@ -42,6 +42,45 @@ fn link(url: &str, ty: LinkType, text: Value) -> Result<Value> {
     }
 }
 
+// Only a typed URL button is authored here. Never infer an action from
+// visible label text, or transfer callback data from pasted markup.
+fn button_attrs(s: &str) -> Result<(String, &'static str)> {
+    let bad = "Проверь тип, стиль и адрес кнопки-ссылки.";
+    let mut attrs = s
+        .strip_prefix("<tg-button ")
+        .and_then(|s| s.strip_suffix('>'))
+        .ok_or(bad)?
+        .trim();
+    let (mut link, mut style, mut ty) = (None, None, None);
+    while !attrs.is_empty() {
+        let (key, rest) = attrs.split_once("=\"").ok_or(bad)?;
+        let (val, tail) = rest.split_once('"').ok_or(bad)?;
+        if !tail.is_empty() && !tail.starts_with(' ') {
+            return Err(bad.into());
+        }
+        match key {
+            "url" if link.is_none() => link = Some(val),
+            "type" if ty.is_none() => ty = Some(val),
+            "style" if style.is_none() => style = Some(val),
+            _ => return Err(bad.into()),
+        }
+        attrs = tail.trim_start();
+    }
+    let url = link.ok_or(bad)?.replace("&amp;", "&");
+    if ty != Some("url") || !valid_link(&url) || url.contains(['<', '>', '"']) {
+        return Err(bad.into());
+    }
+    let style = match style.unwrap_or("default") {
+        "default" => "buttonStyleDefault",
+        "primary" => "buttonStylePrimary",
+        "success" => "buttonStyleSuccess",
+        "danger" => "buttonStyleDanger",
+        "link" => "buttonStyleLink",
+        _ => return Err(bad.into()),
+    };
+    Ok((url, style))
+}
+
 struct Span {
     kind: &'static str,
     marker: &'static str,
@@ -156,7 +195,9 @@ impl Article<'_> {
             return Err("Слишком много вложенных стилей в статье.".into());
         }
         let mut line = Line::default();
-        for n in nodes {
+        let mut tail = nodes;
+        while let Some((n, rest)) = tail.split_first() {
+            tail = rest;
             let sub = &n.children;
             let inner = depth + line.spans.len() + 1;
             let max = self.limits.depth - depth;
@@ -176,6 +217,37 @@ impl Article<'_> {
                 Event::InlineMath(source) | Event::DisplayMath(source) => {
                     self.text(source)?;
                     json!({"@type":"richTextMathematicalExpression","expression":source.as_ref()})
+                }
+                Event::InlineHtml(s) if s.starts_with("<tg-button ") => {
+                    let (url, style) = button_attrs(s)?;
+                    let end = tail
+                        .iter()
+                        .position(
+                            |v| matches!(&v.event,Event::InlineHtml(tag) if &**tag=="</tg-button>"),
+                        )
+                        .ok_or("Не закрыта кнопка-ссылка.")?;
+                    let label = &tail[..end];
+                    if label.is_empty() || label.iter().any(|n| !matches!(n.event, Event::Text(_)))
+                    {
+                        return Err("Для кнопки укажи короткую подпись без разметки.".into());
+                    }
+                    let mut text = String::new();
+                    for n in label {
+                        if let Event::Text(s) = &n.event {
+                            text.push_str(s)
+                        }
+                    }
+                    if text.trim().is_empty() {
+                        return Err("У кнопки нет подписи.".into());
+                    }
+                    self.text(&text)?;
+                    tail = &tail[end + 1..];
+                    json!({"@type":"richTextButton","button":{"@type":"inlineButton",
+                        "text":plain(&text),"style":{"@type":style},
+                        "type":{"@type":"inlineKeyboardButtonTypeUrl","url":url}}})
+                }
+                Event::InlineHtml(s) if &**s == "</tg-button>" => {
+                    return Err("Проверь начало кнопки-ссылки.".into())
                 }
                 Event::InlineHtml(s) => {
                     if line.tag(s, max)? {

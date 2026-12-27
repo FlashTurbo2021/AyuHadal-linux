@@ -1,5 +1,6 @@
 //! Hadal profiles. Only opaque IDs become path components. The TDLib key is
 //! generated before the profile is published, then only ever read from DPAPI.
+use crate::prefs_bundle::MAX_WALLPAPER;
 use serde_json::{json, Value};
 use std::{
     fs::{self, File, OpenOptions},
@@ -75,7 +76,6 @@ const IO_ERROR: &str = "Не удалось сохранить данные пр
 const KEY_ERROR: &str = "Ключ базы недоступен. Проверьте профиль и учётную запись Windows.";
 const ACTIVE: &str = "active-profile";
 const SETTINGS: &str = "settings.json";
-const MAX_WALLPAPER: u8 = 2;
 const TARGET_ERROR: &str = "Не удалось открыть список адресатов Астры.";
 const MAX_TARGETS: usize = 32;
 
@@ -177,7 +177,7 @@ fn random(data: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-fn nonce() -> Result<String> {
+pub(crate) fn nonce() -> Result<String> {
     let mut bytes = [0; 16];
     random(&mut bytes)?;
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
@@ -769,7 +769,7 @@ mod tests {
     fn invalid_settings_fall_back_to_defaults() {
         let defaults = Settings::default();
         assert!(encode_settings(Settings {
-            wallpaper: 3,
+            wallpaper: MAX_WALLPAPER + 1,
             ..defaults
         })
         .is_err());
@@ -777,6 +777,7 @@ mod tests {
             "{",
             "{}",
             "null",
+            r#"{"version":2,"wallpaper":4,"avatars":true,"thumbnails":false,"motion":false}"#,
             r#"{"version":1,"wallpaper":256,"avatars":true,"thumbnails":false,"motion":false}"#,
             r#"{"version":1,"wallpaper":0,"avatars":1,"thumbnails":false,"motion":false}"#,
             r#"{"version":99,"wallpaper":2,"avatars":true,"thumbnails":false,"motion":false}"#,

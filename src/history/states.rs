@@ -1,6 +1,26 @@
 //! Short status surfaces. Measure the same face and DPI used to draw them.
 use super::*;
 
+/// Keep the unread boundary visually distinct from tappable calendar dates.
+/// The two rules stop at the current reading column, even on a wide monitor.
+pub(super) unsafe fn unread(p: &Pen, t: &Theme, lane: Lane, cy: i32) {
+    let label = "Непрочитанные";
+    let w = (p.label_width(label, BOLD, 26) + 24).min(lane.width());
+    let x = lane.center(w);
+    let line = (x - lane.left - 20).max(0);
+    if line > 0 {
+        let ink = super::post::tint(t.wall, t.accent, 92);
+        for left in [x - line - 8, x + w + 8] {
+            p.fill(left, cy, line, 1, ink);
+            if let Some(frame) = p.underlay {
+                frame.remember(p.g.rect(left, cy, line, 1), 0, ink);
+            }
+        }
+    }
+    p.pill(x, cy - 13, w, 26, 13, t.picked, t.wall);
+    p.text(x + 6, cy - 13, w - 12, 26, label, BOLD, t.accent, DT_CENTER);
+}
+
 /// This request is also the source of truth for retry_page. The chronological
 /// edge can change while a request is pending, so do not infer it from scroll.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

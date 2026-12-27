@@ -31,6 +31,21 @@ fn labels_fit_native_fonts_at_every_text_scale_and_dpi() {
                         underlay: None,
                     };
                     let t = crate::view::theme();
+                    if requested == 0 {
+                        for (count, label) in [
+                            (9, "9"),
+                            (88, "88"),
+                            (999, "999"),
+                            (9_999, "9999"),
+                            (99_900_000, "99,9M"),
+                        ] {
+                            let room = reaction_chip(count) - 29;
+                            assert!(
+                                p.label_width(label, SUB, CHIPS_H) <= room,
+                                "reaction {label} at {percent}% and {dpi} DPI"
+                            );
+                        }
+                    }
                     for label in [
                         "Нет сообщений",
                         "Нет совпадений",
@@ -221,6 +236,564 @@ fn message(id: i64) -> Value {
         "content":{"@type":"messageText","text":{"text":text}}})
 }
 
+unsafe fn channel_fixture() -> Box<App> {
+    let a = crate::create().unwrap();
+    assert_eq!(IsWindowVisible(a.hwnd), 0);
+    assert!(a.session.borrow().is_none());
+    a.reset_model("Тестовый профиль", false, false);
+    let mut prefs = a.preferences.get();
+    prefs.motion = false;
+    prefs.resource_profile = 0;
+    prefs.build_quiet = false;
+    prefs.avatars = true;
+    prefs.thumbnails = true;
+    prefs.wide_channel = false;
+    a.preferences.set(prefs);
+    a
+}
+
+unsafe fn settle_pictures(a: &App, minimum: usize) {
+    let start = std::time::Instant::now();
+    loop {
+        let mut files = a.files.borrow_mut();
+        files.pictures.drain();
+        let [pending, _, _, loaded, _] = files.pictures.bench_counts();
+        if pending == 0 {
+            assert!(
+                loaded >= minimum,
+                "expected {minimum} local previews, loaded {loaded}"
+            );
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 5, "local WIC did not settle");
+        drop(files);
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    settle(a);
+}
+
+#[test]
+#[ignore = "explicit hidden native channel fixture with synthetic local media"]
+fn native_channel_post_card() {
+    use super::post_fixture::{conversation, Landscape, CHAT, ORIGINAL, POST};
+    use crate::bot_social::Action;
+    unsafe {
+        let _apartment = crate::accessibility::Apartment::new();
+        let _graphics = crate::rich_layout::ThreadGraphics;
+        let image = Landscape::create();
+        let a = channel_fixture();
+        let mut post = conversation(&a, &image);
+        a.input_visible();
+        for (width, height, side, scale, theme, name) in [
+            (1100, 725, 0, 100, 1, "conversation-channel-post"),
+            (
+                710,
+                790,
+                308,
+                130,
+                2,
+                "conversation-channel-post-narrow-130",
+            ),
+        ] {
+            size(&a, width, height, side, scale, theme, false);
+            settle_pictures(&a, 2);
+            let (full, media, builds) = {
+                let ui = a.ui.borrow();
+                let row = &ui.history.rows[&POST];
+                assert!(row.edge_media && !row.caption_above && row.th > 0);
+                let hit = ui.hits.iter().find(|h| h.id == POST).unwrap();
+                let [x, y, w, h] = hit.rect;
+                assert_eq!(h, row.h, "post must fit the unscrolled test viewport");
+                let media = hit.media.expect("full photo target");
+                assert_eq!(media, row.media_at(x, y));
+                assert_eq!((media[0], media[2]), (x, w));
+                assert!((media[3] * 2 - media[2]).abs() <= 1);
+                let &(quote, _, _) = ui
+                    .quote_hits
+                    .iter()
+                    .find(|(_, chat, id)| (*chat, *id) == (CHAT, ORIGINAL))
+                    .unwrap();
+                assert!(quote[1] + quote[3] < media[1]);
+                let social = &ui.bot_social.hits;
+                let comments = social
+                    .iter()
+                    .find(|hit| hit.id == POST && matches!(hit.action, Action::Comments))
+                    .unwrap();
+                assert_eq!(comments.rect, [x, y + h - row.comment_h, w, row.comment_h]);
+                let reactions: Vec<_> = social
+                    .iter()
+                    .filter(|hit| matches!(hit.action, Action::Reaction(_) | Action::ReactionsMore))
+                    .collect();
+                assert!(reactions.len() >= 2);
+                assert!(reactions
+                    .iter()
+                    .all(|hit| hit.rect[1] >= media[1] + media[3] + row.th
+                        && hit.rect[1] + hit.rect[3] <= comments.rect[1]));
+                assert!(reactions
+                    .windows(2)
+                    .all(|pair| pair[0].rect[1] + pair[0].rect[3] < pair[1].rect[1]
+                        || pair[0].rect[0] + pair[0].rect[2] < pair[1].rect[0]));
+                let &(_, share) = ui.shares.iter().find(|(id, _)| *id == POST).unwrap();
+                assert!(share[0] > x + w && share[0] + share[2] <= width - geom::GUTTER);
+                assert_eq!(ui.forward_at(share[0] + 16, share[1] + 16), Some(POST));
+                (hit.rect, media, ui.history.test_plan_builds())
+            };
+            // Sample the actual decoded sky and lake, not only the hit map.
+            crate::offscreen(&a, |dc, _, _| {
+                let g = a.geo.get();
+                let [x, y, w, h] = media;
+                let sky = GetPixel(dc, g.s(x + w / 2), g.s(y + 4));
+                let water = GetPixel(dc, g.s(x + w / 2), g.s(y + h - 4));
+                assert_ne!(sky, water);
+                assert_ne!(sky, rgb(crate::view::theme().bubble));
+                assert_ne!(water, rgb(crate::view::theme().bubble));
+            });
+            crate::check::frame(&a, name);
+            let mut info = post["interaction_info"].clone();
+            info["view_count"] = json!(2_100_000);
+            info["reply_info"]["reply_count"] = json!(315);
+            info["reactions"]["reactions"][0]["total_count"] = json!(283);
+            let update = |info: &Value| {
+                a.model
+                    .borrow_mut()
+                    .handle(&json!({"@type":"updateMessageInteractionInfo",
+                    "chat_id":CHAT,"message_id":POST,"interaction_info":info}));
+                settle(&a);
+            };
+            update(&info);
+            {
+                let ui = a.ui.borrow();
+                assert_eq!(ui.history.test_plan_builds(), builds);
+                assert_eq!(ui.hits.iter().find(|h| h.id == POST).unwrap().rect, full);
+                assert_eq!(
+                    a.model
+                        .borrow()
+                        .row(POST)
+                        .unwrap()
+                        .data
+                        .comments
+                        .as_ref()
+                        .unwrap()
+                        .count,
+                    315
+                );
+            }
+            let extra = [
+                "🥰", "🤩", "👏", "💯", "⚡", "🎉", "😯", "🥳", "😁", "😎", "🤝", "🤗", "👌", "🌟",
+                "😇", "🙏", "🏆", "🫡", "😄", "😌", "🤓", "🍓", "🐳", "🆒", "💘", "🤔", "🙈", "🍾",
+                "😏", "🤠", "💅", "🙌",
+            ];
+            for (i, emoji) in extra.iter().enumerate() {
+                info["reactions"]["reactions"].as_array_mut().unwrap().push(json!({
+                    "type":{"@type":"reactionTypeEmoji","emoji":emoji},"total_count":(7-i as i32).max(1)}));
+                if i == 5 {
+                    update(&info);
+                    let ui = a.ui.borrow();
+                    let hits: Vec<_> = ui
+                        .bot_social
+                        .hits
+                        .iter()
+                        .filter(|h| h.id == POST && matches!(h.action, Action::Reaction(_)))
+                        .collect();
+                    assert_eq!(hits.len(), 10);
+                    assert!(ui.history.test_plan_builds() > builds);
+                    assert!(hits[9].rect[1] > hits[0].rect[1]);
+                    assert!(matches!(&hits[9].action,Action::Reaction(s) if s=="🎉"));
+                    drop(ui);
+                    crate::check::frame(
+                        &a,
+                        if scale == 100 {
+                            "conversation-channel-post-reactions"
+                        } else {
+                            "conversation-channel-post-reactions-narrow-130"
+                        },
+                    );
+                    if scale == 100 {
+                        size(&a, 846, 755, 308, 100, 1, false);
+                        let first_line_count = {
+                            let ui = a.ui.borrow();
+                            let mut rows = ui.bot_social.hits.iter().filter(|h| {
+                                h.id == POST && matches!(h.action, Action::Reaction(_))
+                            });
+                            let first_y = rows.next().unwrap().rect[1];
+                            1 + rows.take_while(|h| h.rect[1] == first_y).count()
+                        };
+                        assert_eq!(first_line_count, 8);
+                        crate::check::frame(&a, "conversation-channel-post-reactions-430");
+                        size(&a, width, height, side, scale, theme, false);
+                    }
+                }
+            }
+            update(&info);
+            {
+                let ui = a.ui.borrow();
+                let hits = &ui.bot_social.hits;
+                let first = hits
+                    .iter()
+                    .find(|h| matches!(h.action, Action::Reaction(_)))
+                    .unwrap();
+                let more = hits
+                    .iter()
+                    .find(|h| h.id == POST && matches!(h.action, Action::ReactionsMore))
+                    .unwrap();
+                let discussion = hits
+                    .iter()
+                    .find(|h| h.id == POST && matches!(h.action, Action::Comments))
+                    .unwrap();
+                assert_eq!(more.rect[1] - first.rect[1], 2 * (CHIPS_H + 4));
+                assert!(more.rect[1] + more.rect[3] <= discussion.rect[1]);
+            }
+            update(&post["interaction_info"]);
+        }
+        post["content"]["show_caption_above_media"] = json!(true);
+        post["interaction_info"]["reply_info"] =
+            json!({"@type":"messageReplyInfo","reply_count":0});
+        a.model.borrow_mut().handle(&post);
+        settle(&a);
+        {
+            let ui = a.ui.borrow();
+            let row = &ui.history.rows[&POST];
+            assert!(row.caption_above && row.comment_h > 0);
+            let hit = ui.hits.iter().find(|h| h.id == POST).unwrap();
+            assert_eq!(
+                hit.media.unwrap()[1],
+                hit.rect[1] + TOP + row.header + row.reply + row.th + row.gap
+            );
+            assert!(ui
+                .bot_social
+                .hits
+                .iter()
+                .any(|h| matches!(h.action, Action::Comments)));
+        }
+        crate::check::frame(&a, "conversation-channel-post-above");
+        post["interaction_info"]["reply_info"] = Value::Null;
+        a.model.borrow_mut().handle(&post);
+        settle(&a);
+        assert_eq!(a.ui.borrow().history.rows[&POST].comment_h, 0);
+        assert!(!a
+            .ui
+            .borrow()
+            .bot_social
+            .hits
+            .iter()
+            .any(|h| matches!(h.action, Action::Comments)));
+        post["interaction_info"]["reply_info"] =
+            json!({"@type":"messageReplyInfo","reply_count":1});
+        a.model.borrow_mut().handle(&post);
+        a.model.borrow_mut().stream = true;
+        settle(&a);
+        {
+            let ui = a.ui.borrow();
+            let row = &ui.history.rows[&POST];
+            assert_eq!(row.author.as_deref(), Some("Канал"));
+            assert_eq!(row.comment_h, 0);
+            assert!(ui.quote_hits.is_empty() && ui.shares.is_empty());
+        }
+        assert!(a.session.borrow().is_none());
+        assert_eq!(IsWindowVisible(a.hwnd), 0);
+        a.files.borrow_mut().pictures.clear();
+        DestroyWindow(a.hwnd);
+    }
+}
+
+#[test]
+#[ignore = "hidden synthetic video and photo album with real WIC thumbnail decoding"]
+fn native_channel_video_album() {
+    use super::post_fixture::{conversation, Landscape, POST};
+    use crate::bot_social::Action;
+    unsafe {
+        let _apartment = crate::accessibility::Apartment::new();
+        let _graphics = crate::rich_layout::ThreadGraphics;
+        let image = Landscape::create();
+        let photos = [
+            Landscape::frame(1),
+            Landscape::frame(2),
+            Landscape::frame(3),
+        ];
+        let a = channel_fixture();
+        let mut post = conversation(&a, &image);
+        post["reply_to"] = Value::Null;
+        post["media_album_id"] = json!("66447");
+        post["content"] = image.video();
+        a.model.borrow_mut().handle(&post);
+        for (index, photo) in photos.iter().enumerate() {
+            let id = POST + 1 + index as i64;
+            post["id"] = json!(id);
+            post["interaction_info"] = Value::Null;
+            post["content"] = photo.photo(1010 + index as i64, "");
+            a.model.borrow_mut().handle(&post);
+        }
+        a.input_visible();
+        size(&a, 1100, 870, 0, 100, 1, false);
+        settle_pictures(&a, 4);
+        {
+            let ui = a.ui.borrow();
+            let row = &ui.history.rows[&POST];
+            assert!(row.edge_media && row.mosaic.is_some());
+            let bubble = ui
+                .hits
+                .iter()
+                .find(|h| h.id == POST && h.media.is_none())
+                .unwrap()
+                .rect;
+            assert_eq!(bubble[3], row.h);
+            let tiles: Vec<_> = row.tiles_at(row.media_at(bubble[0], bubble[1])).collect();
+            assert_eq!(tiles.len(), 4);
+            assert_eq!(tiles[0][2], bubble[2]);
+            assert!((tiles[0][2] - 2 * tiles[0][3]).abs() <= 1);
+            for (i, &rect) in tiles.iter().enumerate() {
+                let [x, y, w, h] = rect;
+                let hit = ui
+                    .hit(x + w / 2, y + h / 2)
+                    .expect("independent album target");
+                assert_eq!(hit.id, POST + i as i64);
+                assert_eq!(hit.media, Some(rect));
+                if i > 0 {
+                    assert_eq!(y, tiles[0][1] + tiles[0][3] + 2);
+                    assert!((w - h).abs() <= 1);
+                }
+            }
+            let comments: Vec<_> = ui
+                .bot_social
+                .hits
+                .iter()
+                .filter(|h| matches!(h.action, Action::Comments))
+                .collect();
+            assert_eq!(comments.len(), 1);
+            assert_eq!(comments[0].id, POST);
+        }
+        crate::check::frame(&a, "conversation-channel-video-album");
+        assert!(a.session.borrow().is_none());
+        assert_eq!(IsWindowVisible(a.hwnd), 0);
+        a.files.borrow_mut().pictures.clear();
+        DestroyWindow(a.hwnd);
+    }
+}
+
+#[test]
+#[ignore = "hidden native inline article, scrolling, edits and full reader control"]
+fn native_channel_inline_article() {
+    use super::post_fixture::{conversation, Landscape, CHAT, POST};
+    use crate::bot_social::Action;
+    unsafe {
+        let _apartment = crate::accessibility::Apartment::new();
+        let _graphics = crate::rich_layout::ThreadGraphics;
+        let image = Landscape::create();
+        let a = channel_fixture();
+        let mut post = conversation(&a, &image);
+        post["reply_to"] = Value::Null;
+        post["content"] = image.article();
+        a.model.borrow_mut().handle(&post);
+        a.input_visible();
+        for (w, h, side, scale, theme, name) in [
+            (1100, 930, 0, 100, 1, "conversation-channel-article"),
+            (
+                780,
+                980,
+                308,
+                130,
+                2,
+                "conversation-channel-article-narrow-130",
+            ),
+        ] {
+            size(&a, w, h, side, scale, theme, false);
+            settle_pictures(&a, 1);
+            let builds = {
+                let ui = a.ui.borrow();
+                let row = &ui.history.rows[&POST];
+                let body = row
+                    .post_body
+                    .as_ref()
+                    .and_then(|b| b.layout.as_ref())
+                    .expect("article in history");
+                assert_eq!(row.article_h, body.height());
+                assert!(
+                    row.w <= 510
+                        && row.article_h > 255
+                        && row.article_h <= ui.history.post_max_h.unwrap()
+                );
+                assert!(row.layout.is_none() && row.th == 0 && !row.article_inline);
+                let bubble = ui
+                    .hits
+                    .iter()
+                    .find(|h| h.id == POST && h.media.is_none())
+                    .unwrap()
+                    .rect;
+                let card = [
+                    bubble[0] + PAD,
+                    bubble[1] + bubble[3] - row.h + TOP + row.header,
+                    row.w - 2 * PAD,
+                    row.article_h,
+                ];
+                let button = body.read_rect(card);
+                assert_eq!(ui.article_hits, vec![(button, POST)]);
+                assert!(button[1] > card[1] && button[1] + button[3] <= card[1] + card[3]);
+                let media = ui
+                    .article_parts
+                    .iter()
+                    .find(|h| h.id == POST && h.label() == "Открыть вложение статьи")
+                    .expect("inline media keeps its own target");
+                assert!(media.rect[1] + media.rect[3] <= button[1]);
+                assert!(media.matches(&a.model.borrow()));
+                let first = ui
+                    .bot_social
+                    .hits
+                    .iter()
+                    .find(|h| matches!(h.action, Action::Reaction(_)))
+                    .unwrap();
+                assert!(first.rect[1] >= button[1] + button[3]);
+                ui.history.test_plan_builds()
+            };
+            settle(&a);
+            assert_eq!(a.ui.borrow().history.test_plan_builds(), builds);
+            crate::check::frame(&a, name);
+        }
+        // The title and searchable excerpt remain identical. Only the body
+        // changes, so caching by the two preview strings would miss this edit.
+        let old = a.ui.borrow().history.rows[&POST]
+            .post_body
+            .as_ref()
+            .unwrap()
+            .source
+            .clone();
+        let old_hit =
+            a.ui.borrow()
+                .article_parts
+                .iter()
+                .find(|h| h.id == POST)
+                .unwrap()
+                .clone();
+        let mut revised = post["content"].clone();
+        let paragraphs = revised["message"]["blocks"].as_array_mut().unwrap();
+        for i in 1..=16 {
+            paragraphs.push(json!({"@type":"pageBlockParagraph","text":{"@type":"richTextPlain",
+                "text":format!("Остановка {i}. С воды хорошо видны огни города и длинный пирс, по которому мы возвращались к станции.")}}));
+        }
+        a.model.borrow_mut().handle(
+            &json!({"@type":"updateMessageContent","chat_id":CHAT,"message_id":POST,
+            "new_content":revised}),
+        );
+        settle(&a);
+        assert!(!old_hit.matches(&a.model.borrow()));
+        let before = {
+            let ui = a.ui.borrow();
+            let row = &ui.history.rows[&POST];
+            assert!(!old.ptr_eq(&row.post_body.as_ref().unwrap().source));
+            assert!(row.article_h <= ui.history.post_max_h.unwrap());
+            row.article_h
+        };
+        size(&a, 780, 530, 308, 130, 2, false);
+        {
+            let ui = a.ui.borrow();
+            let row = &ui.history.rows[&POST];
+            assert!(row.article_h > 255 && row.article_h <= ui.history.post_max_h.unwrap());
+            assert!(row.article_h < before);
+            assert_eq!(ui.article_hits.len(), 1);
+            assert_eq!(ui.article_hits[0].1, POST);
+        }
+        crate::check::frame(&a, "conversation-channel-article-long");
+        a.scroll.set(5000);
+        settle(&a);
+        assert!(
+            a.ui.borrow().article_hits.is_empty(),
+            "off-screen reader button cannot intercept a link"
+        );
+        a.model.borrow_mut().stream = true;
+        settle(&a);
+        {
+            let ui = a.ui.borrow();
+            assert!(ui.history.rows[&POST].post_body.is_none());
+            assert!(
+                ui.history.post_max_h.is_none()
+                    && ui.article_hits.is_empty()
+                    && ui.article_parts.is_empty()
+            );
+        }
+        assert!(a.session.borrow().is_none());
+        assert_eq!(IsWindowVisible(a.hwnd), 0);
+        a.files.borrow_mut().pictures.clear();
+        DestroyWindow(a.hwnd);
+    }
+}
+
+#[test]
+#[ignore = "hidden native article, explicit URL buttons and partial message"]
+fn native_channel_article_table_and_button_row() {
+    use super::post_fixture::{conversation, Landscape, POST};
+    unsafe {
+        let _apartment = crate::accessibility::Apartment::new();
+        let _graphics = crate::rich_layout::ThreadGraphics;
+        let picture = Landscape::create();
+        let a = channel_fixture();
+        let mut post = conversation(&a, &picture);
+        let mut article=crate::rich_message::parse(
+            "# Гид по бухте\n\n> На обратной тропе нет освещения. Возьмите фонарь.\n\n| Где встречаемся | Время | Путь |\n|:----|:----:|----:|\n| Вокзал | 16:15 | 3 км |\n| Маяк | 17:00 | 1 км |\n\n-# Расписание на выходные",
+            Default::default(),false,&Value::Null).unwrap();
+        let button = |label: &str, url: &str| {
+            json!({"@type":"inlineButton","text":{"@type":"richTextPlain","text":label},
+            "type":{"@type":"inlineKeyboardButtonTypeUrl","url":url},"style":{"@type":"buttonStyleDefault"}})
+        };
+        let buttons = json!({"@type":"pageBlockButtonRow","buttons":[button("Карта маршрута","https://example.org/map"),
+            button("Расписание","https://example.org/timetable")]});
+        let blocks = article["blocks"].as_array_mut().unwrap();
+        blocks.insert(0, picture.article()["message"]["blocks"][2].clone());
+        blocks.push(buttons);
+        article["is_full"] = json!(false);
+        post["content"] = json!({"@type":"messageRichMessage","message":article});
+        post["reply_to"] = Value::Null;
+        a.model.borrow_mut().handle(&post);
+        a.input_visible();
+        for (w, side, scale, theme, name) in [
+            (1170, 372, 100, 1, "conversation-channel-article-table"),
+            (
+                740,
+                300,
+                130,
+                2,
+                "conversation-channel-article-table-narrow",
+            ),
+        ] {
+            size(&a, w, 945, side, scale, theme, false);
+            settle_pictures(&a, 1);
+            let links =
+                a.ui.borrow()
+                    .article_parts
+                    .iter()
+                    .filter(|h| h.id == POST && h.label() == "Открыть ссылку статьи")
+                    .map(|h| h.rect)
+                    .collect::<Vec<_>>();
+            assert_eq!(links.len(), 2, "one hit per typed URL");
+            assert!(links[0][0] + links[0][2] <= links[1][0]);
+            assert!(links.iter().all(|r| r[2] > 85 && r[3] >= 24));
+            crate::check::frame(&a, name);
+        }
+        let row = post["content"]["message"]["blocks"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap();
+        row["buttons"][0]["type"] = json!({"@type":"inlineKeyboardButtonTypeDisabled"});
+        let chat = post["chat_id"].clone();
+        a.model
+            .borrow_mut()
+            .handle(&json!({"@type":"updateMessageContent","chat_id":chat,
+            "message_id":POST,"new_content":post["content"]}));
+        settle(&a);
+        let ui = a.ui.borrow();
+        assert_eq!(
+            ui.article_parts
+                .iter()
+                .filter(|h| h.label() == "Открыть ссылку статьи")
+                .count(),
+            1
+        );
+        drop(ui);
+        assert!(a.session.borrow().is_none());
+        a.files.borrow_mut().pictures.clear();
+        DestroyWindow(a.hwnd);
+    }
+}
+
 #[test]
 #[ignore = "explicit hidden Telegram article fixture with isolated profile storage"]
 fn native_rich_article_card() {
@@ -267,10 +840,22 @@ fn native_rich_article_card() {
             assert_eq!(preview.title, title);
             assert!(msg.text.contains(title) && !msg.text.contains(hidden));
             assert!(preview.description.contains("•••") && !preview.description.contains(hidden));
-            revised["message"]["blocks"][1]["text"] = json!({"@type":"richTextPlain","text":summary});
-            m.handle(&json!({"@type":"updateMessageContent","chat_id":710,"message_id":42,
-                "new_content":revised}));
-            assert_eq!(m.row(42).unwrap().data.article.as_ref().unwrap().description, summary);
+            revised["message"]["blocks"][1]["text"] =
+                json!({"@type":"richTextPlain","text":summary});
+            m.handle(
+                &json!({"@type":"updateMessageContent","chat_id":710,"message_id":42,
+                "new_content":revised}),
+            );
+            assert_eq!(
+                m.row(42)
+                    .unwrap()
+                    .data
+                    .article
+                    .as_ref()
+                    .unwrap()
+                    .description,
+                summary
+            );
         }
         a.input_visible();
         for (w, h, side, scale, theme, name) in [
@@ -288,23 +873,64 @@ fn native_rich_article_card() {
                 let ui = a.ui.borrow();
                 let row = &ui.history.rows[&42];
                 assert!(row.layout.is_none() && row.th == 0 && !row.large_visual);
-                assert!(row.article_title_h > 0 && row.article_inline);
-                assert_eq!(row.h, 2 * TOP + i32::from(row.article_h));
+                let layout = row
+                    .post_body
+                    .as_ref()
+                    .and_then(|b| b.layout.as_ref())
+                    .expect("inline article");
+                assert_eq!(row.article_h, layout.height());
+                assert_eq!(
+                    row.h,
+                    TOP + row.article_h + if row.article_inline { TOP } else { 26 }
+                );
                 assert_eq!(ui.article_hits.len(), 1);
                 let (card, id) = ui.article_hits[0];
                 assert_eq!(id, 42);
-                assert_eq!(card[3], i32::from(row.article_h));
-                assert_eq!(card[2], row.w - 2 * PAD);
-                let button_center = (card[0] + crate::articles::Preview::read_width() / 2, card[1] + card[3] - 15);
-                assert!(crate::composer_geometry::contains(card, button_center.0, button_center.1));
+                let bubble = ui.hits.iter().find(|h| h.id == 42).unwrap().rect;
+                let rect = [
+                    bubble[0] + PAD,
+                    bubble[1] + bubble[3] - row.h + TOP,
+                    row.w - 2 * PAD,
+                    row.article_h,
+                ];
+                assert_eq!(card, layout.read_rect(rect));
+                assert!(card[3] > 0 && card[3] < row.article_h && card[2] <= rect[2]);
+                let button_center = (card[0] + card[2] / 2, card[1] + card[3] / 2);
+                assert!(crate::composer_geometry::contains(
+                    card,
+                    button_center.0,
+                    button_center.1
+                ));
                 assert_eq!(ui.hit(button_center.0, button_center.1).unwrap().id, id);
                 assert!(ui.links.is_empty() && ui.spoiler_hits.is_empty());
                 (card, ui.history.test_plan_builds())
             };
             crate::accessibility::verify_rich_article(&a, title, Some(card));
             settle(&a);
-            // A missing font glyph can still have a valid accessibility name.
-            // Check the visible book spine and the two open pages as well.
+            assert_eq!(a.ui.borrow().history.test_plan_builds(), builds);
+            crate::check::frame(&a, name);
+            // Protected chats retain the original compact card. Its book
+            // spine and two pages must remain visible at every text scale.
+            let active = a.model.borrow().active;
+            a.model.borrow_mut().chats[active].private = true;
+            settle(&a);
+            let card = {
+                let ui = a.ui.borrow();
+                let row = &ui.history.rows[&42];
+                assert!(row.post_body.is_none() && row.article_inline && row.article_title_h > 0);
+                assert_eq!(row.h, 2 * TOP + row.article_h);
+                let (card, id) = ui.article_hits[0];
+                assert_eq!(id, 42);
+                let bubble = ui.hits.iter().find(|h| h.id == 42).unwrap().rect;
+                assert_eq!(card[3], crate::articles::Preview::READ_HEIGHT);
+                assert_eq!(
+                    card[2],
+                    crate::articles::Preview::read_width().min(row.w - 2 * PAD)
+                );
+                assert_eq!(card[1] + card[3], bubble[1] + bubble[3] - TOP);
+                assert!(card[1] > bubble[1] + TOP);
+                card
+            };
             crate::offscreen(&a, |dc, _, _| {
                 let g = a.geo.get();
                 let icon = if scale > 110 { 19 } else { 17 };
@@ -319,8 +945,7 @@ fn native_rich_article_card() {
                 assert_ne!(page, spine);
                 assert_eq!(GetPixel(dc, x + side / 4, y), page);
             });
-            assert_eq!(a.ui.borrow().history.test_plan_builds(), builds);
-            crate::check::frame(&a, name);
+            a.model.borrow_mut().chats[active].private = false;
         }
         a.model.borrow_mut().stream = true;
         settle(&a);
@@ -478,6 +1103,19 @@ fn native_conversation_density() {
                     .filter(|id| history.rows[id].author.is_some())
                     .collect();
                 assert_eq!(named, [201, 206, 208]);
+                let avatars: Vec<_> = history
+                    .visuals
+                    .iter()
+                    .zip(&history.sums)
+                    .filter(|(_, pos)| pos.show_avatar)
+                    .filter_map(|(v, _)| {
+                        let m = a.model.borrow();
+                        v.main
+                            .line(m.selected()?, &history.ghosts)
+                            .map(|r| r.data.id)
+                    })
+                    .collect();
+                assert_eq!(avatars, [209, 207, 203]);
                 assert!(history.rows[&209].author.is_none());
                 assert!(
                     history.rows[&208].w >= reaction_room(&a.model.borrow().row(208).unwrap().data)

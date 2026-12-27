@@ -81,7 +81,10 @@ impl App {
             ui.article_pending = None;
             ui.rich_pending = None;
         }
-        if let Ok(page) = serde_json::from_slice::<Value>(&pending.original) {
+        let full = serde_json::from_slice::<Value>(&pending.original)
+            .ok()
+            .filter(|page| page["is_full"] == true);
+        if let Some(page) = full {
             self.accept_rich_message(pending, &page);
         } else if self.send(json!({"@type":"getFullRichMessage","chat_id":pending.chat,
                     "message_id":id,"@extra":{"op":"rich_article","token":pending.token}}))
@@ -187,24 +190,31 @@ impl App {
         }
     }
 
-    fn markdown_page(&self, text: &str) -> Result<Value, String> {
-        let m = self.model.borrow();
-        if self.locked.get() || m.stream || !m.ready {
-            return Err("Просмотр статьи сейчас недоступен.".into());
-        }
-        rich::parse(
-            text,
-            m.text_limits,
-            m.bot,
-            self.ui.borrow().composition_format(),
-        )
+    pub(crate) unsafe fn preview_markdown_with(
+        &self,
+        text: &str,
+        session: &crate::article_media::Session,
+    ) -> Result<(), String> {
+        let fmt = session.format(text);
+        let page = {
+            let m = self.model.borrow();
+            if self.locked.get() || m.stream || !m.ready {
+                return Err("Просмотр статьи сейчас недоступен.".into());
+            }
+            rich::parse(text, m.text_limits, m.bot, &fmt)?
+        };
+        self.show_markdown_page(&page, session, &fmt)
     }
 
-    pub(crate) unsafe fn preview_markdown(&self, text: &str) -> Result<(), String> {
-        let page = self.markdown_page(text)?;
-        self.show_markdown_page(&page)
+    pub(crate) fn check_markdown_with(
+        &self,
+        text: &str,
+        session: &crate::article_media::Session,
+    ) -> Result<(), String> {
+        self.article_input(text, &session.format(text)).map(drop)
     }
 
+    #[cfg(test)]
     pub(crate) fn check_markdown(&self, text: &str) -> Result<(), String> {
         self.article_input(text, self.ui.borrow().composition_format())
             .map(drop)
@@ -310,16 +320,22 @@ impl App {
         {
             if !self.approve("Открыть текст как Markdown?","Стили из поля сообщения заменятся разметкой Markdown при сохранении статьи. Отмена оставит исходный черновик.","Открыть")||!same_target(){return false}
         }
+        let media = crate::article_media::Session::new(self, &previous);
         self.busy.set(true);
-        let choice = markdown_editor::run(self, &initial, edit.is_some(), &destination);
+        let choice = markdown_editor::run(self, &initial, edit.is_some(), &destination, &media);
         self.busy.set(self.locked.get());
         let Some(result) = choice else { return false };
         if !same_target() {
             return false;
         }
-        let format = rich::format(&result.text, &previous);
+        let format = media.format(&result.text);
         {
             let mut ui = self.ui.borrow_mut();
+            ui.article_locks = if result.submit {
+                media.locks(&format)
+            } else {
+                Default::default()
+            };
             if edit.is_some() {
                 ui.editing = format;
             } else {
@@ -331,6 +347,7 @@ impl App {
             self.update_input(&accounts::wide(&initial));
             {
                 let mut ui = self.ui.borrow_mut();
+                ui.article_locks.clear();
                 if edit.is_some() {
                     ui.editing = previous;
                 } else {
@@ -352,7 +369,11 @@ impl App {
     pub(crate) unsafe fn plain_draft(&self) {
         {
             let mut ui = self.ui.borrow_mut();
-            if ui.edit.is_some() || !ui.markdown() || ui.format[rich::KEEP].is_array() {
+            if ui.edit.is_some()
+                || !ui.markdown()
+                || ui.format[rich::KEEP].is_array()
+                || crate::article_media_data::attached(&ui.format)
+            {
                 return;
             }
             if let Some(obj) = ui.format.as_object_mut() {

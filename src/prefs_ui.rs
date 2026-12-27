@@ -54,8 +54,8 @@ fn bool_label(v:bool)->&'static str{if v{"Да"}else{"Нет"}}
 fn changes(current:Bundle,next:Bundle)->[Vec<(usize,String)>;3]{
     let mut view=Vec::new();let mut resource=Vec::new();let mut keyboard=Vec::new();
     macro_rules! diff {($out:ident,$id:literal,$title:literal,$old:expr,$new:expr)=>{if $old!=$new{$out.push(($id,format!("{} → {} · {}",$old,$new,$title)));}}}
-    let wallpaper=["Без обоев","Волны","Звёзды"];let theme=["По Windows","Тёмная монохромная","Светлая монохромная"];
-    diff!(view,0,"Обои",wallpaper[current.view.wallpaper as usize],wallpaper[next.view.wallpaper as usize]);
+    let theme=["По Windows","Тёмная монохромная","Светлая монохромная"];
+    diff!(view,0,"Обои",appearance::wallpaper_name(current.view.wallpaper),appearance::wallpaper_name(next.view.wallpaper));
     diff!(view,1,"Тема",theme[current.view.theme as usize],theme[next.view.theme as usize]);
     diff!(view,2,"Ширина канала 850",bool_label(current.view.wide_channel),bool_label(next.view.wide_channel));
     diff!(view,3,"Сворачивать в трей",bool_label(current.view.minimize_to_tray),bool_label(next.view.minimize_to_tray));
@@ -156,6 +156,18 @@ impl App{
         let private=dir.join("session.json");fs::write(&private,b"not a preference packet").unwrap();
         assert!(write_packet(&private,a).is_err());assert_eq!(fs::read(&private).unwrap(),b"not a preference packet");
         assert!(read_packet(&private).is_err());
+    }
+    #[test]
+    fn depth_import_names_the_change_and_leaves_motion_alone() {
+        let current = profiles::Settings::default();
+        let mut next = packet(current);
+        next.view.wallpaper = wall::DEPTH;
+        let incoming = Bundle::parse(&next.bytes().unwrap()).unwrap();
+        let [view, resources, keyboard] = changes(packet(current), incoming);
+        assert_eq!(view, vec![(0, "Без обоев → Глубина · Обои".to_owned())]);
+        assert!(resources.is_empty() && keyboard.is_empty());
+        let picked = merge(current, incoming, Selection::default());
+        assert_eq!(picked, profiles::Settings { wallpaper: wall::DEPTH, ..current });
     }
     #[test]fn groups_apply_independently(){let a=profiles::Settings::default();let mut b=packet(a);b.view.wallpaper=2;b.resource.motion=false;b.keyboard.ctrl_enter=true;
         assert_eq!(merge(a,b,Selection{view:[false;9],resource:[false;4],keyboard:false}),a);

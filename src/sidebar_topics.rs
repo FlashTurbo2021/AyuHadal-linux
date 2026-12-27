@@ -30,16 +30,29 @@ pub(super) fn real_name(info:&Value)->Option<String>{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct SidebarTopic<'a>{
     pub id:i32,pub name:&'a str,pub color:Option<u32>,pub custom_emoji_id:i64,pub general:bool,pub closed:bool,pub pinned:bool,
+    last_message: (i64, i64),
 }
-#[derive(Clone,Debug,PartialEq,Eq)]struct Row{id:i32,name:String,icon:Icon,closed:bool,pinned:bool,order:i64,date:i64}
+fn topic_last_message(chat: i64, topic: i64, last: &Value) -> i64 {
+    let target = &last["topic_id"];
+    if !last["sending_state"].is_null() || !last["scheduling_state"].is_null()
+        || !last["chat_id"].is_null() && number(&last["chat_id"]) != chat
+        || !target.is_null() && (target["@type"] != "messageTopicForum" || number(&target["forum_topic_id"]) != topic)
+    {
+        return 0;
+    }
+    number(&last["id"]).max(0)
+}
+#[derive(Clone,Debug,PartialEq,Eq)]struct Row{id:i32,name:String,icon:Icon,closed:bool,pinned:bool,order:i64,date:i64,last_message:i64}
 impl Row{
     fn parse(chat:i64,row:&Value)->Option<Self>{
         let info=&row["info"];let id=i32::try_from(number(&info["forum_topic_id"])).ok()?;
         let order=number(&row["order"]);if id<=0||number(&info["chat_id"])!=chat||info["is_hidden"]!=false||order<=0{return None}
-        Some(Self{id,name:real_name(info)?,icon:Icon::parse(info),closed:info["is_closed"]==true,pinned:row["is_pinned"]==true,order,date:number(&row["last_message"]["date"]).max(0)})
+        let last = &row["last_message"];
+        let last_message = topic_last_message(chat, i64::from(id), last);
+        Some(Self{id,name:real_name(info)?,icon:Icon::parse(info),closed:info["is_closed"]==true,pinned:row["is_pinned"]==true,order,date:number(&last["date"]).max(0),last_message})
     }
     fn rank(&self)->(bool,i64,i64,std::cmp::Reverse<i32>){rank(self.date,self.order,self.id)}
-    fn face(&self)->SidebarTopic<'_>{SidebarTopic{id:self.id,name:&self.name,color:self.icon.color,custom_emoji_id:self.icon.custom_emoji_id,general:self.icon.general,closed:self.closed,pinned:self.pinned}}
+    fn face(&self)->SidebarTopic<'_>{SidebarTopic{id:self.id,name:&self.name,color:self.icon.color,custom_emoji_id:self.icon.custom_emoji_id,general:self.icon.general,closed:self.closed,pinned:self.pinned,last_message:(self.last_message,self.date)}}
 }
 // Desktop-style recent topics use real last-message dates. TDLib's order
 // (which includes pinning) is only the stable fallback for unknown dates/ties.
@@ -50,7 +63,7 @@ impl Topic{fn face(&self)->Option<SidebarTopic<'_>>{
     Some(self.visual())
 }
 pub(crate) fn visual(&self)->SidebarTopic<'_>{
-    SidebarTopic{id:self.id,name:&self.name,color:self.sidebar_icon.color,custom_emoji_id:self.sidebar_icon.custom_emoji_id,general:self.sidebar_icon.general,closed:self.closed,pinned:self.pinned}
+    SidebarTopic{id:self.id,name:&self.name,color:self.sidebar_icon.color,custom_emoji_id:self.sidebar_icon.custom_emoji_id,general:self.sidebar_icon.general,closed:self.closed,pinned:self.pinned,last_message:(self.last,self.sidebar_date)}
 }}
 #[derive(Default)]struct Entry{
     group:i64,rows:Vec<Row>,received:Option<Instant>,attempt:Option<Instant>,retry_after:Option<Instant>,
@@ -109,6 +122,13 @@ impl SidebarTopics{
                         e.rows.retain(|r|i64::from(r.id)!=id);e.meta=e.meta.wrapping_add(1);
                     }else if let Some(r)=e.rows.iter_mut().find(|r|i64::from(r.id)==id){
                         let new_name=name.unwrap();let icon=Icon::parse(info);let closed=info["is_closed"]==true;
+                        if v["@type"] == "forumTopic" && number(&v["last_message"]["date"]) >= r.date {
+                            let next = topic_last_message(chat, id, &v["last_message"]);
+                            if next != r.last_message {
+                                r.last_message = next;
+                                e.meta = e.meta.wrapping_add(1);
+                            }
+                        }
                         let (pinned,order,date)=if v["@type"]=="forumTopic"{(v["is_pinned"]==true,number(&v["order"]),number(&v["last_message"]["date"]).max(r.date))}else{(r.pinned,r.order,r.date)};
                         if (r.name.as_str(),r.icon,r.closed,r.pinned,r.order,r.date)!=(new_name.as_str(),icon,closed,pinned,order,date){r.name=new_name;r.icon=icon;r.closed=closed;r.pinned=pinned;r.order=order;r.date=date;e.meta=e.meta.wrapping_add(1);}
                     }else{e.meta=e.meta.wrapping_add(1);}
@@ -125,9 +145,15 @@ impl SidebarTopics{
                 let msg=if v["@type"]=="updateChatLastMessage"{&v["last_message"]}else{&v["message"]};
                 let chat=if v["@type"]=="updateChatLastMessage"{number(&v["chat_id"])}else{number(&msg["chat_id"])};
                 if let Some(e)=self.cache.get_mut(&chat){e.activity=e.activity.wrapping_add(1);e.dirty=true;
-                    if msg["topic_id"]["@type"]=="messageTopicForum"&&number(&msg["id"])>0&&msg["sending_state"].is_null(){
+                    if msg["topic_id"]["@type"]=="messageTopicForum" && number(&msg["id"])>0
+                        && msg["sending_state"].is_null() && msg["scheduling_state"].is_null() {
                         let id=number(&msg["topic_id"]["forum_topic_id"]);let date=number(&msg["date"]);
-                        if let Some(row)=e.rows.iter_mut().find(|r|i64::from(r.id)==id){if date>row.date{row.date=date;sort_rows(&mut e.rows);}}
+                        if let Some(row)=e.rows.iter_mut().find(|r|i64::from(r.id)==id){
+                            let message = number(&msg["id"]);
+                            if (date,message) > (row.date,row.last_message) && number(&msg["chat_id"]) == chat {
+                                row.date=date;row.last_message=message;sort_rows(&mut e.rows);
+                            }
+                        }
                     }
                 }
             }
@@ -146,7 +172,16 @@ impl Model{
     pub(crate) fn sidebar_topic_interest(&self,visible_indices:impl IntoIterator<Item=usize>){
         let mut rows=self.sidebar_topics.interests.borrow_mut();rows.clear();
         if self.stream||self.bot||self.demo||!self.ready{return}
-        for i in visible_indices.into_iter().take(MAX_VISIBLE){if let Some(id)=self.chats.get(i).and_then(|c|c.real.as_ref()).map(|d|d.id){if id!=0&&!rows.contains(&id){rows.push(id);}}}
+        // A supergroup's forum flag may arrive after the row is first drawn.
+        // Private chats, channels and basic groups never need a topic page.
+        for i in visible_indices.into_iter().take(MAX_VISIBLE) {
+            let Some(c) = self.chats.get(i).filter(|c| c.supergroup != 0) else { continue };
+            if let Some(d) = c.real.as_ref().filter(|d| d.kind == "group" && d.id != 0) {
+                if !rows.contains(&d.id) {
+                    rows.push(d.id);
+                }
+            }
+        }
     }
     pub(crate) fn sidebar_topic_previews(&self,index:usize)->[Option<SidebarTopic<'_>>;LIMIT]{
         let mut out=[None;LIMIT];
@@ -162,11 +197,41 @@ impl Model{
         }
         out
     }
+    /// Only show a topic next to text that actually came from that topic.
+    /// When a different thread is open, its history may have replaced the
+    /// last line in memory. An exact TDLib message ID still joins the two.
+    pub(crate) fn sidebar_message_topic(
+        &self, index: usize, latest: Option<&crate::dialogs::Message>,
+    ) -> Option<SidebarTopic<'_>> {
+        let c = self.chats.get(index)?;
+        let last = c.server_last_message;
+        if last <= 0 || c.supergroup == 0 {
+            return None;
+        }
+        let d = c.real.as_ref()?;
+        let candidates = self.sidebar_topic_previews(index);
+        let mut visible = candidates.into_iter().flatten();
+        if let Some(msg) = latest {
+            if msg.id != last || msg.chat_id != d.id || msg.date != d.date {
+                return None;
+            }
+            if !msg.topic.is_null() {
+                if msg.topic["@type"] != "messageTopicForum" {
+                    return None;
+                }
+                let id = number(&msg.topic["forum_topic_id"]);
+                return visible.find(|t| i64::from(t.id) == id);
+            }
+        }
+        // An older cached topic row must not inherit a later dialog's body.
+        visible.find(|t| d.date > 0 && t.last_message == (last, d.date))
+    }
+
     pub(crate) fn sidebar_topic_stamp(&self,chat:i64)->u64{
         use std::hash::{Hash,Hasher};
         let mut h=std::collections::hash_map::DefaultHasher::new();
         if let Some(i)=self.ids.get(&chat){
-            for row in self.sidebar_topic_previews(*i).into_iter().flatten(){row.id.hash(&mut h);row.name.hash(&mut h);row.color.hash(&mut h);row.custom_emoji_id.hash(&mut h);row.general.hash(&mut h);row.closed.hash(&mut h);row.pinned.hash(&mut h);}
+            for row in self.sidebar_topic_previews(*i).into_iter().flatten(){row.id.hash(&mut h);row.last_message.hash(&mut h);row.name.hash(&mut h);row.color.hash(&mut h);row.custom_emoji_id.hash(&mut h);row.general.hash(&mut h);row.closed.hash(&mut h);row.pinned.hash(&mut h);}
         }
         h.finish()
     }
@@ -174,12 +239,12 @@ impl Model{
     pub(crate) fn plan_sidebar_topic_preview(&mut self,now:Instant)->Option<Value>{
         self.sidebar_topics.expire(now);
         if !self.connected||self.sidebar_topics.pending.len()>=MAX_PENDING||self.sidebar_topics.last_send.is_some_and(|at|now.saturating_duration_since(at)<SPACING){return None}
-        let visible=self.sidebar_topics.interests.borrow().clone();
+        let interests=self.sidebar_topics.interests.borrow();
         let mut refresh=None;
         let mut cold=None;
         // Never enumerate the account's complete chat list. At most the
         // bounded visible sidebar candidates, with missing faces preferred.
-        for chat in &visible{
+        for chat in interests.iter(){
             let Some(&i)=self.ids.get(chat)else{continue};
             let Some((_,group,since))=self.sidebar_eligible(i)else{continue};
             let f=&self.chats[i].forum;if f.loading||self.sidebar_topics.pending.iter().any(|p|p.chat==*chat){continue}
@@ -196,6 +261,14 @@ impl Model{
             if (stale||dirty_due)&&refresh.is_none(){refresh=Some((*chat,group));}
         }
         let (chat,group)=cold.or(refresh)?;
+        // The list is needed only for LRU eviction. The common fresh/idle
+        // polling path above performs no heap allocation.
+        let visible = if self.sidebar_topics.cache.len() >= MAX_CACHE {
+            interests.to_vec()
+        } else {
+            Vec::new()
+        };
+        drop(interests);
         if !self.sidebar_topics.allocate(chat,group,&visible){return None}
         let s=&mut self.sidebar_topics;
         let e=s.cache.get_mut(&chat)?;e.attempt=Some(now);
@@ -287,6 +360,39 @@ mod tests{
         assert_eq!(names(&m,-1)[0],"Старый закреп");
         let q=super::super::list(-2,None);let mut old=row(-2,2,"Pinned",900,false);old["last_message"]["date"]=json!(100);let mut fresh=row(-2,3,"Recent",2,false);fresh["last_message"]["date"]=json!(999);
         m.handle(&response(&q,vec![old,fresh]));assert_eq!(names(&m,-2),vec!["Recent","Pinned"]);
+    }
+    #[test]
+    fn preview_topic_matches_the_dialog_not_the_first_cached_topic() {
+        let mut m = fixture(1);
+        let i = m.ids[&-1];
+        m.handle(&json!({"@type":"updateChatLastMessage","chat_id":-1,
+            "positions":[{"list":{"@type":"chatListMain"},"order":"9999"}],
+            "last_message":{"@type":"message","id":772,"chat_id":-1,"date":4100,
+            "topic_id":super::super::target(4),
+            "content":{"@type":"messageText","text":{"text":"Готово"}}}}));
+        m.handle(&json!({"@type":"chat","id":88,"title":"Коллега",
+            "type":{"@type":"chatTypePrivate","user_id":88}}));
+        m.sidebar_topic_interest([m.ids[&88], i, i]);
+        assert_eq!(m.sidebar_topics.interests.borrow().as_slice(), &[-1]);
+        let now = Instant::now();
+        let q = m.plan_sidebar_topic_preview(now).unwrap();
+        let mut unrelated = row(-1, 2, "Закреплённая", 100, false);
+        unrelated["last_message"] = json!({"chat_id":-1,"id":888,"date":4200});
+        let mut related = row(-1, 4, "Макеты", 80, false);
+        related["last_message"] = json!({"chat_id":-1,"id":772,"date":4100});
+        m.apply_sidebar_topic_preview(&response(&q, vec![unrelated, related]), now);
+        assert_eq!(names(&m, -1)[0], "Закреплённая");
+        let msg = &m.chats[i].recent.last().unwrap().data;
+        assert_eq!(m.sidebar_message_topic(i, Some(msg)).unwrap().id, 4);
+        assert_eq!(m.sidebar_message_topic(i, None).unwrap().id, 4);
+        m.chats[i].real.as_mut().unwrap().date += 1;
+        assert!(m.sidebar_message_topic(i, None).is_none());
+        m.chats[i].real.as_mut().unwrap().date -= 1;
+        m.handle(&json!({"@type":"updateForumTopicInfo","info":{"chat_id":-1,
+            "forum_topic_id":4,"name":"Скрытая тема","is_hidden":true}}));
+        assert!(m.sidebar_message_topic(i, None).is_none());
+        assert_eq!(topic_last_message(-1, 4, &json!({"chat_id":-2,"id":772})), 0);
+        assert_eq!(topic_last_message(-1, 4, &json!({"chat_id":-1,"id":772,"topic_id":super::super::target(2)})), 0);
     }
     #[test]fn stale_metadata_cross_chat_and_membership_guard(){
         let mut m=fixture(2);let now=Instant::now();m.sidebar_topic_interest([m.ids[&-1]]);
