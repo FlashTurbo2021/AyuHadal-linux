@@ -276,10 +276,10 @@ pub unsafe fn preview(
         }
         return t.wall;
     }
-    // At fractional DPI the destination height can vary by one physical
-    // pixel during scrolling. Give the source a stable device-pixel size.
-    let sw = p.g.s(w).clamp(1, 280);
-    let sh = p.g.s(h).clamp(1, 136);
+    let (sw, sh) = (rect.right - rect.left, rect.bottom - rect.top);
+    if sw <= 0 || sh <= 0 || kind as usize >= wall::CATALOG.len() {
+        return background;
+    }
     let mut info: BITMAPINFO = std::mem::zeroed();
     info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
     info.bmiHeader.biWidth = sw;
@@ -292,12 +292,6 @@ pub unsafe fn preview(
         if sample.key != (sw, sh, color, intensity) {
             sample.pixels = still(sw as usize, sh as usize, kind, color, intensity);
             sample.key = (sw, sh, color, intensity);
-        }
-        let scaled = sw != rect.right - rect.left || sh != rect.bottom - rect.top;
-        let saved = if scaled { SaveDC(p.dc) } else { 0 };
-        if saved != 0 {
-            SetStretchBltMode(p.dc, HALFTONE);
-            SetBrushOrgEx(p.dc, 0, 0, std::ptr::null_mut());
         }
         StretchDIBits(
             p.dc,
@@ -314,9 +308,6 @@ pub unsafe fn preview(
             DIB_RGB_COLORS,
             SRCCOPY,
         );
-        if saved != 0 {
-            RestoreDC(p.dc, saved);
-        }
         // Use the scene behind the checkmark when smoothing its outline,
         // including a pale wallpaper on a dark settings page and vice versa.
         let bx = ((w - 13) * sw / w).clamp(0, sw - 1);

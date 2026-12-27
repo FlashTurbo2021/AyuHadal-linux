@@ -1,4 +1,6 @@
 use crate::demo::CHATS;
+#[path = "peer_status.rs"]
+pub(crate) mod peer_status;
 use crate::dialogs::{Dialog, Message, SendRights};
 use std::collections::HashMap;
 
@@ -140,6 +142,7 @@ pub struct Model {
     // users and supergroups in separate namespaces.
     pub(crate) verified_peers: std::collections::HashSet<(bool, i64)>,
     pub(crate) verified_revision: u64,
+    pub(crate) peer_statuses: peer_status::Statuses,
     pub user_photos: HashMap<i64, crate::media::File>,
     pub user_accents: HashMap<i64, u64>,
     // Keep basic group and supergroup identifiers in separate namespaces.
@@ -178,6 +181,7 @@ impl Model {
             premium_users: Default::default(),
             verified_peers: Default::default(),
             verified_revision: 0,
+            peer_statuses: peer_status::Statuses::default(),
             user_photos: HashMap::new(),
             user_accents: HashMap::new(),
             managers: Default::default(),

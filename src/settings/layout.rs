@@ -32,12 +32,24 @@ pub(super) fn area(g: Geo) -> (i32, i32, i32) {
 fn header_width(g: Geo, call: bool) -> (i32, i32) {
     let (_, x, w) = area(g);
     let available = if call { w.min(g.w - 152 - x) } else { w };
-    (available, if available < 480 { 44 } else { 120 })
+    (
+        available,
+        match available {
+            ..480 => 44,
+            480..610 => 120,
+            _ => 192,
+        },
+    )
+}
+
+fn section_step(g: Geo) -> i32 {
+    ((g.h - START - 8) / SECTION_ORDER.len() as i32).clamp(30, 44)
 }
 
 pub(super) fn header(g: Geo, call: bool) -> impl Iterator<Item = (usize, Rect)> {
     let (side, x, _) = area(g);
     let compact = side == 0;
+    let step = section_step(g);
     let (w, sw) = header_width(g, call);
     let back = if compact {
         [x, HEADER_Y, 44, HEADER_H]
@@ -55,18 +67,23 @@ pub(super) fn header(g: Geo, call: bool) -> impl Iterator<Item = (usize, Rect)> 
                 .into_iter()
                 .enumerate()
                 .take(if compact { 0 } else { SECTION_ORDER.len() })
-                .map(move |(i, id)| (id, [12, START + 44 * i as i32, side - 24, 40])),
+                .map(move |(i, id)| {
+                    (
+                        id,
+                        [12, START + step * i as i32, side - 24, (step - 4).max(28)],
+                    )
+                }),
         )
 }
 
-unsafe fn draw_header(p: &Pen, tab: usize, hot: usize, call: bool) {
+unsafe fn draw_header(p: &Pen, tab: usize, hot: usize, call: bool, find_key: bool) {
     let g = p.g;
     let t = theme();
     let (side, left, _) = area(g);
     let (w, sw) = header_width(g, call);
     if side != 0 {
         p.fill(0, 0, side, g.h + 2, t.base);
-        if g.h >= 380 {
+        if g.h >= START + section_step(g) * SECTION_ORDER.len() as i32 + 56 {
             p.text(
                 28,
                 g.h - 52,
@@ -83,7 +100,7 @@ unsafe fn draw_header(p: &Pen, tab: usize, hot: usize, call: bool) {
             HEADER_Y,
             w - sw - 16,
             HEADER_H,
-            SECTIONS[tab - 1].1,
+            section(tab).1,
             TITLE,
             t.ink,
             DT_LEFT,
@@ -124,7 +141,12 @@ unsafe fn draw_header(p: &Pen, tab: usize, hot: usize, call: bool) {
                 );
                 if w > 44 {
                     p.text(x + 12, y, 28, h, "\u{e721}", ICON, t.secondary, DT_CENTER);
-                    p.text(x + 44, y, w - 56, h, "Поиск", BOLD, t.ink, DT_CENTER);
+                    if w >= 184 && find_key {
+                        p.text(x + 44, y, w - 122, h, "Поиск", BOLD, t.ink, DT_LEFT);
+                        p.text(x + w - 78, y, 62, h, "Ctrl+F", SUB, t.secondary, DT_RIGHT);
+                    } else {
+                        p.text(x + 44, y, w - 56, h, "Поиск", BOLD, t.ink, DT_CENTER);
+                    }
                 } else {
                     p.text(x, y, w, h, "\u{e721}", ICON, t.ink, DT_CENTER);
                 }
@@ -134,11 +156,11 @@ unsafe fn draw_header(p: &Pen, tab: usize, hot: usize, call: bool) {
                     if hover {
                         p.pill(x, y, w, h, 22, t.hover, t.wall);
                     }
-                    p.text(x, y, 36, h, SECTIONS[tab - 1].0, ICON, t.ink, DT_CENTER);
+                    p.text(x, y, 36, h, section(tab).0, ICON, t.ink, DT_CENTER);
                     p.text(x + 36, y, 28, h, "\u{e70d}", TINY_ICON, t.accent, DT_CENTER);
                     continue;
                 }
-                let title = SECTIONS[tab - 1].1;
+                let title = section(tab).1;
                 let font = if w >= 340 {
                     TITLE
                 } else if w >= 242 {
@@ -163,7 +185,7 @@ unsafe fn draw_header(p: &Pen, tab: usize, hot: usize, call: bool) {
                 );
             }
             _ => {
-                let (icon, label) = SECTIONS[id - 1];
+                let (icon, label) = section(id);
                 let active = tab == id;
                 if active || hover {
                     p.pill(
@@ -343,7 +365,9 @@ impl Placed {
         } else {
             Lines::fit(p, &item.detail, SUB, text_w)
         };
-        let inline = (selector(item.id) || matches!(item.id, 466 | 507))
+        let inline = label.ranges.len() == 1
+            && detail.ranges.len() == 1
+            && (selector(item.id) || matches!(item.id, 110 | 409 | 419 | 422 | 466 | 476 | 507))
             && label.width + detail.width + 24 <= text_w;
         let height = if section {
             label.height() + if y == 0 { 8 } else { 12 }
@@ -630,7 +654,13 @@ pub(super) unsafe fn draw(p: &Pen, a: &App) {
     if RectVisible(p.dc, &g.rect(0, 0, g.w, START)) != 0
         || RectVisible(p.dc, &g.rect(0, 0, area(g).0, g.h)) != 0
     {
-        draw_header(p, tab, hot, a.call_control_visible());
+        draw_header(
+            p,
+            tab,
+            hot,
+            a.call_control_visible(),
+            a.settings_find_available(),
+        );
     }
     let page = a.settings_layout(true);
     let offset = page.offset(a);

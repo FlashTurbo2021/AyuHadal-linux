@@ -3,9 +3,9 @@
 use super::canvas::{mix, Pt, Scene, Seed};
 use std::f32::consts::{PI, TAU};
 
-pub(super) fn draw(c: &mut Scene<'_>, kind: u8, t: f32) {
+pub(super) fn draw(c: &mut Scene<'_>, kind: u8, t: f32, sky: &mut Sky) {
     match kind {
-        4 => aurora(c, t),
+        4 => aurora(c, t, sky),
         5 => orbits(c, t),
         6 => rain(c, t),
         7 => shoal(c, t),
@@ -14,7 +14,135 @@ pub(super) fn draw(c: &mut Scene<'_>, kind: u8, t: f32) {
     }
 }
 
-fn aurora(c: &mut Scene<'_>, t: f32) {
+const GROUP: usize = 32;
+#[derive(Default)]
+struct Rays {
+    edge: [f32; GROUP],
+    upper: [f32; GROUP],
+    lower: [f32; GROUP],
+    strength: [f32; GROUP],
+    pigment: [u32; GROUP],
+}
+
+impl Rays {
+    #[inline]
+    fn shade(&self, row: &mut [u32], y: f32) {
+        assert!(row.len() <= GROUP);
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::*;
+            // SSE2 is a baseline feature of x86-64. All loads and stores
+            // cover four elements of a complete chunk, even on odd widths.
+            for (k, pixels) in row.chunks_exact_mut(4).enumerate() {
+                let i = k * 4;
+                unsafe {
+                    let dy = _mm_sub_ps(_mm_set1_ps(y), _mm_loadu_ps(self.edge.as_ptr().add(i)));
+                    let up = _mm_mul_ps(dy, _mm_loadu_ps(self.upper.as_ptr().add(i)));
+                    let down = _mm_mul_ps(dy, _mm_loadu_ps(self.lower.as_ptr().add(i)));
+                    let v = _mm_min_ps(
+                        _mm_add_ps(_mm_set1_ps(1.), up),
+                        _mm_sub_ps(_mm_set1_ps(1.), down),
+                    );
+                    let w = _mm_max_ps(v, _mm_setzero_ps());
+                    let peak = _mm_loadu_ps(self.strength.as_ptr().add(i));
+                    let gain = _mm_mul_ps(_mm_mul_ps(peak, w), w);
+                    let t = _mm_cvttps_epi32(_mm_add_ps(
+                        _mm_mul_ps(gain, _mm_set1_ps(256.)),
+                        _mm_set1_ps(0.5),
+                    ));
+                    let weight = _mm_or_si128(t, _mm_slli_epi32::<16>(t));
+                    let src = _mm_loadu_si128(pixels.as_ptr().cast());
+                    let ink = _mm_loadu_si128(self.pigment.as_ptr().add(i).cast());
+                    // Same 8.8 interpolation and rounding as canvas::mix.
+                    let blend = |a, b| {
+                        let delta = _mm_mullo_epi16(_mm_sub_epi16(b, a), weight);
+                        let sum = _mm_add_epi16(_mm_slli_epi16::<8>(a), delta);
+                        _mm_add_epi16(sum, _mm_set1_epi16(128))
+                    };
+                    let mask = _mm_set1_epi16(255);
+                    let rb = blend(_mm_and_si128(src, mask), _mm_and_si128(ink, mask));
+                    let g = blend(_mm_srli_epi16::<8>(src), _mm_srli_epi16::<8>(ink));
+                    let result = _mm_or_si128(_mm_srli_epi16::<8>(rb), _mm_andnot_si128(mask, g));
+                    _mm_storeu_si128(pixels.as_mut_ptr().cast(), result);
+                }
+            }
+        }
+        let start = if cfg!(target_arch = "x86_64") {
+            row.len() / 4 * 4
+        } else {
+            0
+        };
+        if start < row.len() {
+            self.shade_scalar(row, start, y);
+        }
+    }
+
+    fn shade_scalar(&self, row: &mut [u32], start: usize, y: f32) {
+        for (i, p) in row.iter_mut().enumerate().skip(start) {
+            let dy = y - self.edge[i];
+            let weight = if dy > 0. {
+                1. - dy * self.lower[i]
+            } else {
+                1. + dy * self.upper[i]
+            };
+            if weight > 0. {
+                *p = mix(*p, self.pigment[i], self.strength[i] * weight * weight);
+            }
+        }
+    }
+}
+
+#[test]
+fn native_light_rays_match_scalar_at_all_chunk_boundaries() {
+    let mut rays = Rays::default();
+    let mut rng = Seed(71281);
+    for i in 0..GROUP {
+        rays.edge[i] = rng.unit() * 250.;
+        rays.upper[i] = 1. / (1. + rng.unit() * 152.);
+        rays.lower[i] = rays.upper[i] * 4.;
+        rays.strength[i] = rng.unit();
+        rays.pigment[i] = (rng.unit() * 16777216.) as u32;
+    }
+    for count in 1..=GROUP {
+        for j in 0..300 {
+            let y = j as f32 + 0.5;
+            let mut row: [u32; GROUP] = std::array::from_fn(|_| (rng.unit() * 16777216.) as u32);
+            let mut reference = row;
+            rays.shade_scalar(&mut reference[..count], 0, y);
+            rays.shade(&mut row[..count], y);
+            assert_eq!(row, reference, "row {j}, width {count}");
+        }
+    }
+}
+
+#[derive(Default)]
+struct Curtain {
+    rays: [Rays; 2],
+    begin: [usize; 2],
+    end: [usize; 2],
+}
+
+/// One small vector of column parameters for all strips of a large scene.
+/// A direct render needs only a single stack-allocated group.
+#[derive(Default)]
+pub(super) struct Sky(Vec<Curtain>);
+
+impl Sky {
+    pub fn reset(&mut self, width: usize, kind: u8) {
+        if kind == 4 {
+            self.0.resize_with(width.div_ceil(GROUP), Default::default)
+        } else {
+            self.0 = Vec::new();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn bytes(&self) -> usize {
+        self.0.capacity() * std::mem::size_of::<Curtain>()
+    }
+}
+
+fn aurora(c: &mut Scene<'_>, t: f32, sky: &mut Sky) {
     let (w, h) = (c.w, c.h);
     c.gradient(&[
         (0., 0x0c1020),
@@ -26,54 +154,74 @@ fn aurora(c: &mut Scene<'_>, t: f32) {
     // The light ribbons are drawn as vertical rays along a pair of rolling
     // profiles. Modulate each curtain only once per column, not per pixel.
     let colors = [0x625eab, 0x49a29a, 0x3768a7, 0x87639c].map(|p| c.ink(p));
-    for x in 0..c.width {
-        let u = (x as f32 + 0.5) / w;
-        let bend = (6.2 * u - 0.22 * t).sin();
-        let fold = (13. * u + 0.41 * t + bend * 1.6).sin();
-        let flicker = 0.8
-            + 0.13 * (114. * u + 3. * fold - t * 0.49).sin()
-            + 0.07 * (173. * u - bend * 4. + t * 0.67).sin();
+    // Work on short runs of adjacent rays at a time. Walking a whole
+    // 4K frame vertically for every ray repeatedly evicts the same lines.
+    let mut local = Curtain::default();
+    let prepare = c.top == 0 || sky.0.is_empty();
+    for (group, start) in (0..c.width).step_by(GROUP).enumerate() {
+        let count = (c.width - start).min(GROUP);
+        let Curtain { rays, begin, end } = sky.0.get_mut(group).unwrap_or(&mut local);
+        if prepare {
+            *begin = [c.height; 2];
+            *end = [0; 2];
+            for x in start..start + count {
+                let u = (x as f32 + 0.5) / w;
+                let bend = (6.2 * u - 0.22 * t).sin();
+                let fold = (13. * u + 0.41 * t + bend * 1.6).sin();
+                let flicker = 0.8
+                    + 0.13 * (114. * u + 3. * fold - t * 0.49).sin()
+                    + 0.07 * (173. * u - bend * 4. + t * 0.67).sin();
+                for i in 0..2 {
+                    let (y, span, pigment, peak) = if i == 0 {
+                        (
+                            0.28 + 0.32 * u + 0.068 * bend + 0.018 * fold,
+                            0.28 + 0.063 * fold,
+                            mix(colors[0], colors[3], 0.5 + 0.5 * bend),
+                            0.31,
+                        )
+                    } else {
+                        (
+                            0.65 - 0.33 * u + 0.093 * bend + 0.034 * fold,
+                            0.33 - 0.074 * bend,
+                            mix(
+                                colors[1],
+                                colors[2],
+                                0.44 + 0.43 * (5. * u + t * 0.19).cos(),
+                            ),
+                            0.58,
+                        )
+                    };
+                    let edge = y * h;
+                    let length = span * h;
+                    let fade = (length * 0.15).max(1.);
+                    let upper = 1. / length.max(1.);
+                    let lower = 1. / fade;
+                    let strength = flicker * peak;
+                    let k = x - start;
+                    rays[i].edge[k] = edge;
+                    rays[i].upper[k] = upper;
+                    rays[i].lower[k] = lower;
+                    rays[i].strength[k] = strength;
+                    rays[i].pigment[k] = pigment;
+                    begin[i] = begin[i].min((edge - length) as usize);
+                    end[i] = end[i].max((edge + fade).ceil() as usize);
+                }
+            }
+        }
         for i in 0..2 {
-            let (y, span, pigment, peak) = if i == 0 {
-                (
-                    0.28 + 0.32 * u + 0.068 * bend + 0.018 * fold,
-                    0.28 + 0.063 * fold,
-                    mix(colors[0], colors[3], 0.5 + 0.5 * bend),
-                    0.31,
-                )
-            } else {
-                (
-                    0.65 - 0.33 * u + 0.093 * bend + 0.034 * fold,
-                    0.33 - 0.074 * bend,
-                    mix(
-                        colors[1],
-                        colors[2],
-                        0.44 + 0.43 * (5. * u + t * 0.19).cos(),
-                    ),
-                    0.58,
-                )
-            };
-            let edge = y * h;
-            let length = span * h;
-            let fade = (length * 0.15).max(1.);
-            let upper = 1. / length.max(1.);
-            let lower = 1. / fade;
-            let strength = flicker * peak;
-            for j in (edge - length) as usize..((edge + fade).ceil() as usize).min(c.height) {
-                let dy = j as f32 + 0.5 - edge;
-                let weight = if dy > 0. {
-                    1. - dy * lower
-                } else {
-                    1. + dy * upper
-                };
-                let p = &mut c.pixels[j * c.width + x];
-                *p = mix(*p, pigment, strength * weight.max(0.).powi(2));
+            for j in begin[i].max(c.top)..end[i].min(c.bottom) {
+                let offset = (j - c.top) * c.width + start;
+                let row = &mut c.pixels[offset..offset + count];
+                rays[i].shade(row, j as f32 + 0.5);
             }
         }
     }
     for (i, color) in [0x172b3e, 0x112131, 0x0a1422].into_iter().enumerate() {
         let n = i as f32;
         let level = 0.75 + 0.082 * n;
+        if c.bottom as f32 <= h * (level - 0.15) {
+            continue;
+        }
         c.ridge(h * (level + 0.155), c.ink(color), |u| {
             h * (level + 0.067 * (u * 5.8 + n * 1.9).sin()
                 - 0.063 * (u * 12.7 + n * 1.4).sin().abs()
@@ -101,7 +249,52 @@ impl Orbit {
             self.y + u * self.rx * s + v * self.ry * c,
         )
     }
+    // At large sizes separately blended line segments leave seams. Intersect
+    // the rotated ellipse with each scanline, then evaluate the implicit
+    // curve and its screen-space gradient only near the two stroke edges.
+    fn ellipse(self, c: &mut Scene<'_>, start: f32, end: f32, width: f32, color: u32, alpha: f32) {
+        let (sn, cs) = self.angle.sin_cos();
+        let (a, b) = (self.rx * self.rx, self.ry * self.ry);
+        let ymax = (a * sn * sn + b * cs * cs).sqrt();
+        let center = (a - b) * sn * cs / (ymax * ymax);
+        let extent = self.rx * self.ry / ymax;
+        let reach = 0.5 * width.max(1.) + 0.5;
+        let padding = reach / self.rx.min(self.ry);
+        let (lo, hi) = (1. - padding, 1. + padding);
+        let opacity = alpha * width.min(1.);
+        let top = ((self.y - ymax * hi) as usize).max(c.top);
+        let bottom = ((self.y + ymax * hi).ceil() as usize).min(c.bottom);
+        for j in top..bottom {
+            let y = j as f32 + 0.5 - self.y;
+            let mid = self.x + y * center;
+            let k = (y / ymax).powi(2);
+            let outside = extent * (hi * hi - k).max(0.).sqrt();
+            let inside = extent * (lo * lo - k).max(0.).sqrt();
+            for (l, r) in [(mid - outside, mid - inside), (mid + inside, mid + outside)] {
+                for i in (l + 0.5) as usize..((r + 0.5) as usize).min(c.width) {
+                    let x = i as f32 + 0.5 - self.x;
+                    let v = y * cs - x * sn;
+                    if (start == PI && v >= 0.) || (end == PI && v < 0.) {
+                        continue;
+                    }
+                    let u = x * cs + y * sn;
+                    let du = u / a;
+                    let dv = v / b;
+                    let norm = (u * du + v * dv).sqrt();
+                    let distance = (norm - 1.).abs() * norm / (du * du + dv * dv).sqrt().max(1e-8);
+                    let coverage = (reach - distance).clamp(0., 1.);
+                    let p = &mut c.pixels[(j - c.top) * c.width + i];
+                    *p = mix(*p, color, coverage * opacity);
+                }
+            }
+        }
+    }
+
     fn stroke(self, c: &mut Scene<'_>, start: f32, end: f32, width: f32, color: u32, alpha: f32) {
+        if self.rx >= 140. && self.ry > width {
+            self.ellipse(c, start, end, width, color, alpha);
+            return;
+        }
         let steps = ((self.rx.max(self.ry) * 1.3).sqrt() * (end - start))
             .ceil()
             .max(8.) as usize;
@@ -140,7 +333,7 @@ fn planet(c: &mut Scene<'_>, x: f32, y: f32, r: f32, light: u32, shade: u32) {
     let (light, shade) = (c.ink(light), c.ink(shade));
     c.glow(x, y, r * 1.82, r * 1.82, light, 0.24);
     let rim = (r * 0.043).max(0.7);
-    for j in (y - r - 0.5) as usize..((y + r + 0.5).ceil() as usize).min(c.height) {
+    for j in ((y - r - 0.5) as usize).max(c.top)..((y + r + 0.5).ceil() as usize).min(c.bottom) {
         let dy = j as f32 + 0.5 - y;
         let v = dy / r;
         let dx = (1. - v * v).max(0.).sqrt() * r;
@@ -161,7 +354,7 @@ fn planet(c: &mut Scene<'_>, x: f32, y: f32, r: f32, light: u32, shade: u32) {
                 let glint = (rim + 0.5 - depth).clamp(0., 1.) * (u / (r * 0.5)).clamp(0., 1.);
                 color = mix(color, light, glint * 0.64);
             }
-            let p = &mut c.pixels[j * c.width + i];
+            let p = &mut c.pixels[(j - c.top) * c.width + i];
             *p = mix(*p, color, depth + 0.5);
         }
     }
@@ -363,7 +556,7 @@ fn shoal(c: &mut Scene<'_>, t: f32) {
         let origin = w * (start + 0.023 * (t * 0.19 + phase).sin());
         let slope = -0.46 + 0.04 * (phase + t * 0.24).sin();
         let power = 0.12 + 0.071 * (phase + 0.23 * t).sin();
-        for j in 0..(h * 0.8) as usize {
+        for j in c.top..((h * 0.8) as usize).min(c.bottom) {
             let f = j as f32 / h;
             let cx = origin + j as f32 * slope;
             let r = radius * (1. + f * 1.6);
@@ -373,7 +566,7 @@ fn shoal(c: &mut Scene<'_>, t: f32) {
             if end <= start {
                 continue;
             }
-            let offset = j * c.width;
+            let offset = (j - c.top) * c.width;
             let inv = 1. / r;
             let mut u = (start as f32 - cx) * inv;
             for px in &mut c.pixels[offset + start..offset + end] {
@@ -526,6 +719,9 @@ fn petals(c: &mut Scene<'_>, t: f32) {
     for level in 0..3 {
         let n = level as f32;
         let color = c.ink([0x5a374d, 0x442b42, 0x2d2338][level]);
+        if c.bottom as f32 <= h * (0.414 + 0.037 * n) {
+            continue;
+        }
         c.ridge(h * 0.662, color, |u| {
             h * (0.515
                 + 0.037 * n

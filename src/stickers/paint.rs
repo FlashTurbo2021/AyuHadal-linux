@@ -29,6 +29,9 @@ impl State {
         if !self.message.is_empty() {
             return &self.message;
         }
+        if let Some(target) = self.reaction.as_ref() {
+            return target.empty(self.source);
+        }
         match (self.tab, self.source) {
             (_, Source::Search) => "Ничего не найдено",
             (_, Source::Archived) => "В архиве пока пусто",
@@ -55,11 +58,17 @@ impl State {
     }
 }
 
-unsafe fn header(p: &Pen, panel: Panel, s: &State, active: Option<Section>, reactions: bool) {
+unsafe fn header(p: &Pen, panel: Panel, s: &State, active: Option<Section>) {
     let Panel { x, y, w, .. } = panel;
     let t = view::theme();
-    if reactions {
-        p.text(x + 16, y + 2, w - 62, 38, "Реакция", NAME, t.ink, DT_LEFT);
+    if let Some(r) = &s.reaction {
+        p.text(x + 14, y + 2, w - if r.paid { 146 } else { 58 }, 38, r.title(), NAME, t.ink, DT_LEFT);
+        if r.paid {
+            let [l, top, width, height] = panel.stars();
+            p.pill(l, top, width, height, 15, t.picked, t.base);
+            p.text(l + 4, top, 24, height, "\u{e735}", TINY_ICON, t.accent, DT_CENTER);
+            p.text(l + 26, top, width - 32, height, "Stars", SMALL, t.accent, DT_CENTER);
+        }
     } else {
         for (i, (tab, label)) in TABS.into_iter().enumerate() {
             let [l, top, width, height] = panel.tab(i);
@@ -73,7 +82,14 @@ unsafe fn header(p: &Pen, panel: Panel, s: &State, active: Option<Section>, reac
         }
     }
     let [l, top, width, height] = panel.expand();
-    p.text(l, top, width, height, if s.expanded { "\u{e73f}" } else { "\u{e740}" }, TINY_ICON, t.soft, DT_CENTER);
+    let control = if s.reaction.is_some() {
+        "\u{e711}"
+    } else if s.expanded {
+        "\u{e73f}"
+    } else {
+        "\u{e740}"
+    };
+    p.text(l, top, width, height, control, TINY_ICON, t.secondary, DT_CENTER);
     let [l, top, width, height] = panel.search();
     p.pill(l, top, width, height, height / 2, t.field, t.base);
     p.text(l + 2, top, 29, height, "\u{e721}", TINY_ICON, t.secondary, DT_CENTER);
@@ -84,9 +100,19 @@ unsafe fn header(p: &Pen, panel: Panel, s: &State, active: Option<Section>, reac
 
     let [l, top, width, height] = panel.packs();
     let mut end = x + w - 12;
-    if s.tab != Tab::Gif {
-        p.text(l, top, width - 18, height, "Наборы", SMALL, t.accent, DT_RIGHT);
-        p.text(l + width - 17, top, 17, height, "\u{e70d}", TINY_ICON, t.accent, DT_CENTER);
+    if s.tab != Tab::Gif && s.reaction.as_ref().is_none_or(|r| r.has_packs(s)) {
+        let back = s.reaction.is_some() && matches!(s.source, Source::Pack(_));
+        p.text(l, top, width - 18, height, if back { "Назад" } else { "Наборы" }, SMALL, t.accent, DT_RIGHT);
+        p.text(
+            l + width - 17,
+            top,
+            17,
+            height,
+            if back { "\u{e72b}" } else { "\u{e70d}" },
+            TINY_ICON,
+            t.accent,
+            DT_CENTER,
+        );
         end = l;
     }
     // With usable local data, status never replaces the section heading.
@@ -136,6 +162,9 @@ unsafe fn empty(p: &Pen, panel: Panel, s: &State) {
 
 impl App {
     unsafe fn picker_footer(&self, p: &Pen, panel: Panel, s: &State, active: Option<Section>) {
+        if panel.bar < layout::BAR {
+            return;
+        }
         let t = view::theme();
         let top = panel.y + panel.footer();
         if RectVisible(p.dc, &p.g.rect(panel.x, top, panel.w, layout::BAR)) == 0 {
@@ -258,8 +287,8 @@ impl App {
         }
         let p = &Pen { underlay: None, ..*pen };
         let g = p.g;
-        let panel = Panel::new(g, self.stickers.borrow().expanded);
-        let Panel { x, y, w, h } = panel;
+        let panel = self.stickers.borrow().panel(g);
+        let Panel { x, y, w, h, .. } = panel;
         if RectVisible(p.dc, &g.rect(x, y, w, h)) == 0 {
             return;
         }
@@ -299,7 +328,7 @@ impl App {
             panel_background(p, panel);
         }
         if RectVisible(p.dc, &g.rect(x, y, w, layout::HEADER)) != 0 {
-            header(p, panel, &s, active, self.ui.borrow().bot_social.reaction_target.is_some());
+            header(p, panel, &s, active);
         }
         let [vx, vy, vw, vh] = panel.content_rect();
         let clip = g.rect(vx, vy, vw, vh);
@@ -354,15 +383,35 @@ impl App {
                             }
                             continue;
                         }
+                        let focused = s.reaction.as_ref().and_then(|r| r.focus) == Some((section.kind, i));
+                        let chosen = s.reaction_mine(section.kind, i);
                         let hot = hovered.is_some_and(|(kind, n, _)| kind == section.kind && n == i);
-                        let bg = if hot {
+                        let bg = if focused {
+                            crate::gdi::outlined(
+                                p.dc,
+                                g.rect(cx + 1, cy + 1, cw - 2, ch - 2),
+                                g.s(9),
+                                t.picked,
+                                t.base,
+                                t.accent,
+                                g.s(2),
+                            );
+                            t.picked
+                        } else if hot || chosen {
                             p.pill(cx + 1, cy + 1, cw - 2, ch - 2, 8, t.picked, t.base);
                             t.picked
                         } else {
                             t.base
                         };
                         match item {
-                            CellRef::Emoji(text) => atlas.emoji(p, rect, text, bg, s.expanded),
+                            CellRef::Emoji(text) => atlas.emoji(p, rect, text, bg, s.reaction.is_none() && s.expanded),
+                            CellRef::Reaction(key) => {
+                                if crate::social::custom_id(key).is_some() {
+                                    self.draw_sticker_fallback(p, rect, "Загрузить", bg);
+                                } else {
+                                    p.text(cx, cy, cw, ch, key, NAME, t.ink, DT_CENTER);
+                                }
+                            }
                             CellRef::Sticker(st) => {
                                 let pad = if s.tab == Tab::Emoji { 2 } else { 5 };
                                 let explicit = s.requested_sticker == Some((generation, st.file.id, st.custom, st.set));
@@ -415,6 +464,10 @@ impl App {
                                     DT_CENTER,
                                 );
                             }
+                        }
+                        if chosen {
+                            p.pill(cx + cw - 16, cy + ch - 16, 15, 15, 7, t.accent, bg);
+                            p.text(cx + cw - 16, cy + ch - 16, 15, 15, "\u{e73e}", TINY_ICON, t.on_accent, DT_CENTER);
                         }
                     }
                 }

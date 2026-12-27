@@ -119,6 +119,29 @@ impl Model {
         }
     }
 
+    // Both getMe and updateUser are complete snapshots. getMe can arrive first
+    // even when the account doesn't have a Saved Messages chat in the list.
+    pub(crate) fn observe_user_identity(&mut self, u: &Value) {
+        let id = number(&u["id"]);
+        if id <= 0 { return }
+        self.update_verification(false, id, u);
+        self.users.insert(id, dialogs::person(u));
+        if u["type"]["@type"]=="userTypeBot"{self.bot_users.insert(id);}else{self.bot_users.remove(&id);}
+        if u["is_premium"]==true{self.premium_users.insert(id);}else{self.premium_users.remove(&id);}
+        let available = u["have_access"] != false && u["type"]["@type"] != "userTypeDeleted";
+        self.peer_statuses.update_user(id, &u["emoji_status"], available);
+        if let Some(photo) = crate::media::avatar(&u["profile_photo"]).filter(|_| available) {
+            self.user_photos.insert(id, photo);
+        } else {
+            self.user_photos.remove(&id);
+        }
+        if let Some(color) = u["accent_color_id"].as_u64() {
+            self.user_accents.insert(id, color);
+        } else {
+            self.user_accents.remove(&id);
+        }
+    }
+
     pub fn chat_update(&mut self, v: &Value) {
         let Some(mut d) = dialogs::dialog(v, self.me) else {
             return;
@@ -160,6 +183,7 @@ impl Model {
         }
         c.blocked = !v["block_list"].is_null();
         c.peer_user = number(&v["type"]["user_id"]);
+        self.peer_statuses.chat_snapshot(d.id, c.peer_user, v);
         c.supergroup = number(&v["type"]["supergroup_id"]);
         c.basic_group = number(&v["type"]["basic_group_id"]);
         c.verified = self.verified_peers.contains(&(true, c.supergroup))
@@ -335,27 +359,7 @@ impl Model {
             "updateConnectionState" => {
                 self.connected = v["state"]["@type"] == "connectionStateReady";
             }
-            "updateUser" => {
-                let u = &v["user"];
-                let id = number(&u["id"]);
-                if id > 0 {
-                    self.update_verification(false, id, u);
-                    self.users.insert(id, dialogs::person(u));
-                    if u["type"]["@type"]=="userTypeBot"{self.bot_users.insert(id);}else{self.bot_users.remove(&id);}
-                    if u["is_premium"]==true{self.premium_users.insert(id);}else{self.premium_users.remove(&id);}
-
-                    if let Some(photo) = crate::media::avatar(&u["profile_photo"]) {
-                        self.user_photos.insert(id, photo);
-                    } else {
-                        self.user_photos.remove(&id);
-                    }
-                    if let Some(color) = u["accent_color_id"].as_u64() {
-                        self.user_accents.insert(id, color);
-                    } else {
-                        self.user_accents.remove(&id);
-                    }
-                }
-            }
+            "updateUser" => self.observe_user_identity(&v["user"]),
             "updateSupergroup" | "updateBasicGroup" => {
                 let is_super = ty == "updateSupergroup";
                 let g = &v[if is_super {
@@ -451,6 +455,7 @@ impl Model {
                 let d = c.real.as_mut().unwrap();
                 match ty {
                     "updateChatPhoto" => c.photo = crate::media::avatar(&v["photo"]),
+                    "updateChatEmojiStatus" => self.peer_statuses.update_chat(cid, c.peer_user, &v["emoji_status"]),
                     "updateChatAccentColors" => c.accent = v["accent_color_id"].as_u64(),
                     "updateMessageEdited"
                     | "updateMessageIsPinned"

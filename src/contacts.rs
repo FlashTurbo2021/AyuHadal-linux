@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[path="profile_extra.rs"] mod extra;
-use extra::{SoundTarget,status_custom};
+use extra::SoundTarget;
+pub(crate) use extra::status_custom;
 #[path="channel_profile.rs"] mod channel_profile;
 use channel_profile::*;
 #[path="contact_layout.rs"] mod layout;
@@ -333,7 +334,25 @@ impl App {
         if matches!(ty,"updateBasicGroup"|"updateSupergroup"|"updateBasicGroupFullInfo"|"updateSupergroupFullInfo"){
             self.contact_ui.borrow_mut().audience_update(v);
         }
-        if matches!(ty,"updateChatTitle"|"updateChatPhoto"){let mut s=self.contact_ui.borrow_mut();if s.chat.is_object()&&number(&s.chat["id"])==number(&v["chat_id"]){let k=if ty=="updateChatTitle"{"title"}else{"photo"};s.chat[k]=v[k].clone();}}
+        if matches!(ty,"updateChatTitle"|"updateChatPhoto"|"updateChatEmojiStatus") {
+            let mut s = self.contact_ui.borrow_mut();
+            let chat = number(&v["chat_id"]);
+            let key = match ty {
+                "updateChatTitle" => "title",
+                "updateChatPhoto" => "photo",
+                _ => "emoji_status",
+            };
+            if s.chat.is_object() && number(&s.chat["id"]) == chat {
+                s.chat[key] = v[key].clone();
+            }
+            if key == "emoji_status" {
+                for page in &mut s.back {
+                    if page.chat.is_object() && number(&page.chat["id"]) == chat {
+                        page.chat[key] = v[key].clone();
+                    }
+                }
+            }
+        }
         if ty=="updateChatNotificationSettings"||ty=="updateChatBlockList"||ty=="updateChatPosition"||ty=="updateChatMessageAutoDeleteTime" {
             let mut s=self.contact_ui.borrow_mut();
             if number(&s.chat["id"])==number(&v["chat_id"])&&s.chat.is_object(){
@@ -375,6 +394,12 @@ impl App {
             "chat"=> {
                 if ty!="chat"||self.contact_ui.borrow().page!=Some(Page::Chat(number(&v["id"]))){return true}
                 self.contact_ui.borrow_mut().chat=v.clone();
+                let id = number(&v["id"]);
+                let mut m = self.model.borrow_mut();
+                if m.ids.contains_key(&id) {
+                    m.peer_statuses.chat_snapshot(id, number(&v["type"]["user_id"]), v);
+                }
+                drop(m);
                 if v["type"]["is_channel"]==true{
                     self.contact_request(json!({"@type":"getChatMessageCounts","chat_id":number(&v["id"]),"topic_id":null,"filters":CHANNEL_MEDIA.iter().map(|(f,_)|json!({"@type":f})).collect::<Vec<_>>(),"return_local":false}),"channel_counts");
                 }else if matches!(v["type"]["@type"].as_str(),Some("chatTypePrivate"|"chatTypeSupergroup"|"chatTypeBasicGroup"))&&v["has_protected_content"]==false{

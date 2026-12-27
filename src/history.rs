@@ -22,6 +22,7 @@ mod local;
 mod post;
 mod reactions;
 mod states;
+mod transcript;
 #[cfg(test)]
 mod native;
 #[cfg(test)]
@@ -600,6 +601,7 @@ pub struct Cache {
     // Visible controls only. Unlike a hit, the playback surface keeps its
     // true origin when the header covers part of a note during scrolling.
     notes: Vec<(i64,BoxDip)>,
+    speech_focus: Option<i64>,
     // Resizing the composer or window vertically need not invalidate an
     // ordinary conversation. Only inline articles depend on this limit.
     post_max_h: Option<i32>,
@@ -622,7 +624,7 @@ impl Cache{
  }
  pub fn ghost_page_info(&self)->(Option<((i64,i64),(i64,i64))>,bool,bool){(self.ghosts.range,self.ghosts.older,self.ghosts.newer)}
  pub fn pending(&self)->bool{self.dirty||self.plan.is_some()&&self.sums.len()<self.visuals.len()}
- pub fn cancel_pending_anchor(&mut self){self.pending_anchor=None;}
+ pub fn cancel_pending_anchor(&mut self){self.pending_anchor=None;self.speech_focus=None;}
  #[cfg(test)]pub fn test_plan_builds(&self)->u64{self.plan_builds}
  #[cfg(test)]pub fn test_progress(&self)->(usize,usize){(self.sums.len(),self.visuals.len())}
  #[cfg(test)]pub fn test_anchor_top(&self,id:i64)->Option<i32>{self.anchors.iter().find(|r|r.id==id).map(|r|r.top)}
@@ -660,6 +662,8 @@ struct Row {
     comment_h: i32,
     speech_h: i32,
     speech_inline: bool,
+    speech_button: Option<Box<crate::note_view::SpeechButton>>,
+    transcript: Option<Box<transcript::Text>>,
     round_video: bool,
     flow: Flow,
     header: i32,
@@ -861,6 +865,11 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
     let filter=a.reading_filter_active_for(m);
     let viewport_top=HEAD+a.pinned_height(m)+a.chat_tabs_height(m)+a.reading_filter_height(m);
     a.ui.borrow_mut().clear_hits();
+    let speech_scope=m.selected().filter(|c|m.ready&&!m.stream&&!m.demo&&!m.bot&&!a.locked.get()&&!c.private)
+        .and_then(|c|m.current_id().map(|id|(id,c.forum.active)));
+    if a.files.borrow_mut().speech.bind(speech_scope){
+        a.ui.borrow_mut().history.invalidate();
+    }
     let Some(chat) = m.selected() else {a.nav.scroll.borrow_mut().clear();return 0 };
     let bands=a.composer_bands(m);let bottom=bands.sender_top;let bar=bands.body_top-bottom;
     if bottom <= viewport_top || g.w - g.side < 150 {
@@ -903,6 +912,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
     if cache.dirty||cache.plan.as_ref()!=Some(&key){
     #[cfg(test)]{cache.plan_builds=cache.plan_builds.wrapping_add(1);}
     let same_scope=cache.plan.as_ref().is_some_and(|old|old.profile==key.profile&&old.account==key.account&&old.chat_id==key.chat_id&&old.chat==key.chat&&old.topic==key.topic&&old.scope==key.scope);
+    if !same_scope||speech_scope.is_none(){cache.speech_focus=None;}
     let compatible=cache.plan.as_ref().is_some_and(|old|same_scope&&!post_resized
         &&old.width==key.width&&old.side==key.side&&old.channel==key.channel&&old.dpi==key.dpi
         &&old.compact_density==key.compact_density&&old.text_scale==key.text_scale&&old.stream==key.stream&&old.filter==key.filter
@@ -1015,9 +1025,10 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
             Some(_)=>(body_room.min(360),52),
             None=>(0,0),
         }};
-        let speech_h=if note.is_some()&&crate::speech_ui::visible(msg,chat,m.stream,m.demo,m.bot){
+        let speech_h=if note.is_some()&&speech_scope.is_some()&&crate::speech_ui::visible(msg,chat,m.stream,m.demo,m.bot)&&a.media_visible(msg){
             if text_scale>110{32}else{28}
         }else{0};
+        let speech=if speech_h>0{a.speech_view(msg)}else{None};
         mh+=speech_h;
         let special_text=msg.special.as_ref().map(|v| {
             if m.stream {return v.label.clone();}
@@ -1070,6 +1081,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         for member in album {member.id.hash(&mut hash);member.local_deleted.hash(&mut hash);if let Some(file)=&member.attachment{file.file.id.hash(&mut hash);file.kind.hash(&mut hash);file.width.hash(&mut hash);file.height.hash(&mut hash);}}
         special_h.hash(&mut hash);
         (edge_media,caption_above,comment_h,round_video,speech_h).hash(&mut hash);
+        if let Some(v)=speech.as_ref(){(v.button,&v.text).hash(&mut hash);}
         large_visual.hash(&mut hash);service_chip.hash(&mut hash);linked_service.hash(&mut hash);single_emoji.hash(&mut hash);
         if let Some(v)=rich_card {
             (&v.title,&v.description).hash(&mut hash);
@@ -1121,6 +1133,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
             let mut post_body=None;
             let mut flow=Flow::default();
             let mut speech_inline=false;
+            let mut transcript=None;
             let name_width=author.as_deref().map_or(0, |name| p.label_width(name, BOLD, name_height()));
             let heading_width = if named {
                 name_width
@@ -1177,15 +1190,24 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
                         && button_end>0 && room>=button_end+FOOTER_GAP+meta;
                 }
                 if !msg.reactions.is_empty(){flow=Flow::new(msg,meta,width);}
+                transcript=speech.as_ref().and_then(|v|v.text.as_deref()).map(|text|transcript::Text::new(p,text,width-2*PAD));
+                let transcript_h=transcript.as_ref().map_or(0,|t|t.h);
+                let text_footer=compact&&th==0&&transcript.as_ref().is_some_and(|t|t.last+FOOTER_GAP+meta<=width-2*PAD);
                 let inset=if round_video{(width-mw)/2}else{PAD};
-                speech_inline=speech_h>0&&th==0&&article.is_none()&&special_h==0&&msg.reactions.is_empty()
+                speech_inline=speech_h>0&&transcript.is_none()&&th==0&&article.is_none()&&special_h==0&&msg.reactions.is_empty()
                     &&width-PAD-inset-meta-FOOTER_GAP>=scaled(86);
-                let tail=flow.extra()+if inline||article_inline||speech_inline {TOP} else if flow.shared {CHIPS_H+10}
+                let tail=flow.extra()+if inline||article_inline||speech_inline||text_footer {TOP} else if flow.shared {CHIPS_H+10}
                     else {(if msg.reactions.is_empty(){26}else{60})+footer_extra(msg,receipt,width)};
-                let height=TOP+header+reply+mh+gap+th+tail+article_h+special_h;
+                let height=TOP+header+reply+mh+transcript_h+gap+th+tail+article_h+special_h;
                 (width,if post{height.max(34)}else{height})
             };
 
+            let speech_button=speech.map(|v|{
+                let inset=if round_video{(w-mw)/2}else{PAD};
+                let reserved=if speech_inline{meta+FOOTER_GAP+if round_video{PAD}else{0}}else{0};
+                let room=mw.min(w-PAD-inset-reserved);
+                Box::new(crate::note_view::SpeechButton::new(p,v.button,room,speech_h))
+            });
             *row = Row {
                 key: Some(key),
                 day: crate::live::day(msg.date),
@@ -1200,6 +1222,8 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
                 comment_h,
                 speech_h,
                 speech_inline,
+                speech_button,
+                transcript,
                 round_video,
                 flow,
                 header,
@@ -1241,7 +1265,13 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         });
         previous = Some(same_older&&!broadcast);
         previous_day = row.day;
-        if let Some((id,y))=cache.pending_anchor{if id==msg.id||album.iter().any(|m|m.id==id){offset=y+top-origin;cache.pending_anchor=None;}}
+        if let Some((id,mut y))=cache.pending_anchor{if id==msg.id||album.iter().any(|m|m.id==id){
+            if cache.speech_focus==Some(id){
+                if row.transcript.is_some(){y=transcript::focus(y,row,viewport_top,origin);}
+                cache.speech_focus=None;
+            }
+            offset=y+top-origin;cache.pending_anchor=None;
+        }}
     }
     cache.total=total;cache.previous=previous;cache.last_day=previous_day;
     let building=cache.sums.len()<cache.visuals.len();
@@ -1387,10 +1417,17 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
                     if let Some([mx,my,mw,mh])=media{crate::note_view::remember_video(p,[mx,my,mw,mh-row.speech_h],a.note_speed_available(msg));}
                 }else{frame.remember(g.rect(x,y,w,h),0,bg);}
             }
-            let fw=(footer_width(msg,receipt)+2*PAD).min(w);
-            let fh=26+footer_extra(msg,receipt,w);
-            let fy=if row.speech_inline{y+h-TOP-(row.speech_h+fh)/2}else{y+h-fh-2};
-            p.pill(x+w-fw,fy,fw,fh,13,t.field,t.wall);
+            if bare_note&&row.transcript.is_some(){
+                // Keep the circle on the wallpaper. Only the disclosure
+                // and transcript below it need a solid reading surface.
+                let top=content_y+mh-row.speech_h;
+                p.pill(x,top,w,y+h-top,14,bg,t.wall);
+            }else{
+                let fw=(footer_width(msg,receipt)+2*PAD).min(w);
+                let fh=26+footer_extra(msg,receipt,w);
+                let fy=if row.speech_inline{y+h-TOP-(row.speech_h+fh)/2}else{y+h-fh-2};
+                p.pill(x+w-fw,fy,fw,fh,13,t.field,t.wall);
+            }
         }
         if row.notice_height()>0 {
             if let Some(copy)=local::subject(msg,album) {
@@ -1468,13 +1505,17 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
                     let [mx,my,mw_,mh_]=box_;let media_h=(mh_-row.speech_h).max(1);
                     let back=if bare_note{t.wall}else{bg};
                     attachment(&inner,a,msg,file,[mx,my,mw_,media_h],back,shape);
-                    if note_visible&&row.speech_h>0{
-                        let reserved=if row.speech_inline{footer_width(msg,receipt)+FOOTER_GAP+if bare_note{PAD}else{0}}else{0};
-                        let room=mw_.min(x+w-PAD-mx-reserved);
-                        let button=crate::note_view::speech_rect([mx,my+media_h,room,row.speech_h],msg);
-                        if let Some(hit)=visible_from(button,bottom,viewport_top){
-                            a.ui.borrow_mut().speech_hits.push((hit,msg.id));
-                            crate::note_view::paint_speech(if bare_note{p}else{&inner},a,msg,button,back,bare_note);
+                    if note_visible&&row.speech_h>0&&speech_scope.is_some()&&crate::speech_ui::visible(msg,chat,m.stream,m.demo,m.bot){
+                        if let Some(control)=row.speech_button.as_deref(){
+                            let button=control.rect(mx,my+media_h,row.speech_h);
+                            if let Some(hit)=visible_from(button,bottom,viewport_top){
+                                a.ui.borrow_mut().speech_hits.push((hit,msg.id));
+                                let standalone=bare_note&&row.transcript.is_none();
+                                control.paint(if standalone{p}else{&inner},button,if standalone{t.wall}else{bg},standalone);
+                            }
+                            if let Some(text)=row.transcript.as_ref(){
+                                text.draw(&inner,x+PAD,my+mh_,region,t.ink,bg);
+                            }
                         }
                     }
                 }else if !crate::bot_social::draw_effect(&inner,a,msg,box_,bg){attachment(&inner,a,msg,file,box_,bg,shape);}
@@ -1498,6 +1539,9 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
                 }
             }
         }
+        // The transcript is selectable message space, never a playback or
+        // seeking target. Captions, previews and social controls follow it.
+        let mh=mh+row.transcript.as_ref().map_or(0,|text|text.h);
         let article_h = row.article_h;
         let article = msg.article.as_deref().filter(|_|article_h>0&&!m.stream&&!msg.restricted);
         let above = article.is_some_and(|v| v.above);

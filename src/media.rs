@@ -64,7 +64,7 @@ impl File {
 pub enum Speech { #[default] None, Pending(String), Text(String), Error(String) }
 impl Speech {
     pub fn parse(v:&Value)->Self{
-        let clean=|key:&str|v[key].as_str().unwrap_or_default().chars().filter(|c|*c=='\n'||*c=='\t'||!c.is_control()).take(16384).collect::<String>();
+        let clean=|key:&str|v[key].as_str().unwrap_or_default().chars().filter(|c|*c=='\n'||*c=='\t'||!c.is_control()).collect::<String>();
         match v["@type"].as_str(){
             Some("speechRecognitionResultPending")=>Self::Pending(clean("partial_text")),
             Some("speechRecognitionResultText")=>Self::Text(clean("text")),

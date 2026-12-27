@@ -22,6 +22,7 @@ mod gif_preview;
 use gif_preview::GifStamp;
 mod paint;
 mod panel;
+mod reactions;
 use panel::Panel;
 #[cfg(test)]
 mod fixtures;
@@ -79,7 +80,7 @@ fn picker_view_parse(v:&Value)->Option<(Tab,Source)>{
     let s=match v[1].as_str()?{"recent"=>Source::Recent,"favorite" if t==Tab::Sticker=>Source::Favorite,"pack" if t!=Tab::Gif=>{let id=number(&v[2]);if id==0{return None}Source::Pack(id)},"trending" if t!=Tab::Gif=>Source::Trending,"archived" if t!=Tab::Gif=>Source::Archived,_=>return None};Some((t,s))
 }
 #[derive(Clone)]
-enum CellItem { Emoji(String), Sticker(Sticker), Pack(i64), Gif(Gif),More }
+enum CellItem { Reaction(String), Unknown(String), Emoji(String), Sticker(Sticker), Pack(i64), Gif(Gif),More }
 #[derive(Clone,Debug)]
 struct Gif {file:File, remote:String, thumb:Option<File>, width:i32, height:i32, duration:i32, inline:Option<(i64,String)>}
 impl Gif {
@@ -92,12 +93,13 @@ impl Gif {
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Section {Recent, Category(usize), UnicodeSearch, Items, Packs, PackPreview(usize), Gifs}
+enum Section {Recent, Category(usize), ReactionOther, UnicodeSearch, Items, Packs, PackPreview(usize), Gifs}
 #[derive(Clone)]
 struct SectionInfo {kind:Section, band:Band}
 #[derive(Clone, Copy)]
 enum CellRef<'a> {
     Emoji(&'static str),
+    Reaction(&'a str),
     Sticker(&'a Sticker),
     Pack(&'a Pack),
     Gif(&'a Gif),
@@ -140,6 +142,7 @@ impl StickerStamp{fn new(generation:u64,s:&Sticker,rect:[i32;4])->Self{Self{gene
 #[derive(Default)]
 pub struct State {
     open: bool,
+    reaction: Option<Box<reactions::Reactions>>,
     pack_view:bool,
     tab: Tab,
     source: Source,
@@ -269,7 +272,9 @@ impl State {
             }
         };
         let more = usize::from(self.source == Source::Search && self.search_more);
-        if self.source.catalog() {
+        if let Some(target) = self.reaction.as_ref() {
+            target.sections(add, emoji, self);
+        } else if self.source.catalog() {
             let more = self.catalog_more && !self.packs.is_empty();
             add(Section::Packs, self.packs.len() + usize::from(more), sticker);
         } else {
@@ -304,6 +309,7 @@ impl State {
     }
 
     fn section_title(&self, section: Option<Section>) -> &str {
+        if let Some(title) = self.reaction.as_ref().and_then(|r| section.and_then(|kind| r.heading(kind))) { return title; }
         match section {
             Some(Section::Recent) => "Недавние",
             Some(Section::Category(i)) => CATEGORY_NAMES[i],
@@ -326,8 +332,12 @@ impl State {
     }
 
     fn cell_ref(&self, kind: Section, index: usize) -> Option<CellRef<'_>> {
+        if self.reaction.is_some() && matches!(kind, Section::Recent | Section::Category(_) | Section::ReactionOther | Section::UnicodeSearch) {
+            return self.reaction_cell(kind, index);
+        }
         let more = self.source == Source::Search && self.search_more;
         match kind {
+            Section::ReactionOther => None,
             Section::Recent => self.recent_list.get(index).copied().map(CellRef::Emoji),
             Section::Category(i) => self.groups.get(i)?.get(index).copied().map(CellRef::Emoji),
             Section::UnicodeSearch => self.filtered.get(index).copied().map(CellRef::Emoji),
@@ -347,7 +357,9 @@ impl State {
 
     // Only the clicked item needs to survive a reentrant native callback.
     fn cell(&self, kind: Section, index: usize) -> Option<CellItem> {
+        if let Some(key) = self.reaction_key(kind, index) { return Some(CellItem::Reaction(key.to_owned())); }
         Some(match self.cell_ref(kind,index)? {
+            CellRef::Reaction(key) => CellItem::Unknown(key.to_owned()),
             CellRef::Emoji(e) => CellItem::Emoji(e.into()),
             CellRef::Sticker(st) => CellItem::Sticker(st.clone()),
             CellRef::Pack(pack) => CellItem::Pack(pack.id),
@@ -356,13 +368,14 @@ impl State {
         })
     }
     fn remember_position(&mut self){
+        if self.reaction.is_some() { return; }
         if !self.pack_view{self.tab_history[self.tab.index()]=Some((self.source,self.query.clone()));self.last_source=Some((self.tab,if self.source==Source::Search{Source::Recent}else{self.source}));}
         if !self.query.is_empty()||self.source==Source::Search{if !self.query.is_empty(){self.query_positions.retain(|(t,q,_)|*t!=self.tab||*q!=self.query);self.query_positions.push_front((self.tab,self.query.clone(),self.scroll));self.query_positions.truncate(16);}return}
         self.positions.retain(|(t,s,_)|*t!=self.tab||*s!=self.source);self.positions.push_front((self.tab,self.source,self.scroll));self.positions.truncate(128);
         if !self.pack_view{self.last_source=Some((self.tab,self.source));}
     }
     pub(crate) fn picker_view_packet(&self)->Value{
-        let mut positions=self.positions.clone();let last=if self.open&&!self.pack_view&&self.source!=Source::Search&&self.query.is_empty(){
+        let mut positions=self.positions.clone();let last=if self.open&&self.reaction.is_none()&&!self.pack_view&&self.source!=Source::Search&&self.query.is_empty(){
             positions.retain(|(t,s,_)|*t!=self.tab||*s!=self.source);
             positions.push_front((self.tab,self.source,self.restore_scroll.unwrap_or(self.scroll)));Some((self.tab,self.source))
         }else{self.last_source};
@@ -375,7 +388,7 @@ impl State {
             if !self.positions.iter().any(|(t,s,_)|*t==tab&&*s==source){self.positions.push_back((tab,source,scroll as i32));}
         }
     }
-    fn saved_position(&self,source:Source)->Option<i32>{if source==Source::Search||!self.query.is_empty(){return self.query_positions.iter().find(|(t,q,_)|*t==self.tab&&*q==self.query).map(|(_,_,p)|*p)}self.positions.iter().find(|(t,s,_)|*t==self.tab&&*s==source).map(|(_,_,p)|*p)}
+    fn saved_position(&self,source:Source)->Option<i32>{if self.reaction.is_some(){return None}if source==Source::Search||!self.query.is_empty(){return self.query_positions.iter().find(|(t,q,_)|*t==self.tab&&*q==self.query).map(|(_,_,p)|*p)}self.positions.iter().find(|(t,s,_)|*t==self.tab&&*s==source).map(|(_,_,p)|*p)}
     fn begin(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.waiting = true;
@@ -419,23 +432,23 @@ enum Strip { Jump(Section),Recent,Favorite,Pack(i64),Manage,Menu,GifQuery(&'stat
 impl App {
     fn picker_profile(&self) -> String { self.profile().map(|p|format!("{}:{}",p.id,self.model.borrow().me)).unwrap_or_default() }
     pub fn reaction_custom_known(&self,id:i64)->bool{self.stickers.borrow().cache.contains_key(&id)}
-    pub fn cache_reaction_customs(&self,v:&Value){
-        let mut state=self.stickers.borrow_mut();
-        for sticker in v["stickers"].as_array().into_iter().flatten().filter_map(Sticker::parse).take(100){
-            if sticker.custom!=0{state.cache(sticker);}
-        }
-    }
     pub fn premium_reactions(&self)->bool{self.stickers.borrow().premium}
-    fn picker_allowed(&self)->bool{self.show_editor()||self.ui.borrow().bot_social.reaction_target.is_some()||self.pack_view_open()}
+    fn picker_allowed(&self)->bool{
+        let s=self.stickers.borrow();
+        if let Some(r)=&s.reaction {return r.valid(self,s.premium)}
+        drop(s);
+        self.show_editor() || self.pack_view_open()
+    }
     pub fn pack_view_open(&self)->bool{self.stickers.borrow().pack_view&&!self.locked.get()}
     pub fn picker_open(&self)->bool { self.stickers.borrow().open }
     pub fn picker_input(&self)->HWND { self.stickers.borrow().input }
     pub unsafe fn picker_close(&self) {
-        if let Ok(mut ui)=self.ui.try_borrow_mut(){ui.bot_social.reaction_target=None;}
         let input={
             let mut s=self.stickers.borrow_mut();
             if !s.open && s.input.is_null(){return}
-            if !s.waiting&&s.restore_scroll.is_none(){s.remember_position();}else if !s.pack_view&&s.source!=Source::Search{s.last_source=Some((s.tab,s.source));}s.open=false;s.pack_view=false;s.hover=None;s.drag_offset=None;s.atlas=Default::default();s.last_panel=None;s.preview_key=None;s.generation=s.generation.wrapping_add(1);
+            if s.reaction.take().is_some(){
+                s.query.clear();s.packs.clear();s.items.clear();s.waiting=false;s.message.clear();s.refresh_pending=false;
+            }else if !s.waiting&&s.restore_scroll.is_none(){s.remember_position();}else if !s.pack_view&&s.source!=Source::Search{s.last_source=Some((s.tab,s.source));}s.open=false;s.pack_view=false;s.hover=None;s.drag_offset=None;s.atlas=Default::default();s.last_panel=None;s.preview_key=None;s.generation=s.generation.wrapping_add(1);
             std::mem::replace(&mut s.input,null_mut())
         };
         KillTimer(self.hwnd,PICKER_SEARCH_TIMER);self.settings_tip_hide();self.cancel_picker_previews(None);
@@ -443,7 +456,7 @@ impl App {
         if !input.is_null(){
             let focused=GetFocus()==input;
             DestroyWindow(input);
-            if focused && IsWindowVisible(self.editor)!=0{SetFocus(self.editor);}
+            if focused {SetFocus(if IsWindowVisible(self.editor)!=0{self.editor}else{self.hwnd});}
         }
         self.redraw();
     }
@@ -462,7 +475,7 @@ impl App {
         let input=self.picker_input();
         if input.is_null(){return}
         if !self.picker_allowed(){self.picker_close();return}
-        let g=self.geo.get();let p=Panel::new(g,self.stickers.borrow().expanded);
+        let g=self.geo.get();let p=self.stickers.borrow().panel(g);
         // Keep the search edit independent of the painted grid; normal native text selection and IME.
         {
             let mut s=self.stickers.borrow_mut();
@@ -488,7 +501,7 @@ impl App {
         if self.picker_open() { self.picker_close(); return }
         let last={let mut s=self.stickers.borrow_mut();s.open=true;s.pack_view=false;s.last_source.map(|(t,source)|{let (source,query)=s.tab_history[t.index()].clone().unwrap_or((source,String::new()));(t,source,query)})};
         self.picker_create_input();
-        if self.ui.borrow().bot_social.reaction_target.is_some(){self.picker_activate(Tab::Emoji,Source::Recent,String::new(),false);}else if let Some((tab,source,query))=last{
+        if let Some((tab,source,query))=last{
             self.picker_activate(tab,source,query,false);
         }else{self.picker_activate(Tab::Emoji,Source::Recent,String::new(),false);}
     }
@@ -507,6 +520,7 @@ impl App {
         }else if plan.rejected{let mut s=self.stickers.borrow_mut();s.waiting=false;s.message="Очередь поиска занята · попробуй ещё раз".into();}else if plan.suppressed{let mut s=self.stickers.borrow_mut();s.waiting=false;s.message="Показаны сохранённые результаты".into();}
     }
     pub unsafe fn open_sticker_pack(&self, id:i64, custom:bool) {
+        if self.reaction_picker_open(){self.picker_close();}
         if self.locked.get() || self.model.borrow().stream || id==0 {return}
         {let mut s=self.stickers.borrow_mut();s.open=true;s.pack_view=true;s.tab=if custom{Tab::Emoji}else{Tab::Sticker};s.query.clear();s.packs.clear();s.catalog_return=None;}
         self.picker_create_input();self.picker_clear_field();
@@ -518,6 +532,12 @@ impl App {
             "@extra":{"op":"picker_packs","generation":generation}}));
     }
     fn picker_load(&self, source:Source) {
+        {
+            let s=self.stickers.borrow();
+            if let Some(r)=s.reaction.as_ref() {
+                if !r.custom || !r.valid(self,s.premium) || !matches!(source, Source::Search | Source::Pack(_) | Source::Recent) { return; }
+            }
+        }
         let (generation, tab, query,gif_bot) = {
             let mut s=self.stickers.borrow_mut();
             let restore=s.saved_position(source);
@@ -565,6 +585,7 @@ impl App {
         self.picker_restore_cached_pages();
     }
     pub(crate) unsafe fn picker_cache_tick(&self){
+        self.reaction_picker_tick();
         let expired={let mut s=self.stickers.borrow_mut();let generation=s.generation;let expired=s.request_cache.expire_active(generation,Instant::now());if expired&&s.open{s.waiting=false;s.message="Telegram не ответил".into();true}else{false}};
         if expired{self.picker_refresh();}
         if self.picker_open() && (IsWindowVisible(self.hwnd)==0 || IsIconic(self.hwnd)!=0) {
@@ -573,7 +594,7 @@ impl App {
     }
     fn picker_restore_cached_pages(&self){
         for _ in 0..16{
-            let next={let s=self.stickers.borrow();let p=Panel::new(self.geo.get(),s.expanded);let (_,total)=s.sections(p);
+            let next={let s=self.stickers.borrow();let p=s.panel(self.geo.get());let (_,total)=s.sections(p);
                 if s.waiting||s.restore_scroll.is_none_or(|saved|saved<=layout::scroll_limit(total,p.view())){return}
                 let gen=s.generation;let req=if s.source.catalog()&&s.catalog_more{
                     let mut r=if s.source==Source::Trending{json!({"@type":"getTrendingStickerSets","sticker_type":{"@type":s.tab.sticker_type()},"offset":s.catalog_cursor.clamp(0,i32::MAX as i64),"limit":30})}else{json!({"@type":"getArchivedStickerSets","sticker_type":{"@type":s.tab.sticker_type()},"offset_sticker_set_id":s.catalog_cursor.to_string(),"limit":30})};r["@extra"]=json!({"op":"picker_catalog","source":s.source.name(),"generation":gen,"cursor":s.catalog_cursor.to_string()});r
@@ -606,6 +627,7 @@ impl App {
     pub unsafe fn picker_event(&self, v:&Value)->bool {
         if v["@extra"]["_picker_cache_token"].is_number(){let mapped={self.stickers.borrow_mut().request_cache.complete(v,Instant::now())};if let Some(mapped)=mapped{self.picker_event(&mapped);}return true}
         let op=v["@extra"]["op"].as_str().unwrap_or("");
+        if self.reaction_picker_event(op,v){return true}
         if op == "custom_emoji" {
             let mut s=self.stickers.borrow_mut();
             let id=number(&v["@extra"]["id"]);
@@ -662,7 +684,7 @@ impl App {
                 _=>(&["getSavedAnimations"],s.tab==Tab::Gif&&s.query.is_empty()),
             };
             s.request_cache.invalidate(methods);
-            if affected&&s.open{s.refresh_pending=true;SetTimer(self.hwnd,PICKER_SEARCH_TIMER,350,None);}
+            if affected&&s.open&&s.reaction.as_ref().is_none_or(|r|r.custom){s.refresh_pending=true;SetTimer(self.hwnd,PICKER_SEARCH_TIMER,350,None);}
             return true;
         }
         if !matches!(op,"picker_packs"|"picker_items"|"picker_find_pack"|"picker_gif_bot"|"picker_gifs") { return false }
@@ -704,6 +726,7 @@ impl App {
             s.packs=v["sets"].as_array().into_iter().flatten().take(256).filter_map(|x| {
                 Pack::parse(x)
             }).collect();
+            if s.reaction.is_some(){for pack in &mut s.packs {pack.samples.retain(|st|st.custom!=0);}}
             if s.tab==Tab::Emoji && s.source==Source::Recent {s.waiting=false;s.message.clear();}
         } else {
             s.waiting=false;
@@ -795,11 +818,10 @@ impl App {
     }
     unsafe fn picker_tab(&self,tab:Tab){
         let (source,query)={let s=self.stickers.borrow();if s.tab==tab&&!s.pack_view{return}s.tab_history[tab.index()].clone().unwrap_or((Source::Recent,String::new()))};
-        if self.ui.borrow().bot_social.reaction_target.is_some(){self.picker_activate(Tab::Emoji,Source::Recent,String::new(),false);}
-        else{self.picker_activate(tab,source,query,true);}
+        self.picker_activate(tab,source,query,true);
     }
     unsafe fn picker_activate(&self,tab:Tab,source:Source,query:String,remember:bool) {
-        if self.ui.borrow().bot_social.reaction_target.is_some() && tab!=Tab::Emoji{return;}
+        if self.reaction_picker_open(){return;}
 
         let profile=self.picker_profile();
         self.picker_clear_field();
@@ -820,6 +842,7 @@ impl App {
         let input=self.picker_input();
         if input.is_null() || self.stickers.borrow().suppress_search{return}
         let q=get_text(input).trim().to_owned();
+        if self.reaction_picker_open(){self.reaction_search_changed(q);return}
         let profile=self.picker_profile();
         {
             let mut s=self.stickers.borrow_mut();
@@ -882,6 +905,7 @@ impl App {
         self.picker_refresh();
     }
     unsafe fn picker_select(&self,source:Source){
+        if self.reaction_picker_open(){ self.reaction_source(source);return }
         self.picker_clear_field();
         let viewed={let mut s=self.stickers.borrow_mut();let previous=s.source;if !s.waiting&&s.restore_scroll.is_none(){s.remember_position();}s.query.clear();
             if let Source::Pack(id)=source {
@@ -914,6 +938,7 @@ impl App {
         } else {self.picker_sources(x,y);}
     }
     unsafe fn picker_retry(&self) {
+        if self.stickers.borrow().reaction.as_ref().is_some_and(|r|!r.custom){self.request_reaction_list();return}
         let source = {
             let mut s=self.stickers.borrow_mut();
             if s.waiting { return }
@@ -931,17 +956,23 @@ impl App {
         }
         if !self.picker_open(){return false}
         if !self.picker_allowed(){ self.picker_close();return false }
-        let panel=Panel::new(g,self.stickers.borrow().expanded);
+        let panel=self.stickers.borrow().panel(g);
         if !panel.hit(x,y) {self.picker_close(); return false}
         let dy=y-panel.y;let dx=x-panel.x;
+        let reaction=self.reaction_picker_open();
         if dy<panel::SEARCH_TOP {
+            if reaction {
+                if crate::composer_geometry::contains(panel.expand(),x,y){self.picker_close();}
+                else if crate::composer_geometry::contains(panel.stars(),x,y){self.reaction_stars();}
+                return true
+            }
             if crate::composer_geometry::contains(panel.expand(),x,y) {
                 let mut s=self.stickers.borrow_mut();
                 s.expanded=!s.expanded;
                 s.hover=None;
                 drop(s);
                 self.picker_layout_search();
-            } else if self.ui.borrow().bot_social.reaction_target.is_none() {
+            } else {
                 if let Some((_,(tab,_)))=panel::TABS.into_iter().enumerate()
                     .find(|(i,_)|crate::composer_geometry::contains(panel.tab(*i),x,y)) {
                     self.picker_tab(tab);
@@ -961,7 +992,14 @@ impl App {
                 (s.tab,!s.waiting && !s.message.is_empty() && (panel.empty_button().is_none() || !s.sections(panel).0.is_empty()))
             };
             if tab!=Tab::Gif && crate::composer_geometry::contains(panel.packs(),x,y) {
-                self.picker_sources(x,y);
+                if reaction {
+                    let source={let s=self.stickers.borrow();s.reaction.as_ref().filter(|r|r.has_packs(&s)).map(|_|s.source)};
+                    match source {
+                        Some(Source::Pack(_))=>self.reaction_source(Source::Recent),
+                        Some(_)=>self.reaction_jump(Section::PackPreview(0)),
+                        None=>{}
+                    }
+                } else {self.picker_sources(x,y);}
             } else if retry && crate::composer_geometry::contains(panel.retry(tab),x,y) {
                 self.picker_retry();
             }
@@ -971,6 +1009,7 @@ impl App {
                 s.strip(panel).into_iter().find(|(rect,_,_)|crate::composer_geometry::contains(*rect,x,y)).map(|(_,c,_)|c)
             };
             match choice{
+                Some(Strip::Jump(kind)) if reaction=>self.reaction_jump(kind),
                 Some(Strip::Jump(kind))=>{
                     let mut s=self.stickers.borrow_mut();
                     let (sections,total)=s.sections(panel);
@@ -1022,12 +1061,13 @@ impl App {
                 };
                 (item,rect,ready)
             };
-            let reaction=self.ui.borrow().bot_social.reaction_target.is_some();
             match item{
+                Some(CellItem::Reaction(key))=>self.reaction_choose(&key),
+                Some(CellItem::Unknown(key))=>self.reaction_unknown(&key),
                 Some(CellItem::Emoji(e))=>self.insert_emoji(&e,None),
                 Some(CellItem::Sticker(st)) if !sticker_ready=>self.request_picker_sticker(&st),
-                Some(CellItem::Sticker(st)) if st.custom!=0 && reaction=>{
-                    self.reaction_target_choice(&st.emoji,Some(st.custom));
+                Some(CellItem::Sticker(st)) if reaction=>{
+                    if st.custom!=0 {self.reaction_choose(&format!("custom:{}", st.custom));}
                 }
                 Some(CellItem::Sticker(_)) if !self.show_editor()=>{},
                 Some(CellItem::Sticker(st)) if st.custom!=0=>{
@@ -1042,18 +1082,19 @@ impl App {
             }
         }
         if self.picker_open() {
-            if Panel::new(g,self.stickers.borrow().expanded)!=panel { self.redraw(); }
+            if self.stickers.borrow().panel(g)!=panel { self.redraw(); }
             else { self.picker_refresh(); }
         }
         true
     }
     pub fn picker_contains(&self,x:i32,y:i32)->bool{
-        self.picker_open()&&Panel::new(self.geo.get(),self.stickers.borrow().expanded).hit(x,y)
+        self.picker_open()&&self.stickers.borrow().panel(self.geo.get()).hit(x,y)
     }
     pub unsafe fn picker_context(&self,x:i32,y:i32)->bool {
         if !self.picker_open(){return false}
-        let panel=Panel::new(self.geo.get(),self.stickers.borrow().expanded);
+        let panel=self.stickers.borrow().panel(self.geo.get());
         if !panel.hit(x,y){return false}
+        if self.reaction_picker_open() {return true}
         let (tab,item,src)={
             let s=self.stickers.borrow();
             (s.tab,panel.hit_cell(&s,x,y).and_then(|(k,i)|s.cell(k,i)),s.source)
@@ -1093,7 +1134,7 @@ impl App {
         true
     }
     unsafe fn insert_emoji(&self,emoji:&str,custom:Option<i64>) {
-        if self.reaction_target_choice(emoji,custom){return}
+        if self.reaction_picker_open(){return}
         if !self.show_editor() || self.ui.borrow().edit.as_ref().is_some_and(|e|e.sending) {return}
         let mut a=0u32;let mut b=0u32;
         SendMessageW(self.editor,EM_GETSEL,(&mut a as *mut u32) as usize,(&mut b as *mut u32) as isize);
@@ -1272,17 +1313,23 @@ mod tests{
 impl App{
     pub(crate) fn accessible_picker(&self)->Vec<(String,String,[i32;4])>{
         let s=self.stickers.borrow();if !s.open{return vec![]}
-        let p=Panel::new(self.geo.get(),s.expanded);let mut out=Vec::new();
+        let p=s.panel(self.geo.get());let mut out=Vec::new();
         let mut add=|key:String,name:String,r:[i32;4]|out.push((format!("picker:{}:{key}",s.generation),name,r));
-        if self.ui.borrow().bot_social.reaction_target.is_none() {
+        if let Some(r)=s.reaction.as_ref(){
+            if !r.valid(self,s.premium){return vec![]}
+            add("close".into(),format!("Закрыть · {}",r.title()),p.expand());
+            if r.paid {add("stars".into(),"Платная реакция · Stars с подтверждением".into(),p.stars());}
+        }else{
             for (i,(_,label)) in panel::TABS.into_iter().enumerate(){
                 add(format!("tab:{i}"),label.into(),p.tab(i));
             }
+            add("expand".into(),if s.expanded{"Свернуть панель"}else{"Развернуть панель"}.into(),p.expand());
         }
-        add("expand".into(),if s.expanded{"Свернуть панель"}else{"Развернуть панель"}.into(),p.expand());
         if !s.query.is_empty(){add("clear".into(),"Очистить поиск".into(),p.clear());}
         let (sections,_)=s.sections(p);
-        if s.tab!=Tab::Gif{add("packs".into(),"Перейти к набору или найти набор".into(),p.packs());}
+        if let Some(target)=s.reaction.as_ref(){
+            if target.has_packs(&s){add("packs".into(),if matches!(s.source,Source::Pack(_)){"К списку реакций"}else{"Мои наборы эмодзи"}.into(),p.packs());}
+        }else if s.tab!=Tab::Gif{add("packs".into(),"Перейти к набору или найти набор".into(),p.packs());}
         if sections.is_empty(){
             if let Some((action,rect))=s.empty_action().zip(p.empty_button()){
                 add("empty".into(),action.label().into(),rect);
@@ -1295,13 +1342,14 @@ impl App{
         for section in &sections{
             for i in section.band.visible(s.scroll,p.view()){
                 if let Some(item)=s.cell_ref(section.kind,i){
-                    let name=match item {
+                    let name=s.reaction_name(section.kind,i).unwrap_or_else(||match item {
+                        CellRef::Reaction(_)=>"Загрузить эмодзи".into(),
                         CellRef::Emoji(text)=>format!("Эмодзи {text}"),
                         CellRef::Sticker(st)=>{let rect=p.item_rect(section.band,i,s.scroll);if s.ready_stickers.iter().any(|r|r.matches(s.generation,st,rect[0]+rect[2]/2,rect[1]+rect[3]/2) && r.rect==rect){format!("Стикер {}",st.emoji)}else{format!("Стикер: {}. Нажми для предпросмотра",self.sticker_label(st))}},
                         CellRef::Pack(pack)=>format!("Набор {}",pack.title),
                         CellRef::Gif(gif)=>s.gif_label(gif,p.item_rect(section.band,i,s.scroll)),
                         CellRef::More=>"Загрузить ещё".into()
-                    };
+                    });
                     let [x,y,w,h]=p.item_rect(section.band,i,s.scroll);
                     let l=x.max(vx);let t=y.max(vy);let r=(x+w).min(vx+vw);let b=(y+h).min(vy+vh);
                     if l<r&&t<b{add(format!("cell:{:?}:{i}",section.kind),name,[l,t,r-l,b-t]);}
@@ -1314,7 +1362,7 @@ impl App{
             add(format!("strip:{i}"),name,rect);
         }
         let g=self.geo.get();let emoji=g.composer().emoji;
-        if !s.pack_view{add("close".into(),"Закрыть панель эмодзи".into(),emoji);}
+        if !s.pack_view&&s.reaction.is_none(){add("close".into(),"Закрыть панель эмодзи".into(),emoji);}
         out
     }
 }

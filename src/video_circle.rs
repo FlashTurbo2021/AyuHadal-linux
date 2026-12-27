@@ -1,11 +1,8 @@
-//! Media Foundation post-process for Telegram video notes. Decode each camera
-//! frame to RGB32, permanently black out pixels beyond an inset circle, then
-//! encode H.264 and mux the original AAC audio. No external executable.
+//! The round video encoder sees a masked square only. Poster decoding
+//! verifies the encoded stream independently of the live camera preview.
 use crate::mf_lazy::{
-    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL, MFShutdown, MFStartup,
+    MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFShutdown, MFStartup,
 };
-use std::time::{Duration, Instant};
 use windows::{core::HSTRING, Win32::Media::MediaFoundation::*};
 fn error(e: windows::core::Error) -> String {
     format!("Media Foundation {}", e.code())
@@ -124,13 +121,13 @@ impl Layout {
 
 /// Map the full centre square to the Telegram size. Reuse these coefficients
 /// for every frame so HD capture and the live preview have the same crop.
-struct Crop {
+pub(crate) struct Crop {
     side: usize,
     span: usize,
     axis: Vec<(usize, usize, u32)>,
 }
 impl Crop {
-    fn new(width: usize, height: usize) -> Self {
+    pub(crate) fn new(width: usize, height: usize) -> Self {
         let span = width.min(height);
         let side = span.min(640) / 2 * 2;
         let axis = if span == side {
@@ -144,6 +141,21 @@ impl Crop {
                 .collect()
         };
         Self { side, span, axis }
+    }
+    pub(crate) fn side(&self) -> usize {
+        self.side
+    }
+    pub(crate) fn frame(&self, width: usize, height: usize, src: &[u8], out: &mut [u8]) -> bool {
+        if !(16..=1280).contains(&width) || !(16..=1280).contains(&height) {
+            return false;
+        }
+        let layout = Layout {
+            first: 0,
+            stride: width * 4,
+            width,
+            height,
+        };
+        self.apply(src, layout, out)
     }
     fn apply(&self, source: &[u8], layout: Layout, out: &mut [u8]) -> bool {
         let Layout {
@@ -189,9 +201,7 @@ impl Crop {
 }
 struct Recording {
     reader: IMFSourceReader,
-    audio: IMFMediaType,
     layout: Layout,
-    rate: u64,
     bottom_up: bool,
     // Shutdown after releasing the reader and its media types.
     _api: Mf,
@@ -238,11 +248,6 @@ fn open(input: &str) -> Result<Recording, String> {
             .unwrap_or(-(width as i32 * 4));
         let layout = Layout::new((width, height), (width, height), signed_stride, None)
             .ok_or("Недопустимый формат кадра.")?;
-        let rate = current
-            .GetUINT64(&MF_MT_FRAME_RATE)
-            .ok()
-            .filter(|v| v >> 32 > 0 && (*v as u32) > 0)
-            .unwrap_or((30u64 << 32) | 1);
         let audio = reader.GetNativeMediaType(aus, 0).map_err(error)?;
         if audio.GetGUID(&MF_MT_SUBTYPE).map_err(error)? != MFAudioFormat_AAC {
             return Err("Ожидалась исходная AAC-дорожка.".into());
@@ -253,9 +258,7 @@ fn open(input: &str) -> Result<Recording, String> {
 
         Ok(Recording {
             reader,
-            audio,
             layout,
-            rate,
             bottom_up: signed_stride < 0,
             _api: api,
         })
@@ -307,205 +310,6 @@ pub fn poster(input: &str) -> Result<(u32, u32, Vec<u8>), String> {
     Err("Не удалось прочитать первый кадр видео.".into())
 }
 
-pub fn mask(
-    input: &str,
-    output: &str,
-    mut cancelled: impl FnMut() -> bool,
-) -> Result<bool, String> {
-    let source = open(input)?;
-    let reader = &source.reader;
-    let audio = &source.audio;
-    let rate = source.rate;
-    let mut layout = source.layout;
-    let (width, height) = (layout.width, layout.height);
-    let crop = Crop::new(width, height);
-    let side = crop.side;
-    unsafe {
-        let writer = MFCreateSinkWriterFromURL(
-            &HSTRING::from(output),
-            None::<&IMFByteStream>,
-            None::<&IMFAttributes>,
-        )
-        .map_err(error)?;
-        let h264 = MFCreateMediaType().map_err(error)?;
-        h264.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-            .map_err(error)?;
-        h264.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
-            .map_err(error)?;
-        h264.SetUINT32(&MF_MT_AVG_BITRATE, 1_000_000)
-            .map_err(error)?;
-        h264.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-            .map_err(error)?;
-        let square = ((side as u64) << 32) | side as u64;
-        h264.SetUINT64(&MF_MT_FRAME_SIZE, square).map_err(error)?;
-        h264.SetUINT64(&MF_MT_FRAME_RATE, rate).map_err(error)?;
-        h264.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)
-            .map_err(error)?;
-        let video_out = writer.AddStream(&h264).map_err(error)?;
-        let input_type = MFCreateMediaType().map_err(error)?;
-        input_type
-            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-            .map_err(error)?;
-        input_type
-            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
-            .map_err(error)?;
-        input_type
-            .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-            .map_err(error)?;
-        input_type
-            .SetUINT64(&MF_MT_FRAME_SIZE, square)
-            .map_err(error)?;
-        input_type
-            .SetUINT64(&MF_MT_FRAME_RATE, rate)
-            .map_err(error)?;
-        input_type
-            .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)
-            .map_err(error)?;
-        let out_stride = (side as i32 * 4) * if source.bottom_up { -1 } else { 1 };
-        input_type
-            .SetUINT32(&MF_MT_DEFAULT_STRIDE, out_stride as u32)
-            .map_err(error)?;
-        input_type
-            .SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1)
-            .map_err(error)?;
-        input_type
-            .SetUINT32(&MF_MT_SAMPLE_SIZE, (side * side * 4) as u32)
-            .map_err(error)?;
-        input_type
-            .SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)
-            .map_err(error)?;
-        writer
-            .SetInputMediaType(video_out, &input_type, None::<&IMFAttributes>)
-            .map_err(error)?;
-        let audio_out = writer.AddStream(audio).map_err(error)?;
-        writer
-            .SetInputMediaType(audio_out, audio, None::<&IMFAttributes>)
-            .map_err(error)?;
-        writer.BeginWriting().map_err(error)?;
-        let deadline = Instant::now() + Duration::from_secs(120);
-        let mut video_frames = 0usize;
-        let mut audio_frames = 0usize;
-        let mut video_done = false;
-        let mut audio_done = false;
-        let mut origins = [None; 2];
-        for _ in 0..20000 {
-            if cancelled() {
-                return Ok(false);
-            }
-            if Instant::now() >= deadline {
-                return Err("Истекло время обработки видео.".into());
-            }
-            let (mut stream, mut flags, mut time, mut sample) = (0u32, 0u32, 0i64, None);
-            reader
-                .ReadSample(
-                    MF_SOURCE_READER_ANY_STREAM.0 as u32,
-                    0,
-                    Some(&mut stream),
-                    Some(&mut flags),
-                    Some(&mut time),
-                    Some(&mut sample),
-                )
-                .map_err(error)?;
-            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
-                return Err("Ошибка декодирования кадра.".into());
-            }
-            let kind = reader
-                .GetCurrentMediaType(stream)
-                .map_err(error)?
-                .GetGUID(&MF_MT_MAJOR_TYPE)
-                .map_err(error)?;
-            let video = kind == MFMediaType_Video;
-            if !video && kind != MFMediaType_Audio {
-                return Err("Неожиданный поток MP4.".into());
-            }
-            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
-                let ty = reader.GetCurrentMediaType(stream).map_err(error)?;
-                if video {
-                    layout = Layout::changed(&ty, (width, height), source.bottom_up)?;
-                } else if ty.GetGUID(&MF_MT_SUBTYPE).map_err(error)? != MFAudioFormat_AAC {
-                    return Err("Медиаформат изменился во время записи.".into());
-                }
-            }
-            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                if video {
-                    video_done = true
-                } else {
-                    audio_done = true
-                }
-                if video_done && audio_done {
-                    break;
-                }
-                reader.SetStreamSelection(stream, false).map_err(error)?;
-                continue;
-            }
-            let target = if video { video_out } else { audio_out };
-            // MP4 readers can report a non-zero decode preroll for H.264
-            // B-frames. Rebase each captured track once and keep its cadence.
-            let origin = &mut origins[usize::from(video)];
-            if sample.is_some() {
-                origin.get_or_insert(time);
-            }
-            let time = time.saturating_sub(origin.unwrap_or(time)).max(0);
-            if flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 != 0 {
-                writer.SendStreamTick(target, time.max(0)).map_err(error)?;
-            }
-            let Some(sample) = sample else { continue };
-            let sample = if video {
-                let b = sample.ConvertToContiguousBuffer().map_err(error)?;
-                let dest = MFCreateMemoryBuffer((side * side * 4) as u32).map_err(error)?;
-                let (mut data, mut len) = (std::ptr::null_mut(), 0u32);
-                b.Lock(&mut data, None, Some(&mut len)).map_err(error)?;
-                let (mut out, mut max) = (std::ptr::null_mut(), 0u32);
-                if let Err(e) = dest.Lock(&mut out, Some(&mut max), None) {
-                    let _ = b.Unlock();
-                    return Err(error(e));
-                }
-                let okay = if !data.is_null()
-                    && !out.is_null()
-                    && len <= 64 * 1024 * 1024
-                    && max >= (side * side * 4) as u32
-                {
-                    let bytes = std::slice::from_raw_parts(data, len as usize);
-                    let dst = std::slice::from_raw_parts_mut(out, (side * side * 4) as usize);
-                    crop.apply(bytes, layout, dst)
-                } else {
-                    false
-                };
-                let a = dest.Unlock();
-                let bresult = b.Unlock();
-                a.map_err(error)?;
-                bresult.map_err(error)?;
-                if !okay {
-                    return Err("Не удалось закрыть пиксели вне круга.".into());
-                }
-                dest.SetCurrentLength((side * side * 4) as u32)
-                    .map_err(error)?;
-                let output_sample = MFCreateSample().map_err(error)?;
-                output_sample.AddBuffer(&dest).map_err(error)?;
-                if let Ok(dur) = sample.GetSampleDuration() {
-                    output_sample.SetSampleDuration(dur.max(1)).map_err(error)?;
-                } else {
-                    let nominal = (10_000_000u64 * (rate as u32 as u64) / (rate >> 32)).max(1);
-                    output_sample
-                        .SetSampleDuration(nominal as i64)
-                        .map_err(error)?;
-                }
-                video_frames += 1;
-                output_sample
-            } else {
-                audio_frames += 1;
-                sample
-            };
-            sample.SetSampleTime(time.max(0)).map_err(error)?;
-            writer.WriteSample(target, &sample).map_err(error)?;
-        }
-        if !(video_done && audio_done && video_frames > 0 && audio_frames > 0) {
-            return Err("Видео/звук не полностью обработаны.".into());
-        }
-        writer.Finalize().map_err(error)?;
-        Ok(true)
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;

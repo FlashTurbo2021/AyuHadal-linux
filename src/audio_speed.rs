@@ -9,6 +9,7 @@ fn invalid()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"Unsupported o
 impl Default for Rate{fn default()->Self{Self::Normal}}
 impl Rate{
  pub const ALL:[Self;4]=[Self::Half,Self::Normal,Self::OneHalf,Self::Double];
+ pub fn next(self)->Self{Self::ALL[self.units() as usize % Self::ALL.len()]}
  pub fn units(self)->u64{match self{Self::Half=>1,Self::Normal=>2,Self::OneHalf=>3,Self::Double=>4}}
  pub fn factor(self)->f64{self.units() as f64/2.}
  pub fn label(self)->&'static str{match self{Self::Half=>"0,5×",Self::Normal=>"1×",Self::OneHalf=>"1,5×",Self::Double=>"2×"}}
@@ -84,5 +85,9 @@ pub fn stretch<R:Read+Seek,W:Write>(input:&mut R,output:&mut W,rate:Rate,mut can
  use super::*;use std::io::Cursor;
  #[test]fn rates_change_duration_not_tone_frequency(){let w=Wav{channels:1,rate:16000,start:44,frames:24000};let mut src=vec![];write_header(&mut src,w,w.frames).unwrap();for i in 0..w.frames{let x=(i as f64*440.*std::f64::consts::TAU/w.rate as f64).sin();src.extend(((x*12000.)as i16).to_le_bytes());}
  for rate in Rate::ALL{let mut dst=vec![];let n=stretch(&mut Cursor::new(&src),&mut dst,rate,||false).unwrap();assert_eq!(n,w.frames*2/rate.units());let actual=header(&mut Cursor::new(&dst)).unwrap();let samples:Vec<_>=dst[actual.start as usize..].chunks_exact(2).map(|x|i16::from_le_bytes([x[0],x[1]])).collect();let cut=actual.rate/5;let middle=&samples[cut..samples.len()-cut];let cycles=middle.windows(2).filter(|x|x[0]<=0&&x[1]>0).count();let hz=cycles as f64/(middle.len()as f64/actual.rate as f64);assert!((hz-440.).abs()<22.,"{rate:?}: {hz}Hz");}}
+ #[test] fn inline_button_cycles_all_rates() {
+    let mut rate=Rate::Normal;
+    for want in [Rate::OneHalf,Rate::Double,Rate::Half,Rate::Normal]{rate=rate.next();assert_eq!(rate,want)}
+ }
  #[test]fn malformed_and_cancelled_never_succeed(){assert!(stretch(&mut Cursor::new(b"bad"),&mut vec![],Rate::Double,||false).is_err());let w=Wav{channels:1,rate:16000,start:44,frames:3200};let mut src=vec![];write_header(&mut src,w,w.frames).unwrap();src.resize(44+6400,0);assert_eq!(stretch(&mut Cursor::new(src),&mut vec![],Rate::Half,||true).unwrap_err().kind(),io::ErrorKind::Interrupted);}
 }

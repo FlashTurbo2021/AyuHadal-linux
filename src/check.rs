@@ -173,8 +173,8 @@ fn win32_scenario() {
                 .find(|row| row.0 == id).expect("visible section").2;
             a.click(x + w / 2, y + h / 2);
         };
-        open_section(3);
-        assert_eq!(a.panel.tab.get(),3);
+        open_section(8);
+        assert_eq!(a.panel.tab.get(),8);
         frame(&a, "Hadal-Downloads");
         open_section(5);
         assert_eq!(a.panel.tab.get(),5);
@@ -576,7 +576,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
         model.sort_live();
         assert!(model.may_send(model.ids[&222]));
         let app = App {
-            record_access:Cell::new((0,0)),
+            record_devices:Default::default(),
             resize_pending:Cell::new(false),
             header_hot:Cell::new(None),
             sidebar_drag:Cell::new(None),

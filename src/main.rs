@@ -275,7 +275,7 @@ struct App {
     updating: Cell<bool>,
     resize_pending:Cell<bool>,
     sidebar_drag:Cell<Option<u16>>,
-    record_access:Cell<(i64,u8)>,
+    record_devices:RefCell<record_ui::Devices>,
     header_hot: Cell<Option<[i32; 4]>>,
     loading: Cell<bool>,
     done: Cell<bool>,
@@ -519,7 +519,7 @@ impl App {
     }
 
     unsafe fn select_target(&self, idx: usize, target: Option<i32>) {
-        self.settings_tip_hide();let switching=self.model.borrow().active!=idx;if switching&&!self.attachment_wait(){return}if !switching&&self.ui.borrow().recording.is_some(){return}if switching&&!self.record_confirm_leave(){return}
+        self.settings_tip_hide();let switching=self.model.borrow().active!=idx;if switching&&!self.attachment_wait(){return}if !switching&&self.ui.borrow().recording.is_some(){return}if switching&&!self.record_before_chat(idx,target){return}
         self.resume.borrow_mut().tab_pending=None;
         if !self.ui.borrow().forward.is_empty() {
             self.forward_to(idx);
@@ -664,6 +664,7 @@ impl App {
         if self.busy.get() {
             return;
         }
+        if self.record_devices_visible(){self.record_devices_click(x,y);return}
         if !self.panel.open() && !self.contact_is_open() && self.record_preview_hit(x,y) {
             self.record_click(x,y); return;
         }
@@ -831,6 +832,8 @@ impl App {
         // native control, not to any user-configurable or legacy shortcut.
         if editor_art::is_composing()||GetKeyState(VK_RMENU as i32)<0||GetKeyState(VK_LWIN as i32)<0||GetKeyState(VK_RWIN as i32)<0{return false}
         if focus!=self.hwnd&&focus!=self.editor&&focus!=self.search&&focus!=self.picker_input(){return false}
+        if self.record_devices_visible(){return self.record_devices_key(key,shift);}
+        if self.reaction_picker_key(key,ctrl,shift,alt,focus){return true;}
         if accessibility::key(self,key,focus){return true;}
         if !ctrl&&!alt&&!shift&&focus==self.hwnd&&!self.panel.open()&&!self.contact_is_open(){
             if self.record_key(key)||self.note_key(key){return true}
@@ -841,6 +844,7 @@ impl App {
             self.search_chats();
             return true;
         }
+        if focus==self.hwnd && self.settings_key(key,ctrl,shift,alt){return true;}
         if let Some(handled)=self.shortcut_key(key,focus){return handled}
         // Unmapped Alt/system combinations stay with USER32 (Alt+F4, menus).
         if alt{return false}
@@ -903,6 +907,7 @@ impl App {
             if self.locked.get() {privacy::draw(&p);return;}
             if self.panel.open() {
                 settings::draw(&p, self);
+                if self.record_devices_visible(){self.draw_record_devices(&p);return;}
                 self.draw_call_control(&p);
                 return;
             }
@@ -937,6 +942,7 @@ impl App {
             };
             self.scroll
                 .set(view::draw(&p, &model, self.scroll.get(), swatch, self));
+            if self.record_devices_visible(){self.draw_record_devices(&p);return;}
             if self.contact_overlay(){self.draw_contacts(&p,&model);}else{self.draw_picker(&p);}
             self.draw_call_control(&p);
         };
@@ -980,10 +986,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     if msg==tray::CALLBACK{a.tray_callback(wp,lp);return 0}
     if matches!(msg, WM_CLOSE | WM_DESTROY)
         || msg==WM_SIZE&&wp==SIZE_MINIMIZED as usize || msg==WM_SHOWWINDOW&&wp==0 {
+        a.record_devices_close();
         a.record_interrupt();
     }
     if msg==WM_CLOSE&&a.tray_close(){return 0}
-    if msg==privacy::SESSION_CHANGE&&wp==privacy::SESSION_LOCK{startup_timing::lock();a.record_access.set((0,0));a.record_interrupt();a.audio_stop();a.call_stop();a.notice_session_lock(true);a.live_location_stop();a.lock_app();return 0}
+    if msg==privacy::SESSION_CHANGE&&wp==privacy::SESSION_LOCK{startup_timing::lock();a.record_devices_reset();a.record_interrupt();a.audio_stop();a.call_stop();a.notice_session_lock(true);a.live_location_stop();a.lock_app();return 0}
     if msg==privacy::SESSION_CHANGE&&wp==8{a.notice_session_lock(false);return 0}
     if a.locked.get() {
         match msg {
@@ -1081,6 +1088,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         transfers::SAVED => a.saved(),
         interaction::MENU_READY => a.open_menu(),
         WM_TIMER if wp == interaction::MENU_TIMER => a.open_menu(),
+        WM_RBUTTONUP if a.record_devices_visible()=>{a.record_devices_close();return 0;}
         WM_RBUTTONUP if !a.panel.open() => {
             let (x, y) = (g.hit_unit(lp as i16 as i32), g.hit_unit((lp >> 16) as i16 as i32));
             if a.login_hit(x,y).is_some() || a.contact_is_open()&&(a.contact_overlay()||x>=g.side){return 0;}
@@ -1117,7 +1125,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 a.viewed();
             } else {
                 if let Ok(mut ui)=a.ui.try_borrow_mut(){ui.revealed.clear();}
-                a.notice_hide_quiet();a.redraw();
+                a.record_devices_pause();a.notice_hide_quiet();a.redraw();
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
@@ -1203,6 +1211,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 SetFocus(a.editor);
             }
         }
+        WM_LBUTTONDOWN if a.record_devices_visible()=>{a.record_devices_click(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));return 0},
+        WM_LBUTTONDBLCLK if a.record_devices_visible()=>return 0,
         WM_LBUTTONDOWN=>{a.file_tip_hide();a.settings_tip_hide();accessibility::mouse(a);let(x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));if !a.settings_scroll_press(x,y)&&!a.sidebar_press(x,y)&&!a.history_scroll_press(x,y){a.quick_reaction_press(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);a.click_pixel(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);}},
         WM_LBUTTONDBLCLK=>{let(x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16)as i16 as i32));if !a.sidebar_reset(x,y)&&!a.chat_tabs_hit(x,y)&&!a.history_nav_hit(x,y){a.quick_reaction_double(x,y,lp as i16 as i32,(lp>>16)as i16 as i32);}},
         WM_LBUTTONUP|WM_CAPTURECHANGED|WM_CANCELMODE=>{
@@ -1220,6 +1230,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_MOUSEMOVE => {
             let (x,y)=(g.hit_unit(lp as i16 as i32),g.hit_unit((lp>>16) as i16 as i32));
             let mut track=windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT{cbSize:std::mem::size_of::<windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>()as u32,dwFlags:windows_sys::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,hwndTrack:hwnd,dwHoverTime:0};windows_sys::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut track);
+            if a.record_devices_visible(){a.record_devices_pointer(x,y);return 0}
             if a.record_move(x,y)||a.note_move(x,y){return 0}
             a.header_pointer(x,y);
             if a.login_hover(x, y) { return 0 }
@@ -1235,6 +1246,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             };
             ScreenToClient(hwnd, &mut pt);
             let delta=(wp >> 16) as i16 as i32;
+            if a.record_devices_visible(){a.record_devices_scroll(delta);return 0}
             if !a.contact_wheel(g.hit_unit(pt.x),delta) && !a.picker_wheel(g.hit_unit(pt.x),g.hit_unit(pt.y),delta) {a.wheel(g.hit_unit(pt.x),delta);}
         }
         WM_SETCURSOR if lp as u16 == HTCLIENT as u16 && wp == hwnd as usize => {
@@ -1242,6 +1254,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             GetCursorPos(&mut pt);
             ScreenToClient(hwnd, &mut pt);
             let (x, y) = (g.hit_unit(pt.x), g.hit_unit(pt.y));
+            if a.record_devices_visible(){SetCursor(LoadCursorW(null_mut(),if a.record_devices_hit(x,y){IDC_HAND}else{IDC_ARROW}));return 1}
             if a.sidebar_drag.get().is_some()||a.sidebar_split_hit(x,y){SetCursor(LoadCursorW(null_mut(),IDC_SIZEWE));return 1}
             let hit = if a.contact_is_open() && (a.contact_overlay() || x >= g.side) { a.contact_hit(x,y) }
             else if a.chat_tabs_hit(x,y)||a.reading_filter_hit(x,y)||a.history_nav_hit(x,y)||a.call_control_hit(x,y)||a.update_button_hit(x,y)||a.pinned_hit(x,y){true} else if a.picker_contains(x,y) {true} else if a.panel.open() {
@@ -1298,8 +1311,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER if wp==translation::TIMER=>a.translation_tick(),
         WM_TIMER if wp==call_history::TIMER=>a.call_log_tick(),
         WM_TIMER if wp==chat_stats::TIMER=>a.chat_stats_tick(),
-        WM_TIMER if wp==autoload::TIMER=>{a.autoload_tick();a.viewed();a.reaction_refresh_tick();a.expire_export_batch();a.refresh_topic_order();a.find_tick();a.article_cache_tick();},
+        WM_TIMER if wp==autoload::TIMER=>{a.autoload_tick();a.emoji_status_tick();a.viewed();a.reaction_refresh_tick();a.expire_export_batch();a.refresh_topic_order();a.find_tick();a.article_cache_tick();},
         WM_TIMER if wp==live_location::TIMER=>a.live_location_tick(),
+        WM_TIMER if wp==timer_ids::RECORD_DEVICES=>a.record_devices_tick(),
         WM_TIMER if wp==record_ui::RECORD_TIMER=>a.record_tick(),
         history_scroll::LAYOUT_READY=>a.history_scroll_finish_pending(),
         WM_TIMER if wp==timer_ids::HISTORY_LAYOUT=>{KillTimer(hwnd,timer_ids::HISTORY_LAYOUT);if !a.locked.get()&&!a.panel.open()&&!a.contact_is_open()&&IsWindowVisible(hwnd)!=0&&IsIconic(hwnd)==0&&a.ui.borrow().history.pending(){let r=a.history_region(&a.model.borrow());InvalidateRect(hwnd,&r,0);}else{a.history_scroll_finish_pending();}}
@@ -1441,7 +1455,7 @@ unsafe fn create() -> Result<Box<App>, u32> {
         updating: Cell::new(false),
         resize_pending:Cell::new(false),
         sidebar_drag:Cell::new(None),
-        record_access:Cell::new((0,0)),
+        record_devices:Default::default(),
         header_hot: Cell::new(None),
         loading: Cell::new(false),
         done: Cell::new(false),

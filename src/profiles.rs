@@ -395,6 +395,35 @@ pub fn live_cleanup(p:&Profile,data:Option<&Value>)->Result<Value>{
     serde_json::from_slice(clear.bytes()).map_err(|_|PROFILE_ERROR.into())
 }
 
+/// Local device interface paths are machine-specific. Keep them out of portable
+/// preferences, Telegram profiles and diagnostic exports.
+pub(crate) fn recording_preferences(data: Option<&Value>) -> Result<Value> {
+    const CONTEXT: &str = "Hadal/recording-devices/v1";
+    const LIMIT: usize = 32768;
+    let path = root(data.is_some())?.join("recording.dpapi");
+    match fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if data.is_none() { return Ok(Value::Null) }
+        }
+        _ => return Err(UNSAFE_PATH.into()),
+    }
+    if let Some(value) = data {
+        let mut bytes = serde_json::to_vec(value).map_err(|_| IO_ERROR)?;
+        let result = if bytes.len() <= LIMIT {
+            dpapi(&bytes, CONTEXT, true).and_then(|sealed| publish(&path, sealed.bytes()))
+        } else {
+            Err(IO_ERROR.into())
+        };
+        wipe(&mut bytes);
+        result?;
+        return Ok(Value::Null);
+    }
+    let bytes = read_small(&path, LIMIT + 8192)?;
+    let clear = dpapi(&bytes, CONTEXT, false)?;
+    serde_json::from_slice(clear.bytes()).map_err(|_| PROFILE_ERROR.into())
+}
+
 pub fn autoload_policy()->crate::autoload_data::Policy{
     root(false).ok().and_then(|base|read_small(&base.join("autoload.json"),64*1024).ok())
         .and_then(|b|serde_json::from_slice::<Value>(&b).ok()).and_then(|v|crate::autoload_data::Policy::parse(&v)).unwrap_or_default()

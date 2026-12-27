@@ -72,6 +72,33 @@ pub(super) fn audience_text(n: i64, channel: bool) -> String {
 }
 
 impl State {
+    fn identity_status(&self, m: &Model) -> Option<crate::model::peer_status::EmojiStatus> {
+        if !m.ready || m.stream || m.demo || self.user["have_access"] == false
+            || self.user["type"]["@type"] == "userTypeDeleted"
+            || !self.chat["block_list"].is_null() || !self.full["block_list"].is_null()
+        {
+            return None;
+        }
+        match self.page {
+            Some(Page::Own) => m.user_status(m.me),
+            Some(Page::User(id)) => m.user_status(id),
+            Some(Page::Chat(id)) => {
+                if let Some(chat) = m.ids.get(&id).and_then(|i| m.chats.get(*i)) {
+                    // This includes an authoritative removal while another
+                    // profile was on top of the navigation stack.
+                    return m.chat_status(chat);
+                }
+                if id == 0 || number(&self.chat["id"]) != id { return None }
+                match self.chat["type"]["@type"].as_str() {
+                    Some("chatTypePrivate") => m.user_status(number(&self.chat["type"]["user_id"])),
+                    Some("chatTypeSupergroup") => crate::model::peer_status::EmojiStatus::current(&self.chat["emoji_status"]),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn remember_count(&mut self, key: (bool, i64), info: &Value) {
         if key.1 <= 0 {
             return;
@@ -353,7 +380,12 @@ impl App {
             p.pill(l, top, d, d, d / 2, t.accent, t.base)
         }
         let (subtitle, online) = s.subtitle(m);
-        if !self.preferences.get().effective_avatars() || !photo.is_some_and(|f| self.avatar_preview(p, &f, face)) {
+        let painted = if s.page == Some(Page::Own) {
+            self.account_avatar(p, m, face)
+        } else {
+            self.preferences.get().effective_avatars() && photo.is_some_and(|f| self.avatar_preview(p, &f, face))
+        };
+        if !painted {
             p.pill(face[0], face[1], face[2], face[3], face[2] / 2, t.picked, if hot { t.accent } else { t.base });
             if title.is_empty() {
                 p.text(l, top, d, d, "\u{e77b}", ICON, t.accent, DT_CENTER);
@@ -361,13 +393,7 @@ impl App {
                 p.text(l, top, d, d, &live::initials(&title), NAME, t.accent, DT_CENTER);
             }
         }
-        let status = if s.user.is_object() { &s.user["emoji_status"] } else { &s.chat["emoji_status"] };
-        let emoji = status_custom(status);
-        if emoji != 0 && (number(&status["expiration_date"]) == 0 || number(&status["expiration_date"]) > now()) {
-            let badge = [l + d - 18, top + d - 18, 20, 20];
-            p.pill(badge[0], badge[1], 20, 20, 10, t.base, t.base);
-            self.custom_emoji_preview(p, emoji, badge, t.base);
-        } else if online {
+        if online {
             p.pill(l + d - 15, top + d - 15, 16, 16, 8, t.base, t.base);
             p.pill(l + d - 12, top + d - 12, 10, 10, 5, 0x71cf9a, t.base);
         }
@@ -382,12 +408,24 @@ impl App {
                 Some(Page::Own) => m.verified_peers.contains(&(false, m.me)),
                 _ => false,
             };
-        let text_width = if verified { tw - 24 } else { tw };
+        let emoji = if !title.is_empty() && self.identity_visible(m)
+            && self.preferences.get().effective_thumbnails() && tw >= 26 + 24 * i32::from(verified) + 52
+        {
+            s.identity_status(m)
+        } else {
+            None
+        };
+        let text_width = tw - 24 * i32::from(verified) - 26 * i32::from(emoji.is_some());
         let fallback = if s.note.is_empty() { "Загрузка…" } else { "Профиль" };
         p.text(tx, title_y, text_width, 26, if title.is_empty() { fallback } else { &title }, NAME, t.ink, 0);
-        if verified {
-            let mark_x = tx + p.label_width(&title, NAME, 26).min(text_width) + 5;
-            crate::chat_preview::verified_mark(p, [mark_x, title_y + 4, 18, 18], t.base);
+        if verified || emoji.is_some() {
+            let mark_x = tx + p.label_width(&title, NAME, 26).min(text_width) + 4;
+            if verified {
+                crate::chat_preview::verified_mark(p, [mark_x, title_y + 4, 18, 18], t.base);
+            }
+            if let Some(status) = emoji {
+                self.draw_emoji_status(p, m, status, [mark_x + 23 * i32::from(verified), title_y + 2, 22, 22], t.base);
+            }
         }
         p.text(tx, top + 28, tw, 22, &subtitle, SMALL, if online { t.accent } else { t.secondary }, 0);
         if !s.note.is_empty() {
@@ -399,6 +437,36 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_removal_wins_over_stale_profile_and_unknown_channels_use_their_own_snapshot() {
+        let mut m = Model::login("Тест", false, 0);
+        m.ready = true;
+        let mut s = State {
+            page: Some(Page::Chat(-501)),
+            chat: json!({"@type":"chat","id":-501,"title":"Канал",
+                "type":{"@type":"chatTypeSupergroup","supergroup_id":501,"is_channel":true},
+                "emoji_status":{"@type":"emojiStatus","custom_emoji_id":"8877"}}),
+            ..Default::default()
+        };
+        assert_eq!(s.identity_status(&m).unwrap().id, 8877);
+        m.stream = true;
+        assert!(s.identity_status(&m).is_none());
+        m.stream = false;
+        m.handle(&s.chat);
+        m.handle(&json!({"@type":"updateChatEmojiStatus","chat_id":-501,"emoji_status":null}));
+        assert!(s.identity_status(&m).is_none());
+        s.page = Some(Page::User(57));
+        s.user = json!({"@type":"user","id":57,"first_name":"Тест",
+            "emoji_status":{"@type":"emojiStatus","custom_emoji_id":"123"}});
+        m.observe_user_identity(&s.user);
+        assert_eq!(s.identity_status(&m).unwrap().id, 123);
+        s.full = json!({"block_list":{"@type":"blockListMain"}});
+        assert!(s.identity_status(&m).is_none());
+        s.full = Value::Null;
+        m.observe_user_identity(&json!({"id":57,"first_name":"Тест"}));
+        assert!(s.identity_status(&m).is_none());
+    }
 
     #[test]
     fn audience_requires_authoritative_counts_and_the_correct_group_kind() {

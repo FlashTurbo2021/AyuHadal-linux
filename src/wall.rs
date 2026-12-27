@@ -1,5 +1,8 @@
-//! Vector wallpapers rendered into the chat's bounded, reusable RGB surface.
+//! Vector wallpapers sampled at physical pixel centres. Large windows render
+//! into reusable strips in the coordinate system of the entire conversation.
 use crate::visual_system::tone::WALL;
+mod bands;
+pub(crate) use bands::{Bands, DIRECT_PIXELS};
 mod canvas;
 pub(crate) mod depth;
 mod landscape;
@@ -80,20 +83,10 @@ pub fn tile_size(kind: u8, dpi: i32) -> Option<(i32, i32)> {
     tiled(kind).then(|| depth::size(dpi))
 }
 
-/// Fit both axes at the same scale so a circular sun stays circular after
-/// the Win32 stretch. A still can use up to 9,830,400 bytes once per resize.
-/// A live scene redraws at most 944,640 pixels per tick, even on a 4K monitor.
-pub fn scene_size(dw: i32, dh: i32, animated: bool) -> (i32, i32) {
-    let (w, h) = (i64::from(dw.max(1)), i64::from(dh.max(1)));
-    let (max_w, max_h) = if animated { (1152, 820) } else { (1920, 1280) };
-    if w <= max_w && h <= max_h {
-        return (w as i32, h as i32);
-    }
-    if w * max_h >= h * max_w {
-        (max_w as i32, ((h * max_w + w / 2) / w).max(1) as i32)
-    } else {
-        (((w * max_h + h / 2) / h).max(1) as i32, max_h as i32)
-    }
+/// Playback changes the clock only. The DIB and the destination use the
+/// same device pixels at every DPI, including when motion is toggled.
+pub fn scene_size(dw: i32, dh: i32, _animated: bool) -> (i32, i32) {
+    (dw.max(1), dh.max(1))
 }
 
 // Classic Hadal ribbons and starlight use neutral luminance regardless of
@@ -108,7 +101,9 @@ fn brighter(px: &mut u32, light: f32) {
     illuminate(px, (light + 0.5) as u32, 96);
 }
 
-fn silk(buf: &mut [u32], w: usize, h: usize, time: f32, intensity: f32) {
+fn silk(buf: &mut [u32], w: usize, h: usize, time: f32, intensity: f32, first: usize) {
+    let rows = buf.len() / w;
+    let bottom = first + rows;
     // Keep steepest slopes close to one pixel per column on tall windows.
     let hf = (h as f32).min(w as f32 * 0.82);
     let margin = (h as f32 - hf) * 0.5;
@@ -146,6 +141,10 @@ fn silk(buf: &mut [u32], w: usize, h: usize, time: f32, intensity: f32) {
             let (density, light) = params[sheet];
             let y0 = margin + hf * start;
             let span = hf * (end - start);
+            let y1 = y0 + span;
+            if y0.max(y1) + 2. < first as f32 || y0.min(y1) - 2. >= bottom as f32 {
+                continue;
+            }
             let width = span.abs().max(1.);
             let taper = (width * 0.042).min(1.0);
             let fade = light * taper;
@@ -153,25 +152,27 @@ fn silk(buf: &mut [u32], w: usize, h: usize, time: f32, intensity: f32) {
             let n = (width * 0.68) as i32;
             let peak = (fade * 16.0 * 65536.) as i32;
             let delta = peak / (n + 1);
-            let dir = if span < 0. { -(w as i32) } else { w as i32 };
-            let mut value = peak;
             let base = y0 as i32;
             let a = if span < 0. {
                 y0 - base as f32
             } else {
                 1. - (y0 - base as f32)
             };
-            let mut ix = base * w as i32 + x as i32;
-            if let Some(px) = buf.get_mut(ix as usize) {
-                brighter(px, fade * 16. * a.abs());
+            if (first as i32..bottom as i32).contains(&base) {
+                brighter(
+                    &mut buf[(base as usize - first) * w + x],
+                    fade * 16. * a.abs(),
+                );
             }
-            ix += dir;
-            for _ in 0..n {
-                if let Some(px) = buf.get_mut(ix as usize) {
-                    illuminate(px, (value >> 16) as u32, 96);
-                }
-                value -= delta;
-                ix += dir;
+            let (lo, hi, dir) = if span < 0. {
+                (base - bottom as i32 + 1, base - first as i32, -1)
+            } else {
+                (first as i32 - base, bottom as i32 - 1 - base, 1)
+            };
+            for line in lo.max(1)..=hi.min(n) {
+                let offset = (base + dir * line) as usize - first;
+                let value = peak - (line - 1) * delta;
+                illuminate(&mut buf[offset * w + x], (value >> 16) as u32, 96);
             }
             // Split each fine line between rows by fractional coverage.
             for &(v, energy) in &lines[sheet][..density] {
@@ -181,16 +182,32 @@ fn silk(buf: &mut [u32], w: usize, h: usize, time: f32, intensity: f32) {
                 if y < 0. || yt + 1. >= h as f32 {
                     continue;
                 }
-                let ix = (top as usize) * w + x;
+                let top = top as usize;
                 let alpha = taper * energy;
-                brighter(&mut buf[ix], alpha * (1. - (y - yt)));
-                brighter(&mut buf[ix + w], alpha * (y - yt));
+                if (first..bottom).contains(&top) {
+                    brighter(&mut buf[(top - first) * w + x], alpha * (1. - (y - yt)));
+                }
+                if (first..bottom).contains(&(top + 1)) {
+                    brighter(&mut buf[(top + 1 - first) * w + x], alpha * (y - yt));
+                }
             }
         }
     }
 }
 
-fn dust(buf: &mut [u32], w: usize, h: usize, t: f32, dense: bool, intensity: f32, sample: bool) {
+fn dust(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    t: f32,
+    dense: bool,
+    intensity: f32,
+    sample: bool,
+    first: usize,
+) {
+    let bottom = first + buf.len() / w;
+    let scale = (w as f32 / 1440.).min(h as f32 / 900.).clamp(1., 3.);
+    let reach = (scale * 2.).ceil() as usize;
     let mut seed = 9641u32;
     let mut rnd = || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -206,18 +223,23 @@ fn dust(buf: &mut [u32], w: usize, h: usize, t: f32, dense: bool, intensity: f32
     let amount = (w * h / spacing).clamp(20, 670);
     for _ in 0..amount {
         let size = rnd();
-        let speed = 0.35 + size * size;
+        let speed = (0.35 + size * size) * scale;
         let phase = rnd() * std::f32::consts::TAU;
         let x = (rnd() * w as f32 + t * speed * 1.75 + 4. * (phase + t * 0.26).sin())
             .rem_euclid(w as f32);
         let y = (rnd() * h as f32 - t * speed * 3.0).rem_euclid(h as f32);
+        let j0 = (y as usize).saturating_sub(reach).max(first);
+        let j1 = (y as usize + reach + 2).min(bottom);
+        if j0 >= j1 {
+            continue;
+        }
         let lum = (0.62 + 0.38 * (phase + t * (0.5 + size)).sin()) * (35. + 140. * size * size);
-        let radius = (0.28 + size * size * 0.61) * if dense { 1.3 } else { 0.95 };
-        for j in (y as usize).saturating_sub(2)..(y as usize + 4).min(h) {
-            for i in (x as usize).saturating_sub(2)..(x as usize + 4).min(w) {
+        let radius = (0.28 + size * size * 0.61) * if dense { 1.3 } else { 0.95 } * scale;
+        for j in j0..j1 {
+            for i in (x as usize).saturating_sub(reach)..(x as usize + reach + 2).min(w) {
                 let dist = ((i as f32 - x).powi(2) + (j as f32 - y).powi(2)) / (radius * radius);
                 let gain = intensity * lum / (1. + dist).powi(2);
-                illuminate(&mut buf[j * w + i], (gain + 0.5) as u32, 237);
+                illuminate(&mut buf[(j - first) * w + i], (gain + 0.5) as u32, 237);
             }
         }
     }
@@ -303,7 +325,30 @@ fn paint(
     if width == 0 || height == 0 || buf.len() / width < height {
         return;
     }
-    let buf = &mut buf[..width * height];
+    draw_rows(
+        &mut buf[..width * height],
+        width,
+        height,
+        time,
+        kind,
+        intensity,
+        sample,
+        0,
+        &mut Default::default(),
+    );
+}
+
+fn draw_rows(
+    buf: &mut [u32],
+    width: usize,
+    height: usize,
+    time: f32,
+    kind: u8,
+    intensity: u16,
+    sample: bool,
+    first: usize,
+    sky: &mut living::Sky,
+) {
     let base = background(kind);
     if intensity == 0 || kind == 0 || kind > MAX_WALLPAPER {
         buf.fill(base);
@@ -311,13 +356,15 @@ fn paint(
     }
     let gain = intensity.min(MAX_INTENSITY) as f32 * 0.01;
     if tiled(kind) {
+        debug_assert_eq!(first, 0);
+        debug_assert_eq!(buf.len(), width * height);
         depth::pattern(buf, width, height, kind, gain, sample, time);
         return;
     }
     if kind >= 4 {
-        let mut scene = canvas::Scene::new(buf, width, height, base, gain);
+        let mut scene = canvas::Scene::new(buf, width, height, base, gain, first);
         if kind <= 8 {
-            living::draw(&mut scene, kind, time);
+            living::draw(&mut scene, kind, time, sky);
         } else {
             landscape::draw(&mut scene, kind, time);
         }
@@ -332,7 +379,7 @@ fn paint(
     }
     clear::<GRAPHITE>(buf);
     if kind == 1 {
-        silk(buf, width, height, time, gain);
+        silk(buf, width, height, time, gain, first);
     }
-    dust(buf, width, height, time, kind == 2, gain, sample);
+    dust(buf, width, height, time, kind == 2, gain, sample, first);
 }

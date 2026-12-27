@@ -107,7 +107,7 @@ impl App {
     }
     pub fn show_editor(&self) -> bool {
         let ui = self.ui.borrow();
-        !self.resume.borrow().load_failed && !self.locked.get() && !self.panel.open() && !self.contact_is_open()
+        !self.record_devices_visible() && !self.resume.borrow().load_failed && !self.locked.get() && !self.panel.open() && !self.contact_is_open()
             && self.model.borrow().can_write()
             && ui.zoom.is_none()
             && ui.recording.is_none()
@@ -127,7 +127,7 @@ impl App {
         self.sync_search_visibility();
         self.visual_sync_axis();
         let show = self.show_editor();
-        if !show && self.picker_open() && !self.pack_view_open() && self.ui.borrow().bot_social.reaction_target.is_none(){self.picker_close();}
+        if !show && self.picker_open() && !self.pack_view_open() && !self.reaction_picker_open(){self.picker_close();}
         let sending = self.ui.borrow().edit.as_ref().is_some_and(|e| e.sending);
         SendMessageW(
             self.editor,
@@ -163,7 +163,7 @@ impl App {
         self.input_visible();
     }
     pub unsafe fn reset_model(&self, label: &str, bot: bool, demo: bool) {
-        self.record_access.set((0,0));
+        self.record_devices_reset();
         self.account_ui.welcome_hot.set(0);
         self.backing.borrow_mut().release();crate::rich_layout::release_text_rasters();
         self.local_extras.borrow_mut().clear();

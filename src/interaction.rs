@@ -67,7 +67,7 @@ struct Request {
     need_props: bool,
     need_reactions: bool,
     emoji: Vec<String>,
-    custom_reactions:bool,
+    reaction_list:Option<Value>,
     paid_reactions:bool,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -407,7 +407,7 @@ impl App {
             need_props,
             need_reactions,
             emoji: vec![],
-            custom_reactions:false,
+            reaction_list:None,
             paid_reactions:false,
         });
         if need_props || need_reactions {
@@ -425,7 +425,7 @@ impl App {
             x,
             y,
             mut emoji,
-            custom_reactions,
+            reaction_list,
             paid_reactions,
             ..
         }) = request
@@ -708,7 +708,7 @@ impl App {
             11 => self.attachment_action(&msg, Goal::View),
             4370 => {self.reveal_media(&msg);},
             4371 => self.speech_action(&msg),
-            4380 => self.reaction_picker(chat,id,emoji.clone(),custom_reactions),
+            4380 => self.open_message_reactions(chat,id,Some((x,y)),reaction_list),
             4381 => {if msg.format["reactors"]==true{self.reactor_request(chat,id,"");}},
             4382 => self.stop_poll(chat,id,perm.basic.edit),
             4383 => self.paid_reaction(chat,id),
@@ -966,7 +966,7 @@ impl App {
                     } else {
                         q.need_reactions = false;
                         q.emoji = social::all_candidates(v,self.premium_reactions());
-                        q.custom_reactions=v["allow_custom_emoji"]==true && self.premium_reactions();
+                        q.reaction_list=(v["@type"]=="availableReactions").then(||v.clone());
                         q.paid_reactions=crate::social::paid_available(v);
                     }
                     if !q.need_props && !q.need_reactions {

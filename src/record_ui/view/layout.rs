@@ -87,7 +87,7 @@ impl Layout {
                 } else {
                     "Посмотреть запись"
                 };
-                let seek = (s.duration.is_finite() && s.duration > 0.0).then_some(RecordButton {
+                let seek = (s.status.is_empty() && s.duration.is_finite() && s.duration > 0.0).then_some(RecordButton {
                     action: Seek,
                     label: "Перемотать запись",
                     rect: self.track,

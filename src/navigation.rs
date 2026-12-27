@@ -314,7 +314,7 @@ impl App {
             if let Some((channel,post))=origin{self.jump(channel,post,true);}
             return;
         }
-        if self.current_topic()!=id&&!self.record_confirm_leave(){return;}
+        if self.current_topic()!=id&&!self.record_before_topic(id){return;}
         if self.current_topic() == id {
             SetFocus(self.editor);
             return;

@@ -116,6 +116,11 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
         out.push(Node::new("unlock","Разблокировать Hadal",[(g.w-190)/2,g.h/2+30,190,42],BUTTON,false,Action::Unlock));return out
     }
     if a.model.try_borrow().is_err()||a.ui.try_borrow().is_err()||a.contact_ui.try_borrow().is_err()||a.stickers.try_borrow().is_err(){return out}
+    if a.record_devices_visible(){
+        history_epoch(None);
+        for (key,name,rect,checked) in a.accessible_record_devices(){add(&mut out,key,name,rect,BUTTON,checked);}
+        return clipped(out,g)
+    }
     if a.panel.open(){
         history_epoch(None);
         for (id,name,r,checked) in a.accessible_settings(){add(&mut out,format!("setting:{id}"),name,r,BUTTON,checked);}
@@ -324,7 +329,11 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
                     }
                 }
             }
-            for (n,(r,id)) in ui.speech_hits.iter().enumerate(){add(&mut out,format!("speech:{n}:{id}:{:?}",m.current_id()),"Расшифровка аудио",*r,BUTTON,false);}
+            for (n,(r,id)) in ui.speech_hits.iter().enumerate(){
+                if let Some(label)=m.row(*id).and_then(|row| if detail {a.speech_accessible_label(&row.data)} else {a.speech_menu_label(&row.data)}){
+                    add(&mut out,format!("speech:{n}:{id}:{:?}",m.current_id()),label,*r,BUTTON,false);
+                }
+            }
             for (n,(r,chat,id)) in ui.quote_hits.iter().enumerate(){
                 let label=target_label("Перейти к цитате",n,ui.quote_hits.len(),*r,&ui,&m,detail);
                 add(&mut out,format!("quote:{n}:{chat}:{id}"),label,*r,BUTTON,false);
@@ -441,6 +450,10 @@ fn clipped(mut list:Vec<Node>,g:Geo)->Vec<Node>{
         let [x,y,w,h]=n.rect;let l=x.max(0);let t=y.max(0);n.rect=[l,t,(x+w).min(g.w)-l,(y+h).min(g.h)-t];
     }
     list.retain(|n|n.rect[2]>0&&n.rect[3]>0);list
+}
+pub(crate) unsafe fn focus_setting(a:&App,id:usize){
+    let key=format!("setting:{id}");
+    if let Some(n)=nodes(a).iter().find(|n|n.key==key){focus_node(a,n);}
 }
 unsafe fn focus_node(a:&App,n:&Node){if let Some(id)=n.key.strip_prefix("setting:").and_then(|v|v.parse().ok()){a.settings_focus_detail(id);}else{a.sidebar_focus_detail(&n.key,n.rect);}
     match n.action{

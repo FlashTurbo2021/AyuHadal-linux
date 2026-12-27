@@ -3,27 +3,79 @@ use crate::prefs_bundle::{self, Personalization};
 
 #[test]
 fn scene_surfaces_preserve_aspect_ratio_and_memory_bounds() {
-    assert_eq!(scene_size(3840, 2160, true), (1152, 648));
-    assert_eq!(scene_size(3840, 2160, false), (1920, 1080));
-    assert_eq!(scene_size(2160, 3840, true), (461, 820));
-    assert_eq!(scene_size(2160, 3840, false), (720, 1280));
-    for (animated, max_w, max_h) in [(true, 1152, 820), (false, 1920, 1280)] {
-        assert_eq!(scene_size(403, 251, animated), (403, 251));
+    for animated in [false, true] {
         assert_eq!(scene_size(-1, 0, animated), (1, 1));
-        assert_eq!(scene_size(i32::MAX, 1, animated), (max_w, 1));
-        assert_eq!(scene_size(1, i32::MAX, animated), (1, max_h));
-        for (dw, dh) in [
-            (870, 1012),
-            (1210, 812),
+        for (w, h) in [
+            (403, 251),
             (1920, 1280),
-            (4112, 1191),
-            (841, 2227),
-            (i32::MAX, i32::MAX),
+            (2867, 1589),
+            (3840, 2160),
+            (2160, 3840),
+            (7680, 4320),
         ] {
-            let (w, h) = scene_size(dw, dh, animated);
-            assert!((1..=max_w).contains(&w) && (1..=max_h).contains(&h));
-            let error = i64::from(w) * i64::from(dh) - i64::from(h) * i64::from(dw);
-            assert!(error.abs() * 2 <= i64::from(dw.max(dh)));
+            assert_eq!(scene_size(w, h, animated), (w, h));
+        }
+    }
+    let mut surface = Bands::default();
+    surface.reset(3840, 2160, 2.4, 2, 100, 100);
+    let mut seen = 0;
+    surface.stream(|top, rows, pixels| {
+        assert_eq!(top, seen);
+        assert_eq!(pixels.len(), 3840 * rows);
+        assert!(pixels.len() < DIRECT_PIXELS);
+        seen += rows;
+    });
+    assert_eq!(seen, 2160);
+    assert!(surface.allocated_bytes() <= 4 * 1024 * 1024);
+}
+
+#[test]
+fn native_strips_preserve_subpixel_edges_and_full_scene_coordinates() {
+    let (w, h) = (419, 251);
+    let mut direct = vec![0; w * h];
+    let mut banded = vec![0; w * h];
+    for scene in CATALOG
+        .into_iter()
+        .filter(|item| !item.tiled && item.id != 0)
+    {
+        for (time, rows) in [(0., 59), (3.25, 37)] {
+            render(&mut direct, w, h, time, scene.id);
+            let mut sky = living::Sky::default();
+            sky.reset(w, scene.id);
+            for (i, pixels) in banded.chunks_mut(w * rows).enumerate() {
+                draw_rows(pixels, w, h, time, scene.id, 100, false, i * rows, &mut sky);
+            }
+            assert!(direct == banded, "strip seam in {} at {time}", scene.name);
+        }
+    }
+}
+
+#[test]
+fn compressed_native_rows_match_direct_dib_and_corner_samples() {
+    let (w, h) = (2051, 483);
+    let mut direct = vec![0; w * h];
+    let mut surface = Bands::default();
+    for id in [1, 4, 5, 14] {
+        render_with(&mut direct, w, h, 4.8, id, 125, 110);
+        surface.reset(w, h, 4.8, id, 125, 110);
+        for _ in 0..2 {
+            let mut visits = 0;
+            surface.show(
+                |_, _| true,
+                |y, rows, pixels| {
+                    assert!(
+                        pixels == &direct[y * w..(y + rows) * w],
+                        "bands changed scene {id}"
+                    );
+                    visits += 1;
+                },
+            );
+            assert!(visits >= 2);
+        }
+        for y in (0..h).step_by(7).chain([h - 1]) {
+            for x in [0, 1, 255, 256, 257, 511, 1024, w - 2, w - 1] {
+                assert_eq!(surface.color(x, y), direct[y * w + x]);
+            }
         }
     }
 }
@@ -202,6 +254,71 @@ fn sheet(
     }
     out.extend(canvas.into_iter().flat_map(u32::to_le_bytes));
     std::fs::write(path, out).unwrap();
+}
+
+#[test]
+fn native_wallpaper_detail_sheet_at_150_and_200_percent() {
+    let Some(dir) = std::env::var_os("HADAL_TEST_FRAMES").map(std::path::PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    const CW: usize = 408;
+    const CH: usize = 240;
+    // Unscaled crops of physical pixels, centred on fine details. Render
+    // only the rows containing the crop, or one complete pattern repeat.
+    let mut scene = Vec::new();
+    for (dpi, width, height, time, scale) in
+        [(144, 2867, 1589, 0., 150), (192, 3840, 2160, 2.4, 200)]
+    {
+        sheet(
+            &dir.join(format!("Hadal-Wall-Native-{scale}.bmp")),
+            3,
+            5,
+            CW,
+            CH,
+            |buf, col, row| {
+                let id = (1 + row * 3 + col) as u8;
+                let (w, h) = tile_size(id, dpi)
+                    .map(|(w, h)| (w as usize, h as usize))
+                    .unwrap_or((width, height));
+                let (u, v) = match id {
+                    1 => (0.31, 0.50),
+                    2 => (0.26, 0.42),
+                    3 | 10 | 15 => (0.27, 0.36),
+                    4 => (0.42, 0.54),
+                    5 => (0.81, 0.245),
+                    6 => (0.71, 0.75),
+                    7 => (0.33, 0.45),
+                    8 => (0.25, 0.21),
+                    9 => (0.52, 0.56),
+                    11 => (0.82, 0.78),
+                    12 => (0.35, 0.41),
+                    13 => (0.766, 0.37),
+                    14 => (0.78, 0.70),
+                    _ => (0.5, 0.5),
+                };
+                let x = (w as f32 * u) as usize - CW / 2;
+                let y = (h as f32 * v) as usize - CH / 2;
+                let (top, rows) = if tiled(id) { (0, h) } else { (y, CH) };
+                scene.resize(w * rows, 0);
+                draw_rows(
+                    &mut scene,
+                    w,
+                    h,
+                    time,
+                    id,
+                    100,
+                    false,
+                    top,
+                    &mut Default::default(),
+                );
+                for (j, scan) in buf.chunks_exact_mut(CW).enumerate() {
+                    let i = (y - top + j) * w + x;
+                    scan.copy_from_slice(&scene[i..i + CW]);
+                }
+            },
+        );
+    }
 }
 
 #[test]

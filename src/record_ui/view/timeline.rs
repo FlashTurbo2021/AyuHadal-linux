@@ -43,6 +43,10 @@ pub(super) unsafe fn paint(s: &State, p: &Pen, t: &Theme, l: &Layout) {
         return;
     }
     let ready = s.stage == Stage::Ready;
+    if ready && !s.status.is_empty(){
+        p.text(x+16,y,w-32,h,s.status,SUB,t.danger,DT_CENTER);
+        return;
+    }
     let (at, end) = if ready { (s.position, s.duration) } else { (s.elapsed, s.limit) };
     let cy = y + h / 2;
     let ink = if s.cancel_drag && s.holding() { t.danger } else { t.accent };

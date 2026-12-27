@@ -356,6 +356,9 @@ pub fn chat_label(m: &Model, i: usize) -> String {
         if m.verified_chat(d.id) {
             label.push_str(" · подтверждено");
         }
+        if m.chat_status(c).is_some() {
+            label.push_str(" · эмодзи-статус");
+        }
         if c.positions.pinned(m.folders.active) {
             label.push_str(" · закреплён");
         }

@@ -1,6 +1,6 @@
 //! Device commands and acknowledgement are separate from the latest preview.
 //! A slow UI cannot queue seconds of stale frames or block capture/cancel.
-use super::{video, voice, Info, Kind, Temporary, Upload};
+use super::{devices::Choice, video, voice, Info, Kind, Temporary, Upload};
 use crate::clip_frame::Sample;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -17,10 +17,15 @@ pub(super) enum Command {
     Stop,
     Cancel,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Record(Kind),
+    Camera,
+    Meter,
+}
 pub(super) enum Event {
     Started,
     Paused(bool),
-    Notice(&'static str),
     Processing,
     Poster(Sample),
     Ready(Upload),
@@ -97,7 +102,14 @@ impl Session {
     }
 }
 
-struct Apartment;
+pub(super) struct Apartment;
+impl Apartment {
+    pub fn enter() -> Result<Self, String> {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
+            .map_err(|_| "Служба записи Windows недоступна.")?;
+        Ok(Self)
+    }
+}
 impl Drop for Apartment {
     fn drop(&mut self) {
         unsafe {
@@ -117,6 +129,10 @@ impl Drop for Capture {
     }
 }
 impl Capture {
+    pub fn cancel(&self) {
+        self.shared.cancelled.store(true, Ordering::Release);
+        let _ = self.commands.try_send(Command::Cancel);
+    }
     pub fn channel(serial: u64) -> (Self, Session) {
         let (commands, rx) = mpsc::sync_channel(4);
         let (tx, events) = mpsc::channel();
@@ -136,29 +152,38 @@ impl Capture {
             session,
         )
     }
-    pub fn start(
-        &self,
-        session: Session,
-        kind: Kind,
-        video: Option<video::Opening>,
-    ) -> Result<(), String> {
+    pub fn start(&self, session: Session, mode: Mode, choice: Choice) -> Result<(), String> {
         std::thread::Builder::new()
             .name("hadal-capture".into())
             .stack_size(6 * 1024 * 1024)
             .spawn(move || {
                 let result = (|| {
-                    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
-                        .map_err(|_| "Служба записи Windows недоступна.")?;
-                    let _apartment = Apartment;
-                    if session.cancelled() {
-                        return Ok(None);
-                    }
-                    if let Some(video) = video {
-                        video::record(video, kind, &session)
-                    } else if kind == Kind::Voice {
-                        voice::record(&session)
-                    } else {
-                        Err("Камера недоступна.".into())
+                    let _apartment = Apartment::enter()?;
+                    // A preview can still be releasing an exclusive device on its
+                    // worker. Serialize that handoff, never the main UI thread.
+                    static DEVICE: Mutex<()> = Mutex::new(());
+                    let started = std::time::Instant::now();
+                    let _lease = loop {
+                        if session.cancelled() {
+                            return Ok(None);
+                        }
+                        match DEVICE.try_lock() {
+                            Ok(lock) => break lock,
+                            Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                            Err(_) if started.elapsed() > Duration::from_secs(6) => {
+                                return Err("Устройство ещё занято. Повтори попытку.".into())
+                            }
+                            Err(_) => std::thread::sleep(Duration::from_millis(12)),
+                        }
+                    };
+                    match mode {
+                        Mode::Meter => voice::meter(&session, &choice.mic),
+                        Mode::Record(Kind::Voice) => voice::record(&session, &choice.mic),
+                        Mode::Record(kind @ (Kind::Video | Kind::VideoNote)) => {
+                            video::record(&session, kind, &choice)
+                        }
+                        Mode::Camera => video::preview(&session, &choice.camera),
+                        _ => Err("Этот режим записи недоступен.".into()),
                     }
                 })();
                 let _ = session.notify(match result {

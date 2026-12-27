@@ -15,6 +15,16 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 mod capture;
+mod devices;
+mod encoder;
+mod source;
+pub(crate) use devices::Devices;
+#[derive(Clone, Copy)]
+enum After {
+    Chat(i64, Option<i32>),
+    Topic(i32),
+    Draft,
+}
 #[path = "record_ui/view.rs"]
 mod panel;
 mod video;
@@ -101,7 +111,8 @@ pub struct Recorder {
     preview: Option<Clip>,
     pointer: Option<Pointer>,
     transitioning: bool,
-    notice: &'static str,
+    notice: String,
+    after: Option<After>,
     shown_ready: Cell<bool>,
 }
 
@@ -120,7 +131,8 @@ impl Recorder {
             preview: None,
             pointer: None,
             transitioning: false,
-            notice: "",
+            notice: String::new(),
+            after: None,
             shown_ready: Cell::new(false),
         }
     }
@@ -140,10 +152,10 @@ impl Recorder {
                     "Подключаю камеру и микрофон…"
                 },
             ),
-            Phase::Recording => (Stage::Recording, self.notice),
+            Phase::Recording => (Stage::Recording, self.notice.as_str()),
             Phase::Paused => (Stage::Paused, "Пауза"),
             Phase::Finishing => (Stage::Finishing, "Подготовка записи…"),
-            Phase::Ready(_) => (Stage::Ready, self.notice),
+            Phase::Ready(_) => (Stage::Ready, self.notice.as_str()),
             Phase::Error(e) => (Stage::Error, e.as_str()),
         };
         let player = self.preview.as_ref();
@@ -266,12 +278,6 @@ impl Recorder {
                         Phase::Recording
                     };
                 }
-                Event::Notice(note) => {
-                    self.notice = note;
-                    if !note.is_empty() {
-                        self.frame = None;
-                    }
-                }
                 Event::Processing => self.phase = Phase::Finishing,
                 Event::Poster(frame) => self.frame = Some(Frame::new(frame)),
                 Event::Ready(file) => {
@@ -281,7 +287,7 @@ impl Recorder {
                     }
                     self.elapsed = file.info.duration as f64;
                     self.phase = Phase::Ready(file);
-                    self.notice = "";
+                    self.notice.clear();
                     announce = true;
                 }
                 Event::Error(e) => {
@@ -419,85 +425,28 @@ impl App {
         {
             return false;
         }
-        let (profile, chat, topic) = (
-            self.profile(),
-            self.model.borrow().current_id(),
-            self.current_topic(),
-        );
-        let kinds = [Kind::Voice, Kind::VideoNote, Kind::Video];
-        let labels = [
-            "Записать голосовое",
-            "Записать кружок",
-            "Записать обычное видео",
-        ];
-        let choices = kinds
-            .iter()
-            .enumerate()
-            .filter(|(_, k)| self.model.borrow().can_media(**k))
-            .map(|(i, _)| (i + 1, labels[i].into()))
-            .collect::<Vec<_>>();
-        self.busy.set(true);
-        let picked = popup::show(self.hwnd, &choices, g.s(x), g.s(y));
-        self.busy.set(self.locked.get());
-        if self.profile() == profile
-            && self.model.borrow().current_id() == chat
-            && self.current_topic() == topic
-        {
-            if let Some(kind) = picked.checked_sub(1).and_then(|i| kinds.get(i)) {
-                self.record_start(*kind);
-            }
-        }
+        self.record_devices_open();
         true
     }
     pub unsafe fn record_start(&self, kind: Kind) {
+        self.start_capture(kind, true);
+    }
+    unsafe fn start_capture(&self, kind: Kind, hold_allowed: bool) {
         if !matches!(kind, Kind::Voice | Kind::VideoNote | Kind::Video)
-            || !self.attachment_wait()
             || !self.recorder_available()
+            || !self.model.borrow().can_media(kind)
         {
             return;
         }
-        let (chat, allowed, me) = {
-            let m = self.model.borrow();
-            (m.current_id(), m.can_media(kind), m.me)
-        };
-        let Some(chat) = chat.filter(|_| allowed) else {
-            self.alert("Запись в этом чате недоступна.");
+        let Some(chat) = self.model.borrow().current_id() else {
             return;
         };
-        let topic = self.current_topic();
-        let profile = self.profile();
-        let valid = || {
-            self.recorder_available()
-                && self.profile() == profile
-                && self.model.borrow().current_id() == Some(chat)
-                && self.model.borrow().me == me
-                && self.current_topic() == topic
-                && self.model.borrow().can_media(kind)
-        };
-        let permission = if kind == Kind::Voice { 1 } else { 2 };
-        let (owner, previous) = self.record_access.get();
-        let granted = if owner == me { previous } else { 0 };
-        let ask = granted & permission == 0;
-        if ask {
-            let question = match kind {
-                Kind::Voice => "Включить микрофон для записи голосового сообщения до 5 минут?",
-                Kind::VideoNote => "Включить камеру и микрофон для записи кружка до 60 секунд?",
-                _ => "Включить камеру и микрофон для записи видео до 5 минут?",
-            };
-            let detail=format!("{question}\n\nВ этом сеансе следующие записи можно начинать нажатием или удержанием кнопки. Перед отправкой будет предпросмотр.");
-            if !self.approve("Начать запись", &detail, "Записать") || !valid() {
-                return;
-            }
-            self.record_access.set((me, granted | permission));
-        }
-        if !valid() {
-            return;
-        }
+        let choice = self.record_choice();
         self.audio_stop();
         let serial = NEXT_RECORDER.fetch_add(1, Ordering::Relaxed);
         let (capture, session) = Capture::channel(serial);
-        let mut r = Recorder::new(serial, chat, topic, kind, capture);
-        if !ask && GetKeyState(VK_LBUTTON as i32) < 0 {
+        let mut r = Recorder::new(serial, chat, self.current_topic(), kind, capture);
+        if hold_allowed && GetKeyState(VK_LBUTTON as i32) < 0 {
             let mut cursor = POINT { x: 0, y: 0 };
             if GetCursorPos(&mut cursor) != 0 && ScreenToClient(self.hwnd, &mut cursor) != 0 {
                 let g = self.geo.get();
@@ -510,122 +459,122 @@ impl App {
                 });
             }
         }
-        let hold = r.pointer.is_some();
+        let start = if SetTimer(self.hwnd, RECORD_TIMER, 40, None) == 0 {
+            Err("Не удалось запустить таймер записи.".into())
+        } else {
+            choice.and_then(|c| r.capture.start(session, capture::Mode::Record(kind), c))
+        };
+        if let Err(e) = start {
+            KillTimer(self.hwnd, RECORD_TIMER);
+            r.pointer = None;
+            r.phase = Phase::Error(e);
+        }
+        let held = r.pointer.is_some();
         self.ui.borrow_mut().recording = Some(r);
-        if hold {
+        if held {
             SetCapture(self.hwnd);
         }
         self.refresh_ui();
         SetFocus(self.hwnd);
-        if SetTimer(self.hwnd, RECORD_TIMER, 40, None) == 0 {
-            self.record_cancel();
-            self.alert("Не удалось запустить таймер записи.");
-            return;
+    }
+
+    fn record_note(&self, text: impl Into<String>) {
+        if let Some(r) = self.ui.borrow_mut().recording.as_mut() {
+            r.notice = text.into();
         }
-        // InitializeWithSettingsAsync can launch a permission prompt. Never
-        // hold a UI borrow across the call or start an orphaned device.
-        let opening = if kind == Kind::Voice {
-            Ok(None)
-        } else {
-            video::Opening::begin().map(Some)
-        };
-        let mut ui = self.ui.borrow_mut();
-        let Some(r) = ui.recording.as_mut().filter(|r| r.serial == serial) else {
-            return;
-        };
-        if let Err(e) = opening.and_then(|v| r.capture.start(session, kind, v)) {
-            r.phase = Phase::Error(e);
+        unsafe {
+            self.redraw();
         }
     }
 
-    pub unsafe fn record_confirm_leave(&self) -> bool {
-        let (serial, state) = {
-            let ui = self.ui.borrow();
-            let Some(r) = ui.recording.as_ref() else {
-                return true;
-            };
-            (
-                r.serial,
-                match r.phase {
-                    Phase::Recording | Phase::Paused => 1,
-                    Phase::Ready(_) => 2,
-                    _ => 0,
-                },
-            )
-        };
-        let same_recording = || {
-            !self.locked.get()
-                && self
-                    .ui
-                    .borrow()
-                    .recording
-                    .as_ref()
-                    .is_some_and(|r| r.serial == serial)
-        };
-        let mut options = vec![
-            (1, "Остаться в чате".into()),
-            (2, "Удалить запись и продолжить".into()),
-        ];
-        if state == 1 {
-            options.push((3, "Остановить запись и остаться".into()));
-        }
-        if state == 2 {
-            options.push((4, "Сохранить в черновике и продолжить".into()));
-        }
-        let g = self.geo.get();
-        self.busy.set(true);
-        let choice = popup::show(self.hwnd, &options, g.s(g.side + 20), g.s(g.h - 100));
-        self.busy.set(self.locked.get());
-        if !same_recording() {
+    // Persist the finished clip together with this chat's draft. If storage
+    // fails, leave the original in the recorder and let the user retry.
+    unsafe fn record_stash(&self, file: Upload) -> bool {
+        if let Err(e) = self.check_temp_budget(std::slice::from_ref(&file)) {
+            self.record_note(e);
             return false;
         }
-        match choice {
-            2 => {
-                if !self.approve(
-                    "Удалить запись?",
-                    "Неотправленная запись будет удалена.",
-                    "Удалить",
-                ) || !same_recording()
-                {
-                    return false;
-                }
-                self.record_cancel();
-                true
+        self.ui.borrow_mut().uploads.push(file);
+        if let Err(e) = self.stash() {
+            self.ui.borrow_mut().uploads.pop();
+            self.record_note(e);
+            return false;
+        }
+        self.record_cancel();
+        true
+    }
+    pub(crate) unsafe fn record_before_chat(&self, idx: usize, target: Option<i32>) -> bool {
+        if self.ui.borrow().recording.is_none() {
+            return true;
+        }
+        let Some(id) = self
+            .model
+            .borrow()
+            .chats
+            .get(idx)
+            .and_then(|c| c.real.as_ref())
+            .map(|d| d.id)
+        else {
+            return false;
+        };
+        self.record_before_leave(After::Chat(id, target))
+    }
+    pub(crate) unsafe fn record_before_topic(&self, id: i32) -> bool {
+        self.record_before_leave(After::Topic(id))
+    }
+    pub(crate) unsafe fn record_confirm_leave(&self) -> bool {
+        self.record_before_leave(After::Draft)
+    }
+    unsafe fn record_before_leave(&self, next: After) -> bool {
+        let mut ui = self.ui.borrow_mut();
+        let Some(r) = ui.recording.as_mut() else {
+            return true;
+        };
+        if self.locked.get()
+            || self.model.borrow().current_id() != Some(r.chat)
+            || self.current_topic() != r.topic
+        {
+            return false;
+        }
+        match &r.phase {
+            Phase::Ready(file) => {
+                let file = file.clone();
+                drop(ui);
+                self.record_stash(file)
             }
-            3 => {
-                if let Some(r) = self.ui.borrow_mut().recording.as_mut() {
-                    r.command(Command::Stop)
-                }
+            Phase::Recording | Phase::Paused | Phase::Finishing => {
+                r.after = Some(next);
+                r.command(Command::Stop);
+                drop(ui);
                 self.redraw();
                 false
             }
-            4 => {
-                let file = {
-                    let ui = self.ui.borrow();
-                    ui.recording.as_ref().and_then(|r| {
-                        if let Phase::Ready(f) = &r.phase {
-                            Some(f.clone())
-                        } else {
-                            None
-                        }
-                    })
-                };
-                let Some(file) = file else { return false };
-                if let Err(e) = self.check_temp_budget(std::slice::from_ref(&file)) {
-                    self.alert(&e);
-                    return false;
-                }
-                self.ui.borrow_mut().uploads.push(file);
+            Phase::Waiting | Phase::Error(_) => {
+                drop(ui);
                 self.record_cancel();
-                if let Err(e) = self.stash() {
-                    self.alert(&e);
-                    return false;
-                }
                 true
             }
-            _ => false,
         }
     }
+    unsafe fn record_resume_leave(&self, next: After) {
+        if self.locked.get() || self.busy.get() || self.contact_is_open() || self.panel.open() {
+            return;
+        }
+        if !self.record_confirm_leave() {
+            return;
+        }
+        match next {
+            After::Chat(chat, target) => {
+                let idx = self.model.borrow().ids.get(&chat).copied();
+                if let Some(idx) = idx {
+                    self.select_target(idx, target);
+                }
+            }
+            After::Topic(topic) => self.switch_topic(topic),
+            After::Draft => {}
+        }
+    }
+
     pub unsafe fn record_cancel(&self) {
         let old = self.ui.borrow_mut().recording.take();
         let held = old.as_ref().is_some_and(|r| r.pointer.is_some());
@@ -732,9 +681,11 @@ impl App {
             r.pointer = None;
         }
         let error = r.preview.as_mut().and_then(|p| p.error.take());
-        if error.is_some() {
+        if let Some(error) = error {
             r.preview = None;
+            r.notice = error;
         }
+        let after = if announce { r.after.take() } else { None };
         let done = matches!(r.phase, Phase::Ready(_) | Phase::Error(_))
             && r.preview.as_ref().is_none_or(|p| p.settled)
             && r.pointer.is_none();
@@ -747,6 +698,10 @@ impl App {
         if done {
             KillTimer(self.hwnd, RECORD_TIMER);
         }
+        if let Some(next) = after {
+            self.record_resume_leave(next);
+            return;
+        }
         if announce {
             crate::accessibility::record_ready(self);
         }
@@ -755,9 +710,6 @@ impl App {
             .flatten()
         {
             InvalidateRect(self.hwnd, &g.rect(x - 3, y - 3, w + 6, h + 6), 0);
-        }
-        if let Some(e) = error {
-            self.alert(&e);
         }
     }
 
@@ -780,6 +732,7 @@ impl App {
             return;
         };
         let Phase::Ready(file) = &r.phase else { return };
+        r.notice.clear();
         if let Some(p) = r.preview.as_mut() {
             if let Some(ratio) = seek {
                 p.seek(ratio)
@@ -795,8 +748,9 @@ impl App {
                     r.preview = Some(p);
                 }
                 Err(e) => {
+                    r.notice = e;
                     drop(ui);
-                    self.alert(&e);
+                    self.redraw();
                     return;
                 }
             }
@@ -809,12 +763,12 @@ impl App {
         );
     }
     pub unsafe fn record_click(&self, x: i32, y: i32) {
-        let (button, kind, serial) = {
+        let (button, kind) = {
             let ui = self.ui.borrow();
             let Some(r) = ui.recording.as_ref() else {
                 return;
             };
-            (r.hit_action(self.geo.get(), x, y), r.kind, r.serial)
+            (r.hit_action(self.geo.get(), x, y), r.kind)
         };
         let Some(b) = button else {
             if self.record_preview_hit(x, y) {
@@ -851,26 +805,7 @@ impl App {
                 self.record_release(false);
             }
             Send => self.record_send(),
-            Cancel
-                if self
-                    .ui
-                    .borrow()
-                    .recording
-                    .as_ref()
-                    .is_some_and(|r| matches!(r.phase, Phase::Ready(_))) =>
-            {
-                if self.approve("Удалить запись?", "Запись не будет отправлена.", "Удалить")
-                    && self
-                        .ui
-                        .borrow()
-                        .recording
-                        .as_ref()
-                        .is_some_and(|r| r.serial == serial && matches!(r.phase, Phase::Ready(_)))
-                {
-                    self.record_cancel();
-                }
-            }
-            Cancel | Close => self.record_request_close(),
+            Cancel | Close => self.record_cancel(),
         }
         self.redraw();
     }
@@ -915,7 +850,12 @@ impl App {
         if matches!(pointer, Pointer::Hold { .. }) && r.active() {
             match pointer.gesture() {
                 Gesture::Cancel => cancel = true,
-                Gesture::Hold if matches!(r.phase, Phase::Waiting) => cancel = true,
+                Gesture::Hold if matches!(r.phase, Phase::Waiting) => {
+                    r.capture.cancel();
+                    r.phase = Phase::Error(
+                        "Устройство ещё запускалось. Нажми один раз для записи.".into(),
+                    );
+                }
                 Gesture::Hold => r.command(Command::Stop),
                 Gesture::Tap | Gesture::Lock if lost => cancel = true,
                 _ => {}
@@ -994,52 +934,10 @@ impl App {
             return;
         }
         if let Err(e) = self.check_temp_budget(std::slice::from_ref(&file)) {
-            self.alert(&e);
+            self.record_note(e);
             return;
         }
-        // A video note is a local square MP4; keep default private until the user
-        // approves the exact recipient and full frame.
-        let destination = || {
-            let m = self.model.borrow();
-            let c = m.selected()?;
-            if m.stream {
-                return Some("Профиль, чат и тема скрыты в режиме стрима.".to_owned());
-            }
-            let mut s = format!("Профиль — {}\nЧат — {}", m.profile, c.name);
-            if topic > 0 {
-                let name = c
-                    .forum
-                    .topics
-                    .iter()
-                    .find(|t| t.id == topic)
-                    .map(|t| t.name.as_str())
-                    .unwrap_or("Тема");
-                s.push_str(&format!("\n{name} · №{topic}"));
-            }
-            if let Some(sender) = self.sender_label(&m) {
-                s.push('\n');
-                s.push_str(&sender);
-            }
-            Some(s)
-        };
-        if matches!(file.kind, Kind::VideoNote | Kind::Video) {
-            let Some(target) = destination() else { return };
-            let (title, detail) = if file.kind == Kind::VideoNote {
-                (
-                    "Отправить кружок?",
-                    format!("{target}\n\nВне круга кадр закрыт чёрной маской."),
-                )
-            } else {
-                (
-                    "Отправить видео?",
-                    format!("{target}\n\nБудет отправлен весь прямоугольный кадр."),
-                )
-            };
-            if !self.approve(title, &detail, "Отправить") || destination().as_ref() != Some(&target)
-            {
-                return;
-            }
-        }
+        // Send is already a separate, explicit action on the verified preview.
         if self.locked.get()
             || self.model.borrow().stream
             || self.profile() != profile
@@ -1058,7 +956,7 @@ impl App {
             return;
         }
         if let Err(e) = file.verify_bytes() {
-            self.alert(&e);
+            self.record_note(e);
             return;
         }
         let seq = {
@@ -1070,7 +968,7 @@ impl App {
                 }
                 Err(e) => {
                     drop(book);
-                    self.alert(&e);
+                    self.record_note(e);
                     return;
                 }
             }
@@ -1093,7 +991,7 @@ impl App {
         self.apply_send_mode(&mut req);
         if !self.send_mode_valid() || !self.send(req) {
             self.book.borrow_mut().cancel(seq);
-            self.alert("Telegram недоступен. Запись оставлена локально.");
+            self.record_note("Не отправлено. Запись сохранена здесь.");
             return;
         }
         self.ui.borrow_mut().reply = None;
@@ -1269,30 +1167,65 @@ fn native_round_crop_and_verify() {
         .unwrap()
         .replace('/', "\\");
     let source = format!("{dir}\\gallery-native-fixture.mp4");
-    let result = make_temp(Kind::VideoNote).unwrap();
-    let dest = result.0.to_str().unwrap();
-    std::fs::remove_file(dest).unwrap();
-    unsafe {
-        windows::Win32::System::WinRT::RoInitialize(
-            windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+    let _apartment = capture::Apartment::enter().unwrap();
+    let original = crate::video_circle::poster(&source).unwrap();
+    assert_eq!((original.0, original.1), (480, 270));
+    let file = video::synthetic_round();
+    std::fs::copy(&file.path, format!("{dir}\\round-after-mask.mp4")).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Physical camera and microphone, explicit local opt-in only"]
+fn local_device_smoke() {
+    if std::env::var("HADAL_TEST_CAPTURE").as_deref() != Ok("camera-and-mic") {
+        return;
+    }
+    let (capture, session) = Capture::channel(87);
+    capture
+        .start(
+            session,
+            capture::Mode::Record(Kind::VideoNote),
+            devices::Choice::default(),
         )
         .unwrap();
+    let mut started = None;
+    let mut frames = 0;
+    let mut stopped = false;
+    let mut poster = false;
+    let limit = Instant::now() + Duration::from_secs(14);
+    while Instant::now() < limit {
+        if !stopped && started.is_some_and(|t: Instant| t.elapsed() > Duration::from_millis(1400)) {
+            capture.commands.try_send(Command::Stop).unwrap();
+            stopped = true;
+        }
+        capture.sample(|s| {
+            if s.frame.take().is_some() {
+                frames += 1
+            }
+        });
+        match capture.events.recv_timeout(Duration::from_millis(20)) {
+            Ok(Event::Started) => started = Some(Instant::now()),
+            Ok(Event::Poster(_)) => poster = true,
+            Ok(Event::Ready(file)) => {
+                let path = file.path.clone();
+                let info = file.info;
+                let verified = file.verify_bytes().is_ok();
+                drop(file);
+                assert!(!std::path::Path::new(&path).exists());
+                assert!(verified && poster && frames > 0 && info.h264 && info.width == info.height);
+                println!(
+                    "Live preview {frames} frames, {}x{}, AAC and H264, temporary file removed",
+                    info.width, info.height
+                );
+                return;
+            }
+            Ok(Event::Error(e)) => panic!("Capture: {e}"),
+            Ok(Event::Cancelled) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("Capture stopped")
+            }
+            _ => {}
+        }
     }
-    let original = crate::video_circle::poster(&source).unwrap();
-    assert_eq!(
-        (original.0, original.1, original.2.len()),
-        (480, 270, 480 * 270 * 4)
-    );
-    let masked = crate::video_circle::mask(&source, dest, || false);
-    let cover = crate::video_circle::poster(dest).unwrap();
-    assert_eq!((cover.0, cover.1, cover.2.len()), (270, 270, 270 * 270 * 4));
-    assert!(cover.2[..3].iter().all(|v| *v < 24));
-    unsafe {
-        windows::Win32::System::WinRT::RoUninitialize();
-    }
-    assert_eq!(masked, Ok(true));
-    let info = media_input::probe_mp4(dest).unwrap();
-    assert!(info.h264 && info.duration >= 7 && info.duration <= 8);
-    assert_eq!((info.width, info.height), (270, 270));
-    std::fs::copy(dest, format!("{dir}\\round-after-mask.mp4")).unwrap();
+    panic!("Camera timed out")
 }

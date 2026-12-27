@@ -80,41 +80,6 @@ impl App {
             }
         }
     }
-
-    /// Move vertically in the actual measured grid. Bring an off-screen row
-    /// into view before the accessibility provider rebuilds its visible nodes.
-    pub(crate) unsafe fn settings_focus_next(&self, key: &str, vk: u16, shift: bool) -> Option<String> {
-        if self.panel.tab.get() != LOOK {
-            return None;
-        }
-        let current = key.strip_prefix("setting:")?.parse::<usize>().ok()?;
-        let page = self.settings_layout(false);
-        let rect = page.target(current)?;
-        let backward = matches!(vk, VK_UP | VK_LEFT) || vk == VK_TAB && shift;
-        let target = if matches!(vk, VK_UP | VK_DOWN) {
-            page.rows()
-                .filter(|(r, b)| r.id != 0 && if backward { b[1] < rect[1] } else { b[1] > rect[1] })
-                .min_by_key(|(_, b)| ((b[1] - rect[1]).abs(), (2 * b[0] + b[2] - 2 * rect[0] - rect[2]).abs()))
-        } else {
-            let mut rows = page.rows().filter(|(r, _)| r.id != 0);
-            let mut previous = None;
-            loop {
-                let next = rows.next()?;
-                if next.0.id == current {
-                    break if backward { previous } else { rows.next() };
-                }
-                previous = Some(next);
-            }
-        }?;
-        let id = target.0.id;
-        let [_, top, _, h] = target.1;
-        let g = self.geo.get();
-        let height = (g.h - START - 10).max(1);
-        let offset = page.offset(self).min(top).max(top + h.min(height) - height);
-        drop(page);
-        self.settings_scroll_to(offset.max(0) as usize);
-        Some(format!("setting:{id}"))
-    }
 }
 
 pub(super) unsafe fn draw_summary(p: &Pen, [x, y, w, h]: [i32; 4], r: &Item, s: Settings, hot: bool) {

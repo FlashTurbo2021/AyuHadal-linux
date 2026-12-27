@@ -11,9 +11,9 @@ impl Dirty{
 #[derive(Default)]
 pub(super) struct OrderBatch{pub full:bool,pub changed:BTreeSet<usize>}
 #[derive(Clone,Debug,PartialEq,Eq)]
-struct SideFace{pinned:bool,verified:bool,last:i64,outbox:i64,title:String,tag:String,preview:String,unread:u32,marked:bool,mentions:u32,reactions:u32,photo:Option<crate::media::File>,private:bool}
+struct SideFace{pinned:bool,verified:bool,emoji:Option<crate::model::peer_status::EmojiStatus>,last:i64,outbox:i64,title:String,tag:String,preview:String,unread:u32,marked:bool,mentions:u32,reactions:u32,photo:Option<crate::media::File>,private:bool}
 impl SideFace{
- fn read(m:&Model,id:i64)->Option<Self>{let c=m.chats.get(*m.ids.get(&id)?)?;let d=c.real.as_ref()?;Some(Self{pinned:c.positions.pinned(m.folders.active),verified:c.verified,last:c.server_last_message,outbox:c.outbox,title:c.name.clone(),tag:c.tag.clone(),preview:d.preview.clone(),unread:c.unread,marked:c.marked,mentions:c.events.mentions,reactions:c.events.reactions,photo:c.photo.clone(),private:c.private})}
+ fn read(m:&Model,id:i64)->Option<Self>{let c=m.chats.get(*m.ids.get(&id)?)?;let d=c.real.as_ref()?;Some(Self{pinned:c.positions.pinned(m.folders.active),verified:c.verified,emoji:m.peer_statuses.chat(c),last:c.server_last_message,outbox:c.outbox,title:c.name.clone(),tag:c.tag.clone(),preview:d.preview.clone(),unread:c.unread,marked:c.marked,mentions:c.events.mentions,reactions:c.events.reactions,photo:c.photo.clone(),private:c.private})}
  fn unread(&self,stream:bool)->bool{self.unread>0||self.marked||!stream&&(self.mentions>0||self.reactions>0)}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]enum Kind{Full,OwnPaint,Header,Chat,User,Group,Topic,TopicPreview,Notice,Poll,ReadAck,DraftAck}
@@ -35,7 +35,7 @@ fn kind(v:&Value)->Kind{
   "updateForumTopic"|"updateForumTopicInfo"|"updateChatViewAsTopics"=>Kind::Topic,
   "updatePoll"=>Kind::Poll,
   "updateNotificationGroup"|"updateNotification"|"updateActiveNotifications"|"updateChatNotificationSettings"|"updateScopeNotificationSettings"|"updateUnreadMessageCount"|"updateUnreadChatCount"=>Kind::Notice,
-  "updateNewChat"|"chat"|"updateChatTitle"|"updateChatPhoto"|"updateChatAccentColors"|"updateChatPosition"|"updateChatAddedToList"|"updateChatRemovedFromList"|"updateChatLastMessage"|"updateChatDraftMessage"|"updateChatReadInbox"|"updateChatReadOutbox"|"updateChatIsMarkedAsUnread"|"updateChatUnreadMentionCount"|"updateChatUnreadReactionCount"|"updateMessageUnreadReactions"|"updateMessageMentionRead"|"updateMessageInteractionInfo"|"updateMessageContent"|"updateMessageEdited"|"updateMessageIsPinned"|"updateDeleteMessages"|"updateMessageEphemeralContent"|"updateChatHasProtectedContent"|"updateChatMessageAutoDeleteTime"|"updateChatBlockList"|"updateChatPermissions"|"updateChatMessageSender"|"updateChatReplyMarkup"|"updateNewMessage"|"updateMessageSendFailed"|"updateMessageSendSucceeded"=>Kind::Chat,
+  "updateNewChat"|"chat"|"updateChatTitle"|"updateChatPhoto"|"updateChatEmojiStatus"|"updateChatAccentColors"|"updateChatPosition"|"updateChatAddedToList"|"updateChatRemovedFromList"|"updateChatLastMessage"|"updateChatDraftMessage"|"updateChatReadInbox"|"updateChatReadOutbox"|"updateChatIsMarkedAsUnread"|"updateChatUnreadMentionCount"|"updateChatUnreadReactionCount"|"updateMessageUnreadReactions"|"updateMessageMentionRead"|"updateMessageInteractionInfo"|"updateMessageContent"|"updateMessageEdited"|"updateMessageIsPinned"|"updateDeleteMessages"|"updateMessageEphemeralContent"|"updateChatHasProtectedContent"|"updateChatMessageAutoDeleteTime"|"updateChatBlockList"|"updateChatPermissions"|"updateChatMessageSender"|"updateChatReplyMarkup"|"updateNewMessage"|"updateMessageSendFailed"|"updateMessageSendSucceeded"=>Kind::Chat,
   _=>Kind::Full,
  }
 }
@@ -76,7 +76,7 @@ fn active_message(m:&Model,v:&Value)->bool{let Some(c)=m.selected()else{return f
  "updateMessageInteractionInfo"|"updateMessageContent"|"updateMessageEdited"|"updateMessageIsPinned"|"updateMessageEphemeralContent"=>m.row(number(&v["message_id"])).is_some(),
  _=>true,
 }}
-pub(super) struct Probe{kind:Kind,verified_revision:u64,target:i64,face:Option<SideFace>,order:Option<Vec<(i64,Option<crate::live::order_data::Rank>)>>,version:u64,bands:Option<(i32,i32,i32,i32)>,archive:crate::dev_archive::Projection,policy_version:u64,target_allowed:bool,scope:Option<(i64,i32)>,peer:bool,active:bool,active_msg:bool,related:bool,sender:bool,reply:bool,tab:bool,overlay:bool,nav:bool,find:bool,sidebar_topics:Option<u64>,sidebar_members:u64}
+pub(super) struct Probe{kind:Kind,user:i64,prior_status:Option<crate::model::peer_status::EmojiStatus>,verified_revision:u64,target:i64,face:Option<SideFace>,order:Option<Vec<(i64,Option<crate::live::order_data::Rank>)>>,version:u64,bands:Option<(i32,i32,i32,i32)>,archive:crate::dev_archive::Projection,policy_version:u64,target_allowed:bool,scope:Option<(i64,i32)>,peer:bool,active:bool,active_msg:bool,related:bool,sender:bool,reply:bool,tab:bool,overlay:bool,nav:bool,find:bool,sidebar_topics:Option<u64>,sidebar_members:u64}
 impl Probe{
  pub fn before(a:&App,v:&Value)->Self{
     let m=a.model.borrow();let k=kind(v);let target=target(v);let selected=m.selected();let scope=m.current_id().map(|id|(id,selected.map_or(0,|c|c.forum.active)));
@@ -93,7 +93,7 @@ impl Probe{
     let sidebar_topics=matches!(k,Kind::Topic|Kind::TopicPreview).then(||m.sidebar_topic_stamp(target));
     let sidebar_members=m.sidebar_topic_visibility_revision();
     let bands=(active||sender||matches!(k,Kind::Full)).then(||(a.pinned_height(&m),a.chat_tabs_height(&m),a.reading_filter_height(&m),a.composer_bands(&m).sender_top));
-    let r=a.resume.borrow();let archive=r.dev_archive.projection(m.current_id().unwrap_or(0));let policy_version=r.dev_archive.policy.revision();let target_allowed=r.dev_archive.policy.allowed(target);drop(r);Self{kind:k,verified_revision:m.verified_revision,target,face,order,version:m.history_version,bands,archive,policy_version,target_allowed,scope,peer,active,active_msg,related,sender,reply:active_reply_source(a,&m,v),tab,overlay:a.panel.open()||a.contact_is_open()||a.ui.borrow().zoom.is_some(),nav:a.nav.open.get(),find:m.find.active,sidebar_topics,sidebar_members}
+    let r=a.resume.borrow();let archive=r.dev_archive.projection(m.current_id().unwrap_or(0));let policy_version=r.dev_archive.policy.revision();let target_allowed=r.dev_archive.policy.allowed(target);drop(r);Self{kind:k,user,prior_status:if k==Kind::User{m.peer_statuses.user(user)}else{None},verified_revision:m.verified_revision,target,face,order,version:m.history_version,bands,archive,policy_version,target_allowed,scope,peer,active,active_msg,related,sender,reply:active_reply_source(a,&m,v),tab,overlay:a.panel.open()||a.contact_is_open()||a.ui.borrow().zoom.is_some(),nav:a.nav.open.get(),find:m.find.active,sidebar_topics,sidebar_members}
  }
  pub fn after(self,a:&App,vtype:&str,dirty:&mut Dirty,order:&mut OrderBatch){
     let m=a.model.borrow();match self.order{None=>order.full=true,Some(rows)=>for (id,old) in rows{if rank(&m,id)!=old{if let Some(&i)=m.ids.get(&id){order.changed.insert(i);}else{order.full=true;}}}}
@@ -132,7 +132,18 @@ impl Probe{
           "updateScopeNotificationSettings" | "scopeNotificationSettings" => dirty.left = true,
           _ => {}
       },
-      Kind::User=>{dirty.header|=self.peer||self.sender;dirty.compose|=self.sender;dirty.history|=self.related;if self.find{dirty.left=true;}},
+      Kind::User=>{
+        dirty.header|=self.peer||self.sender;
+        dirty.compose|=self.sender;
+        dirty.history|=self.related;
+        if self.find || !m.stream && self.user > 0 && self.user == m.me {
+            // The account rail can be visible even when Saved Messages is absent.
+            dirty.left=true;
+        } else if !m.stream && self.prior_status != m.peer_statuses.user(self.user) {
+            // The TDLib private chat id is its user id.
+            dirty.sidebar(self.user);
+        }
+      },
       Kind::Group=>{if self.active{dirty.header=true;dirty.history=true;dirty.compose=true;dirty.reconcile=true;dirty.left|=self.nav;}},
       Kind::Topic=>{if self.active{dirty.header=true;dirty.history=true;dirty.compose=true;dirty.reconcile=true;dirty.left|=self.nav;}dirty.tabs|=self.tab;},
       Kind::Poll=>dirty.history|=self.active_msg,
@@ -158,7 +169,7 @@ impl Probe{
             "updateNewMessage"|"updateMessageSendFailed"|"updateMessageSendSucceeded"|"updateChatLastMessage"=>{dirty.history|=self.active_msg;dirty.header=true;dirty.reconcile|=self.active_msg;dirty.compose|=matches!(vtype,"updateMessageSendFailed"|"updateMessageSendSucceeded");dirty.left|=self.nav;},
             "updateChatReadInbox"|"updateChatReadOutbox"|"updateMessageUnreadReactions"|"updateMessageMentionRead"|"updateChatUnreadMentionCount"|"updateChatUnreadReactionCount"=>{dirty.history=true;dirty.header=true;},
             "updateChatHasProtectedContent"|"updateChatBlockList"|"updateChatPermissions"|"updateChatMessageSender"|"updateChatReplyMarkup"|"updateNewChat"|"chat"=>{dirty.history=true;dirty.header=true;dirty.compose=true;dirty.reconcile=true;},
-            "updateChatTitle"|"updateChatPhoto"|"updateChatAccentColors"=>dirty.header=true,
+            "updateChatTitle"|"updateChatPhoto"|"updateChatEmojiStatus"|"updateChatAccentColors"=>dirty.header=true,
             _=>dirty.header=true,
           }
         }
@@ -166,7 +177,7 @@ impl Probe{
     }
  }
 }
-#[cfg(test)]mod tests{use super::*;#[test]fn ordinary_background_traffic_has_typed_masks(){for ty in ["updateMessageInteractionInfo","updateChatTitle","updateChatReadInbox","updateNewMessage","updateChatPosition"]{assert_eq!(kind(&json!({"@type":ty})),Kind::Chat);}assert_eq!(kind(&json!({"@type":"updateUserStatus"})),Kind::Header);assert_eq!(kind(&json!({"@type":"updateNotificationGroup"})),Kind::Notice);assert_eq!(kind(&json!({"@type":"error","@extra":{"op":"unknown"}})),Kind::Full);}}
+#[cfg(test)]mod tests{use super::*;#[test]fn ordinary_background_traffic_has_typed_masks(){for ty in ["updateMessageInteractionInfo","updateChatTitle","updateChatEmojiStatus","updateChatReadInbox","updateNewMessage","updateChatPosition"]{assert_eq!(kind(&json!({"@type":ty})),Kind::Chat);}assert_eq!(kind(&json!({"@type":"updateUserStatus"})),Kind::Header);assert_eq!(kind(&json!({"@type":"updateNotificationGroup"})),Kind::Notice);assert_eq!(kind(&json!({"@type":"error","@extra":{"op":"unknown"}})),Kind::Full);}}
 
 #[cfg(test)]
 mod replay_tests{

@@ -1,16 +1,20 @@
 //! WASAPI shared-mode capture. Raw audio lives only in the current packet.
 //! Ogg pages contain at most 25 complete 20 ms frames, including a proper
 //! pre-skip and EOS granule for a final partial packet (RFC 7845 §4).
-use super::{Command, Event, Session, Upload};
+use super::{devices::Device, Command, Event, Session, Upload};
 use crate::media_input::{Info, Kind};
 use opus_rs::{Application, OpusEncoder};
 use std::time::{Duration, Instant};
-use windows::Win32::{
-    Media::Audio::*,
-    System::Com::{CoCreateInstance, CLSCTX_ALL},
+use windows::{
+    core::HSTRING,
+    Win32::{
+        Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+        Media::Audio::*,
+        System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ},
+    },
 };
 
-const HZ: usize = 48_000;
+pub(super) const HZ: usize = 48_000;
 const BLOCK: usize = HZ / 50;
 const PAGE: usize = 25;
 const MIN: usize = HZ * 3 / 10;
@@ -19,16 +23,74 @@ const MIC:&str="Не удалось открыть микрофон. Прове�
 const LOST: &str = "Микрофон отключён или недоступен. Проверь подключение и повтори запись.";
 const CODEC: &str = "Не удалось подготовить голосовое сообщение.";
 
-struct Microphone {
+unsafe fn endpoint_id(device: &IMMDevice) -> Option<String> {
+    let id = device.GetId().ok()?;
+    let value = id.to_string().ok();
+    CoTaskMemFree(Some(id.as_ptr().cast()));
+    value
+}
+unsafe fn endpoints() -> windows::core::Result<IMMDeviceEnumerator> {
+    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+}
+pub(super) fn microphones() -> Result<Vec<Device>, String> {
+    unsafe {
+        let devices = endpoints().map_err(|_| MIC)?;
+        let all = devices
+            .EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
+            .map_err(|_| MIC)?;
+        let len = all.GetCount().map_err(|_| MIC)?;
+        let mut items = Vec::new();
+        for index in 0..len {
+            let Ok(device) = all.Item(index) else {
+                continue;
+            };
+            let Some(id) = endpoint_id(&device) else {
+                continue;
+            };
+            let name = device
+                .OpenPropertyStore(STGM_READ)
+                .and_then(|props| props.GetValue(&PKEY_Device_FriendlyName))
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            if let Some(item) = Device::new(id, name, "Микрофон", index as usize) {
+                items.push(item);
+            }
+        }
+        Ok(items)
+    }
+}
+
+pub(super) struct Microphone {
     client: IAudioClient,
     capture: IAudioCaptureClient,
 }
 impl Microphone {
-    unsafe fn open() -> windows::core::Result<Self> {
-        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = devices
-            .GetDefaultAudioEndpoint(eCapture, eCommunications)
-            .or_else(|_| devices.GetDefaultAudioEndpoint(eCapture, eConsole))?;
+    pub fn open(id: &str) -> Result<Self, String> {
+        unsafe { Self::connect(id) }.map_err(|e| {
+            if e.code() == windows::Win32::Foundation::E_ACCESSDENIED {
+                "Разреши доступ к микрофону в настройках Windows.".into()
+            } else if !id.is_empty() {
+                format!("Микрофон недоступен. Выбери другой. ({:08X})", e.code().0)
+            } else {
+                MIC.into()
+            }
+        })
+    }
+    unsafe fn connect(id: &str) -> windows::core::Result<Self> {
+        let devices = endpoints()?;
+        let device = if id.is_empty() {
+            devices
+                .GetDefaultAudioEndpoint(eCapture, eCommunications)
+                .or_else(|_| devices.GetDefaultAudioEndpoint(eCapture, eConsole))?
+        } else {
+            let device = devices.GetDevice(&HSTRING::from(id))?;
+            // Only admit an active capture endpoint, even for persisted IDs.
+            let endpoint: IMMEndpoint = windows::core::Interface::cast(&device)?;
+            if endpoint.GetDataFlow()? != eCapture || device.GetState()? != DEVICE_STATE_ACTIVE {
+                return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+            }
+            device
+        };
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
         let fmt = WAVEFORMATEX {
             wFormatTag: 1,
@@ -51,31 +113,43 @@ impl Microphone {
         Ok(Self { client, capture })
     }
 
+    pub fn start(&self) -> Result<(), String> {
+        unsafe { self.client.Start() }.map_err(|_| MIC.into())
+    }
+    pub fn pause(&self) -> Result<(), String> {
+        unsafe { self.client.Stop().and_then(|_| self.client.Reset()) }.map_err(|_| LOST.into())
+    }
     /// Copy and release each packet before doing any encoding work. A silent
     /// packet is valid even if the driver returns a null data pointer.
-    unsafe fn read(&self, out: &mut Vec<i16>) -> Result<bool, String> {
-        let count = self.capture.GetNextPacketSize().map_err(|_| LOST)?;
-        if count == 0 {
-            return Ok(false);
-        }
-        let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
-        self.capture
-            .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
-            .map_err(|_| LOST)?;
-        let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
-        let valid = frames <= HZ as u32 && (silent || !data.is_null());
-        if valid {
-            out.clear();
-            out.resize(frames as usize, 0);
-            if !silent && frames != 0 {
-                std::ptr::copy_nonoverlapping(data, out.as_mut_ptr().cast(), frames as usize * 2);
+    pub fn read(&self, out: &mut Vec<i16>) -> Result<bool, String> {
+        unsafe {
+            let count = self.capture.GetNextPacketSize().map_err(|_| LOST)?;
+            if count == 0 {
+                return Ok(false);
             }
+            let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
+            self.capture
+                .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
+                .map_err(|_| LOST)?;
+            let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+            let valid = frames <= HZ as u32 && (silent || !data.is_null());
+            if valid {
+                out.clear();
+                out.resize(frames as usize, 0);
+                if !silent && frames != 0 {
+                    std::ptr::copy_nonoverlapping(
+                        data,
+                        out.as_mut_ptr().cast(),
+                        frames as usize * 2,
+                    );
+                }
+            }
+            self.capture.ReleaseBuffer(frames).map_err(|_| LOST)?;
+            if !valid {
+                return Err(LOST.into());
+            }
+            Ok(frames > 0)
         }
-        self.capture.ReleaseBuffer(frames).map_err(|_| LOST)?;
-        if !valid {
-            return Err(LOST.into());
-        }
-        Ok(frames > 0)
     }
 }
 impl Drop for Microphone {
@@ -248,16 +322,50 @@ fn waveform(peaks: &[u16]) -> [u8; 100] {
         level(peaks[first..end].iter().copied().max().unwrap_or(0), max)
     })
 }
-pub(super) fn record(s: &Session) -> Result<Option<Upload>, String> {
+pub(super) fn meter(s: &Session, id: &str) -> Result<Option<Upload>, String> {
+    let mic = Microphone::open(id)?;
+    if s.cancelled() {
+        return Ok(None);
+    }
+    mic.start()?;
+    s.notify(Event::Started)?;
+    let start = Instant::now();
+    let mut last = start;
+    let mut packet_at = start;
+    let mut data = Vec::with_capacity(BLOCK);
+    let mut high = 0;
+    while !s.cancelled() && start.elapsed() < Duration::from_secs(30) {
+        if s.next(Duration::from_millis(12)).is_some() {
+            break;
+        }
+        for _ in 0..16 {
+            if !mic.read(&mut data)? {
+                break;
+            }
+            packet_at = Instant::now();
+            high = high.max(peak(&data));
+        }
+        if packet_at.elapsed() > Duration::from_secs(3) {
+            return Err(LOST.into());
+        }
+        if last.elapsed() >= Duration::from_millis(40) {
+            s.level(level(high, 18000), start.elapsed().as_secs_f64());
+            last = Instant::now();
+            high = 0;
+        }
+    }
+    Ok(None)
+}
+pub(super) fn record(s: &Session, id: &str) -> Result<Option<Upload>, String> {
     let mut writer = Voice::new(s.serial as u32)?;
     if s.cancelled() {
         return Ok(None);
     }
-    let mic = unsafe { Microphone::open() }.map_err(|_| MIC)?;
+    let mic = Microphone::open(id)?;
     if s.cancelled() {
         return Ok(None);
     }
-    unsafe { mic.client.Start() }.map_err(|_| MIC)?;
+    mic.start()?;
     s.notify(Event::Started)?;
     let mut buf = Vec::with_capacity(BLOCK);
     let mut paused = false;
@@ -276,7 +384,7 @@ pub(super) fn record(s: &Session) -> Result<Option<Upload>, String> {
             Some(Command::Cancel) => return Ok(None),
             Some(Command::Stop) => break,
             Some(Command::Pause) if !paused => {
-                unsafe { mic.client.Stop().and_then(|_| mic.client.Reset()) }.map_err(|_| LOST)?;
+                mic.pause()?;
                 paused = true;
                 s.notify(Event::Paused(true))?;
             }
@@ -292,7 +400,7 @@ pub(super) fn record(s: &Session) -> Result<Option<Upload>, String> {
             continue;
         }
         for _ in 0..16 {
-            if !unsafe { mic.read(&mut buf) }? {
+            if !mic.read(&mut buf)? {
                 break;
             }
             packet_at = Instant::now();

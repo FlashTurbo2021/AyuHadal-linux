@@ -109,6 +109,25 @@ pub unsafe fn MFCreateAttributes(ppmfattributes: *mut Option<IMFAttributes>, cin
     let function:unsafe extern "system" fn(*mut * mut core::ffi::c_void, u32)->windows_core::HRESULT=core::mem::transmute(address);
     function(core::mem::transmute(ppmfattributes), cinitialsize).ok()
 }
+pub unsafe fn MFEnumDeviceSources(attrs: &IMFAttributes, devices:*mut *mut Option<IMFActivate>, count:*mut u32) -> windows_core::Result<()> {
+    use windows_core::Interface;
+    static FUNCTION:OnceLock<Option<usize>>=OnceLock::new();
+    let address=*FUNCTION.get_or_init(||resolve("mf.dll",b"MFEnumDeviceSources\0").ok());
+    let address=address.ok_or_else(||windows_core::Error::from_hresult(windows_core::HRESULT(0x8007007e_u32 as i32)))?;
+    let function:unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut Option<IMFActivate>, *mut u32)->windows_core::HRESULT=core::mem::transmute(address);
+    function(attrs.as_raw(), devices, count).ok()
+}
+
+pub unsafe fn MFCreateSourceReaderFromMediaSource(source:&IMFMediaSource, attrs:&IMFAttributes) -> windows_core::Result<IMFSourceReader> {
+    use windows_core::Interface;
+    static FUNCTION:OnceLock<Option<usize>>=OnceLock::new();
+    let address=*FUNCTION.get_or_init(||resolve("mfreadwrite.dll",b"MFCreateSourceReaderFromMediaSource\0").ok());
+    let address=address.ok_or_else(||windows_core::Error::from_hresult(windows_core::HRESULT(0x8007007e_u32 as i32)))?;
+    let function:unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, *mut *mut core::ffi::c_void)->windows_core::HRESULT=core::mem::transmute(address);
+    let mut raw = core::ptr::null_mut();
+    function(source.as_raw(), attrs.as_raw(), &mut raw).and_then(|| windows_core::Type::from_abi(raw))
+}
+
 pub unsafe fn MFCreateSourceReaderFromURL<P0, P1>(pwszurl: P0, pattributes: P1) -> windows_core::Result<IMFSourceReader>
 where
     P0: windows_core::Param<windows_core::PCWSTR>,

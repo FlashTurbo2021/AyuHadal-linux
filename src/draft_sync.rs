@@ -207,7 +207,7 @@ impl App {
                     };
                     if applied{let mut r=self.resume.borrow_mut();let s=&mut r.draft_sync;s.remember_base(k,remote);s.dirty.remove(&k);}
                 },
-                Plan::Conflict=>{let mut r=self.resume.borrow_mut();let s=&mut r.draft_sync;if s.conflict.len()<CAP||s.conflict.contains_key(&k){s.conflict.insert(k,(local,remote));drop(r);self.alert("Есть два разных черновика. Оба сохранены: выбери вариант в Настройки → Данные и чтение.");let _=self.checkpoint();}}
+                Plan::Conflict=>{let mut r=self.resume.borrow_mut();let s=&mut r.draft_sync;if s.conflict.len()<CAP||s.conflict.contains_key(&k){s.conflict.insert(k,(local,remote));drop(r);self.alert("Сохранены два черновика. Выбери один в разделе «Настройки → Сообщения → Открытый чат».");let _=self.checkpoint();}}
             }
         }
         if processed>0{let _=self.checkpoint_later();}

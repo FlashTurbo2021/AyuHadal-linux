@@ -2,7 +2,27 @@
 use super::*;
 const LIST_LIMIT:i64=40;
 #[path="profile_data.rs"] mod data;
-pub(super) use data::{SoundTarget,status_custom};
+pub(super) use data::SoundTarget;
+pub(crate) use data::status_custom;
+fn same_status_type(a: &Value, b: &Value) -> bool {
+    // Collectible gifts can share the model artwork. Preserve their complete
+    // type when comparing choices, including the gift identity.
+    if a["type"].is_object() && b["type"].is_object() {
+        a["type"] == b["type"]
+    } else {
+        let id = status_custom(a);
+        id != 0 && id == status_custom(b)
+    }
+}
+#[test]
+fn legacy_status_choices_and_collectible_gifts_keep_their_identity() {
+    let legacy = json!({"@type":"emojiStatus","custom_emoji_id":"37"});
+    let current = json!({"@type":"emojiStatus","type":{"@type":"emojiStatusTypeCustomEmoji","custom_emoji_id":"37"}});
+    assert!(same_status_type(&legacy, &current));
+    assert!(!same_status_type(&legacy, &json!({"custom_emoji_id":"38"})));
+    let gift = |name| json!({"type":{"@type":"emojiStatusTypeUpgradedGift","gift_title":name,"model_custom_emoji_id":"12"}});
+    assert!(!same_status_type(&gift("Один"), &gift("Два")));
+}
 use data::{photo_id,photo_asset,reaction_custom,current_sound,sound_update,block_list,next_offset,report_context,report_request,report_toggle,report_is_ephemeral};
 fn status_label_type(v:&Value)->String{if v["type"]["@type"]=="emojiStatusTypeUpgradedGift"{v["type"]["gift_title"].as_str().filter(|x|!x.is_empty()).unwrap_or("Коллекционный подарок").into()}else{format!("Emoji-статус · {}",status_custom(v))}}
 fn reaction_name(v:&Value)->String{if v["@type"]=="reactionTypeEmoji"{v["emoji"].as_str().unwrap_or("Эмодзи").into()}else if reaction_custom(v)!=0{format!("Премиум-реакция · {}",reaction_custom(v))}else{"Не выбрана".into()}}
@@ -38,7 +58,7 @@ impl App{
         Page::Photos(user)=>{rows.push(row(if user==m.me{"Мои фото"}else{"Фото Telegram"},"Нажмите фото для просмотра",Action::None));rows.push(row("Обновить фото","Начальная страница",Action::RestartExtra));rows.extend(s.results.clone());if s.next>0&&!s.pending{rows.push(row("Ещё","Следующая страница",Action::More));}},
         Page::Sound(target)=>{if !s.context.is_object(){return rows}let Some(current)=current_sound(&s.context,target)else{return rows};let selected=|id|if id==current{"Выбрано"}else{"Выбрать в Telegram"};rows.push(row("Без звука",selected(0),Action::SoundSelect(0)));rows.push(row(if matches!(target,SoundTarget::Scope(..)){"Стандартный звук"}else{"Как в настройках аккаунта"},selected(-1),Action::SoundSelect(-1)));for sound in &s.extras{let id=number(&sound["id"]);if id==0||id==-1{continue}rows.push(row(sound["title"].as_str().filter(|x|!x.is_empty()).unwrap_or("Звук Telegram"),format!("{} · {} сек.",selected(id),number(&sound["duration"])),Action::SoundSelect(id)));}},
         Page::Reaction=>{rows.push(row("Текущая реакция",reaction_name(&s.default_reaction),Action::None));rows.push(row("Ввести эмодзи","Проверить, доступна ли реакция Telegram",Action::ReactionInput));for (i,r) in s.extras.iter().enumerate(){rows.push(row(reaction_name(r),if r==&s.default_reaction{"Выбрано"}else{"Сделать быстрой реакцией"},Action::ReactionSelect(i)));}},
-        Page::EmojiStatus=>{if s.user["is_premium"]!=true{rows.push(row("Требуется Telegram Premium","Статус недоступен",Action::None));return rows}rows.push(row("Снять статус","Вернуть стандартный значок Premium",Action::StatusClear));for (i,status) in s.extras.iter().enumerate(){rows.push(row(status_label_type(status),if s.user["emoji_status"]["type"]==status["type"]{"Текущий статус"}else{"Выбрать срок"},Action::StatusSelect(i)));}},
+        Page::EmojiStatus=>{if s.user["is_premium"]!=true{rows.push(row("Требуется Telegram Premium","Статус недоступен",Action::None));return rows}rows.push(row("Снять статус","Вернуть стандартный значок Premium",Action::StatusClear));let current=m.user_status(m.me);for (i,status) in s.extras.iter().enumerate(){rows.push(row(status_label_type(status),if current.is_some_and(|item|item.id==status_custom(status))&&same_status_type(&s.user["emoji_status"],status){"Текущий статус"}else{"Выбрать срок"},Action::StatusSelect(i)));}},
         Page::Report(_)=>{rows.push(row("Пожаловаться на чат","Выбор причин и материалов Telegram",Action::ReportContinue));},_=>{}
     }rows}
     pub(super) unsafe fn extra_row_icon(&self,p:&Pen,s:&State,r:&Row,rect:[i32;4])->bool{
@@ -48,10 +68,18 @@ impl App{
     fn status_geometry([x,y,w,h]:[i32;4])->(i32,i32,usize,usize){let cols=((w-28)/58).max(2) as usize;let rows=((h-124)/58).max(1) as usize;(x+(w-cols as i32*58)/2,y+108,cols,rows)}
     pub(super) unsafe fn extra_draw_statuses(&self,p:&Pen,s:&State,rect:[i32;4]){
         let [x,y,w,h]=rect;let t=view::theme();if s.user["is_premium"]!=true{p.text(x+18,y+72,w-36,h-100,if s.user.is_null(){"Загрузка доступных статусов…"}else{"Требуется Telegram Premium"},BOLD,t.secondary,DT_CENTER);return}
-        let current=status_custom(&s.user["emoji_status"]);if current!=0{self.custom_emoji_preview(p,current,[x+20,y+50,32,32],t.base);}p.text(x+66,y+47,w-150,36,"Emoji-статус",BOLD,t.ink,0);
+        let current = {
+            let m = self.model.borrow();
+            let active = m.user_status(m.me);
+            if let Some(status) = active {
+                self.draw_emoji_status(p, &m, status, [x+20,y+50,32,32], t.base);
+            }
+            active
+        };
+        p.text(x+66,y+47,w-150,36,"Emoji-статус",BOLD,t.ink,0);
         p.pill(x+w-108,y+49,91,34,9,t.field,t.base);p.text(x+w-108,y+49,91,34,"Снять",BOLD,t.ink,DT_CENTER);
         let (left,top,cols,rows)=Self::status_geometry(rect);let total=s.extras.len().div_ceil(cols);let row=s.scroll.min(total.saturating_sub(rows));
-        for (i,v) in s.extras.iter().enumerate().skip(row*cols).take(rows*cols){let relative=i-row*cols;let bx=left+(relative%cols)as i32*58;let by=top+(relative/cols)as i32*58;let cur=s.user["emoji_status"]["type"]==v["type"];let chosen=s.status_cursor==Some(i);let fill=if cur||chosen{t.picked}else{t.field};p.pill(bx+2,by+2,54,54,12,fill,t.base);if !self.custom_emoji_preview(p,status_custom(v),[bx+9,by+9,40,40],fill){p.text(bx+4,by+4,50,50,"…",NAME,t.secondary,DT_CENTER);}if cur{p.pill(bx+37,by+37,16,16,8,t.accent,fill);p.text(bx+37,by+37,16,16,"✓",SMALL,t.base,DT_CENTER);}}
+        for (i,v) in s.extras.iter().enumerate().skip(row*cols).take(rows*cols){let relative=i-row*cols;let bx=left+(relative%cols)as i32*58;let by=top+(relative/cols)as i32*58;let cur=current.is_some_and(|item|item.id==status_custom(v))&&same_status_type(&s.user["emoji_status"],v);let chosen=s.status_cursor==Some(i);let fill=if cur||chosen{t.picked}else{t.field};p.pill(bx+2,by+2,54,54,12,fill,t.base);if !self.custom_emoji_preview(p,status_custom(v),[bx+9,by+9,40,40],fill){p.text(bx+4,by+4,50,50,"…",NAME,t.secondary,DT_CENTER);}if cur{p.pill(bx+37,by+37,16,16,8,t.accent,fill);p.text(bx+37,by+37,16,16,"✓",SMALL,t.base,DT_CENTER);}}
         if total>rows{let track=rows as i32*58;let thumb=(track*rows as i32/total as i32).max(12);let offset=((track-thumb) as usize*row/total.saturating_sub(rows).max(1))as i32;p.pill(x+w-8,top+offset,3,thumb,2,t.secondary,t.base);}
     }
     pub(super) unsafe fn extra_status_hit(&self,x:i32,y:i32,rect:[i32;4]){let [l,t,w,_]=rect;let premium={let s=self.contact_ui.borrow();s.user["is_premium"]==true&&!s.pending};if !premium{return}if (l+w-108..l+w-17).contains(&x)&&(t+49..t+83).contains(&y){self.extra_action(Action::StatusClear,Some(Page::EmojiStatus));return}let (left,top,cols,rows)=Self::status_geometry(rect);if x<left||x>=left+cols as i32*58||y<top||y>=top+rows as i32*58{return}let i={let s=self.contact_ui.borrow();let row=s.scroll.min(s.extras.len().div_ceil(cols).saturating_sub(rows));(row+(y-top)as usize/58)*cols+(x-left)as usize/58};let n=self.contact_ui.borrow().extras.len();if i<n{self.contact_ui.borrow_mut().status_cursor=Some(i);self.extra_action(Action::StatusSelect(i),Some(Page::EmojiStatus));}}
@@ -112,8 +140,14 @@ impl App{
         "extra_reactions"=>{let mut s=self.contact_ui.borrow_mut();let mut all=s.active_reactions.iter().map(|e|json!({"@type":"reactionTypeEmoji","emoji":e})).collect::<Vec<_>>();for key in ["top_reactions","recent_reactions","popular_reactions"]{for r in v[key].as_array().into_iter().flatten(){let t=&r["type"];if matches!(t["@type"].as_str(),Some("reactionTypeEmoji"|"reactionTypeCustomEmoji"))&&(!all.contains(t))&&(r["needs_premium"]!=true||self.model.borrow().premium_users.contains(&self.model.borrow().me)){all.push(t.clone());}}}s.extras=all;},
         "extra_reaction_check"=>{if v["is_active"]==true&&v["emoji"]==ex["reaction"]["emoji"]{self.contact_request(json!({"@type":"setDefaultReactionType","reaction_type":ex["reaction"]}),"mutation");}else{self.alert("Telegram не поддерживает эту реакцию.");}},
         "extra_custom_premium_check"=>{if v["is_premium"]==true&&number(&v["id"])==self.model.borrow().me{self.contact_request(json!({"@type":"setDefaultReactionType","reaction_type":ex["reaction"]}),"mutation");}else{self.alert("Пользовательская реакция требует Premium.");}},
-        "extra_status_me"=>self.contact_ui.borrow_mut().user=clean_object(v),
-        "extra_status_ids"|"extra_statuses"=>{let mut s=self.contact_ui.borrow_mut();let statuses=if kind=="extra_status_ids"{v["custom_emoji_ids"].as_array().into_iter().flatten().filter(|x|number(x)!=0).map(|x|json!({"@type":"emojiStatus","type":{"@type":"emojiStatusTypeCustomEmoji","custom_emoji_id":x},"expiration_date":0})).collect::<Vec<_>>()}else{v["emoji_statuses"].as_array().cloned().unwrap_or_default()};for st in statuses{if status_custom(&st)!=0&&!s.extras.iter().any(|x|x["type"]==st["type"])&&s.extras.len()<1000{s.extras.push(st);}}},
+        "extra_status_me" => {
+            let mut m = self.model.borrow_mut();
+            if v["@type"] == "user" && m.me > 0 && number(&v["id"]) == m.me {
+                m.observe_user_identity(v);
+                self.contact_ui.borrow_mut().user = clean_object(v);
+            }
+        },
+        "extra_status_ids"|"extra_statuses"=>{let mut s=self.contact_ui.borrow_mut();let statuses=if kind=="extra_status_ids"{v["custom_emoji_ids"].as_array().into_iter().flatten().filter(|x|number(x)!=0).map(|x|json!({"@type":"emojiStatus","type":{"@type":"emojiStatusTypeCustomEmoji","custom_emoji_id":x},"expiration_date":0})).collect::<Vec<_>>()}else{v["emoji_statuses"].as_array().cloned().unwrap_or_default()};for st in statuses{if status_custom(&st)!=0&&!s.extras.iter().any(|x|same_status_type(x,&st))&&s.extras.len()<1000{s.extras.push(st);}}},
         "extra_status_check"=>{if v["is_premium"]==true&&number(&v["id"])==self.model.borrow().me{self.contact_request(json!({"@type":"setEmojiStatus","emoji_status":ex["status"]}),"mutation");}else{self.alert("Telegram Premium недоступен.");}},
         "extra_report_result"=>{let mut c=ex["context"].clone();if !matches!(page,Some(Page::Report(chat)) if chat==number(&c["chat"])){return true}match v["@type"].as_str().unwrap_or(""){
             "reportChatResultOk"=>{self.alert("Жалоба принята Telegram.");self.contact_back();},

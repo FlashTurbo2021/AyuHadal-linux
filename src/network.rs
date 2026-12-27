@@ -372,6 +372,7 @@ fn frontend_event(v:&Value)->bool{
                         | "updateSecretChat"
                         | "updateNewChat"
                         | "updateChatPhoto"
+                        | "updateChatEmojiStatus"
                         | "updateChatAccentColors"
                         | "updateFile"
                         | "updateMessageEdited"
@@ -588,7 +589,7 @@ fn is_marked_update(ty:&str)->bool{ty=="updateChatIsMarkedAsUnread"}
 
 #[test]
 fn notification_contract_forwards_all_required_updates_and_only_tagged_replies(){
-    for ty in ["updateNotificationGroup","updateNotification","updateActiveNotifications","updateChatNotificationSettings","updateScopeNotificationSettings","updateUnreadMessageCount","updateUnreadChatCount","updateChatReadInbox","updateForumTopic","updateMessageContent","updateMessageEdited","updateDeleteMessages","updateChatHasProtectedContent","updateChatMessageAutoDeleteTime","updateSupergroup","updateBasicGroup","updateNewChat"]{
+    for ty in ["updateNotificationGroup","updateNotification","updateActiveNotifications","updateChatNotificationSettings","updateScopeNotificationSettings","updateUnreadMessageCount","updateUnreadChatCount","updateChatReadInbox","updateForumTopic","updateMessageContent","updateMessageEdited","updateDeleteMessages","updateChatHasProtectedContent","updateChatMessageAutoDeleteTime","updateSupergroup","updateBasicGroup","updateNewChat","updateChatEmojiStatus"]{
         assert!(frontend_event(&json!({"@type":ty})),"notification update missing from worker contract: {ty}");
     }
     for ty in ["chat","supergroup","basicGroup","forumTopic","scopeNotificationSettings","error"]{

@@ -115,7 +115,7 @@ impl App {
         if self.resume.borrow().load_failed||self.busy.get() || !self.model.borrow().can_write() {
             return;
         }
-        if self.ui.borrow().recording.is_some(){self.alert("Заверши запись.");return}
+        if self.ui.borrow().recording.is_some(){return}
         if self.ui.borrow().edit.is_some() {
             self.alert("Заверши редактирование перед прикреплением файла.");
             return;

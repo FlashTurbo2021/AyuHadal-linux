@@ -16,6 +16,19 @@ fn settings_navigation_and_scroll_are_reversible() {
         assert_eq!(adjacent_section(adjacent_section(*id, 1), -1), *id);
         assert!(r[1] + r[3] <= g.h);
     }
+    for height in [340, 344, 380, 404, 465, 512] {
+        let g = Geo::from_pixels(880, height, 96);
+        let mut bottom = START;
+        let mut count = 0;
+        for (id, [_, y, _, h]) in layout::header(g, false) {
+            if SECTION_ORDER.contains(&id) {
+                assert!(h >= 28 && y >= bottom && y + h <= height);
+                bottom = y + h;
+                count += 1;
+            }
+        }
+        assert_eq!(count, SECTION_ORDER.len());
+    }
     let narrow = Geo::from_pixels(710, 465, 96);
     assert_eq!(area(narrow).0, 0);
     assert!(layout::header(narrow, false).any(|(id, _)| id == layout::PICK_SECTION));
@@ -258,6 +271,7 @@ fn native_wallpaper_gallery_and_motion_preferences() {
 fn settings_use_identical_paint_hit_and_accessibility_rects() {
     unsafe {
         let a = synthetic_settings();
+        a.resume.borrow_mut().loaded = true;
         let original = a.fonts.replace(Fonts::new(96));
         for dpi in [96, 120, 144, 168, 192] {
             for percent in crate::visual_data::TEXT_SCALES {
@@ -271,7 +285,7 @@ fn settings_use_identical_paint_hit_and_accessibility_rects() {
                 for (w, h) in [(355, 232), (710, 465), (880, 440), (1100, 725)] {
                     let g = Geo::from_pixels(scale(w, dpi), scale(h, dpi), dpi);
                     a.geo.set(g);
-                    for tab in [LOOK, 3] {
+                    for tab in SECTION_ORDER {
                         a.panel.tab.set(tab);
                         let max = a.settings_scroll_max();
                         let all = a
@@ -353,7 +367,7 @@ fn settings_do_not_expose_masked_profiles_routes_or_chat_names() {
         assert!(caption.contains("Срок истёк"));
         assert!(!caption.contains("тема 0"));
         a.mcp_scope.borrow_mut().store = Some(store);
-        for tab in [ACCOUNTS, ASTRA, 3] {
+        for tab in [ACCOUNTS, ASTRA, MESSAGES] {
             a.panel.tab.set(tab);
             a.model.borrow_mut().stream = false;
             assert!(a
@@ -391,6 +405,141 @@ fn settings_do_not_expose_masked_profiles_routes_or_chat_names() {
         }
         assert!(a.chat_settings_entries().iter().any(|(id, _)| *id == 810));
         assert!(a.chat_settings_entries().iter().any(|(id, _)| *id == 811));
+        assert_ne!(DestroyWindow(a.hwnd), 0);
+    }
+}
+
+#[test]
+fn settings_search_reaches_visible_actions_and_respects_profile_state() {
+    unsafe {
+        let a = synthetic_settings();
+        a.resume.borrow_mut().loaded = true;
+        a.panel
+            .autostart
+            .replace(Some(Ok(crate::autostart::Mode::Tray)));
+        let entries = a.settings_search_entries();
+        for tab in SECTION_ORDER {
+            assert!(!section(tab).1.is_empty());
+            let mut ids = std::collections::BTreeSet::new();
+            for item in a.settings_rows_for(tab) {
+                if item.id == 0 {
+                    continue;
+                }
+                assert!(ids.insert(item.id), "repeated action {} in {tab}", item.id);
+                assert!(entries.iter().any(|e| e.0 == tab && e.1 == item.id));
+            }
+        }
+        for (term, tab, id) in [
+            ("микрофон кружки", MESSAGES, RECORD_DEVICES),
+            ("камера ЗВОНКИ", ACCOUNTS, 116),
+            ("контрол клавиша отправка", MESSAGES, 405),
+            ("хоткеи", MESSAGES, 455),
+            ("галочки", PRIVACY, 404),
+            ("расчёт несуществующий", PRIVACY, 0),
+            ("пин-код", PRIVACY, 408),
+            ("бэкап пароль", STORAGE, 782),
+            ("автозапуск свёрнутым", SYSTEM, 469),
+            ("производительность", SYSTEM, 434),
+            ("тихие часы", NOTICES, 419),
+            ("цвета палитра", LOOK, palettes::PALETTE),
+            ("анимация обои", LOOK, appearance::MOVEMENT),
+            ("справка клавиши", ABOUT, 505),
+        ] {
+            let query = SettingQuery::new(term);
+            let found = entries.iter().any(|e| {
+                e.0 == tab && (id == 0 || e.1 == id) && query.score(e.1, &e.2, &e.3).is_some()
+            });
+            assert_eq!(found, id != 0, "{term} → {tab}/{id}");
+        }
+        assert!(!entries
+            .iter()
+            .any(|(_, _, label, detail)| label.contains("хоткеи") || detail.contains("хоткеи")));
+        a.model.borrow_mut().stream = true;
+        let masked = a.settings_search_entries();
+        assert!(!masked
+            .iter()
+            .any(|e| matches!(e.1,109..=120|781|783|812..=816)));
+        assert!(masked.iter().any(|e| e.1 == RECORD_DEVICES));
+        a.model.borrow_mut().stream = false;
+        a.model.borrow_mut().bot = true;
+        let bot = a.settings_search_entries();
+        assert!(!bot
+            .iter()
+            .any(|e| matches!(e.1, 111 | 114..=116 | 404 | 410 | 419)));
+        assert!(bot.iter().any(|e| e.1 == 119));
+        assert_ne!(DestroyWindow(a.hwnd), 0);
+    }
+}
+
+#[test]
+fn settings_keyboard_reveals_offscreen_actions_across_sections() {
+    unsafe {
+        let a = synthetic_settings();
+        a.resume.borrow_mut().loaded = true;
+        for (width, height) in [(710, 350), (880, 340)] {
+            a.geo.set(Geo::from_pixels(width, height, 96));
+            for tab in [MESSAGES, PRIVACY, STORAGE, SYSTEM, NOTICES, ABOUT] {
+                a.panel.tab.set(tab);
+                a.panel.offset.set(0);
+                let actions = a
+                    .settings_layout(true)
+                    .rows()
+                    .filter_map(|(r, _)| (r.id != 0).then_some(r.id))
+                    .collect::<Vec<_>>();
+                let mut key = format!("setting:{}", actions[0]);
+                assert_eq!(
+                    a.settings_focus_next("setting:777", VK_DOWN, false)
+                        .as_deref(),
+                    Some(key.as_str())
+                );
+                for &id in actions.iter().skip(1) {
+                    key = a.settings_focus_next(&key, VK_TAB, false).unwrap();
+                    assert_eq!(key, format!("setting:{id}"));
+                    assert!(a.accessible_settings().iter().any(|r| r.0 == id));
+                }
+                assert!(a.panel.offset.get() > 0 || a.settings_scroll_max() == 0);
+                for &id in actions.iter().rev().skip(1) {
+                    key = a.settings_focus_next(&key, VK_TAB, true).unwrap();
+                    assert_eq!(key, format!("setting:{id}"));
+                }
+                if tab == MESSAGES {
+                    assert_eq!(
+                        a.panel.offset.get(),
+                        0,
+                        "first group heading must be visible"
+                    );
+                }
+                assert!(a.settings_key(VK_END, false, false, false));
+                assert_eq!(a.panel.offset.get(), a.settings_scroll_max() as usize);
+                assert!(a.settings_key(VK_HOME, false, false, false));
+                assert_eq!(a.panel.offset.get(), 0);
+            }
+        }
+        assert_eq!(
+            a.settings_focus_next("setting:8", VK_DOWN, false)
+                .as_deref(),
+            Some("setting:10")
+        );
+        assert_eq!(
+            a.settings_focus_next("setting:10", VK_UP, false).as_deref(),
+            Some("setting:8")
+        );
+        a.busy.set(true);
+        assert!(!a.settings_key(VK_F, true, false, false));
+        assert!(a
+            .settings_focus_next("setting:777", VK_DOWN, false)
+            .is_none());
+        a.busy.set(false);
+        let mut settings = a.preferences.get();
+        use crate::hotkey_data::{Action, CTRL};
+        settings.hotkeys.0[Action::SearchMessages as usize] = 0;
+        settings.hotkeys.0[Action::Lock as usize] = CTRL | VK_F;
+        a.preferences.set(settings);
+        assert!(!a.settings_find_available());
+        assert!(a
+            .accessible_settings()
+            .iter()
+            .any(|e| e.0 == 777 && !e.1.contains("Ctrl+F")));
         assert_ne!(DestroyWindow(a.hwnd), 0);
     }
 }
@@ -438,7 +587,13 @@ fn settings_native_selectors_cancel_and_render_offscreen() {
         a.preferences.set(s);
         a.update_fonts();
         crate::visual_system::refresh(s.theme);
-        draw(3, "settings-data-130");
+        draw(MESSAGES, "settings-data-130");
+        draw(PRIVACY, "settings-privacy-130");
+        draw(STORAGE, "settings-storage-130");
+        a.panel
+            .autostart
+            .replace(Some(Ok(crate::autostart::Mode::Tray)));
+        draw(SYSTEM, "settings-system-130");
         draw(NOTICES, "settings-loading-130");
         assert!(a
             .settings_rows_for(NOTICES)
@@ -451,6 +606,11 @@ fn settings_native_selectors_cancel_and_render_offscreen() {
         draw(NOTICES, "settings-notifications-130");
         draw(LOOK, "settings-look-130");
         for id in appearance::SELECTORS {
+            a.panel.tab.set(if id == appearance::RESOURCES {
+                SYSTEM
+            } else {
+                LOOK
+            });
             let rect = a.settings_layout(true).target(id).unwrap();
             a.panel
                 .offset
@@ -472,7 +632,12 @@ fn settings_native_selectors_cancel_and_render_offscreen() {
         });
         a.update_fonts();
         draw(LOOK, "settings-look-wide");
-        draw(3, "settings-data-wide");
+        draw(MESSAGES, "settings-data-wide");
+        draw(PRIVACY, "settings-privacy-wide");
+        draw(STORAGE, "settings-storage-wide");
+        draw(SYSTEM, "settings-system-wide");
+        draw(ACCOUNTS, "settings-accounts-wide");
+        draw(NOTICES, "settings-notifications-wide");
         draw(5, "settings-about-wide");
         a.preferences.set(Settings {
             theme: 2,
@@ -480,7 +645,10 @@ fn settings_native_selectors_cancel_and_render_offscreen() {
         });
         crate::visual_system::refresh(2);
         draw(LOOK, "settings-look-light");
-        draw(3, "settings-data-light");
+        draw(MESSAGES, "settings-data-light");
+        draw(PRIVACY, "settings-privacy-light");
+        draw(STORAGE, "settings-storage-light");
+        draw(SYSTEM, "settings-system-light");
         crate::visual_system::refresh(original.theme);
         crate::visual_system::set_text_scale(original.text_scale);
         assert_eq!(IsWindowVisible(a.hwnd), 0);

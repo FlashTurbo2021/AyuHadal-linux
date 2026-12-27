@@ -38,7 +38,7 @@ impl App {
                 501,
                 "\u{e77b}",
                 "Выбрать аккаунт",
-                "Подключи профиль, чтобы настроить уведомления",
+                "Подключи профиль для настройки доступа MCP",
             ));
             return;
         }
@@ -72,7 +72,11 @@ impl App {
             return;
         };
         if !m.stream {
-            if let Some(chat) = m.selected().filter(|_| m.may_send(m.active)) {
+            let chat = m.selected().filter(|_| m.may_send(m.active));
+            if chat.is_some() || !m.bot {
+                sections::heading(rows, "Доступ к чатам");
+            }
+            if let Some(chat) = chat {
                 rows.push(row(
                     601,
                     "\u{e710}",
@@ -95,6 +99,9 @@ impl App {
                 "Названия скрыты в режиме стрима",
                 "Можно отозвать любое разрешение, не показывая получателя",
             ));
+        }
+        if !store.grants.is_empty() {
+            sections::heading(rows, "Разрешения");
         }
         for (i, g) in store.grants.iter().enumerate() {
             if m.stream {
@@ -122,6 +129,14 @@ impl App {
                 "Ключи отправок останутся в журнале",
             ));
         }
+        sections::heading(
+            rows,
+            if m.stream {
+                "Помощь"
+            } else {
+                "Журнал и инструменты"
+            },
+        );
         rows.push(row(
             604,
             "\u{e946}",
@@ -132,8 +147,8 @@ impl App {
             rows.push(row(
                 605,
                 "\u{e81c}",
-                "Журнал уведомлений MCP",
-                "Статус и маршруты без содержимого сообщений",
+                "Журнал уведомлений",
+                "Статус и маршруты без текста сообщений",
             ));
             rows.push(row(
                 606,

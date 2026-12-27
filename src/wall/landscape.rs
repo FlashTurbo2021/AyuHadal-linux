@@ -33,15 +33,14 @@ fn contours(c: &mut Scene<'_>, time: f32) {
     let water: [u32; 26] = std::array::from_fn(|i| mix(deep, shoal, i as f32 / 25.));
     let major = 0.5 + 0.76 * scale;
     let minor = 0.5 + 0.49 * scale;
-    // Sample the smooth relief at sub-DIP intervals on small surfaces and
-    // up to eight pixels apart on large ones. Only the pen edge needs a
-    // full-resolution evaluation. Each row keeps two samples on the stack.
-    let stride = (6. * c.s).round().clamp(1., 8.) as usize;
+    // Sample the continuous field at a fixed logical spacing. Pen edges
+    // always use device coordinates irrespective of the sampling interval.
+    let stride = (6. * c.s).min(8.).max(4. * c.s).round().clamp(1., 24.) as usize;
     let inv = 1. / stride as f32;
     let (w, h) = (c.w, c.h);
     let tide = 0.39 * (time * 0.49).sin();
     for (j, row) in c.pixels.chunks_exact_mut(c.width).enumerate() {
-        let v = (j as f32 + 0.5) / h;
+        let v = ((j + c.top) as f32 + 0.5) / h;
         let ((s1, c1), (s2, c2)) = (
             (9. * v + 0.29 * time).sin_cos(),
             (19. * v - 0.31 * time).sin_cos(),
@@ -142,13 +141,17 @@ fn birds(c: &mut Scene<'_>, x: f32, y: f32, size: f32, color: u32, t: f32) {
 
 fn pine(c: &mut Scene<'_>, x: f32, y: f32, h: f32, color: u32, rng: &mut Seed, t: f32) {
     let w = h * (0.098 + 0.064 * rng.unit());
+    let lean = rng.unit() - 0.5;
+    if y <= c.top as f32 || y - h >= c.bottom as f32 {
+        return;
+    }
     // At ground level the trunk stays still. Wind passes across the ridge
     // in successive gusts, reaching the large foreground trees last.
     let wind = 0.19 * wave(t * 0.78, x / c.w * 5.) + 0.07 * wave(t * 1.52, x / c.w * 16.);
-    let slant = (rng.unit() - 0.5) * w * 0.29 + w * wind;
+    let slant = lean * w * 0.29 + w * wind;
     // One silhouette rather than a stack of overlapping triangles. The
     // branch tiers on the two sides are slightly offset from each other.
-    for j in (y - h) as usize..(y as usize).min(c.height) {
+    for j in ((y - h) as usize).max(c.top)..(y as usize).min(c.bottom) {
         let u = 1. - (y - j as f32 - 0.5) / h;
         let pos = x + slant * (1. - u);
         let envelope = (u * 1.1).max(0.) * w;
@@ -202,7 +205,9 @@ fn forest(c: &mut Scene<'_>, t: f32) {
                 + 0.031 * (u * 12. + n * 1.05).cos()
                 + 0.009 * (u * 48. + n).sin())
         };
-        c.ridge(h, color, profile);
+        if c.bottom as f32 > h * (0.323 + 0.119 * n) {
+            c.ridge(h, color, profile);
+        }
         if i >= 2 {
             let mut x = 0.;
             while x < w {
@@ -251,7 +256,7 @@ fn glass(c: &mut Scene<'_>, t: f32) {
     };
     let mut rng = Seed(0xa0133);
     let [dark, left, right, glint] = [0x101324, 0x295666, 0x5d416a, 0x8789bc].map(|p| c.ink(p));
-    c.pixels.fill(dark);
+    super::canvas::solid(c.pixels, dark);
     let mut triangle = |a: Pt, b: Pt, d: Pt| {
         let u = (a.0 + b.0 + d.0) / (3. * w);
         let v = (a.1 + b.1 + d.1) / (3. * h);
@@ -280,6 +285,9 @@ fn glass(c: &mut Scene<'_>, t: f32) {
 }
 
 fn surface(c: &mut Scene<'_>, horizon: f32, light_x: f32, sky: u32, sun: u32, t: f32) {
+    if c.bottom as f32 <= horizon {
+        return;
+    }
     let mut rng = Seed(70822);
     for _ in 0..286 {
         let rel = rng.unit();
@@ -346,7 +354,7 @@ fn lighthouse(c: &mut Scene<'_>, t: f32) {
         } else {
             0.12 - 0.058 * glow
         };
-        for y in (cy - size) as usize..((cy + size) as usize).min(c.height) {
+        for y in ((cy - size) as usize).max(c.top)..((cy + size) as usize).min(c.bottom) {
             let f = ((y as f32 - cy) / size).abs();
             let alpha = (1. - f).max(0.) * (1. - reach) * scale;
             c.dot(i as i32, y as i32, warm, alpha);
@@ -357,6 +365,9 @@ fn lighthouse(c: &mut Scene<'_>, t: f32) {
     let cliffs = [0x273148, 0x1d2b41, 0x111f34];
     for (n, pigment) in cliffs.into_iter().enumerate() {
         let n = n as f32;
+        if c.bottom as f32 <= h * (0.564 + 0.038 * n) {
+            continue;
+        }
         c.ridge(h * (0.67 + 0.012 * n), c.ink(pigment), |u| {
             h * (0.60
                 + 0.038 * n
@@ -367,6 +378,9 @@ fn lighthouse(c: &mut Scene<'_>, t: f32) {
     }
     for (n, shade) in [0x1a2535, 0x101c2c, 0x0a1524].into_iter().enumerate() {
         let n = n as f32;
+        if c.bottom as f32 <= h * (0.524 + 0.115 * n) {
+            continue;
+        }
         c.ridge(h, c.ink(shade), |u| {
             let bank = (0.735 - u).max(0.);
             h * (0.567
@@ -503,6 +517,9 @@ fn harbor(c: &mut Scene<'_>, t: f32) {
         .enumerate()
     {
         let n = i as f32;
+        if c.bottom as f32 <= h * (0.369 + 0.038 * n) {
+            continue;
+        }
         c.ridge(horizon, c.ink(rgb), |u| {
             let shore = (u - 0.44).abs();
             h * (0.58 + 0.038 * n - 0.30 * shore
@@ -516,6 +533,9 @@ fn harbor(c: &mut Scene<'_>, t: f32) {
     sail(c, w * 0.57, h * 0.657, s * 0.25, cream, t);
     for (n, color) in [0xffebcc, 0xe9c2a4, 0xd4a08c].into_iter().enumerate() {
         let n = n as f32;
+        if c.bottom as f32 <= h * (0.850 + 0.046 * n) {
+            continue;
+        }
         c.ridge(h, c.ink(color), |u| {
             h * (0.876 + 0.27 * u + 0.046 * n + 0.025 * (u * 10. + 2.5 * n).sin())
         });

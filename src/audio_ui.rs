@@ -286,10 +286,26 @@ impl App {
             && s.error.is_empty()
     }
     pub(crate) unsafe fn audio_fail(&self, chat: i64, id: i64) {
-        if self.audio_requested(chat, id) {
-            self.audio_stop();
-            self.redraw();
+        if !self.audio_requested(chat, id) {
+            return;
         }
+        let mut state = self.gallery.audio.borrow_mut();
+        if (state.round || state.voice) && !state.emoji {
+            state.close();
+            state.video = None;
+            state.fallback = None;
+            state.error = "Не удалось загрузить. Нажми для повтора.".into();
+            let held = state.drag.take().is_some();
+            drop(state);
+            if held && GetCapture() == self.hwnd {
+                ReleaseCapture();
+            }
+            KillTimer(self.hwnd, AUDIO_TIMER);
+        } else {
+            drop(state);
+            self.audio_stop();
+        }
+        self.redraw();
     }
     pub unsafe fn audio_stop(&self) {
         KillTimer(self.hwnd, AUDIO_TIMER);
@@ -428,57 +444,12 @@ impl App {
         // this emoji finishes. Only consume an explicitly routed response.
         consume
     }
-    unsafe fn audio_rate_menu(&self, msg: &Message, rect: [i32; 4]) {
-        if !self.ordinary_audio(msg.chat_id, msg.id) {
+    // The speed chip cycles in place, keeping the playhead in source time.
+    unsafe fn advance_note_rate(&self, msg: &Message) {
+        if self.locked.get() || !self.ordinary_audio(msg.chat_id, msg.id) {
             return;
         }
-        let old = self.gallery.voice_rate.get();
-        let profile = self.profile();
-        let options = Rate::ALL
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                (
-                    i + 1,
-                    format!("{}{}", if *r == old { "✓ " } else { "" }, r.label()),
-                )
-            })
-            .chain(std::iter::once((
-                5,
-                if self.gallery.voice_chain.get() {
-                    "✓ Воспроизводить следующие голосовые".into()
-                } else {
-                    "Воспроизводить следующие голосовые".into()
-                },
-            )))
-            .collect::<Vec<_>>();
-        let geo = self.geo.get();
-        let choice = popup::show(
-            self.hwnd,
-            &options,
-            geo.s(rect[0] + rect[2] - 110),
-            geo.s(rect[1] + rect[3]),
-        );
-        if self.profile() != profile
-            || !self.ordinary_audio(msg.chat_id, msg.id)
-            || self.locked.get()
-        {
-            return;
-        }
-        if choice == 5 {
-            self.gallery
-                .voice_chain
-                .set(!self.gallery.voice_chain.get());
-            self.redraw();
-            return;
-        }
-        let Some(rate) = choice
-            .checked_sub(1)
-            .and_then(|i| Rate::ALL.get(i))
-            .copied()
-        else {
-            return;
-        };
+        let rate = self.gallery.voice_rate.get().next();
         self.gallery.voice_rate.set(rate);
         if self.audio_requested(msg.chat_id, msg.id) && self.audio_valid() {
             let mut s = self.gallery.audio.borrow_mut();
@@ -493,13 +464,13 @@ impl App {
             }
             if let Some(path) = s.original.clone() {
                 let old = s
-                    .player
-                    .as_ref()
-                    .map(|p| {
-                        let (at, _) = p.time();
-                        (at * s.rate.factor(), p.playing())
+                    .resume_seek
+                    .or_else(|| {
+                        s.player.as_ref().map(|p| {
+                            let (at, _) = p.time();
+                            (at * s.rate.factor(), p.playing())
+                        })
                     })
-                    .or(s.resume_seek)
                     .unwrap_or((0., true));
                 let job = crate::tgs::codec::PlaybackJob::start_rate(path, rate, true);
                 match job {
@@ -703,7 +674,7 @@ impl App {
         match action {
             Action::None => return,
             Action::Rate => {
-                self.audio_rate_menu(msg, rect);
+                self.advance_note_rate(msg);
                 return;
             }
             Action::Expand => {

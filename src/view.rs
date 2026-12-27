@@ -1,4 +1,5 @@
 use crate::{gdi::*, model::*, App};
+use crate::model::peer_status::EmojiStatus;
 use windows_sys::Win32::Graphics::Gdi::*;
 
 pub struct Theme {
@@ -158,16 +159,19 @@ unsafe fn draw_folder_rail(p: &Pen, m: &Model, t: &Theme, app: &App) {
             RailAction::Update => {}
             RailAction::Account => {
                 let (network, color) = connection_chip(app.account_ui.connection());
-                let cx = x + (w - 30) / 2;
+                let cx = x + (w - 34) / 2;
                 p.pill(x, y, w, h, 16, t.field, t.rail);
-                p.pill(cx, y + 5, 30, 30, 15, t.picked, t.field);
-                if m.stream {
-                    p.text(cx, y + 5, 30, 30, "\u{e72e}", TINY_ICON, t.accent, DT_CENTER);
-                } else {
-                    p.text(cx, y + 5, 30, 30, &crate::live::initials(item.title), SMALL, t.ink, DT_CENTER);
+                if !app.account_avatar(p, m, [cx, y + 2, 34, 34]) {
+                    p.pill(cx, y + 2, 34, 34, 17, t.picked, t.field);
+                    if !app.identity_visible(m) {
+                        p.text(cx, y + 2, 34, 34, "\u{e72e}", TINY_ICON, t.accent, DT_CENTER);
+                    } else {
+                        let name = m.users.get(&m.me).map(String::as_str).unwrap_or(item.title);
+                        p.text(cx, y + 2, 34, 34, &crate::live::initials(name), SMALL, t.ink, DT_CENTER);
+                    }
                 }
-                p.pill(cx + 22, y + 26, 12, 12, 6, t.field, t.field);
-                p.pill(cx + 24, y + 28, 8, 8, 4, color, t.field);
+                p.pill(cx + 24, y + 24, 12, 12, 6, t.field, t.field);
+                p.pill(cx + 26, y + 26, 8, 8, 4, color, t.field);
                 let kind = if m.stream {
                     "Стрим"
                 } else if m.bot {
@@ -436,6 +440,7 @@ fn delivery(m: &Model, c: &Chat) -> Option<Delivery> {
 struct TitleMarks {
     source: Option<&'static str>,
     verified: bool,
+    emoji: Option<EmojiStatus>,
     muted: bool,
     delivery: Option<Delivery>,
 }
@@ -459,11 +464,9 @@ impl TitleMarks {
         if self.source.is_some() { 20 } else { 0 }
     }
     fn after(self) -> i32 {
-        match (self.verified, self.muted) {
-            (true, true) => 38,
-            (false, false) => 0,
-            _ => 20,
-        }
+        let marks = 18 * (i32::from(self.verified) + i32::from(self.muted))
+            + 20 * i32::from(self.emoji.is_some());
+        if marks > 0 { marks + 2 } else { 0 }
     }
     fn receipt_width(self) -> i32 {
         match self.delivery {
@@ -500,6 +503,9 @@ impl TitleMarks {
         if width - self.after() < 48 {
             self.muted = false;
         }
+        if width - self.after() < 48 {
+            self.emoji = None;
+        }
         let name_width = width - self.before() - self.after();
         ([x, y, width, h], name_width, time)
     }
@@ -522,6 +528,7 @@ pub(crate) unsafe fn chat_title(
     let mut marks = TitleMarks {
         source: source_mark(m, c),
         verified: real.is_some_and(|d| m.verified_chat(d.id)),
+        emoji: app.emoji_status_for(m, c),
         muted: real.is_some_and(|d| app.chat_muted(d.id)),
         delivery: if show_last { delivery(m, c) } else { None },
     };
@@ -552,7 +559,8 @@ pub(crate) unsafe fn chat_title(
 }
 
 unsafe fn draw_identity(
-    p: &Pen, t: &Theme, marks: TitleMarks, [x, y, w, h]: [i32; 4], name: &str, bg: u32,
+    p: &Pen, app: &App, m: &Model, t: &Theme, marks: TitleMarks,
+    [x, y, w, h]: [i32; 4], name: &str, bg: u32,
 ) {
     let icon_y = y + (h - 16) / 2;
     if let Some(icon) = marks.source {
@@ -561,11 +569,17 @@ unsafe fn draw_identity(
     let left = x + marks.before();
     let name_width = w - marks.before() - marks.after();
     p.text(left, y, name_width, h, name, NAME, t.ink, 0);
-    if marks.verified || marks.muted {
+    if marks.verified || marks.muted || marks.emoji.is_some() {
         let mut next = left + p.label_width(name, NAME, h).min(name_width) + 4;
         if marks.verified {
             crate::chat_preview::verified_mark(p, [next, icon_y, 16, 16], bg);
             next += 18;
+        }
+        if let Some(emoji) = marks.emoji {
+            app.draw_emoji_status(p, m, emoji, [next, y + (h - 18) / 2, 18, 18], bg);
+            // Image completion repaints only this square. Keep the adjacent
+            // mute indicator stationary while the emoji is decoding.
+            next += 20;
         }
         if marks.muted {
             p.text(next, y, 16, h, "\u{e74f}", TINY_ICON, t.soft, DT_CENTER);
@@ -573,10 +587,10 @@ unsafe fn draw_identity(
     }
 }
 
-unsafe fn draw_title(p: &Pen, t: &Theme, row: &ChatTitle, name: &str, time: &str, bg: u32) {
+unsafe fn draw_title(p: &Pen, app: &App, m: &Model, t: &Theme, row: &ChatTitle, name: &str, time: &str, bg: u32) {
     let [x, y, w, h] = row.bounds;
     let marks = row.marks;
-    draw_identity(p, t, marks, row.bounds, name, bg);
+    draw_identity(p, app, m, t, marks, row.bounds, name, bg);
     if let Some(state) = marks.delivery {
         let left = x + w + 4;
         let (glyph, ink) = match state {
@@ -729,7 +743,7 @@ unsafe fn chat_row(p: &Pen, m: &Model, t: &Theme, app: &App, i: usize, y: i32) {
     let layout = sl::chat_layout(g, y, h, !time.is_empty());
     let row = chat_title(p, app, m, i, layout);
     avatar(p, app, m, i, layout.avatar, bg);
-    draw_title(p, t, &row, if m.stream { "Чат" } else { &c.name }, time, bg);
+    draw_title(p, app, m, t, &row, if m.stream { "Чат" } else { &c.name }, time, bg);
     let [x, py, pw, ph] = layout.preview;
     if m.stream {
         p.text(x, py, pw, ph, "••••••", SUB, t.soft, 0);
@@ -947,6 +961,7 @@ unsafe fn find_results(p: &Pen, m: &Model, t: &Theme, app: &App) {
                 let marks = TitleMarks {
                     source: source_mark(m, &m.chats[i]),
                     verified: m.verified_chat(r.chat),
+                    emoji: app.emoji_status_for(m, &m.chats[i]),
                     ..Default::default()
                 };
                 (layout.title[0], layout.right, marks)
@@ -954,7 +969,7 @@ unsafe fn find_results(p: &Pen, m: &Model, t: &Theme, app: &App) {
                 (x, x + width, TitleMarks::default())
             };
             let title_y = if body.is_empty() { y + (h - th) / 2 } else { ty };
-            draw_identity(p, t, marks, [left, title_y, right - left, th], title, bg);
+            draw_identity(p, app, m, t, marks, [left, title_y, right - left, th], title, bg);
             p.text(left, py, right - left, ph, body, SUB, t.secondary, 0);
         }
     }
@@ -1155,6 +1170,7 @@ pub(crate) fn header_label(app: &App, m: &Model) -> String {
     let Some(c) = m.selected() else { return "Профиль чата".into() };
     let mut label = if m.stream { "Чат".into() } else { format!("Профиль чата · {}", c.name) };
     if c.verified && !m.stream { label.push_str(" · Подтверждён Telegram"); }
+    if app.emoji_status_for(m, c).is_some() { label.push_str(" · Эмодзи-статус"); }
     let scope = scope_name(m);
     if let Some(name) = scope {
         label.push_str("\n");
@@ -1205,16 +1221,23 @@ unsafe fn header(p: &Pen, m: &Model, t: &Theme, app: &App) {
     let width = (end - left).max(0);
     let title = if m.stream { "Чат" } else { &chat.name };
     let verified = chat.verified && !m.stream && width >= 100;
-    let badge = if verified { 21 } else { 0 };
-    let natural = if mode_w > 0 || verified { p.label_width(title, NAME, 25) } else { 0 };
+    let status = app.emoji_status_for(m, chat);
+    let badge = 21 * i32::from(verified) + 24 * i32::from(status.is_some());
+    let natural = if mode_w > 0 || badge > 0 { p.label_width(title, NAME, 25) } else { 0 };
     let mode_below = mode_w > 0 && scope.is_none() && sender.is_none()
         && natural + mode_w + badge + 10 > width;
     let reserved = if mode_w > 0 && !mode_below { mode_w + 8 } else { 0 };
-    let badge = if width >= reserved + badge + 40 { badge } else { 0 };
+    let verified = verified && width >= reserved + 21 + 40;
+    let status = status.filter(|_| width >= reserved + 21 * i32::from(verified) + 24 + 40);
+    let badge = 21 * i32::from(verified) + 24 * i32::from(status.is_some());
     let title_w = (width - reserved - badge).max(0);
     p.text(left, 3, title_w, 25, title, NAME, t.ink, 0);
-    if badge > 0 {
-        crate::chat_preview::verified_mark(p, [left + natural.min(title_w) + 4, 8, 16, 16], t.base);
+    let mark_x = left + natural.min(title_w) + 4;
+    if verified {
+        crate::chat_preview::verified_mark(p, [mark_x, 8, 16, 16], t.base);
+    }
+    if let Some(emoji) = status {
+        app.draw_emoji_status(p, m, emoji, [mark_x + 21 * i32::from(verified), 6, 20, 20], t.base);
     }
     if let Some(mode) = read.filter(|_| !mode_below) {
         let mx = (left + natural + badge + 10).min(end - mode_w).max(left);
@@ -1710,12 +1733,13 @@ mod sidebar_visual_tests {
                             assert!(pw - badge_w - 6 >= 60);
                             let archive = sl::chat_layout(g, sl::ARCHIVE_Y, sl::ARCHIVE_H, false);
                             assert_eq!(archive.title[0], x, "archive and conversations must align");
-                            for flags in 0..8 {
+                            for flags in 0..16 {
                                 for state in [None, Some(Delivery::Sent), Some(Delivery::Read), Some(Delivery::Failed)] {
                                     let mut marks = TitleMarks {
                                         source: (flags & 1 != 0).then_some("Channels"),
                                         verified: flags & 2 != 0,
                                         muted: flags & 4 != 0,
+                                        emoji: (flags & 8 != 0).then_some(EmojiStatus { id: 8, until: 0 }),
                                         delivery: state,
                                     };
                                     let (bounds, title_w, time) = marks.arrange(normal, false, normal.right);
@@ -1735,6 +1759,7 @@ mod sidebar_visual_tests {
                             let blank = sl::chat_layout(g, TOP, h, false);
                             let mut marks = TitleMarks {
                                 source: Some("Groups"), verified: true, muted: true, delivery: None,
+                                emoji: Some(EmojiStatus { id: 8, until: 0 }),
                             };
                             let (bounds, name_w, _) = marks.arrange(blank, true, blank.right - badge_w - 6);
                             assert!(name_w >= 40 && bounds[0] + bounds[2] + badge_w + 6 <= blank.right);
@@ -1803,6 +1828,115 @@ mod sidebar_visual_tests {
         assert_eq!(scope_name(&m), Some("Скрытая ветка"));
     }
 
+    // Encode bundled art only in the synthetic TDLib fixture. The production
+    // renderer receives the same sticker file metadata as for a real document.
+    fn status_image(key: &str) -> std::sync::Arc<crate::paste::Temporary> {
+        use crate::emoji_art_data::{lookup, MAX_SIDE};
+        let mut pixels = [0u32; MAX_SIDE * MAX_SIDE];
+        let d = lookup(key).unwrap().decode(&mut pixels, MAX_SIDE).unwrap();
+        let mut dib = vec![0u8; 56];
+        dib[0] = 56;
+        dib[4] = d as u8;
+        dib[8] = d as u8;
+        dib[12] = 1;
+        dib[14] = 32;
+        dib[16] = 3;
+        for i in [42, 45, 48, 55] { dib[i] = 255; }
+        for row in pixels.chunks_exact(MAX_SIDE).take(d).rev() {
+            for px in &row[..d] {
+                let mut rgba = px.to_le_bytes();
+                let a = u32::from(rgba[3]);
+                if a > 0 {
+                    for channel in &mut rgba[..3] {
+                        *channel = ((u32::from(*channel) * 255 + a / 2) / a).min(255) as u8;
+                    }
+                }
+                dib.extend_from_slice(&rgba);
+            }
+        }
+        crate::paste::snapshot(&dib, false).unwrap()
+    }
+
+    #[test]
+    #[ignore = "isolated native window with a synthetic in-memory TDLib session"]
+    fn native_account_and_visible_status_requests() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindowVisible};
+        unsafe {
+            let _apartment = crate::accessibility::Apartment::new();
+            let _graphics = crate::rich_layout::ThreadGraphics;
+            let a = crate::create().unwrap();
+            assert_eq!(IsWindowVisible(a.hwnd), 0);
+            a.reset_model("Тест", false, false);
+            let (session, commands, _events) = crate::network::memory_session();
+            a.session.replace(Some(session));
+            a.resume.borrow_mut().loaded = true;
+            let mut opts = a.preferences.get();
+            opts.avatars = false;
+            opts.build_quiet = true;
+            opts.resource_profile = 3;
+            opts.thumbnails = false;
+            a.preferences.set(opts);
+            let mut m = Model::login("Тест", false, 0);
+            m.ready = true;
+            m.me = 91;
+            m.stream = true;
+            m.observe_user_identity(&json!({"id":91,"first_name":"Тест",
+                "profile_photo":{"small":{"id":8700,"size":4096}}}));
+            a.model.replace(m);
+            a.relayout();
+            let paint = || crate::offscreen(&a, |_, _, _| {});
+            let requests = || commands.try_iter().filter(|v| {
+                matches!(v["@type"].as_str(), Some("downloadFile" | "getCustomEmojiStickers"))
+            }).collect::<Vec<_>>();
+            paint();
+            assert!(requests().is_empty(), "stream mode hides the owner");
+            a.model.borrow_mut().stream = false;
+            paint();
+            paint();
+            let sent = requests();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["file_id"], 8700);
+            assert!(sent[0]["limit"].as_i64().is_some_and(|n| n > 0 && n <= 2 * 1024 * 1024));
+            {
+                let mut m = a.model.borrow_mut();
+                for id in 1..=80 {
+                    let mut raw = json!({"@type":"chat","id":id,"title":"Контакт",
+                        "type":{"@type":"chatTypePrivate","user_id":id},
+                        "positions":[{"list":folders::list(0),"order":(1000-id).to_string()}]});
+                    if matches!(id, 1 | 2 | 70) {
+                        raw["emoji_status"] = json!({"@type":"emojiStatus",
+                            "custom_emoji_id":if id==70 {"7777"} else {"5555"}});
+                    }
+                    m.handle(&raw);
+                }
+                m.sort_live();
+                m.active = m.ids[&1];
+            }
+            paint();
+            assert!(requests().is_empty(), "disabled thumbnail policy");
+            opts.build_quiet = false;
+            opts.resource_profile = 0;
+            opts.thumbnails = true;
+            a.preferences.set(opts);
+            a.model.borrow_mut().stream = true;
+            paint();
+            assert!(requests().is_empty());
+            a.model.borrow_mut().stream = false;
+            paint();
+            paint();
+            let sent = requests();
+            assert_eq!(sent.len(), 1, "two visible peers and header share the same request");
+            assert_eq!(sent[0]["custom_emoji_ids"], json!(["5555"]));
+            a.model.borrow_mut().first = 68;
+            paint();
+            let sent = requests();
+            assert_eq!(sent.len(), 1, "offscreen statuses are not prefetched");
+            assert_eq!(sent[0]["custom_emoji_ids"], json!(["7777"]));
+            a.session.take();
+            DestroyWindow(a.hwnd);
+        }
+    }
+
     #[test]
     #[ignore = "explicit hidden native sidebar fixture with isolated profile storage"]
     fn native_sidebar_layout_and_privacy() {
@@ -1824,6 +1958,19 @@ mod sidebar_visual_tests {
             for id in [-703, 801] {
                 let i = inbox.ids[&id];
                 crate::chat_preview::sample(&mut inbox.chats[i], id == -703);
+            }
+            let owner = inbox.chats[inbox.ids[&-703]].recent.last().unwrap().data.attachment
+                .as_ref().unwrap().file.clone();
+            inbox.user_photos.insert(inbox.me, owner.clone());
+            let images = [status_image("📷"), status_image("🌷")];
+            for (chat, id, art) in [(-703, 67101, &images[0]), (800, 67102, &images[1])] {
+                inbox.handle(&json!({"@type":"updateChatEmojiStatus","chat_id":chat,
+                    "emoji_status":{"@type":"emojiStatus","expiration_date":0,
+                        "type":{"@type":"emojiStatusTypeCustomEmoji","custom_emoji_id":id.to_string()}}}));
+                assert!(a.picker_event(&json!({"@type":"stickers","@extra":{"op":"custom_emoji","id":id.to_string()},
+                    "stickers":[{"format":{"@type":"stickerFormatWebp"},
+                        "full_type":{"@type":"stickerFullTypeCustomEmoji","custom_emoji_id":id.to_string()},
+                        "sticker":{"id":id,"local":{"is_downloading_completed":true,"path":art.0}}}]})));
             }
             for id in 1001..=1100 {
                 inbox.handle(&json!({"@type":"chat","id":id,"title":"Остальные чаты","type":{"@type":"chatTypePrivate","user_id":id},
@@ -1912,6 +2059,24 @@ mod sidebar_visual_tests {
                         assert_ne!(sky(9), rgb(super::theme().base));
                         assert_ne!(sky(30), rgb(super::theme().base));
                         assert_ne!(sky(9), sky(30));
+                        let [x, y, w, _] = sl::account(g);
+                        let owner_sky = GetPixel(dc, g.s(x + w / 2), g.s(y + 8));
+                        assert_ne!(owner_sky, 0xffffffff);
+                        assert!(owner_sky >> 16 > 210 && owner_sky & 255 > 130, "own photo absent");
+                        let fonts = a.fonts.borrow();
+                        let p = Pen { dc, g, fonts: &fonts, underlay: None };
+                        for id in [-703, 800] {
+                            let i = m.ids[&id];
+                            let n = m.filtered().skip(m.first).position(|k| k == i).unwrap();
+                            let y = m.chat_list_top() + n as i32 * h;
+                            let row = chat_title(&p, &a, &m, i, sl::chat_layout(g, y, h, true));
+                            assert!(row.marks.emoji.is_some());
+                            let [x, y, _, h] = row.bounds;
+                            let left = x + row.marks.before() + p.label_width(&m.chats[i].name, NAME, h)
+                                .min(row.name_width) + 4 + 18 * i32::from(row.marks.verified);
+                            assert_ne!(GetPixel(dc, g.s(left + 9), g.s(y + h / 2)), rgb(super::theme().base),
+                                "status image absent for {id}");
+                        }
                     });
                 }
                 crate::check::frame(&a, &format!("sidebar-design-{tag}"));
@@ -1963,6 +2128,9 @@ mod sidebar_visual_tests {
             }
             crate::check::frame(&a, "sidebar-design-retry");
             let mut contact = forum_fixture();
+            contact.user_photos.insert(contact.me, owner);
+            contact.handle(&json!({"@type":"updateUser","user":{"id":800,"first_name":"Аня","last_name":"Соколова",
+                "emoji_status":{"@type":"emojiStatus","custom_emoji_id":"67102"}}}));
             let i = contact.ids[&800];
             contact.choose(i, String::new());
             contact.chats[i].name = "Аня Соколова".into();

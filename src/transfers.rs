@@ -493,6 +493,13 @@ impl App {
     pub unsafe fn avatar_preview(&self, p: &Pen, file: &File, rect: [i32; 4]) -> bool {
         self.draw_preview(p, file, rect, pictures::Shape::Avatar, None,AutoKind::Avatar,false)
     }
+    pub(crate) unsafe fn account_avatar(&self, p: &Pen, m: &Model, rect: [i32; 4]) -> bool {
+        if m.me <= 0 || !self.identity_visible(m) { return false }
+        let Some(file) = m.user_photos.get(&m.me) else { return false };
+        // The account switcher has a single, small profile photo. Its owner
+        // does not change with the selected chat or the list avatar setting.
+        self.draw_preview(p, file, rect, pictures::Shape::Avatar, None, AutoKind::Avatar, true)
+    }
     pub unsafe fn popup_emoji_preview(&self,p:&Pen,file:&File,rect:[i32;4],bg:u32)->bool {
         self.draw_preview(p,file,rect,pictures::Shape::Image(0),Some(bg),AutoKind::Sticker,true)
     }
@@ -543,7 +550,8 @@ impl App {
         let f = files.latest(file).clone();
         if files.secret_excluded(f.id){return false}files.track_file(f.id,r);
         if f.path.is_empty() {
-            self.auto_start(&mut files,&f,kind,if explicit||kind==AutoKind::Photo{8*1024*1024}else{2*1024*1024},explicit);
+            let limit = if (explicit && kind != AutoKind::Avatar) || kind == AutoKind::Photo { 8 } else { 2 };
+            self.auto_start(&mut files, &f, kind, limit * 1024 * 1024, explicit);
             return false;
         }
         let path = f.path.clone();
@@ -758,7 +766,7 @@ impl App {
         if let Some(existing) = files.occupied(file.id) {
             drop(files);
             if goal == Goal::View { self.dismiss(); }
-            if goal == Goal::Listen { self.audio_fail(msg.chat_id, msg.id); }
+            if goal == Goal::Listen { self.audio_fail(msg.chat_id, msg.id); return; }
             self.show_occupied(existing);
             return;
         }
@@ -797,7 +805,7 @@ impl App {
                 self.dismiss();
             }
             self.terminal_transfer(meta,Phase::Error,None);
-            if goal==Goal::Listen{self.audio_fail(msg.chat_id,msg.id);}
+            if goal==Goal::Listen{self.audio_fail(msg.chat_id,msg.id);return;}
             self.alert("Не удалось начать загрузку.");
         }
     }
@@ -936,7 +944,7 @@ impl App {
             if !self.send(serde_json::json!({"@type":"getMessage","chat_id":task.chat,"message_id":task.id,"@extra":{"op":"export","token":token}})){
  let more=!files.ready.is_empty();drop(files);self.audio_fail(task.chat,task.id);self.terminal_transfer(task.meta,Phase::Unknown,None);
                 if more{SetTimer(self.hwnd,crate::timer_ids::TRANSFER_PROGRESS,500,None);}
-                self.alert("Не удалось проверить доступ к файлу.");return;
+                if task.goal!=Goal::Listen{self.alert("Не удалось проверить доступ к файлу.");}return;
  }
             files.verifying.insert(token, (task, file, path));
             SetTimer(self.hwnd,crate::timer_ids::TRANSFER_PROGRESS,250,None);
@@ -999,7 +1007,7 @@ impl App {
                             // Never replay an old clipboard request or a save dialog automatically.
                             self.audio_fail(task.chat, task.id);
                             self.terminal_transfer(task.meta, Phase::Error, None);
-                            self.alert("Файл удалён из кэша. Загрузи его ещё раз.");
+                            if task.goal!=Goal::Listen{self.alert("Файл удалён из кэша. Загрузи его ещё раз.");}
                             return true;
                         }
                         let path=fresh;
@@ -1010,7 +1018,7 @@ impl App {
                     }
                 }
                 self.audio_fail(task.chat,task.id);self.terminal_transfer(task.meta,Phase::Error,None);
-                self.alert("Файл изменился или Telegram не разрешил сохранение.");
+                if task.goal!=Goal::Listen{self.alert("Файл изменился или Telegram не разрешил сохранение.");}
             }
             return true;
         }
@@ -1052,7 +1060,7 @@ impl App {
                 self.dismiss();
             }
             self.wake_backlog();
-            let was_requested=requested.is_some();if let Some(t)=requested{self.audio_fail(t.chat,t.id);self.terminal_transfer(t.meta,Phase::Error,None);}
+            let was_requested=requested.as_ref().is_some_and(|t|t.goal!=Goal::Listen);if let Some(t)=requested{self.audio_fail(t.chat,t.id);self.terminal_transfer(t.meta,Phase::Error,None);}
             if was_requested || op == "cancel_download" {
                 self.alert("Telegram не смог выполнить запрос к файлу.");
             }
@@ -1097,7 +1105,7 @@ impl App {
                     self.dismiss();
                 }
                 self.audio_fail(task.chat,task.id);self.terminal_transfer(task.meta,Phase::Error,None);
-                self.alert("Загрузка прервалась. Можно запустить её снова.");
+                if task.goal!=Goal::Listen{self.alert("Загрузка прервалась. Можно запустить её снова.");}
                 return true;
             }
             if matches!(task.goal, Goal::Save | Goal::Copy | Goal::Preview)||task.meta.is_some()||task.neutral {

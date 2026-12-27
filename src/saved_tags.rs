@@ -4,9 +4,9 @@ use super::*;
 use serde_json::{json,Value};
 use std::sync::atomic::{AtomicU64,Ordering};
 static NEXT:AtomicU64=AtomicU64::new(1);
-fn tag_key(v:&Value)->Option<String>{match v["@type"].as_str()?{"reactionTypeEmoji"=>v["emoji"].as_str().filter(|s|!s.is_empty()&&s.len()<=128).map(str::to_owned),"reactionTypeCustomEmoji"=>{let id=live::number(&v["custom_emoji_id"]);(id!=0).then(||format!("custom:{id}"))},_=>None}}
+pub(crate) fn tag_key(v:&Value)->Option<String>{match v["@type"].as_str()?{"reactionTypeEmoji"=>v["emoji"].as_str().filter(|s|!s.is_empty()&&s.len()<=128).map(str::to_owned),"reactionTypeCustomEmoji"=>{let id=live::number(&v["custom_emoji_id"]);(id!=0).then(||format!("custom:{id}"))},_=>None}}
 impl App{
-    fn saved_tag_scope(&self)->Option<(i64,i32,i64)>{let m=self.model.borrow();if self.locked.get()||m.stream||m.demo||m.bot||!m.ready||m.me<=0||m.current_id()!=Some(m.me){return None}let c=m.selected()?;let src=c.forum.scope.as_ref().filter(|s|s.saved).map_or(0,|s|s.id);Some((m.me,c.forum.active,src))}
+    pub(crate) fn saved_tag_scope(&self)->Option<(i64,i32,i64)>{let m=self.model.borrow();if self.locked.get()||m.stream||m.demo||m.bot||!m.ready||m.me<=0||m.current_id()!=Some(m.me){return None}let c=m.selected()?;let src=c.forum.scope.as_ref().filter(|s|s.saved).map_or(0,|s|s.id);Some((m.me,c.forum.active,src))}
     pub unsafe fn show_saved_tags(&self){let Some((me,topic,src))=self.saved_tag_scope()else{self.alert("Открой Избранное или его источник.");return};let token=NEXT.fetch_add(1,Ordering::Relaxed);self.ui.borrow_mut().saved_tags_token=token;
         if !self.send(json!({"@type":"getSavedMessagesTags","saved_messages_topic_id":src,"@extra":{"op":"saved_tags","step":"list","me":me,"topic":topic,"src":src,"token":token}})){self.alert("Не удалось запросить метки Telegram.");}}
     fn saved_tag_current(&self,ex:&Value)->bool{self.saved_tag_scope()==Some((live::number(&ex["me"]),live::number(&ex["topic"])as i32,live::number(&ex["src"])))&&ex["token"].as_u64()==Some(self.ui.borrow().saved_tags_token)}

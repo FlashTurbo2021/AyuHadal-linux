@@ -116,6 +116,8 @@ impl Entry {
 // contact when only the first page can be shown. '#' searches local labels.
 fn results(items: &[Entry], query: &str) -> (Vec<usize>, bool) {
     let label_query = query.trim_start().strip_prefix('#');
+    let setting_query = std::cell::OnceCell::new();
+    let raw = query;
     let query = crate::nav_data::PreparedQuery::new(label_query.unwrap_or(query));
     // Every labelled dialog shares one of the same three localized names.
     let labels = label_query.map(|term| {
@@ -133,6 +135,10 @@ fn results(items: &[Entry], query: &str) -> (Vec<usize>, bool) {
                 .and_then(|(_, score)| *score)
         } else if query.empty() {
             Some(0)
+        } else if let Action::Setting(_, id) = &e.action {
+            setting_query
+                .get_or_init(|| settings::SettingQuery::new(raw))
+                .score(*id, &e.title, &e.detail)
         } else {
             query.score_folded(&e.title.to_lowercase(), &e.detail.to_lowercase())
         };
@@ -461,7 +467,7 @@ impl<'a> Dialog<'a> {
             w!("Открыть"),
         )?;
         let cue = if self.settings_only {
-            w!("Настройка или функция")
+            w!("Раздел или настройка")
         } else {
             w!("Чат, действие или папка")
         };
@@ -1075,15 +1081,19 @@ impl App {
         if self.busy.get() || self.locked.get() || !self.panel.open() {
             return;
         }
-        let items = self
-            .settings_search_entries()
-            .into_iter()
-            .map(|(tab, id, title, detail)| Entry {
+        let sections = settings::SECTION_ORDER.into_iter().map(|tab| Entry {
+            title: settings::section(tab).1.into(),
+            detail: "Раздел настроек".into(),
+            action: Action::Setting(tab, tab),
+            label: None,
+        });
+        let items = sections
+            .chain(self.settings_search_entries().into_iter().map(|(tab, id, title, detail)| Entry {
                 title,
                 detail,
                 action: Action::Setting(tab, id),
                 label: None,
-            })
+            }))
             .collect::<Vec<_>>();
         let profile = self.profile().map(|p| p.id).unwrap_or_default();
         self.busy.set(true);
@@ -1159,15 +1169,8 @@ impl App {
                 label,
             });
         };
-        for (tab, title) in [
-            (1, "Аккаунты"),
-            (2, "Оформление"),
-            (3, "Данные и чтение"),
-            (4, "Астра и MCP"),
-            (5, "О приложении"),
-            (6, "Уведомления"),
-        ] {
-            add(title, "Настройки", Action::Settings(tab));
+        for tab in settings::SECTION_ORDER {
+            add(settings::section(tab).1, "Настройки", Action::Settings(tab));
         }
         add("Мой профиль", "Telegram", Action::Own);
         for (tab, id, title, detail) in self.settings_search_entries() {

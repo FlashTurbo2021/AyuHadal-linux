@@ -372,3 +372,228 @@ fn native_inline_media_controls_and_revocation() {
         DestroyWindow(a.hwnd);
     }
 }
+
+#[test]
+#[ignore = "synthetic transcripts, no session, transport, microphone or playback"]
+fn native_inline_transcription() {
+    use crate::{media::Speech, speech_ui::Button};
+    unsafe {
+        let _apartment = crate::accessibility::Apartment::new();
+        let _graphics = crate::rich_layout::ThreadGraphics;
+        let image = Landscape::create();
+        let a = channel_fixture();
+        scene(&a, &image, None);
+        assert!(a.session.borrow().is_none());
+        a.input_visible();
+        let msg = |id: i64| a.model.borrow().row(id).unwrap().data.clone();
+        let set = |id: i64, speech: Speech| {
+            let mut m = a.model.borrow_mut();
+            let i = m.ids[&710];
+            let row = m.chats[i]
+                .recent
+                .iter_mut()
+                .find(|r| r.data.id == id)
+                .unwrap();
+            row.data.attachment.as_mut().unwrap().speech = speech;
+            m.history_version = m.history_version.wrapping_add(1);
+        };
+        let voice_text = "Успела! Я у старой пристани. Возьми термос, здесь уже прохладно.";
+        let video_text = "Смотри, как свет ложится на воду. Видишь лодку у берега? Я рядом.";
+        set(VOICE, Speech::Text(voice_text.into()));
+        set(VIDEO, Speech::Text(video_text.into()));
+        size(&a, 1100, 950, 0, 100, 1, false);
+        settle_pictures(&a, 1);
+        let click = |id: i64| {
+            let (button, player) = {
+                let ui = a.ui.borrow();
+                let b = ui.speech_hits.iter().find(|(_, i)| *i == id).unwrap().0;
+                (b, ui.history.note_rect(id).unwrap())
+            };
+            let (x, y) = center(button);
+            assert_eq!(button[1], player[1] + player[3]);
+            assert_eq!(
+                note_view::hit(player, x, y, id == VIDEO, true),
+                Action::None
+            );
+            a.click(x, y);
+            settle(&a);
+            assert!(!a.audio_requested(710, id));
+        };
+        for (id, original) in [(VOICE, voice_text), (VIDEO, video_text)] {
+            let before = a.ui.borrow().history.rows[&id].h;
+            assert_eq!(a.speech_view(&msg(id)).unwrap().button, Button::Show);
+            assert!(!a
+                .speech_accessible_label(&msg(id))
+                .unwrap()
+                .contains(original));
+            click(id);
+            {
+                let ui = a.ui.borrow();
+                let row = &ui.history.rows[&id];
+                assert!(row.h > before && row.transcript.is_some() && !row.speech_inline);
+                let hit = ui.hits.iter().find(|h| h.id == id).unwrap();
+                let [x, y, w, h] = hit.media.unwrap();
+                let body_y = y + h + 6;
+                assert!(crate::composer_geometry::contains(
+                    hit.rect,
+                    x + w / 2,
+                    body_y
+                ));
+                assert!(!crate::composer_geometry::contains(
+                    hit.media.unwrap(),
+                    x + w / 2,
+                    body_y
+                ));
+                assert!(ui.speech_hits.iter().any(|(_, i)| *i == id));
+            }
+            let name = a.speech_accessible_label(&msg(id)).unwrap();
+            assert!(name.contains(original) && name.contains("Свернуть"));
+            click(id);
+            assert_eq!(a.ui.borrow().history.rows[&id].h, before);
+            click(id);
+        }
+        crate::check::frame(&a, "conversation-transcript");
+        let line_height = a.ui.borrow().history.rows[&VOICE].h;
+        // A corrected result can have exactly the same byte count.
+        let corrected = voice_text.replace(' ', "\n");
+        assert_eq!(voice_text.len(), corrected.len());
+        set(VOICE, Speech::Text(corrected));
+        settle(&a);
+        assert!(a.ui.borrow().history.rows[&VOICE].h > line_height);
+        set(VOICE, Speech::Text(voice_text.into()));
+        settle(&a);
+        assert_eq!(a.ui.borrow().history.rows[&VOICE].h, line_height);
+        size(&a, 710, 1010, 308, 130, 2, false);
+        let builds = a.ui.borrow().history.test_plan_builds();
+        crate::check::frame(&a, "conversation-transcript-narrow-130");
+        assert_eq!(a.ui.borrow().history.test_plan_builds(), builds);
+        size(&a, 1100, 930, 0, 100, 1, false);
+        a.scroll.set(0);
+        settle(&a);
+        let wait = |op: &str, age: u64| {
+            a.files
+                .borrow_mut()
+                .speech
+                .test_speech_wait(&msg(REPLY), op, age)
+        };
+        let extra = wait("speech_request", 0);
+        assert!(a.speech_event(&json!({"@type":"ok","@extra":extra})));
+        let mut content = voice(5207, 8, 2);
+        content["voice_note"]["speech_recognition_result"] = json!({
+            "@type":"speechRecognitionResultPending","partial_text":"Нашла тебя! Сейчас подойду"});
+        let update = json!({"@type":"updateMessageContent","chat_id":710,"message_id":REPLY,"new_content":content});
+        assert!(!a.speech_event(&update));
+        a.model.borrow_mut().handle(&update);
+        settle(&a);
+        assert_eq!(
+            a.speech_view(&msg(REPLY)).unwrap().button,
+            Button::HidePartial
+        );
+        crate::check::frame(&a, "conversation-transcript-pending");
+        set(REPLY, Speech::None);
+        let extra = wait("speech_props", 0);
+        assert!(
+            a.speech_event(&json!({"@type":"messageProperties","can_be_saved":true,
+            "can_recognize_speech":false,"@extra":extra}))
+        );
+        settle(&a);
+        assert_eq!(a.speech_view(&msg(REPLY)).unwrap().button, Button::Retry);
+        assert!(a.ui.borrow().history.rows[&REPLY].transcript.is_some());
+        crate::check::frame(&a, "conversation-transcript-error");
+        click(REPLY);
+        assert!(a
+            .speech_accessible_label(&msg(REPLY))
+            .unwrap()
+            .contains("Нет связи"));
+        let late = wait("speech_props", 21);
+        a.speech_tick();
+        assert!(
+            a.speech_event(&json!({"@type":"messageProperties","can_be_saved":true,
+            "can_recognize_speech":true,"@extra":late}))
+        );
+        assert!(a
+            .speech_accessible_label(&msg(REPLY))
+            .unwrap()
+            .contains("не ответил"));
+        set(
+            REPLY,
+            Speech::Pending("Мы остановились у старой пристани.".into()),
+        );
+        let extra = wait("speech_refresh", 0);
+        a.scroll.set(0);
+        a.redraw();
+        settle(&a);
+        assert!(a.ui.borrow().history.rows[&REPLY].transcript.is_some());
+        let long=format!("{}\nПоследняя строка.","Мы остановились у старой пристани. С воды дует прохладный ветер, но солнце ещё греет. ".repeat(205));
+        let mut refreshed = message(REPLY);
+        refreshed["@extra"] = extra;
+        refreshed["content"] = voice(5207, 8, 2);
+        refreshed["content"]["voice_note"]["speech_recognition_result"] = json!({
+            "@type":"speechRecognitionResultText","text":long});
+        let version = a.model.borrow().history_version;
+        assert!(a.speech_event(&refreshed));
+        assert_ne!(a.model.borrow().history_version, version);
+        settle(&a);
+        assert_eq!(
+            a.speech_view(&msg(REPLY)).unwrap().text.as_deref(),
+            Some(long.as_str())
+        );
+        assert!(a.ui.borrow().history.rows[&REPLY].h > a.geo.get().h);
+        assert!(a.ui.borrow().speech_hits.iter().any(|(_, id)| *id == REPLY));
+        crate::check::frame(&a, "conversation-transcript-long");
+        a.scroll.set(0);
+        settle(&a);
+        let visible_top =
+            a.ui.borrow()
+                .hits
+                .iter()
+                .find(|h| h.id == REPLY && h.media.is_none())
+                .expect("scrolled beyond playback")
+                .rect[1];
+        assert!(a.ui.borrow().history.note_rect(REPLY).is_none());
+        a.speech_action(&msg(REPLY));
+        assert_eq!(
+            a.model.borrow().selected().unwrap().anchor.get(),
+            Some((REPLY, visible_top))
+        );
+        settle(&a);
+        assert!(a.ui.borrow().history.rows[&REPLY].transcript.is_none());
+        assert!(a.ui.borrow().history.note_rect(REPLY).is_some());
+        a.model.borrow_mut().stream = true;
+        settle(&a);
+        assert!(a.ui.borrow().speech_hits.is_empty());
+        assert!(a
+            .ui
+            .borrow()
+            .history
+            .rows
+            .values()
+            .all(|r| r.transcript.is_none()));
+        assert!(a.speech_accessible_label(&msg(VOICE)).is_none());
+        a.model.borrow_mut().stream = false;
+        settle(&a);
+        assert_eq!(a.speech_view(&msg(VOICE)).unwrap().button, Button::Show);
+        set(REPLY, Speech::None);
+        let old_msg = msg(REPLY);
+        let old_extra = wait("speech_props", 0);
+        let choose = |id: i64| {
+            let mut m = a.model.borrow_mut();
+            let index = m.ids[&id];
+            m.choose(index, String::new());
+            drop(m);
+            settle(&a);
+        };
+        choose(post_fixture::CHAT);
+        assert!(a.speech_accessible_label(&old_msg).is_none());
+        choose(710);
+        assert!(
+            a.speech_event(&json!({"@type":"messageProperties","can_be_saved":true,
+            "can_recognize_speech":true,"@extra":old_extra}))
+        );
+        assert_eq!(a.speech_view(&msg(REPLY)).unwrap().button, Button::Start);
+        assert!(a.session.borrow().is_none() && !a.busy.get());
+        assert_eq!(IsWindowVisible(a.hwnd), 0);
+        a.files.borrow_mut().pictures.clear();
+        DestroyWindow(a.hwnd);
+    }
+}

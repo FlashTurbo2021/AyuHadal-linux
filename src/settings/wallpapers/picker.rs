@@ -127,43 +127,21 @@ impl<'a> Picker<'a> {
             appearance::preview(p, [0, 0, p.g.w, p.g.h], 0, t.base, 0);
             return;
         }
-        // Limit the moving surface on high-DPI monitors. Text and focus
-        // stay at native resolution in their own controls.
-        let ratio = (420. / w as f32).min(334. / h as f32).min(1.);
-        let sw = ((w as f32 * ratio).round() as usize).max(1);
-        let sh = ((h as f32 * ratio).round() as usize).max(1);
+        // The owner-drawn rectangle is already measured in physical pixels.
+        // Render directly at that size to keep fine lines crisp at high DPI.
+        let (sw, sh) = (w as usize, h as usize);
         let mut pixels = self.pixels.borrow_mut();
         pixels.resize(sw * sh, 0);
         let phase = if appearance::wall_moves(s.wallpaper, s) { self.phase.get() } else { 0. };
         wall::preview_at(&mut pixels, sw, sh, phase, s.wallpaper, s.wallpaper_speed, s.wallpaper_intensity);
-        appearance::round_sample(
-            &mut pixels,
-            sw,
-            sh,
-            visual::resolve(t.base),
-            (p.g.s(15) as f32 * ratio).round() as usize,
-        );
+        appearance::round_sample(&mut pixels, sw, sh, visual::resolve(t.base), p.g.s(15) as usize);
         let mut info: BITMAPINFO = zeroed();
         info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = sw as i32;
-        info.bmiHeader.biHeight = -(sh as i32);
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
-        StretchDIBits(
-            p.dc,
-            0,
-            0,
-            w,
-            h,
-            0,
-            0,
-            sw as i32,
-            sh as i32,
-            pixels.as_ptr().cast(),
-            &info,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
+        StretchDIBits(p.dc, 0, 0, w, h, 0, 0, w, h, pixels.as_ptr().cast(), &info, DIB_RGB_COLORS, SRCCOPY);
     }
 
     unsafe fn draw(&self, d: &DRAWITEMSTRUCT) {
@@ -447,6 +425,32 @@ mod tests {
                 picker.phase.set(2.4);
                 form::snapshot(h, name);
                 assert!(picker.last.get().is_none());
+                if kind == wall::DEPTH && appearance::wall_visible(kind, pending) {
+                    // A 200% preview must retain the full tile detail and scale
+                    // the corner radius independently of the preview aspect.
+                    let (w, h) = (601, 419);
+                    let g = Geo::from_pixels(w, h, 192);
+                    let fonts = Fonts::new(g.dpi);
+                    let dc = CreateCompatibleDC(null_mut());
+                    assert!(!dc.is_null());
+                    let pen = Pen { dc, g, fonts: &fonts, underlay: None };
+                    picker.paint_preview(&pen, RECT { left: 0, top: 0, right: w, bottom: h });
+                    DeleteDC(dc);
+                    let (w, h) = (w as usize, h as usize);
+                    let mut expected = vec![0; w * h];
+                    wall::preview_at(
+                        &mut expected,
+                        w,
+                        h,
+                        0.,
+                        kind,
+                        pending.wallpaper_speed,
+                        pending.wallpaper_intensity,
+                    );
+                    appearance::round_sample(&mut expected, w, h, visual::resolve(crate::view::theme().base), 30);
+                    assert_eq!(picker.pixels.borrow().len(), expected.len());
+                    assert!(picker.pixels.borrow().as_slice() == expected.as_slice());
+                }
                 SendMessageW(grid, LB_SETCURSEL, index_of(0), 0);
                 picker.command(h, ART, LBN_SELCHANGE as u32);
                 assert_eq!(IsWindowEnabled(mode), 0);

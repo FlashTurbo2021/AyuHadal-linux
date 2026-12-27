@@ -208,7 +208,6 @@ pub struct State{
     pub hits:Vec<Hit>,
     poll_draft:HashMap<i64,(i64,BTreeSet<String>)>,
     pending:HashMap<i64,u64>,
-    pub reaction_target:Option<(i64,i64,Vec<String>,bool)>,
     command_token:Option<u64>,
     reply_token:Option<u64>,
     inline:Option<InlineSession>,
@@ -217,9 +216,7 @@ pub struct State{
     mini_return_token:Option<u64>,
     reactor_token:Option<u64>,
     own_info_token:Option<u64>,
-    reaction_token:Option<u64>,
     paid_token:Option<u64>,
-    paid_available:bool,
     dice_play:HashMap<i64,(i64,PlayClock)>,
     effect:Option<Effect>,
 }
@@ -1138,45 +1135,7 @@ impl App {
         if !bot&&!msg.pending&&!msg.failed&&!msg.restricted{items.push((39999,"Добавить реакцию…".into()));}
         if items.is_empty(){return}
         let pick=self.social_popup(&items);if !self.social_current(chat,id){return}
-        match pick{39998=>{if self.social_message(chat,id).is_some_and(|m|m.format["reactors"]==true&&!m.restricted){if !self.reactor_request(chat,id,""){self.alert("Telegram недоступен.");}}},39999 if !bot=>self.reaction_picker(chat,id,vec![],false),_=>{if !bot{if let Some((key,_,_))=pick.checked_sub(40000).and_then(|i|observed.get(i)){if self.social_message(chat,id).is_some_and(|m|m.reactions.iter().any(|(s,_,_)|s==key)){self.react_choice(chat,id,key);}}}}}
-    }
-    pub unsafe fn reaction_picker(&self,chat:i64,id:i64,available:Vec<String>,custom:bool){
-        if !self.social_current(chat,id){return}
-        if available.is_empty()&&!custom{
-            let t=token();self.ui.borrow_mut().bot_social.reaction_token=Some(t);
-            let mut r=crate::social::available(chat,id);r["@extra"]=json!({"op":"bot_reaction_picker","chat":chat,"id":id,"token":t});
-            if !self.send(r){self.ui.borrow_mut().bot_social.reaction_token=None;self.alert("Telegram недоступен.");}
-            return
-        }
-        let unknown=available.iter().filter_map(|s|crate::social::custom_id(s)).filter(|id|!self.reaction_custom_known(*id))
-            .take(100).map(|id|id.to_string()).collect::<Vec<_>>();
-        if !unknown.is_empty(){
-            let t=token();self.ui.borrow_mut().bot_social.reaction_token=Some(t);
-            if self.send(json!({"@type":"getCustomEmojiStickers","custom_emoji_ids":unknown,
-                "@extra":{"op":"bot_reaction_labels","chat":chat,"id":id,"token":t,"allowed":available,"custom":custom}})){return}
-            self.ui.borrow_mut().bot_social.reaction_token=None;
-        }
-        self.reaction_picker_ready(chat,id,available,custom);
-    }
-    unsafe fn reaction_picker_ready(&self,chat:i64,id:i64,available:Vec<String>,custom:bool){
-        if !self.social_current(chat,id){return}
-        let mut items=available.iter().enumerate().map(|(i,e)|{
-            let label=if let Some(id)=crate::social::custom_id(e).filter(|id|!self.reaction_custom_known(*id)){format!("Эмодзи #{id}")}else{self.reaction_label(e)};
-            (5000+i,format!("Реакция · {label}"))
-        }).collect::<Vec<_>>();
-        if custom{items.push((SEARCH,"Пользовательские эмодзи…".into()));}
-        if self.ui.borrow().bot_social.paid_available{items.push((9004,"Платная реакция · Stars…".into()));}
-        if items.is_empty(){self.alert("Нет разрешённых реакций.");return}
-        let pick=self.social_popup(&items);
-        if pick==9004{self.paid_reaction(chat,id);return}
-        if pick==SEARCH&&custom&&self.social_current(chat,id){
-            self.picker_close();
-            self.ui.borrow_mut().bot_social.reaction_target=Some((chat,id,available,custom));
-            self.picker_toggle();return
-        }
-        if let Some(s)=pick.checked_sub(5000).and_then(|i|available.get(i)){
-            self.react_choice(chat,id,s);
-        }
+        match pick{39998=>{if self.social_message(chat,id).is_some_and(|m|m.format["reactors"]==true&&!m.restricted){if !self.reactor_request(chat,id,""){self.alert("Telegram недоступен.");}}},39999 if !bot=>self.open_message_reactions(chat,id,None,None),_=>{if !bot{if let Some((key,_,_))=pick.checked_sub(40000).and_then(|i|observed.get(i)){if self.social_message(chat,id).is_some_and(|m|m.reactions.iter().any(|(s,_,_)|s==key)){self.react_choice(chat,id,key);}}}}}
     }
     pub unsafe fn paid_reaction(&self,chat:i64,id:i64){
         if !self.social_current(chat,id)||self.model.borrow().bot{return}
@@ -1184,16 +1143,6 @@ impl App {
         let t=token();self.ui.borrow_mut().bot_social.paid_token=Some(t);
         let mut r=crate::social::available(chat,id);r["@extra"]=json!({"op":"bot_paid_available","chat":chat,"id":id,"token":t});
         if !self.send(r){self.ui.borrow_mut().bot_social.paid_token=None;self.alert("Telegram недоступен.");}
-    }
-    pub unsafe fn reaction_target_choice(&self,emoji:&str,custom:Option<i64>)->bool{
-        let target=self.ui.borrow().bot_social.reaction_target.clone();
-        let Some((chat,id,allowed,allow_custom))=target else{return false};
-        let key=custom.map_or_else(||emoji.to_owned(),|id|format!("custom:{id}"));
-        let mine=self.social_message(chat,id).is_some_and(|m|m.reactions.iter().any(|(s,_,mine)|*mine&&*s==key));
-        if !mine&&!allowed.contains(&key)&&!(custom.is_some()&&allow_custom){
-            self.alert("Telegram не разрешает эту реакцию на выбранном сообщении.");return true
-        }
-        self.react_choice(chat,id,&key);self.picker_close();true
     }
     pub unsafe fn react_choice(&self,chat:i64,id:i64,key:&str){
         let Some(msg)=self.social_message(chat,id)else{return};
@@ -1566,34 +1515,6 @@ impl App {
                     if op=="bot_paid_add"{self.send(json!({"@type":"removePendingPaidMessageReactions","chat_id":chat,"message_id":id}));}
                     self.alert("Telegram недоступен. Списание не повторяется автоматически.");
                 }
-                return true
-            }
-            "bot_reaction_labels"=>{
-                if self.ui.borrow().bot_social.reaction_token!=Some(t){return true}
-                self.ui.borrow_mut().bot_social.reaction_token=None;
-                if !self.social_current(chat,id)||self.busy.get(){return true}
-                if !error{self.cache_reaction_customs(v);}
-                let available=ex["allowed"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).take(512).collect::<Vec<_>>();
-                self.reaction_picker_ready(chat,id,available,ex["custom"]==true);
-                return true
-            }
-            "bot_reaction_picker"=>{
-                if self.ui.borrow().bot_social.reaction_token!=Some(t){return true}
-                self.ui.borrow_mut().bot_social.reaction_token=None;
-                if !self.social_current(chat,id)||self.busy.get(){return true}
-                let custom=v["allow_custom_emoji"]==true&&self.premium_reactions();
-                let paid=crate::social::paid_available(v);
-                self.ui.borrow_mut().bot_social.paid_available=paid;
-                let mut available=crate::social::all_candidates(v,self.premium_reactions());
-                if let Some(msg)=self.social_message(chat,id){
-                    for (key,_,mine) in msg.reactions{
-                        if mine&&key!=crate::social::PAID_KEY&&!available.contains(&key){available.insert(0,key);}
-                    }
-                }
-                if error||available.is_empty()&&!custom&&!paid {self.alert("Нет разрешённых реакций.");return true}
-                if available.is_empty()&&!custom&&paid{
-                    if self.social_popup(&[(9004,"Платная реакция · Stars…".into())])==9004{self.paid_reaction(chat,id);}
-                }else{self.reaction_picker(chat,id,available,custom);}
                 return true
             }
             "bot_reactors"=>{

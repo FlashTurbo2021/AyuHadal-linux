@@ -166,7 +166,7 @@ impl App {
     pub unsafe fn lock_app(&self){
         if !self.privacy.enabled()||self.locked.replace(true){return}
         crate::startup_timing::lock();
-        self.record_access.set((0,0));
+        self.record_devices_reset();
         crate::ui_bench::live_clear();
         self.attachment_cancel();
         self.reading_reset();
@@ -197,6 +197,7 @@ impl App {
         self.hide_gallery();
         if self.contact_ui.try_borrow().is_ok(){self.contact_lock_reset();}
         self.audio_stop();
+        if let Ok(mut f)=self.files.try_borrow_mut(){f.speech.bind(None);}
         if self.ui.try_borrow().is_ok_and(|ui|ui.recording.is_some()){self.record_cancel();}
         if let Ok(mut ui)=self.ui.try_borrow_mut(){ui.revealed.clear();ui.media_revealed.clear();ui.day_token=0;ui.origin_token=0;ui.scheduled_token=0;ui.send_mode=crate::text_data::SendMode::Normal;ui.route=None;ui.batch=None;}
         if self.ui.try_borrow().is_ok()&&self.resume.try_borrow().is_ok()&&self.model.try_borrow().is_ok(){let _=self.checkpoint_later();}

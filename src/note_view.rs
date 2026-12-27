@@ -531,81 +531,101 @@ pub(crate) unsafe fn paint_video(
     }
 }
 
-pub(crate) fn speech_rect([x, y, w, h]: Rect, msg: &crate::dialogs::Message) -> Rect {
-    let preview = msg
-        .attachment
-        .as_ref()
-        .is_some_and(|m| matches!(&m.speech,crate::media::Speech::Text(s) if !s.trim().is_empty()));
-    let limit = if preview {
-        w
-    } else if text_scale() > 110 {
-        170
-    } else {
-        144
-    };
-    [x, y, w.min(limit).max(1), h]
+#[derive(Clone, Copy)]
+pub(crate) struct SpeechButton {
+    kind: crate::speech_ui::Button,
+    label: &'static str,
+    icon: &'static str,
+    icon_w: i32,
+    width: i32,
 }
 
-pub(crate) unsafe fn paint_speech(
-    p: &Pen,
-    a: &App,
-    msg: &crate::dialogs::Message,
-    rect @ [x, y, w, h]: Rect,
-    bg: u32,
-    bare: bool,
-) {
-    if RectVisible(p.dc, &p.g.rect(x, y, w, h)) == 0 {
-        return;
-    }
-    use crate::media::Speech;
-    let Some(item) = msg.attachment.as_ref() else {
-        return;
-    };
-    let t = crate::view::theme();
-    if !bare && w >= 180 && matches!(&item.speech,Speech::Text(s) if !s.is_empty()) {
-        a.speech_draw(p, msg, rect, bg);
-        return;
-    }
-    let narrow = w < if text_scale() > 110 { 145 } else { 120 };
-    let text = match &item.speech {
-        Speech::Text(_) => "Текст речи",
-        Speech::Pending(_) => {
-            if narrow {
-                "Обработка…"
-            } else {
-                "Распознавание…"
-            }
+impl SpeechButton {
+    // Measured once with the row, not on audio ticks or scroll paints.
+    pub(crate) unsafe fn new(p: &Pen, kind: crate::speech_ui::Button, room: i32, h: i32) -> Self {
+        use crate::speech_ui::Button::*;
+        let (icon, normal, short) = match kind {
+            Start => ("\u{e8a5}", "Расшифровать", "В текст"),
+            Show => ("\u{e70d}", "Показать текст", "Текст"),
+            Collapse => ("\u{e70e}", "Свернуть", "Скрыть"),
+            Checking => ("\u{e823}", "Проверка…", "Ждём…"),
+            Running => ("\u{e823}", "Распознавание…", "Обработка…"),
+            Partial => ("\u{e70d}", "Часть текста", "Текст"),
+            HidePartial => ("\u{e70e}", "Распознавание…", "Обработка…"),
+            Refreshing => ("\u{e895}", "Обновление…", "Ждём…"),
+            Refresh => ("\u{e72c}", "Обновить", "Обновить"),
+            Retry => ("\u{e72c}", "Повторить", "Повторить"),
+        };
+        let room = room.max(1);
+        let icon_w = p.label_width(icon, TINY_ICON, h) + 5;
+        let mut width = p.label_width(normal, SMALL, h);
+        let mut label = normal;
+        if width + icon_w + 20 > room && normal != short {
+            label = short;
+            width = p.label_width(short, SMALL, h);
         }
-        Speech::Error(_) => "Повторить",
-        Speech::None => {
-            let (label, _) = a.speech_status(msg);
-            match label.as_str() {
-                "Расшифровать речь" => {
-                    if narrow {
-                        "В текст"
-                    } else {
-                        "Расшифровать"
-                    }
-                }
-                "Повторить распознавание" => "Повторить",
-                "Проверяю доступ…" => "Проверка…",
-                _ => {
-                    if narrow {
-                        "Обработка…"
-                    } else {
-                        "Распознавание…"
-                    }
-                }
-            }
+        let icon_w = if width + icon_w + 14 <= room {
+            icon_w
+        } else if width + 8 <= room {
+            0
+        } else {
+            label = "";
+            width = 0;
+            icon_w
+        };
+        Self {
+            kind,
+            label,
+            icon,
+            icon_w,
+            width: (20 + icon_w + width).min(room),
         }
-    };
-    let fill = if bare {
-        t.field
-    } else {
-        mixed(bg, t.accent, 24)
-    };
-    p.pill(x, y + 1, w, h - 2, (h - 2) / 2, fill, bg);
-    p.text(x + 4, y, w - 8, h, text, SMALL, t.accent, DT_CENTER);
+    }
+
+    pub(crate) fn rect(self, x: i32, y: i32, h: i32) -> Rect {
+        [x, y, self.width, h]
+    }
+
+    pub(crate) unsafe fn paint(self, p: &Pen, [x, y, w, h]: Rect, bg: u32, bare: bool) {
+        if RectVisible(p.dc, &p.g.rect(x, y, w, h)) == 0 {
+            return;
+        }
+        let t = crate::view::theme();
+        let ink = if self.kind == crate::speech_ui::Button::Retry {
+            t.danger
+        } else {
+            t.accent
+        };
+        let fill = if bare { t.field } else { mixed(bg, ink, 23) };
+        let inset = if bare { 1 } else { 3 };
+        p.pill(x, y + inset, w, h - 2 * inset, h / 2 - inset, fill, bg);
+        if self.label.is_empty() {
+            p.text(x, y, w, h, self.icon, TINY_ICON, ink, DT_CENTER);
+            return;
+        }
+        if self.icon_w > 0 {
+            p.text(
+                x + 7,
+                y,
+                self.icon_w,
+                h,
+                self.icon,
+                TINY_ICON,
+                ink,
+                DT_CENTER,
+            );
+        }
+        p.text(
+            x + 4 + self.icon_w,
+            y,
+            w - 8 - self.icon_w,
+            h,
+            self.label,
+            SMALL,
+            ink,
+            DT_CENTER,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -613,6 +633,61 @@ mod tests {
     use super::*;
     fn center([x, y, w, h]: Rect) -> (i32, i32) {
         (x + w / 2, y + h / 2)
+    }
+
+    #[test]
+    fn speech_controls_fit_the_reserved_strip_at_native_scales() {
+        use crate::{
+            gdi::{scale, Fonts, Geo},
+            speech_ui::Button::*,
+        };
+        use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
+        unsafe {
+            let original = text_scale();
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            assert!(!dc.is_null());
+            for percent in crate::visual_data::TEXT_SCALES {
+                crate::visual_system::set_text_scale(percent);
+                for dpi in [96, 120, 144, 192] {
+                    let fonts = Fonts::new(dpi);
+                    let g = Geo::from_pixels(scale(710, dpi), scale(465, dpi), dpi);
+                    let p = Pen {
+                        dc,
+                        g,
+                        fonts: &fonts,
+                        underlay: None,
+                    };
+                    let h = if percent > 110 { 32 } else { 28 };
+                    for kind in [
+                        Start,
+                        Show,
+                        Collapse,
+                        Checking,
+                        Running,
+                        Partial,
+                        HidePartial,
+                        Refreshing,
+                        Refresh,
+                        Retry,
+                    ] {
+                        for room in [72, 86, 115, 145, 224] {
+                            let b = SpeechButton::new(&p, kind, room, h);
+                            assert!(b.width <= room);
+                            if b.label.is_empty() {
+                                assert!(b.icon_w <= b.width);
+                            } else {
+                                assert!(b.icon_w + 8 + p.label_width(b.label, SMALL, h) <= b.width);
+                            }
+                            if room == 224 {
+                                assert!(!b.label.is_empty())
+                            }
+                        }
+                    }
+                }
+            }
+            crate::visual_system::set_text_scale(original);
+            DeleteDC(dc);
+        }
     }
 
     #[test]

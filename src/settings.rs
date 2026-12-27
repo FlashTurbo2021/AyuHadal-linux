@@ -2,6 +2,10 @@
 use super::*;
 use crate::profiles::{Profile, Settings};
 mod layout;
+mod sections;
+mod navigation;
+mod search;
+pub(crate) use search::SettingQuery;
 mod palettes;
 mod wallpapers;
 mod chat;
@@ -16,21 +20,33 @@ pub(crate) unsafe fn test_window_snapshot(h: HWND, name: &str) {
 #[cfg(test)]
 mod tests;
 use layout::{area, Layout, START};
-const SECTIONS: [(&str, &str); 6] = [
-    ("\u{e77b}", "Аккаунты"),
-    ("\u{e790}", "Оформление"),
-    ("\u{e896}", "Данные и чтение"),
-    ("\u{ea80}", "Астра и MCP"),
-    ("\u{e946}", "О приложении"),
-    ("\u{ea8f}", "Уведомления"),
-];
-pub const ACCOUNTS: usize = 1;
-pub const LOOK: usize = 2;
-pub const ASTRA: usize = 4;
-pub const NOTICES: usize = 6;
-// Stable tab IDs preserve shortcuts, settings search and saved selection.
-// Visual order follows how frequently a person needs the controls.
-const SECTION_ORDER:[usize;6]=[ACCOUNTS,NOTICES,LOOK,3,ASTRA,5];
+pub const ACCOUNTS:usize=1;
+pub const LOOK:usize=2;
+const MESSAGES:usize=3;
+pub const ASTRA:usize=4;
+const ABOUT:usize=5;
+pub const NOTICES:usize=6;
+const PRIVACY:usize=7;
+const STORAGE:usize=8;
+// 9 is the settings back button. Existing section IDs are also used by
+// keyboard shortcuts and by search links in the main command palette.
+const SYSTEM:usize=10;
+const RECORD_DEVICES:usize=785;
+pub(crate) const SECTION_ORDER:[usize;9]=[ACCOUNTS,MESSAGES,NOTICES,LOOK,PRIVACY,STORAGE,SYSTEM,ASTRA,ABOUT];
+pub(crate) fn section(id:usize)->(&'static str,&'static str){
+    match id{
+        ACCOUNTS=>("\u{e77b}","Аккаунты"),
+        MESSAGES=>("\u{e8bd}","Сообщения"),
+        NOTICES=>("\u{ea8f}","Уведомления"),
+        LOOK=>("\u{e790}","Оформление"),
+        PRIVACY=>("\u{e72e}","Приватность"),
+        STORAGE=>("\u{e896}","Данные и память"),
+        SYSTEM=>("\u{e7f4}","Система"),
+        ASTRA=>("\u{ea80}","Астра и MCP"),
+        ABOUT=>("\u{e946}","О приложении"),
+        _=>("",""),
+    }
+}
 fn adjacent_section(tab:usize,delta:i32)->usize{let i=SECTION_ORDER.iter().position(|v|*v==tab).unwrap_or(0)as i32;SECTION_ORDER[(i+delta).rem_euclid(SECTION_ORDER.len()as i32)as usize]}
 #[derive(Default)]
 pub struct Panel {
@@ -83,46 +99,6 @@ fn settings_thumb(g:Geo,max:i32,offset:i32)->(i32,i32){
 fn settings_drag_offset(g:Geo,max:i32,y:i32,grab:i32)->i32{let (_,size)=settings_thumb(g,max,0);let travel=(g.h-START-10-size).max(0);if travel==0{return 0}
     let pos=(y-grab-START).clamp(0,travel);((i64::from(pos)*i64::from(max)+i64::from(travel)/2)/i64::from(travel))as i32
 }
-fn grouped(tab:usize,mut rows:Vec<Item>)->Vec<Item>{
-    let groups:&[(&str,&[usize])]=match tab{
-        3=>&[
-            ("Ввод и сообщения",&[405,410,455,780]),
-            ("Открытый чат",&[810,811,812,813,814,815,816,817]),
-            ("Окно и запуск",&[468,469,416,417]),
-            ("Медиа и память",&[401,402,448,435,414,403]),
-            ("Приватность и доступ",&[404,407,408,409,415,465]),
-            ("Вкладки и отправка",&[424,781,783]),
-            ("Хранилище и передачи",&[450,451,452,454,782]),
-            ("Персонализация",&[460,456,457]),
-        ],
-        NOTICES=>&[
-            ("Баннеры и звук",&[466,406,476,459,418]),
-            ("Время и исключения",&[419,420,422,467]),
-            ("Windows и фоновый режим",&[470,471,475,421]),
-            ("Проверка и диагностика",&[473,472,474]),
-        ],
-        5=>&[
-            ("Обновление",&[506]),
-            ("Диагностика",&[508,510,511]),
-            ("Сведения и управление",&[507,509,504,505]),
-        ],
-        _=>return rows,
-    };
-    let mut out=vec![];if tab==5{if let Some(i)=rows.iter().position(|r|r.id==0){out.push(rows.remove(i));}}
-    for (title,ids) in groups{let mut items=vec![];for id in *ids{if let Some(i)=rows.iter().position(|r|r.id==*id){items.push(rows.remove(i));}}
-        if !items.is_empty(){
-            let mut heading=row(0,"",title,"");
-            if matches!(items[0].id,810..=817)&&!items[0].detail.is_empty(){
-                heading.label.push_str(" · ");
-                heading.label.push_str(&items[0].detail);
-            }
-            heading.section=true;
-            out.push(heading);
-            out.extend(items);
-        }
-    }
-    out.extend(rows);out
-}
 impl Panel {
     pub fn open(&self) -> bool {
         self.tab.get() != 0
@@ -130,7 +106,7 @@ impl Panel {
     pub fn hot(&self) -> usize {
         self.hot.get()
     }
-    pub fn last_tab(&self)->usize{let tab=self.last_tab.get();if (1..=SECTIONS.len()).contains(&tab){tab}else{LOOK}}
+    pub fn last_tab(&self)->usize{let tab=self.last_tab.get();if SECTION_ORDER.contains(&tab){tab}else{LOOK}}
     pub fn reset(&self) {
         unsafe{self.detail_tip.borrow_mut().hide();}
         let tab=self.tab.get();if tab!=0{self.last_tab.set(tab);self.offsets.borrow_mut().insert(tab,self.offset.get());}
@@ -143,305 +119,10 @@ impl Panel {
     }
 }
 impl App {
-    fn settings_rows_for(&self,tab:usize) -> Vec<Item> {
-        let mut rows = Vec::new();
-        let m = self.model.borrow();
-        match tab {
-            ACCOUNTS => {
-                let active = self.profile();
-                let mut header=row(0,"","Профили на этом устройстве","");
-                header.section=true;
-                rows.push(header);
-                let background=if m.stream {Vec::new()}else{self.background_rows()};
-                for (i, account) in self.panel.list.borrow().iter().enumerate() {
-                    let current = active.as_ref() == Some(account);
-                    let tag = if account.bot {
-                        "Бот"
-                    } else {
-                        "Личный аккаунт"
-                    };
-                    let detail = if current {
-                        format!("{tag} · {}",if m.ready&&m.connected{"Активен"}else if m.ready{"Активный профиль, без сети"}else{"Подключение"})
-                    } else {
-                        background.iter().find(|(p,_)|p==account).map(|(_,status)|status.clone()).unwrap_or_else(||format!("{tag} · Не подключён"))
-                    };
-                    let name=if m.stream {format!("Профиль {}",i+1)}else{account.name.clone()};
-                    rows.push(row(
-                        1000 + i,
-                        if current { "\u{e73e}" } else { "\u{e77b}" },
-                        &name,
-                        &detail,
-                    ));
-                }
-                if m.ready&&!m.bot&&!m.stream{rows.push(row(120,"\u{e717}","Журнал звонков","Голосовые и видеозвонки Telegram"));}
-                if m.ready&&!m.bot&&!m.stream {rows.push(row(109,"\u{e77b}","Профиль Telegram","Имя, фото, описание и приватность"));}
-                if active.is_some()&&!m.stream {rows.push(row(110,"\u{e968}","Прокси Telegram",self.account_ui.connection()));}
-                if m.ready&&!m.bot&&!m.stream {rows.push(row(111,"\u{e770}","Активные устройства","Просмотр и завершение отдельных сеансов"));}
-                if m.ready&&!m.bot&&!m.stream {rows.push(row(116,"\u{e720}","Устройства звонков","Микрофон, динамики, камера и локальная проверка"));}
-                if m.ready&&!m.bot&&!m.stream {rows.push(row(114,"\u{e72e}","Двухэтапная защита","Пароль, резервная почта и восстановление"));rows.push(row(115,"\u{e72e}","Секретные чаты","Локальные зашифрованные диалоги TDLib"));}
-                if m.ready&&!m.bot&&!m.stream {rows.push(row(113,"\u{e713}","Настройки Telegram","Уведомления, приватность, таймеры автоудаления"));}
-                rows.push(row(
-                    101,
-                    "\u{e710}",
-                    "Добавить аккаунт",
-                    "Телефон, QR-код или настройка прокси",
-                ));
-                rows.push(row(
-                    102,
-                    "\u{e99a}",
-                    "Подключить бота",
-                    "Вход по токену от @BotFather",
-                ));
-                if active.is_some() || m.demo {
-                    rows.push(row(
-                        107,
-                        "\u{e8a7}",
-                        "Выбор другого профиля",
-                        "Вернуться ко входу и сохранить сеанс",
-                    ));
-                }
-                if m.ready && m.bot && !m.stream {
-                    rows.push(row(119,"","Данные бота","Имя, идентификатор, описание и опубликованные команды"));
-                }
-                if m.ready {
-                    rows.push(row(
-                        108,
-                        "\u{e8bb}",
-                        "Выйти из аккаунта",
-                        "Завершить текущий сеанс на этом устройстве",
-                    ));
-                }
-            }
-            LOOK => {
-                let s=self.preferences.get();
-                wallpapers::rows(&mut rows,s);
-                rows.push(row(430,"\u{e790}","Тема приложения",&appearance::label(430,appearance::value(s,430))));
-                palettes::rows(&mut rows, s);
-                let mut motion=row(303,"\u{e768}","Анимация интерфейса",appearance::motion_detail(s));
-                motion.checked=Some(s.motion);
-                rows.push(motion);
-                for (id,icon,label) in [
-                    (432,"\u{e8e9}","Размер текста"),
-                    (434,"\u{e945}","Расход ресурсов"),
-                ] {
-                    rows.push(row(id,icon,label,&appearance::label(id,appearance::value(s,id))));
-                }
-                rows.push(row(784,"\u{e713}","Профили спокойной работы","Готовые настройки для работы, игр и трансляций"));
-                let mut transfer=row(0,"","Перенос настроек","");
-                transfer.section=true;
-                rows.push(transfer);
-                rows.push(row(456,"","Экспорт интерфейса","Обои, палитра и сочетания клавиш в JSON"));
-                rows.push(row(457,"\u{e896}","Импорт интерфейса","Предпросмотр и выбор настроек из файла"));
-                let mut position=row(0,"","Расположение","");
-                position.section=true;
-                rows.push(position);
-                for (id,icon,label) in [
-                    (433,"\u{e8a4}","Ширина списка чатов"),
-                    (436,"\u{e8e3}","Расположение чатов"),
-                    (431,"\u{e8fd}","Ширина постов"),
-                ] {
-                    rows.push(row(id,icon,label,&appearance::label(id,appearance::value(s,id))));
-                }
-            }
-            3 => {
-                let s = self.preferences.get();
-                let mut avatars = row(
-                    401,
-                    "\u{e77b}",
-                    "Аватарки",
-                    "Показывать фотографии чатов в списке и заголовке",
-                );
-                avatars.checked = Some(s.avatars);
-                let mut previews = row(
-                    402,
-                    "\u{eb9f}",
-                    "Миниатюры вложений",
-                    "Загружать превью видимых фото и файлов",
-                );
-                previews.checked = Some(s.thumbnails);
-                use crate::hotkey_data::{Action,DEFAULT};
-                let enter_detail=if s.hotkeys.0[Action::Send as usize]!=DEFAULT {
-                    if s.hotkeys.chord(Action::Send,s.ctrl_enter)==0 {
-                        "Отправка с клавиатуры отключена в разделе «Настроить сочетания»".into()
-                    } else {
-                        format!("Личное сочетание {} имеет приоритет над этим правилом",self.shortcut_label(Action::Send))
-                    }
-                }else if s.ctrl_enter{
-                    "Enter переносит строку. Ctrl+Enter отправляет сообщение".into()
-                }else if s.hotkeys.chord(Action::Newline,s.ctrl_enter)==0{
-                    "Enter отправляет сообщение. Сочетание для переноса строки отключено".into()
-                }else{
-                    format!("Enter отправляет сообщение. {} переносит строку",self.shortcut_label(Action::Newline))
-                };
-                let mut enter = row(
-                    405,
-                    "\u{e72a}",
-                    "Отправлять по Ctrl+Enter",
-                    &enter_detail,
-                );
-                enter.checked = Some(s.ctrl_enter);
-                rows.extend([avatars, previews, enter]);
-                let mut emoji_sound=row(448,"","Звуки анимированных эмодзи","Только после нажатия на эмодзи, если включена анимация");emoji_sound.checked=Some(s.emoji_sound);rows.push(emoji_sound);
-                let mut density=row(460,"\u{e8fd}","Компактный вид","Уменьшить отступы между чатами и сообщениями, сохранив размер текста");density.checked=Some(s.compact_density);rows.push(density);
-                rows.push(row(455,"","Настроить сочетания","Горячие клавиши и проверка конфликтов"));
-                let mut mouse_reply=row(780,"","Быстрый ответ мышью","Двойной щелчок по краю — ответ, по тексту — реакция");mouse_reply.checked=Some(s.quick_reply_mouse);rows.push(mouse_reply);
-                rows.push(row(456,"","Экспорт интерфейса","Сохранить оформление и сочетания в JSON без личных данных"));
-                rows.push(row(457,"","Импорт интерфейса","Предпросмотр и выбор применяемых настроек"));
-                rows.extend(self.chat_settings_links(&m));
-                let startup=self.panel.autostart.borrow().clone().unwrap_or_else(||Err("Недоступно".into()));
-                let mut autostart=row(468,"\u{e7e8}","Запускать с Windows",if startup.is_err(){"Запись автозапуска недоступна или принадлежит другой копии"}else{"Открывать Hadal при входе, если Windows разрешает автозагрузку"});
-                autostart.checked=startup.as_ref().ok().map(|m|*m!=crate::autostart::Mode::Off);rows.push(autostart);
-                if let Ok(mode)=startup{if mode!=crate::autostart::Mode::Off{let mut tray_start=row(469,"\u{e921}","Начинать свёрнутым","При запуске показывать только значок в трее");tray_start.checked=Some(mode==crate::autostart::Mode::Tray);rows.push(tray_start);}}
-                let mut minimize=row(416,"\u{e921}","Сворачивать в трей","По кнопке «Свернуть» скрывать окно и оставаться на связи");minimize.checked=Some(s.minimize_to_tray);rows.push(minimize);
-                let mut close=row(417,"\u{e8bb}","Закрывать в трей","Чтобы завершить Hadal, выбери «Выход» в меню значка");close.checked=Some(s.close_to_tray);rows.push(close);
-                rows.extend([row(450,"","Локальные сообщения","Сохранённые сообщения и черновики доступны для чтения"),row(451,"","Папки сохранения","Предлагать папку по типу файла или чату"),row(452,"","Локальная статистика","Свои отправки, загрузки и кэш")]);
-                rows.push(row(454,"","Менеджер передач","Загрузки, сохранение, поиск и история текущего профиля"));
-                rows.push(row(414,"\u{e896}","Локальная автозагрузка",&self.autoload_label()));
-                let mut pause=row(435,"","Пауза для медиа","Приостановить автозагрузку, анимацию и показ миниатюр");pause.checked=Some(s.build_quiet);rows.push(pause);
-                rows.push(row(782,"","Локальная резервная копия","Заметки, безопасные черновики и вкладки · шифрование паролем"));
-                if m.ready&&!m.bot&&!m.stream{rows.push(row(781,"","Наборы рабочего пространства","Сохранить или вернуть вкладки и позицию проекта"));rows.push(row(783,"","Очередь офлайн-отправок","Проверить и явно отправить сохранённые задания"));}
-                if self.live_location_active(){rows.push(row(415,"\u{e707}","Остановить живую геопозицию",&if m.stream{"Трансляция активна".into()}else{self.live_location_label()}));}
-                if m.ready {
-                    let r = self.resume.borrow();
-                    let mut hide = row(
-                        407,
-                        "\u{e72e}",
-                        "Скрыть список и уведомления",
-                        "При трансляции открытая переписка и поле ввода остаются видны",
-                    );
-                    hide.checked = Some(r.notices.stream);
-                    rows.push(hide);
-                    if !m.bot{rows.push(row(424,"","Вкладки чатов","Найти чат или тему и открыть во вкладке"));}
-                    if !m.bot{rows.push(row(465,"","Уведомления","Настроить звук, расписание и исключения"));}
-                }
-                if m.ready && !m.bot {
-                    let mut sync=row(410,"\u{e895}","Синхронизация черновиков","Передавать в Telegram только текст с форматированием");
-                    sync.checked=Some(self.resume.borrow().draft_sync.enabled);rows.push(sync);
-                    let mut ghost = row(
-                        404,
-                        "\u{e72e}",
-                        "Невидимка",
-                        "Не отправлять отметки о прочтении чатов. Просмотр истории может быть виден её автору. Исключения для чатов доступны в их меню",
-                    );
-                    ghost.checked = Some(self.resume.borrow().ghost);
-                    rows.push(ghost);
-                }
-                let mut lock=row(408,"\u{e72e}","Локальный PIN",
-                    if self.privacy.auto(){"Блокировать при запуске и Win+L"}else{"Блокировать при запуске и вручную"});
-                lock.checked=Some(self.privacy.enabled());rows.push(lock);
-                if self.privacy.enabled(){rows.push(row(409,"\u{e72e}","Заблокировать Hadal",&format!("{} · скрыть переписку и уведомления",self.shortcut_label(crate::hotkey_data::Action::Lock))));}
-                rows.push(row(
-                    403,
-                    "\u{e74d}",
-                    "Освободить память",
-                    "Убрать декодированные картинки из оперативной памяти",
-                ));
-            }
-            NOTICES=>{
-                if !m.ready {
-                    rows.push(row(501,"\u{e77b}","Подключить личный аккаунт","Уведомления настраиваются отдельно для каждого профиля"));
-                }else if m.bot {
-                    rows.push(row(501,"\u{e77b}","Перейти в личный аккаунт","Уведомления Hadal недоступны для профиля бота"));
-                }else if self.resume.borrow().load_failed {
-                    rows.push(row(477,"\u{e72c}","Повторить загрузку настроек","Не удалось прочитать локальные данные. Аккаунт останется открытым"));
-                }else if !self.resume.borrow().loaded {
-                    rows.push(row(0,"\u{e823}","Загружаем настройки уведомлений","Читаем локальные данные этого аккаунта"));
-                }else{
-                    let r=self.resume.borrow();
-                    rows.push(row(466,"\u{e946}","Состояние и диагностика",&self.notice_settings_status(&m,&r.notices)));
-                    let mut diag=row(472,"\u{e946}","Собирать диагностику","Только обезличенные счётчики и последние 128 причин в памяти");diag.checked=Some(r.notices.diagnostic);rows.push(diag);
-                    rows.push(row(473,"\u{ea8f}","Проверить уведомления","Показать пример на этом устройстве без отправки в Telegram"));
-                    if r.notices.diagnostic{rows.push(row(474,"\u{e8c8}","Экспортировать диагностику","Обезличенный JSON в буфер обмена"));}
-    let mut banners = row(
-        406,
-        "\u{ea8f}",
-        "Разрешить баннеры",
-        "Левая кнопка открывает чат, правая закрывает баннер",
-    );
-    banners.checked = Some(r.notices.enabled);
-    rows.push(banners);
-    rows.push(row(476,"\u{e823}","Время показа уведомлений",&format!("{} · скрывать при открытии Hadal или нажатии",r.notices.popup_time.display())));
-                    let mut system=row(470,"\u{ea8f}","Центр уведомлений Windows","Сохранять уведомления в Windows. Баннеры показывает Hadal");
-                    system.checked=Some(r.notices.system);rows.push(system);
-                    let mut reply=row(471,"\u{e72a}","Быстрый ответ из уведомления","Запрашивать подтверждение перед отправкой, не открывая чат");
-                    reply.checked=Some(r.notices.quick_reply);rows.push(reply);
-                    let mut background=row(475,"\u{e77b}","Уведомления этого аккаунта в фоне","Отдельное разрешение · до двух дополнительных сеансов · без текста сообщений");background.checked=Some(self.background.borrow().opted);rows.push(background);
-    let mut signal=row(459,"\u{e767}","Звук новых уведомлений","Если Telegram и Windows разрешают звук");signal.checked=Some(r.notices.signal);rows.push(signal);
-    let mut content=row(418,"\u{e8bd}","Содержание уведомлений","Имена и текст с разрешения Telegram. Защищённые данные скрыты");content.checked=Some(r.notices.content);rows.push(content);
-    let quiet=r.notices.quiet.map(|q|format!("{} · время Windows",q.display())).unwrap_or_else(||"Выключены · настроить расписание".into());rows.push(row(419,"\u{e823}","Тихие часы",&quiet));
-    let mut selected=row(420,"\u{e8b5}","Только выбранные чаты","Если список пуст, баннеры и группы событий отключены");selected.checked=Some(r.notices.only_selected);rows.push(selected);
-    rows.push(row(422,"\u{e8a7}","Выбранные чаты",&format!("Выбрано {} · поиск по всем папкам",r.notices.count())));
-    let mut grouped=row(421,"\u{e8bd}","Группы уведомлений в трее","Приглушённый индикатор событий отдельно от общего счётчика непрочитанных");grouped.checked=Some(r.notices.grouped_tray);rows.push(grouped);
-                    rows.push(row(467,"\u{e713}","Правила Telegram","Звуки, заглушённые чаты, исключения и категории"));
-                }
-            }
-            ASTRA => self.astra_settings_rows(&m,&mut rows),
-            5 => {
-                rows.push(row(
-                    0,
-                    "\u{e946}",
-                    concat!("Hadal ", env!("CARGO_PKG_VERSION")),
-                    concat!("Сборка ", env!("HADAL_BUILD"), "  ·  Windows x64"),
-                ));
-                rows.push(row(507,"\u{e8c8}","Скопировать версию",env!("HADAL_BUILD")));
-                rows.push(row(509,"\u{e8c8}","Лицензии и исходники","Скопировать полный комплект уведомлений этой сборки"));
-                let profile_status=crate::ui_bench::live_status();
-                rows.push(row(508,"\u{e946}","Профиль производительности (30 с)",if profile_status==1 {
-                    "Идёт сбор показателей"
-                } else {
-                    "Собирать показатели без текста и идентификаторов. Экспорт вручную"
-                }));
-                if profile_status==2 {
-                    rows.push(row(510,"\u{e8b5}","Экспорт профиля в JSON","Только локальная статистика без личных данных"));
-                }
-                if crate::startup_timing::available() {
-                    rows.push(row(511,"\u{e946}","Экспорт замеров запуска","Длительность каждого этапа запуска на этом устройстве"));
-                }
-                let (label,detail)=self.update_setting();
-                rows.push(row(506,"\u{e896}",&label,&detail));
-                rows.push(row(
-                    0,
-                    "\u{e8f2}",
-                    "О клиенте",
-                    "Неофициальный клиент Telegram · TDLib 1.8.72",
-                ));
-                rows.push(row(
-                    504,
-                    "\u{e7f4}",
-                    "Деморежим",
-                    "Открыть примеры чатов без подключения к Telegram",
-                ));
-                rows.push(row(
-                    505,
-                    "\u{e765}",
-                    "Справка по клавишам",
-                    "Действующие горячие клавиши для чатов, файлов и настроек",
-                ));
-            }
-            _ => {}
-        }
-        grouped(tab,rows)
-    }
-    pub(crate) fn settings_search_entries(&self)->Vec<(usize,usize,String,String)>{
-        let mut out=vec![];
-        for tab in SECTION_ORDER{
-            let section=SECTIONS[tab-1].1;
-            let mut rows=self.settings_rows_for(tab);
-            if tab==LOOK {
-                for (id,kind,label) in appearance::gallery() {
-                    let detail=if kind==0{"Однотонный фон"}else{"Обои для чатов · статичные или живые"};
-                    rows.push(row(id,"",label,detail));
-                }
-            }
-            for item in rows.into_iter().filter(|r|r.id!=0&&r.id<1000&&!(700..=731).contains(&r.id)&&!(tab==3&&matches!(r.id,456|457))){
-                out.push((tab,item.id,item.label,format!("Настройки · {section} · {}",item.detail)));
-            }
-        }
-        out
-    }
     pub(crate) unsafe fn settings_jump(&self,tab:usize,id:usize){
         self.show_settings(tab);
         if self.panel.tab.get()!=tab{return}
+        if id==tab{self.settings_endpoint(false);return}
         let wallpaper=if tab==LOOK{appearance::wallpaper(id)}else{None};
         let id=if wallpaper.is_some(){appearance::GALLERY}else{id};
         let page=self.settings_layout(true);
@@ -459,6 +140,7 @@ impl App {
             drop(page);
             self.redraw();
             if let Some(kind)=wallpaper{self.pick_wallpaper(kind);}
+            if self.panel.tab.get()==tab&&!self.locked.get(){accessibility::focus_setting(self,id);}
         }
     }
     pub unsafe fn panel_next(&self, n: i32) {
@@ -466,7 +148,7 @@ impl App {
     }
     pub unsafe fn show_settings(&self, tab: usize) {
         self.settings_tip_hide();
-        if self.busy.get() || !(1..=SECTIONS.len()).contains(&tab) {
+        if self.busy.get() || !SECTION_ORDER.contains(&tab) {
             return;
         }
         if tab == ACCOUNTS {
@@ -480,7 +162,7 @@ impl App {
                 }
             }
         }
-        if tab==3{self.panel.autostart.replace(Some(std::env::current_exe().map_err(|e|e.to_string()).and_then(|p|crate::autostart::mode(&p))));}
+        if tab==SYSTEM{self.panel.autostart.replace(Some(std::env::current_exe().map_err(|e|e.to_string()).and_then(|p|crate::autostart::mode(&p))));}
         if self.contact_is_open(){self.contact_close();}
         self.picker_close();
         let previous=self.panel.tab.get();if previous!=0{self.panel.offsets.borrow_mut().insert(previous,self.panel.offset.get());}
@@ -533,6 +215,7 @@ impl App {
         let step=(self.geo.get().h-START-30).max(56);
         let next=self.panel.offset.get()as i32-delta.signum()*step;
         self.settings_scroll_to(next.clamp(0,self.settings_scroll_max())as usize);
+        self.focus_visible_setting(delta>0);
     }
     pub(crate) fn settings_scroll_hit(&self,x:i32,y:i32)->bool{
         if !self.panel.open(){return false}
@@ -560,7 +243,8 @@ impl App {
         if let Some((_,[x,y,w,h]))=layout::header(g,self.call_control_visible()).find(|(target,_)|*target==id) {
             let text=match id {
                 layout::PICK_SECTION=>"Все разделы настроек",
-                777 if w==44=>"Поиск настроек",
+                777 if !self.settings_find_available()=>"Поиск по всем настройкам",
+                777 if w<184=>"Поиск по всем настройкам · Ctrl+F",
                 9 if area(g).0==0=>"Закрыть настройки",
                 _=>return,
             };
@@ -626,7 +310,8 @@ impl App {
         if self.locked.get()||self.busy.get(){return}
         if !self.settings_privacy_permits(id){return}
         match id {
-            1..=6 => self.show_settings(id),
+            id if SECTION_ORDER.contains(&id)=>self.show_settings(id),
+            RECORD_DEVICES=>self.record_devices_open(),
             465 => self.show_settings(NOTICES),
             777=> self.settings_palette(),
             layout::PICK_SECTION=>self.settings_section_menu(),
@@ -782,16 +467,17 @@ impl App {
         for (id,rect) in layout::header(g,self.call_control_visible()) {
             let label=match id {
                 9=>"Закрыть настройки".into(),
-                777=>"Поиск настроек".into(),
-                layout::PICK_SECTION=>format!("Все разделы настроек · {}",SECTIONS[tab-1].1),
-                _=>SECTIONS[id-1].1.into(),
+                777 if self.settings_find_available()=>"Поиск по всем настройкам · Ctrl+F".into(),
+                777=>"Поиск по всем настройкам".into(),
+                layout::PICK_SECTION=>format!("Все разделы настроек · {}",section(tab).1),
+                _=>section(id).1.into(),
             };
             out.push((id,label,rect,tab==id));
         }
         let page=self.settings_layout(true);
         for (item,rect) in page.visible(g,page.offset(self)) {
             let selected=item.checked.unwrap_or(false);
-            let mut label=format!("{} · {}",item.label,item.detail);
+            let mut label=if item.detail.is_empty(){item.label.clone()}else{format!("{} · {}",item.label,item.detail)};
             if let Some(on)=item.checked {label.push_str(if on {" · включено"} else {" · выключено"});}
             out.push((item.id,label,rect,selected));
         }
@@ -813,7 +499,7 @@ impl App {
     }
     unsafe fn settings_section_menu(&self) {
         let options=SECTION_ORDER.into_iter().map(|id|popup::EditorRow{
-            id,label:SECTIONS[id-1].1.into(),enabled:true,checked:id==self.panel.tab.get()
+            id,label:section(id).1.into(),enabled:true,checked:id==self.panel.tab.get()
         }).collect();
         let choice=self.settings_choice(layout::PICK_SECTION,options);
         if choice!=0&&choice!=self.panel.tab.get(){self.show_settings(choice);}

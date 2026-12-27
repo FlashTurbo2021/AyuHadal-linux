@@ -415,7 +415,7 @@ impl App {
             let mut m = self.model.borrow_mut();
             m.ready = true;
             m.me = me;
-            if v["is_premium"]==true {m.premium_users.insert(me);}else if v["is_premium"]==false{m.premium_users.remove(&me);}
+            m.observe_user_identity(v);
             m.status = format!(
                 "{} · {}",
                 if p.bot { "Бот" } else { "В сети" },

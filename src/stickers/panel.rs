@@ -13,6 +13,7 @@ pub(super) struct Panel {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    pub bar: i32,
 }
 
 impl Panel {
@@ -21,10 +22,35 @@ impl Panel {
         let w = (right - left - 20).max(240).min(if expanded { 560 } else { 348 });
         let bottom = g.h - BOTTOM - g.extra - 7;
         let h = (bottom - HEAD - 4).max(layout::HEADER + layout::BAR + 32).min(if expanded { 800 } else { 478 });
-        Self { x: (right - w - 12).max(g.side), y: (bottom - h).max(0), w, h }
+        Self { x: (right - w - 12).max(g.side), y: (bottom - h).max(0), w, h, bar: layout::BAR }
+    }
+    pub fn message(g: Geo, anchor: Option<(i32, i32)>, compact: Option<usize>) -> Self {
+        let left = (g.side + 8).min((g.w - 248).max(8));
+        let right = (g.w - 8).max(left + 1);
+        let w = (right - left).min(348);
+        let bottom = (g.h - BOTTOM - g.extra - 7).max(layout::HEADER + layout::BAR + 36);
+        let top = (HEAD + 6).min((bottom - layout::HEADER - layout::BAR - 36).max(0));
+        let bar = if compact.is_some() { 10 } else { layout::BAR };
+        let rows = compact.map(|count| count.div_ceil(((w - 24) / 36).max(1) as usize));
+        let desired = match rows {
+            Some(0) => 144,
+            Some(rows) => rows as i32 * 36 + 6,
+            None => 292,
+        };
+        let h = (layout::HEADER + bar + desired).min(bottom - top);
+        let (ax, ay) = anchor.unwrap_or((right - w / 2, bottom + 8));
+        let x = (ax - w / 2).clamp(left, right - w);
+        let y = if ay - 8 - h >= top {
+            ay - 8 - h
+        } else if ay + 8 + h <= bottom {
+            ay + 8
+        } else {
+            ay - h / 2
+        };
+        Self { x, y: y.clamp(top, bottom - h), w, h, bar }
     }
     pub fn footer(self) -> i32 {
-        self.h - layout::BAR
+        self.h - self.bar
     }
     pub fn view(self) -> i32 {
         self.footer() - layout::HEADER
@@ -77,6 +103,9 @@ impl Panel {
     }
     pub fn expand(self) -> [i32; 4] {
         [self.x + self.w - 39, self.y + 4, 32, 32]
+    }
+    pub fn stars(self) -> [i32; 4] {
+        [self.x + self.w - 128, self.y + 5, 84, 31]
     }
     pub fn search(self) -> [i32; 4] {
         [self.x + 10, self.y + SEARCH_TOP, self.w - 20, SEARCH_HEIGHT]
@@ -142,10 +171,22 @@ impl Panel {
 }
 
 impl State {
+    pub(super) fn panel(&self, g: Geo) -> Panel {
+        if let Some(r) = self.reaction.as_ref() {
+            Panel::message(g, r.anchor, r.compact())
+        } else {
+            Panel::new(g, self.expanded)
+        }
+    }
     pub(super) fn strip(&self, panel: Panel) -> Vec<([i32; 4], Strip, &'static str)> {
+        if panel.bar < layout::BAR {
+            return Vec::new();
+        }
         let mut buttons = Vec::with_capacity(16);
         let mut push = |choice: Strip, label: &'static str| buttons.push(([0; 4], choice, label));
-        if self.tab == Tab::Emoji && self.source == Source::Recent {
+        if let Some(r) = self.reaction.as_ref() {
+            r.strip(self, &mut push);
+        } else if self.tab == Tab::Emoji && self.source == Source::Recent {
             if !self.recent_list.is_empty() {
                 push(Strip::Jump(Section::Recent), "\u{e823}");
             }
@@ -205,6 +246,8 @@ impl State {
 
     pub(super) fn strip_name(&self, choice: Strip) -> &str {
         match choice {
+            Strip::Jump(Section::ReactionOther) => "Другие эмодзи",
+            Strip::Recent if self.reaction.is_some() => "Назад к списку",
             Strip::Jump(Section::Recent) => "Недавние",
             Strip::Jump(Section::Category(i)) => CATEGORY_NAMES[i],
             Strip::Jump(_) => "Мои наборы",
@@ -271,7 +314,7 @@ impl App {
             return false;
         }
         let g = self.geo.get();
-        Panel::new(g, self.stickers.borrow().expanded).covers(g, area)
+        self.stickers.borrow().panel(g).covers(g, area)
     }
 
     pub(crate) unsafe fn print_picker_input(&self, dc: HDC) {
@@ -286,7 +329,7 @@ impl App {
             return;
         }
         let g = self.geo.get();
-        let r = Panel::new(g, self.stickers.borrow().expanded).input(g);
+        let r = self.stickers.borrow().panel(g).input(g);
         let save = SaveDC(dc);
         if save != 0 {
             IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
@@ -307,7 +350,7 @@ impl App {
         if !s.open {
             return;
         }
-        let p = Panel::new(self.geo.get(), s.expanded);
+        let p = s.panel(self.geo.get());
         drop(s);
         self.picker_dirty([p.x + 6, p.y + 6, p.w - 12, p.h - 12]);
     }
@@ -331,6 +374,9 @@ impl App {
         }
         s.restore_scroll = None;
         s.wheel_remainder = 0;
+        if let Some(r) = &mut s.reaction {
+            r.focus = None;
+        }
         let changed = s.scroll != old || s.hover.is_some();
         s.hover = None;
         drop(s);
@@ -358,7 +404,7 @@ impl App {
             return false;
         }
         let mut s = self.stickers.borrow_mut();
-        let panel = Panel::new(self.geo.get(), s.expanded);
+        let panel = s.panel(self.geo.get());
         if !panel.hit(x, y) {
             return false;
         }
@@ -366,6 +412,9 @@ impl App {
         let changed = delta != 0 && s.move_by(panel, delta);
         if changed {
             s.hover = Some((x, y));
+            if let Some(r) = &mut s.reaction {
+                r.focus = None;
+            }
         }
         drop(s);
         if changed {
@@ -379,7 +428,7 @@ impl App {
             return false;
         }
         let mut s = self.stickers.borrow_mut();
-        let panel = Panel::new(self.geo.get(), s.expanded);
+        let panel = s.panel(self.geo.get());
         let row = match s.tab {
             Tab::Emoji if !s.source.catalog() => panel.emoji_grid().cell_h,
             Tab::Gif => panel.gif_grid().cell_h,
@@ -400,7 +449,7 @@ impl App {
         if !self.picker_open() {
             return false;
         }
-        let panel = Panel::new(self.geo.get(), self.stickers.borrow().expanded);
+        let panel = self.stickers.borrow().panel(self.geo.get());
         if self.stickers.borrow().drag_offset.is_some() {
             self.picker_scrollbar(panel, y, false);
             return true;
@@ -414,6 +463,7 @@ impl App {
         s.hover = next;
         let points = [old, next];
         let at_grid = points.iter().flatten().any(|&(x, y)| contains(panel.content_rect(), x, y));
+        let keyboard = at_grid && s.reaction.as_mut().is_some_and(|r| r.focus.take().is_some());
         let at_bar = points.iter().flatten().any(|&(_, y)| y >= panel.y + panel.footer());
         let grid = at_grid.then(|| s.sections(panel).0);
         let strip = at_bar.then(|| s.strip(panel));
@@ -430,7 +480,9 @@ impl App {
         let current = hovered(next);
         let header_hint = |point: Option<(i32, i32)>| {
             let (x, y) = point?;
-            if contains(panel.expand(), x, y) {
+            if s.reaction.is_some() && contains(panel.expand(), x, y) {
+                Some("Закрыть")
+            } else if contains(panel.expand(), x, y) {
                 Some(if s.expanded { "Свернуть панель" } else { "Развернуть панель" })
             } else if contains(panel.clear(), x, y) && !s.query.is_empty() {
                 Some("Очистить поиск")
@@ -444,11 +496,18 @@ impl App {
             }
         };
         let hint = header_hint(next);
-        if prev == current && header_hint(old) == hint {
+        if !keyboard && prev == current && header_hint(old) == hint {
             return next.is_some();
         }
-        let tip = current.and_then(|(_, c)| c).map(|c| s.strip_name(c)).or(hint).map(str::to_owned);
+        let tip = current.and_then(|(_, c)| c).map(|c| s.strip_name(c)).or(hint).map(str::to_owned).or_else(|| {
+            s.reaction.as_ref()?;
+            let (kind, i, _) = panel.target(grid.as_ref()?, s.scroll, x, y)?;
+            s.reaction_name(kind, i)
+        });
         drop(s);
+        if keyboard {
+            self.picker_redraw(panel);
+        }
         if let Some(label) = tip {
             self.picker_tip_at(&label, x, y);
         } else {

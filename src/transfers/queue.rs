@@ -54,11 +54,12 @@ impl App {
 
     pub(super) unsafe fn offer_queue(&self, file: i64, task: Waiting) -> bool {
         let Some(scope) = self.transfers_scope() else {
-            self.alert("Дождись завершения текущих загрузок.");
+            if task.goal != Goal::Listen { self.alert("Дождись завершения текущих загрузок."); }
             return false;
         };
         let len = self.files.borrow().backlog.len();
         if len >= LIMIT || task.meta.is_none() || !self.file_tools_allowed(task.chat) {
+            if task.goal == Goal::Listen { return false; }
             self.alert(if len >= LIMIT {
                 "Очередь заполнена. Освободи место в «Передачах»."
             } else {
@@ -68,7 +69,7 @@ impl App {
         }
         let revision = self.transfer_revision(task.chat, task.id);
         let label = crate::transfer_data::purpose(task.goal.key());
-        if !self.approve("Все 16 загрузок заняты",
+        if task.goal != Goal::Listen && !self.approve("Все 16 загрузок заняты",
             &format!("{label} · очередь №{}. Перед началом проверим доступ заново. Отменить можно в «Передачах».", len + 1),
             "В очередь")
             || self.transfers_scope().as_ref() != Some(&scope)

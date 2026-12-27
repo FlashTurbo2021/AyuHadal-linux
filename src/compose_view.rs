@@ -144,7 +144,7 @@ impl Submit {
             Self::Send => "Отправить сообщение",
             Self::Offline => "Отправить сообщение. Ожидается сеть",
             Self::Empty => "Отправить сообщение. Введи текст или добавь вложение",
-            Self::Voice => "Записать голосовое сообщение. Сначала подтверди включение микрофона",
+            Self::Voice => "Записать голосовое. Правая кнопка мыши открывает выбор микрофона",
             Self::Denied => "Действие недоступно в этом чате",
             Self::TooLong => "Сократи текст перед сохранением правки",
             Self::Expired => "Время отправки прошло. Выбери другое время",
@@ -176,7 +176,7 @@ impl Submit {
         let input = crate::editor_snapshot::read(a.editor);
         if !caption_input(ui) && input.blank {
             // Typed whitespace, IME pre-edit and an empty edit are still drafts.
-            // Only a deliberate click can open the recorder's consent dialog.
+            // An empty composer alone never starts capture.
             return if input.units == 0
                 && ui.edit.is_none()
                 && !ui.markdown()
