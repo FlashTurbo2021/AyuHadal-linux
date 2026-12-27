@@ -26,7 +26,7 @@ impl App {
     #[cfg(test)]
     pub unsafe fn change_wall(&self) {
         // The animation smoke fixture compares waves, stars and a bare wall.
-        // The static pattern has a separate fixture with a stopped clock.
+        // The static setting is covered separately with a stopped clock.
         let kind = self.model.borrow().wallpaper;
         self.set_wall((kind + 1) % 3);
     }
@@ -39,11 +39,12 @@ impl App {
     }
     pub unsafe fn sync_motion(&self) {
         self.sync_tgs();if self.locked.get()||IsWindowVisible(self.hwnd)==0||IsIconic(self.hwnd)!=0{if let Ok(mut files)=self.files.try_borrow_mut(){files.release_hidden_pixels();}crate::rich_layout::release_raster_surface();}
+        let kind=if self.locked.get(){0}else{self.model.borrow().wallpaper};
+        let prefs=self.preferences.get();
         let active = !self.locked.get() && !self.panel.open() && !self.contact_is_open()
-            && crate::visual_system::motion_enabled(self.preferences.get().effective_motion())
             && self.ui.borrow().zoom.is_none()&&!self.picker_open()&&!self.reading_scene_active()
             && self.model.borrow().selected().is_some()
-            && crate::visual_system::wallpaper_allowed() && wall::animated(self.model.borrow().wallpaper)
+            && appearance::wall_moves(kind,prefs)
             && (self.bench_motion.get()
                 || (self.active.get()
                     && IsWindowVisible(self.hwnd) != 0
@@ -58,7 +59,7 @@ impl App {
                 KillTimer(self.hwnd, WALL_CLOCK);
             }
             self.clock.borrow_mut().last = None;
-            if self.locked.get()||IsWindowVisible(self.hwnd)==0||IsIconic(self.hwnd)!=0||self.model.borrow().wallpaper==0{self.frame.borrow_mut().release();}
+            if self.locked.get()||IsWindowVisible(self.hwnd)==0||IsIconic(self.hwnd)!=0||!appearance::wall_visible(kind,prefs){self.frame.borrow_mut().release();}
         }
     }
     pub unsafe fn step(&self) {
@@ -76,12 +77,13 @@ impl App {
         if dc.is_null() {
             return;
         }
-        let updated = self.frame.borrow_mut().animate_area(
+        let updated = self.frame.borrow_mut().animate_styled(
             dc,
             area,
             self.geo.get().dpi,
             self.model.borrow().wallpaper,
             self.clock.borrow().time,
+            self.preferences.get().personalization(),
         );
         if !updated {
             if bench {

@@ -132,7 +132,7 @@ impl App {
                     a.file.id == p.file
                         && !a.spoiler
                         && if p.goal == Goal::Listen {
-                            a.is_audio()
+                            a.inline_playable()
                         } else {
                             a.viewable()
                         }

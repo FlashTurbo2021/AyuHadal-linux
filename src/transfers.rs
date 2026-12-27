@@ -717,7 +717,7 @@ impl App {
         let key=meta.as_ref().map_or_else(||TRANSFER_SERIAL.fetch_add(1,Ordering::Relaxed),|r|r.key);
         let neutral=!msg.protected&&!msg.restricted&&msg.archive_safe&&!msg.local_deleted&&!msg.pending&&!msg.failed&&!media.spoiler&&!secret_data::is_secret(msg.chat_id);
         if neutral&&meta.is_none(){let req=self.resume.borrow().dev_archive.policy.verification_request(msg.chat_id);if let Some(mut req)=req{req["@extra"]=json!({"op":"transfer_policy","chat":msg.chat_id});let _=self.send(req);}}
-        if goal==Goal::Listen && !media.is_audio(){return;}
+        if goal==Goal::Listen && !media.inline_playable(){return;}
         let clipboard_sequence = clipboard::sequence(goal);
         if goal == Goal::View && (!media.viewable() || !self.show_gallery(msg, media)) {
             return;
@@ -827,7 +827,7 @@ impl App {
             return;
         }
         if matches!(goal,Goal::Fetch|Goal::View|Goal::Listen){self.terminal_transfer(meta.clone(),Phase::Done,Some(path));}
-        if media.is_audio()&&self.audio_waiting(msg.chat_id,msg.id){self.start_audio(msg,media,path);}
+        if media.inline_playable()&&self.audio_waiting(msg.chat_id,msg.id){self.start_audio(msg,media,path);}
         if goal==Goal::Listen{return;}
         if goal == Goal::Fetch {
             return;

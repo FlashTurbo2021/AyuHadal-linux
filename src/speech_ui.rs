@@ -33,7 +33,7 @@ impl App{
         let row=m.row(id)?;
         visible(&row.data,m.selected()?,m.stream,m.demo,m.bot).then(||row.data.clone())
     }
-    fn speech_status(&self,msg:&Message)->(String,Option<String>){
+    pub(crate) fn speech_status(&self,msg:&Message)->(String,Option<String>){
         let f=self.files.borrow();
         let st=&f.speech;let key=(msg.chat_id,msg.id);
         let work=st.work.get(&key);

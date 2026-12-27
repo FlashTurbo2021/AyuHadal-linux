@@ -1,0 +1,326 @@
+//! Small, allocation-free drawing operations used by the landscape scenes.
+//! Pixel centres are at half integers. Colours are already resolved RGB.
+
+pub(super) type Pt = (f32, f32);
+
+pub(super) struct Seed(pub u32);
+impl Seed {
+    pub fn unit(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+        (self.0 >> 8) as f32 * (1. / 16777216.)
+    }
+}
+
+#[inline]
+pub(super) fn mix(a: u32, b: u32, amount: f32) -> u32 {
+    let t = (amount * 256. + 0.5) as u32;
+    if t >= 256 {
+        return b;
+    }
+    let rb = (a & 0xff00ff) * (256 - t) + (b & 0xff00ff) * t + 0x800080;
+    let g = (a & 0xff00) * (256 - t) + (b & 0xff00) * t + 0x8000;
+    ((rb >> 8) & 0xff00ff) | ((g >> 8) & 0xff00)
+}
+
+pub(super) fn tint(base: u32, rgb: u32, gain: f32) -> u32 {
+    if gain <= 1. {
+        return mix(base, rgb, gain);
+    }
+    let channel = |shift: u32| {
+        let low = ((base >> shift) & 255) as f32;
+        let high = ((rgb >> shift) & 255) as f32;
+        ((low + gain * (high - low) + 0.5).clamp(0., 255.) as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+pub(super) struct Scene<'a> {
+    pub pixels: &'a mut [u32],
+    pub width: usize,
+    pub height: usize,
+    pub w: f32,
+    pub h: f32,
+    pub s: f32,
+    base: u32,
+    gain: f32,
+}
+
+impl<'a> Scene<'a> {
+    pub fn new(pixels: &'a mut [u32], width: usize, height: usize, base: u32, gain: f32) -> Self {
+        let (w, h) = (width as f32, height as f32);
+        Self {
+            pixels,
+            width,
+            height,
+            w,
+            h,
+            s: (w / 770.).min(h / 480.).max(0.06),
+            base,
+            gain,
+        }
+    }
+
+    #[inline]
+    pub fn ink(&self, rgb: u32) -> u32 {
+        tint(self.base, rgb, self.gain)
+    }
+
+    /// Shade a full row with one palette interpolation, including intensity.
+    pub fn gradient(&mut self, stops: &[(f32, u32)]) {
+        let mut segment = 1;
+        for y in 0..self.height {
+            let v = (y as f32 + 0.5) / self.h;
+            while segment + 1 < stops.len() && v > stops[segment].0 {
+                segment += 1;
+            }
+            let (start, a) = stops[segment - 1];
+            let (end, b) = stops[segment];
+            let color = self.ink(mix(a, b, (v - start) / (end - start)));
+            let offset = y * self.width;
+            self.pixels[offset..offset + self.width].fill(color);
+        }
+    }
+
+    #[inline]
+    pub fn dot(&mut self, x: i32, y: i32, color: u32, a: f32) {
+        if x < 0 || y < 0 || x as usize >= self.width || y as usize >= self.height {
+            return;
+        }
+        let p = &mut self.pixels[y as usize * self.width + x as usize];
+        *p = mix(*p, color, a);
+    }
+
+    pub fn span(&mut self, y: i32, l: f32, r: f32, color: u32, a: f32) {
+        if y < 0 || y as usize >= self.height {
+            return;
+        }
+        let (l, r) = (l.max(0.), r.min(self.w));
+        if l >= r {
+            return;
+        }
+        let (x0, x1) = (l as usize, r as usize);
+        if x0 == x1 {
+            self.dot(x0 as i32, y, color, a * (r - l));
+            return;
+        }
+        self.dot(x0 as i32, y, color, a * (x0 as f32 + 1. - l));
+        self.dot(x1 as i32, y, color, a * (r - x1 as f32));
+        let start = y as usize * self.width;
+        let row = &mut self.pixels[start + x0 + 1..start + x1];
+        if a >= 1. {
+            row.fill(color)
+        } else {
+            for p in row {
+                *p = mix(*p, color, a);
+            }
+        }
+    }
+
+    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: u32, a: f32) {
+        let y0 = (y as usize).min(self.height);
+        let y1 = ((y + h).ceil() as usize).min(self.height);
+        for row in y0..y1 {
+            let coverage = (y + h).min(row as f32 + 1.) - y.max(row as f32);
+            self.span(row as i32, x, x + w, color, a * coverage);
+        }
+    }
+
+    /// Traverse the long axis once. The inner loop only visits a thin band
+    /// of pixels even along the long, shallow lines of rain and orbit paths.
+    pub fn line(&mut self, from: Pt, to: Pt, thickness: f32, color: u32, a: f32) {
+        let vertical = (to.1 - from.1).abs() > (to.0 - from.0).abs();
+        let swap = |p: Pt| if vertical { (p.1, p.0) } else { p };
+        let (mut p, mut q) = (swap(from), swap(to));
+        if p.0 > q.0 {
+            std::mem::swap(&mut p, &mut q);
+        }
+        let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+        let slope = dy / dx.max(0.0001);
+        let norm = (1. + slope * slope).sqrt();
+        let half = 0.5 * thickness.max(1.) * norm;
+        let alpha = a * thickness.min(1.);
+        let limit = if vertical { self.height } else { self.width };
+        let end = (q.0.ceil() as usize).min(limit);
+        for i in p.0 as usize..end {
+            let u = i as f32 + 0.5;
+            let along = (u - p.0).clamp(0., dx);
+            let cross = p.1 + slope * along;
+            let fade = q.0.min(u + 0.5) - p.0.max(u - 0.5);
+            let left = cross - half;
+            let right = cross + half;
+            for j in (left as usize)..right.ceil() as usize {
+                let coverage = right.min(j as f32 + 1.) - left.max(j as f32);
+                let (x, y) = if vertical { (j, i) } else { (i, j) };
+                self.dot(x as i32, y as i32, color, alpha * coverage * fade);
+            }
+        }
+    }
+
+    pub fn disc(&mut self, x: f32, y: f32, r: f32, color: u32, a: f32) {
+        if r < 0. {
+            return;
+        }
+        let y0 = (y - r - 0.5) as usize;
+        let y1 = ((y + r + 0.5).ceil() as usize).min(self.height);
+        for j in y0..y1 {
+            let dy = (y - j as f32 - 0.5).abs();
+            let half = ((r + 0.5).powi(2) - dy * dy).max(0.).sqrt();
+            let begin = (x - half) as usize;
+            let end = ((x + half).ceil() as usize).min(self.width);
+            for i in begin..end {
+                let d = ((i as f32 + 0.5 - x).powi(2) + dy * dy).sqrt();
+                let coverage = (r + 0.5 - d).clamp(0., 1.);
+                let p = &mut self.pixels[j * self.width + i];
+                *p = mix(*p, color, a * coverage);
+            }
+        }
+    }
+
+    /// A compact quadratic radial falloff with no exp/sqrt in the inner loop.
+    pub fn glow(&mut self, x: f32, y: f32, rx: f32, ry: f32, color: u32, a: f32) {
+        let (sx, sy) = (1. / rx.max(0.7), 1. / ry.max(0.7));
+        let start = (x - rx) as usize;
+        let end = ((x + rx).ceil() as usize).min(self.width);
+        if start >= end {
+            return;
+        }
+        for j in (y - ry) as usize..((y + ry).ceil() as usize).min(self.height) {
+            let dy = (j as f32 + 0.5 - y) * sy;
+            let falloff = 1. - dy * dy;
+            let offset = j * self.width;
+            let row = &mut self.pixels[offset + start..offset + end];
+            let mut dx = (start as f32 + 0.5 - x) * sx;
+            for p in row {
+                let d = falloff - dx * dx;
+                if d > 0. {
+                    *p = mix(*p, color, d * d * a);
+                }
+                dx += sx;
+            }
+        }
+    }
+
+    /// Four subrows with exact horizontal coverage. Accumulate in a short
+    /// scratch span and blend once, preserving opacity at shallow angles.
+    pub fn shape(&mut self, points: &[Pt], color: u32, alpha: f32) {
+        let (mut low, mut high, mut left, mut right) = (self.h, 0f32, self.w, 0f32);
+        for &(x, y) in points {
+            low = low.min(y);
+            high = high.max(y);
+            left = left.min(x);
+            right = right.max(x);
+        }
+        const SPAN: usize = 192;
+        // Signed edge deltas avoid filling a wide polygon four times.
+        // An edge at the right boundary may also touch the two sentinels.
+        let mut delta = [0i16; SPAN + 2];
+        let end = (right.ceil() as usize).min(self.width);
+        for start in (left as usize..end).step_by(SPAN) {
+            let len = (end - start).min(SPAN);
+            for py in low as usize..(high.ceil() as usize).min(self.height) {
+                delta[..len + 2].fill(0);
+                let (mut begin, mut stop) = (len, 0usize);
+                for sub in [0.125, 0.375, 0.625, 0.875] {
+                    let y = py as f32 + sub;
+                    let mut edges = [0.; 16];
+                    let mut count = 0;
+                    let mut last = points[points.len() - 1];
+                    for &next in points {
+                        if (last.1 > y) != (next.1 > y) && count < edges.len() {
+                            let t = (y - last.1) / (next.1 - last.1);
+                            let x = last.0 + t * (next.0 - last.0);
+                            let mut k = count;
+                            while k > 0 && x < edges[k - 1] {
+                                edges[k] = edges[k - 1];
+                                k -= 1;
+                            }
+                            edges[k] = x;
+                            count += 1;
+                        }
+                        last = next;
+                    }
+                    for cut in edges[..count].chunks_exact(2) {
+                        let x = |v: f32| ((v - start as f32) * 64. + 0.5) as usize;
+                        let (l, r) = (x(cut[0]), x(cut[1]).min(len * 64));
+                        if r <= l {
+                            continue;
+                        }
+                        let (first, last) = (l / 64, r / 64);
+                        let (a, b) = ((l % 64) as i16, (r % 64) as i16);
+                        delta[first] += 64 - a;
+                        delta[first + 1] += a;
+                        delta[last] -= 64 - b;
+                        delta[last + 1] -= b;
+                        begin = begin.min(first);
+                        stop = stop.max(r.div_ceil(64));
+                    }
+                }
+                if begin >= stop {
+                    continue;
+                }
+                let base = py * self.width + start;
+                let row = &mut self.pixels[base + begin..base + stop];
+                let mut a = 0i16;
+                for (p, &d) in row.iter_mut().zip(&delta[begin..stop]) {
+                    a += d;
+                    if a == 256 && alpha >= 1. {
+                        *p = color;
+                    } else if a != 0 {
+                        *p = mix(*p, color, a as f32 * (alpha / 256.));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fill the silhouette below a continuous profile, including fractional
+    /// coverage along the skyline. Colour is supplied in the scene palette.
+    pub fn ridge(&mut self, bottom: f32, color: u32, profile: impl Fn(f32) -> f32) {
+        let end = (bottom as usize).min(self.height);
+        // Bound strided writes to a narrow strip at the edge. Fill the rest
+        // horizontally to keep page traffic low on tall, high-DPI surfaces.
+        let mut heights = [0; 64];
+        for start in (0..self.width).step_by(heights.len()) {
+            let len = (self.width - start).min(heights.len());
+            let mut last = 0;
+            for (i, y) in heights[..len].iter_mut().enumerate() {
+                let x = start + i;
+                let top = profile((x as f32 + 0.5) / self.w).max(0.);
+                *y = (top as usize + 1).min(end);
+                last = last.max(*y);
+                if top < end as f32 {
+                    self.dot(x as i32, top as i32, color, *y as f32 - top);
+                }
+            }
+            for (x, &y) in heights[..len].iter().enumerate() {
+                for j in y..last {
+                    self.pixels[j * self.width + start + x] = color;
+                }
+            }
+            for j in last..end {
+                let offset = j * self.width + start;
+                self.pixels[offset..offset + len].fill(color);
+            }
+        }
+    }
+
+    pub fn stars(&mut self, horizon: f32, count: usize, time: f32) {
+        let mut rng = Seed(0xa41f933);
+        let color = self.ink(0xaecde5);
+        // Avoid crowding tiny previews. A prefix of the same star field
+        // keeps the existing points in place as the scene grows.
+        let count = count.min((self.width * self.height / 380).max(44));
+        for i in 0..count {
+            let x = rng.unit() * self.w;
+            let y = rng.unit() * horizon;
+            let size = rng.unit();
+            let bright = 0.44 + 0.32 * (time * (0.32 + size) + 26. * rng.unit()).sin();
+            let r = ((1.2 + size * size * 1.8) * self.s).max(1.05);
+            self.glow(x, y, r, r, color, bright * 0.74);
+            if i % 17 == 0 {
+                self.glow(x, y, r * 2.8, r * 0.65, color, 0.32 * bright);
+                self.glow(x, y, r * 0.65, r * 3.2, color, 0.38 * bright);
+            }
+        }
+    }
+}

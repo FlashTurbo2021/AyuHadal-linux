@@ -15,7 +15,7 @@ impl Drop for Landscape {
     }
 }
 
-fn pixel(x: u32, y: u32) -> u32 {
+pub(super) fn pixel(x: u32, y: u32) -> u32 {
     let u = x as f32 / W as f32;
     let v = y as f32 / H as f32;
     let sun = ((u - 0.63) * 2.0).hypot(v - 0.34);

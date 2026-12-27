@@ -1,4 +1,18 @@
 //! Pure local interface preference policy; no account/MCP fields.
+#[path = "visual_data/colors.rs"]
+pub(crate) mod colors;
+pub(crate) const MAX_PALETTE: u8 = colors::MAX_PALETTE;
+
+pub(crate) fn palette_name(id: u8) -> &'static str { colors::palette(id).0 }
+
+pub(crate) fn accent_label(rgb: Option<u32>) -> String {
+    match rgb {
+        None => "Из палитры".into(),
+        Some(c) => colors::ACCENTS.iter().find(|row| row.1 == c).map(|row| row.0.to_owned())
+            .unwrap_or_else(|| format!("#{c:06X}")),
+    }
+}
+
 pub const TEXT_SCALES:[u16;5]=[90,100,110,125,130];
 pub fn next_scale(scale:u16)->u16{TEXT_SCALES[(TEXT_SCALES.iter().position(|s|*s==scale).unwrap_or(1)+1)%TEXT_SCALES.len()]}
 pub fn sidebar(width:i32,requested:u16)->i32{if requested==0{return(width*29/100+64).clamp(308,410).min((width-360).max(248))}i32::from(requested).clamp(248,(width-360).clamp(248,600))}

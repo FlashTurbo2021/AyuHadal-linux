@@ -314,8 +314,11 @@ struct Placed {
     first: bool,
     last: bool,
 }
-fn wallpaper(id: usize) -> bool {
-    appearance::wallpaper(id).is_some()
+fn custom(id: usize, w: i32) -> bool {
+    id == appearance::GALLERY || wallpapers::is_control(id) && wallpapers::controls(w).is_some()
+}
+fn selector(id: usize) -> bool {
+    appearance::SELECTORS.contains(&id) || matches!(id, palettes::PALETTE | palettes::ACCENT)
 }
 impl Placed {
     unsafe fn measure(p: &Pen, item: &Item, y: i32, w: i32, first: bool, last: bool) -> Self {
@@ -340,7 +343,7 @@ impl Placed {
         } else {
             Lines::fit(p, &item.detail, SUB, text_w)
         };
-        let inline = (appearance::SELECTORS.contains(&item.id) || matches!(item.id, 466 | 507))
+        let inline = (selector(item.id) || matches!(item.id, 466 | 507))
             && label.width + detail.width + 24 <= text_w;
         let height = if section {
             label.height() + if y == 0 { 8 } else { 12 }
@@ -366,7 +369,7 @@ impl Placed {
             last,
         }
     }
-    unsafe fn draw(&self, p: &Pen, item: &Item, hot: usize, x: i32, y: i32) {
+    unsafe fn draw(&self, p: &Pen, item: &Item, hot: usize, x: i32, y: i32, s: Settings) {
         let t = theme();
         let [_, _, w, h] = self.rect;
         if item.section {
@@ -407,7 +410,11 @@ impl Placed {
         } else {
             t.secondary
         };
-        p.text(x + 8, y, 32, h, item.icon, ICON, icon, DT_CENTER);
+        if matches!(item.id, palettes::PALETTE | palettes::ACCENT) {
+            palettes::swatch(p, [x + 8, y + (h - 32) / 2, 32, 32], item.id, s, bg);
+        } else {
+            p.text(x + 8, y, 32, h, item.icon, ICON, icon, DT_CENTER);
+        }
         let tx = x + LABEL;
         let th = self.label.height();
         let dh = self.detail.height();
@@ -421,7 +428,7 @@ impl Placed {
             let top = y + (h - th - dh - gap) / 2;
             self.label
                 .draw(p, [tx, top, self.text_w, th], NAME, fg, DT_LEFT);
-            let ink = if appearance::SELECTORS.contains(&item.id) {
+            let ink = if selector(item.id) {
                 t.accent
             } else {
                 t.secondary
@@ -432,7 +439,7 @@ impl Placed {
         if let Some(on) = item.checked {
             switch(p, x + w - EDGE - SWITCH_W, y + (h - 24) / 2, on, bg);
         } else if item.id != 0 {
-            let icon = if appearance::SELECTORS.contains(&item.id) {
+            let icon = if selector(item.id) {
                 "\u{e70d}"
             } else {
                 "\u{e76c}"
@@ -442,7 +449,7 @@ impl Placed {
     }
 }
 
-unsafe fn switch(p: &Pen, x: i32, y: i32, on: bool, bg: u32) {
+pub(super) unsafe fn switch(p: &Pen, x: i32, y: i32, on: bool, bg: u32) {
     let t = theme();
     if on {
         p.pill(x, y, SWITCH_W, 24, 12, t.accent, bg);
@@ -474,6 +481,9 @@ unsafe fn switch(p: &Pen, x: i32, y: i32, on: bool, bg: u32) {
 #[derive(Default)]
 pub(super) struct Layout {
     key: (usize, i32, i32, u16, bool),
+    // The appearance page has no account-dependent rows. Reuse its measured
+    // strings and controls between pointer events and accessibility queries.
+    appearance: Cell<Option<(Settings, &'static str, &'static str)>>,
     items: Vec<Item>,
     placed: Vec<Placed>,
     pub(super) height: i32,
@@ -484,17 +494,30 @@ impl Layout {
         let mut placed = Vec::with_capacity(items.len());
         let w = key.1;
         for (i, r) in items.iter().enumerate() {
-            if wallpaper(r.id) {
+            if r.id == appearance::GALLERY {
+                let height = if key.3 > 110 { 90 } else { 82 };
                 placed.push(Placed {
-                    rect: appearance::bounds(w, i),
+                    rect: [0, y, w, height],
                     ..Default::default()
                 });
-                if i + 1 == appearance::CHOICES.len() {
-                    y += appearance::cards_height(w) + 8
-                }
+                y += height + 8;
                 continue;
             }
-            let first = i == 0 || items[i - 1].section || wallpaper(items[i - 1].id);
+            if wallpapers::is_control(r.id) {
+                if let Some(controls) = wallpapers::controls(w) {
+                    let mut rect = controls[r.id - appearance::INTENSITY];
+                    rect[1] += y;
+                    placed.push(Placed {
+                        rect,
+                        ..Default::default()
+                    });
+                    if r.id == appearance::MOVEMENT {
+                        y += rect[3] + 8;
+                    }
+                    continue;
+                }
+            }
+            let first = i == 0 || items[i - 1].section || custom(items[i - 1].id, w);
             let last = items.get(i + 1).is_none_or(|n| n.section);
             let pos = Placed::measure(p, r, y, w, first, last);
             y += pos.rect[3];
@@ -505,6 +528,7 @@ impl Layout {
         }
         Self {
             key,
+            appearance: Cell::default(),
             items,
             placed,
             height: y,
@@ -553,8 +577,20 @@ impl App {
         if key == existing.key && !refresh {
             return existing;
         }
+        let appearance = (key.0 == LOOK).then(|| {
+            let s = self.preferences.get();
+            (
+                s,
+                appearance::wallpaper_status(s),
+                appearance::motion_detail(s),
+            )
+        });
+        if key == existing.key && appearance.is_some() && existing.appearance.get() == appearance {
+            return existing;
+        }
         let rows = self.settings_rows_for(key.0);
         if key == existing.key && existing.items == rows {
+            existing.appearance.set(appearance);
             return existing;
         }
         drop(existing);
@@ -571,6 +607,7 @@ impl App {
                     underlay: None,
                 };
                 let measured = Layout::measure(&p, key, rows);
+                measured.appearance.set(appearance);
                 ReleaseDC(self.hwnd, dc);
                 self.panel.layout.replace(measured);
             }
@@ -605,19 +642,24 @@ pub(super) unsafe fn draw(p: &Pen, a: &App) {
     let rect = g.rect(x, START, w, g.h - START - 10);
     IntersectClipRect(p.dc, rect.left, rect.top, rect.right, rect.bottom);
     let origin = START - offset;
-    if tab == LOOK && offset < appearance::cards_height(w) {
-        appearance::draw(p, x, origin, w, a.preferences.get(), hot);
-    }
+    let s = a.preferences.get();
     for (r, pos) in page.items.iter().zip(&page.placed) {
-        let [_, top, _, h] = pos.rect;
+        let [dx, top, width, h] = pos.rect;
         let y = origin + top;
         if y >= g.h - 10 {
             break;
         }
-        if y + h <= START || wallpaper(r.id) || RectVisible(p.dc, &g.rect(x, y, w, h)) == 0 {
+        if y + h <= START || RectVisible(p.dc, &g.rect(x + dx, y, width, h)) == 0 {
             continue;
         }
-        pos.draw(p, r, hot, x, y);
+        let rect = [x + dx, y, width, h];
+        if r.id == appearance::GALLERY {
+            wallpapers::draw_summary(p, rect, r, s, hot == r.id);
+        } else if wallpapers::is_control(r.id) && wallpapers::controls(w).is_some() {
+            wallpapers::draw_control(p, rect, r, hot == r.id);
+        } else {
+            pos.draw(p, r, hot, x, y, s);
+        }
     }
     if tab == LOOK {
         let y = origin + page.height - appearance::COMPARISON;

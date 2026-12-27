@@ -1,56 +1,72 @@
 //! Windows visual preferences are sampled on startup and broadcast change.
 //! All numbers passed as colors in the existing canvas remain semantic dark
 //! palette values; the final raster boundary resolves them for this mode.
-use std::cell::Cell;
+use crate::visual_data::colors;
+use std::cell::{Cell, RefCell};
 use windows_sys::Win32::{Foundation::*,Graphics::Gdi::*,UI::WindowsAndMessaging::*};
-/// Dark RGB values double as semantic keys. Keep the two schemes paired:
-/// raster caches and native controls see the resolved RGB only at draw time.
+/// Keep the existing drawing keys stable. Raster caches and native controls
+/// see the selected RGB only at the drawing boundary.
 pub(crate) mod tone {
-    pub const WALL: u32 = 0x101318;
-    pub const RAIL: u32 = 0x14171c;
-    pub const BASE: u32 = 0x191c20;
-    pub const BUBBLE: u32 = 0x252a31;
-    pub const FIELD: u32 = 0x292e35;
-    pub const HOVER: u32 = 0x333a44;
-    pub const LINE: u32 = 0x3a4049;
-    pub const OWN: u32 = 0x213d5b;
-    pub const PICKED: u32 = 0x2b405a;
-    pub const INK: u32 = 0xe5e8ee;
-    pub const SECONDARY: u32 = 0xc3c8d1;
-    pub const SOFT: u32 = 0xaeb8c5;
-    pub const ACCENT: u32 = 0xa8c8ff;
-    pub const ON_ACCENT: u32 = 0x062e59;
+    use super::colors::{Scheme, PIXEL};
+    pub const WALL: u32 = PIXEL.dark.wall;
+    pub const RAIL: u32 = PIXEL.dark.rail;
+    pub const BASE: u32 = PIXEL.dark.base;
+    pub const BUBBLE: u32 = PIXEL.dark.bubble;
+    pub const FIELD: u32 = PIXEL.dark.field;
+    pub const HOVER: u32 = PIXEL.dark.hover;
+    pub const LINE: u32 = PIXEL.dark.line;
+    pub const OWN: u32 = PIXEL.dark.own;
+    pub const PICKED: u32 = PIXEL.dark.picked;
+    pub const INK: u32 = PIXEL.dark.ink;
+    pub const SECONDARY: u32 = PIXEL.dark.secondary;
+    pub const SOFT: u32 = PIXEL.dark.soft;
+    pub const ACCENT: u32 = PIXEL.dark.accent;
+    pub const ON_ACCENT: u32 = PIXEL.dark.on_accent;
     pub const DANGER: u32 = 0xffb4ab;
     pub const ON_DANGER: u32 = 0x601410;
     pub const DANGER_CONTAINER: u32 = 0x532c2d;
-    pub const MENU: u32 = 0x22272e;
-    pub const OUTLINE: u32 = 0x4a515b;
+    pub const MENU: u32 = PIXEL.dark.menu;
+    pub const OUTLINE: u32 = PIXEL.dark.outline;
 
-    pub(super) fn light(c: u32) -> u32 {
+    #[inline]
+    pub(super) fn resolve_tone(c: u32, scheme: &Scheme, light: bool, neutral: bool) -> u32 {
         match c {
-            WALL => 0xeff3f9,
-            RAIL => 0xe9eff7,
-            BASE => 0xf9faff,
-            BUBBLE => 0xffffff,
-            FIELD => 0xe8edf5,
-            HOVER => 0xdfe6f0,
-            LINE => 0xd3dae5,
-            OWN => 0xd9e9ff,
-            PICKED => 0xcfe3ff,
-            INK => 0x181c22,
-            SECONDARY => 0x3e4856,
-            SOFT => 0x4f5c6e,
-            ACCENT | 0x83c5ff | 0x78b9ff => 0x124f94,
-            ON_ACCENT | ON_DANGER => 0xffffff,
+            WALL => scheme.wall,
+            RAIL => scheme.rail,
+            BASE => scheme.base,
+            BUBBLE => scheme.bubble,
+            FIELD => scheme.field,
+            HOVER => scheme.hover,
+            LINE => scheme.line,
+            OWN => scheme.own,
+            PICKED => scheme.picked,
+            INK => scheme.ink,
+            SECONDARY => scheme.secondary,
+            SOFT => scheme.soft,
+            ACCENT => scheme.accent,
+            ON_ACCENT => scheme.on_accent,
+            MENU => scheme.menu,
+            OUTLINE => scheme.outline,
+            // Neutral initials from Hadal's first palette. Photographs, topic
+            // colours, sender identity and status colours are independent.
+            0x304866 if neutral => if light { 0xd4d4d4 } else { 0x494949 },
+            0x344f45 if neutral => if light { 0xdcdcdc } else { 0x383838 },
+            0x4b4267 if neutral => if light { 0xd9d9d9 } else { 0x434343 },
+            0x5c4039 if neutral => if light { 0xdedede } else { 0x393939 },
+            0x594054 if neutral => if light { 0xd3d3d3 } else { 0x4b4b4b },
+            0x2f4f59 if neutral => if light { 0xdddddd } else { 0x393939 },
+            0x4e5040 if neutral => if light { 0xd5d5d5 } else { 0x484848 },
+            0x404969 if neutral => if light { 0xdadada } else { 0x404040 },
+            _ if !light => c,
+            0x83c5ff | 0x78b9ff => 0x124f94,
+            ON_DANGER => 0xffffff,
             DANGER | 0xff9292 | 0xf38f8f => 0xa42422,
             DANGER_CONTAINER => 0xffdad6,
-            MENU => 0xf5f8ff,
-            OUTLINE => 0xc3ccd9,
             // Author colours and their muted avatar containers.
             0xff8989 => 0x9b282e,
             0xffaf65 | 0xf5c479 => 0x88420a,
             0xc0a1ff => 0x6139a1,
-        0x71dca6 | 0x71cf9a | 0x3cba82 => 0x10623e,
+            0x71dca6 | 0x71cf9a | 0x3cba82 => 0x10623e,
             0x64dbe0 => 0x065c66,
             0x79baff => 0x1e5191,
             0xff86bf => 0x943564,
@@ -73,6 +89,7 @@ pub(crate) mod tone {
 #[derive(Clone,Copy,PartialEq,Eq)] enum Palette{Dark,Light,Contrast(u32,u32)}
 thread_local!{
     static PALETTE:Cell<Palette>=const{Cell::new(Palette::Dark)};
+    static COLORS: RefCell<(bool, colors::Pair)> = const { RefCell::new((true, colors::HADAL)) };
     static SYSTEM_MOTION:Cell<bool>=const{Cell::new(true)};
     static COMPACT_DENSITY:Cell<bool>=const{Cell::new(false)};
     static TEXT_SCALE:Cell<u16>=const{Cell::new(100)};static CHOICE:Cell<u8>=const{Cell::new(0)};
@@ -104,11 +121,18 @@ pub fn high_contrast()->bool{PALETTE.with(|v|matches!(v.get(),Palette::Contrast(
 pub fn motion_enabled(preference:bool)->bool{preference&&SYSTEM_MOTION.with(Cell::get)}
 /// Preserve user-chosen RGB in either scheme. High contrast still takes precedence.
 pub fn fixed_rgb(rgb: u32) -> u32 { (rgb & 0x00ff_ffff) | 0x0100_0000 }
+pub(crate) fn set_colors(id: u8, accent: Option<u32>) {
+    let pair = colors::pair(id, accent);
+    COLORS.with_borrow_mut(|current| *current = (id == 0 || id > colors::MAX_PALETTE, pair));
+}
+#[inline]
 pub fn resolve(c:u32)->u32{
     PALETTE.with(|p|match p.get(){
         Palette::Dark | Palette::Light if c >> 24 == 1 => c & 0x00ff_ffff,
-        Palette::Dark=>c,
-        Palette::Light=>tone::light(c),
+        mode @ (Palette::Dark | Palette::Light) => COLORS.with_borrow(|(neutral, pair)| {
+            let light = mode == Palette::Light;
+            tone::resolve_tone(c, if light { &pair.light } else { &pair.dark }, light, *neutral)
+        }),
         Palette::Contrast(bg,ink)=>{
             let l=(((c>>16)&255)*54+((c>>8)&255)*183+(c&255)*19)/256;
             if l>=96{ink}else{bg}
@@ -445,6 +469,46 @@ fn theme_contrast_on_surfaces_and_button_states() {
         }
         eprintln!("surface #{:06x}, minimum {minimum:.2}:1, primary {:.2}:1", resolve(BASE), check(ON_ACCENT, ACCENT));
     }
+    PALETTE.with(|c| c.set(before));
+}
+
+#[test]
+fn selected_colors_survive_scheme_changes_and_yield_to_system_contrast() {
+    use tone::*;
+    let before = PALETTE.with(Cell::get);
+    let original = COLORS.with_borrow(|p| *p);
+    for id in 0..=colors::MAX_PALETTE {
+        for accent in [None, Some(0x000000), Some(0xffffff), Some(0xec0055), Some(0x00ed84)] {
+            set_colors(id, accent);
+            let pair = colors::pair(id, accent);
+            for (mode, scheme) in [(Palette::Dark, pair.dark), (Palette::Light, pair.light)] {
+                PALETTE.with(|c| c.set(mode));
+                assert_eq!(resolve(BASE), scheme.base);
+                assert_eq!(resolve(ACCENT), scheme.accent);
+                assert_eq!(resolve(ON_ACCENT), scheme.on_accent);
+                assert_eq!(resolve(fixed_rgb(ACCENT)), ACCENT);
+                let check = |fg, bg| {
+                    let ratio = crate::visual_data::contrast(resolve(fg), resolve(bg));
+                    assert!(ratio >= 4.5, "{id} {accent:?}: {fg:06x} over {bg:06x} {ratio:.2}");
+                };
+                for bg in [BASE, RAIL, WALL, BUBBLE, FIELD, PICKED, OWN, MENU, HOVER] {
+                    for fg in [INK, SECONDARY, SOFT, ACCENT, DANGER, 0x83c5ff] { check(fg, bg); }
+                }
+                for fg in [0xff8989, 0xffaf65, 0xc0a1ff, 0x71dca6, 0x64dbe0, 0x79baff, 0xff86bf] {
+                    for bg in [BUBBLE, OWN] { check(fg, bg); }
+                }
+                for color in [0x304866,0x344f45,0x4b4267,0x5c4039,0x594054,0x2f4f59,0x4e5040,0x404969] {
+                    check(INK, color);
+                }
+            }
+            PALETTE.with(|c| c.set(Palette::Contrast(0, 0xffff00)));
+            assert_eq!(resolve(ACCENT), 0xffff00);
+            assert_eq!(resolve(ON_ACCENT), 0);
+            assert_eq!(resolve(fixed_rgb(0xffffff)), 0xffff00);
+            assert_eq!(resolve(BASE), 0);
+        }
+    }
+    COLORS.with_borrow_mut(|p| *p = original);
     PALETTE.with(|c| c.set(before));
 }
 

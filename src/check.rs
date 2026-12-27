@@ -18,8 +18,15 @@ unsafe fn gdi_count() -> u32 {
 }
 
 pub(crate) unsafe fn frame(a: &App, name: &str) {
+    frame_with(a, name, |_| {});
+}
+
+/// Draw test-only playback samples into the rendered conversation without
+/// opening a decoder, audio device or Telegram session.
+pub(crate) unsafe fn frame_with(a: &App, name: &str, paint: impl FnOnce(HDC)) {
     eprintln!("fixture frame: {name}");
     offscreen(a, |dc, w, h| {
+        paint(dc);
         let Some(dir) = std::env::var_os("HADAL_TEST_FRAMES") else {
             return;
         };
@@ -478,7 +485,8 @@ fn preauth_profiles() {
                 hotkeys:Default::default(),
                 avatars: false,
                 thumbnails: false,
-                motion: false,emoji_sound:false,compact_density:false,quick_reply_mouse:false,theme:0,text_scale:100,sidebar_width:0,resource_profile:0,build_quiet:false,wide_channel:false,center_chats:false,minimize_to_tray:false,close_to_tray:true
+                motion: false,emoji_sound:false,compact_density:false,quick_reply_mouse:false,theme:0,text_scale:100,sidebar_width:0,resource_profile:0,build_quiet:false,wide_channel:false,center_chats:false,minimize_to_tray:false,close_to_tray:true,
+                ..Default::default()
             }
         );
         a.show_settings(settings::ACCOUNTS);
@@ -568,6 +576,7 @@ fn mcp_approved_second_account_confirms_and_deduplicates() {
         model.sort_live();
         assert!(model.may_send(model.ids[&222]));
         let app = App {
+            record_access:Cell::new((0,0)),
             resize_pending:Cell::new(false),
             header_hot:Cell::new(None),
             sidebar_drag:Cell::new(None),

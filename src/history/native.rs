@@ -1,4 +1,6 @@
 //! Native font and hidden-window checks for conversation rendering.
+#[path="native_notes.rs"]
+mod notes;
 use super::*;
 use serde_json::{json, Value};
 use windows_sys::Win32::{
@@ -32,6 +34,13 @@ fn labels_fit_native_fonts_at_every_text_scale_and_dpi() {
                     };
                     let t = crate::view::theme();
                     if requested == 0 {
+                        let (w,h)=crate::note_view::voice_size(236,19);
+                        let c=crate::note_view::controls([0,0,w,h],false,true);
+                        for label in ["0,5×","1×","1,5×","2×"]{
+                            assert!(p.label_width(label,SMALL,30)+4<=c.rate.unwrap()[2],
+                                "voice rate {label} at {percent}% and {dpi} DPI");
+                        }
+                        assert!(p.label_width("0:08 / 0:19",SMALL,21)<=c.seek[2]);
                         for (count, label) in [
                             (9, "9"),
                             (88, "88"),

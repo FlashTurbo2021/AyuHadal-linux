@@ -62,7 +62,13 @@ fn depth_wallpaper_native_preview_and_chat() {
         assert_eq!(IsWindowVisible(a.hwnd), 0);
         assert!(a.model.borrow().demo && a.model.borrow().selected().is_some());
         let old = a.preferences.get();
-        let s = Settings { theme: 1, wallpaper: wall::DEPTH, motion: true, ..old };
+        let s = Settings {
+            theme: 1,
+            wallpaper: wall::DEPTH,
+            wallpaper_animated: false,
+            motion: true,
+            ..old
+        };
         a.preferences.set(s);
         crate::visual_system::refresh(s.theme);
         a.update_fonts();
@@ -72,10 +78,22 @@ fn depth_wallpaper_native_preview_and_chat() {
         a.bench_motion.set(false);
         let dpi = GetDpiForWindow(a.hwnd).max(96) as i32;
         let resize = |w: i32, h: i32| {
-            let mut r = RECT { left: 0, top: 0, right: scale(w, dpi), bottom: scale(h, dpi) };
+            let mut r = RECT {
+                left: 0,
+                top: 0,
+                right: scale(w, dpi),
+                bottom: scale(h, dpi),
+            };
             AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, dpi as u32);
-            SetWindowPos(a.hwnd, null_mut(), 0, 0, r.right - r.left, r.bottom - r.top,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER);
+            SetWindowPos(
+                a.hwnd,
+                null_mut(),
+                0,
+                0,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+            );
             a.relayout();
         };
         resize(1240, 785);
@@ -84,19 +102,25 @@ fn depth_wallpaper_native_preview_and_chat() {
         let draw = |name| {
             a.panel.offset.set(0);
             let rows = a.accessible_settings();
-            let cards: Vec<_> = rows.iter().filter(|r| appearance::wallpaper(r.0).is_some()).collect();
-            assert_eq!(cards.len(), 4);
-            assert_eq!(cards.iter().filter(|r| r.3).count(), 1);
-            let selected = cards.iter().find(|r| r.3).unwrap();
-            assert_eq!(selected.0, 304);
+            let selected = rows.iter().find(|r| r.0 == appearance::GALLERY).unwrap();
             assert!(selected.1.contains("Глубина"));
             let [x, y, w, h] = selected.2;
-            assert_eq!(a.settings_hit(x + w / 2, y + h / 2), 304);
-            assert!(rows.iter().any(|r| r.0 == 303 && r.3));
+            assert_eq!(a.settings_hit(x + w / 2, y + h / 2), appearance::GALLERY);
+            let page = a.settings_layout(true);
+            assert!(page
+                .rows()
+                .any(|(r, _)| r.id == 303 && r.checked == Some(true)));
+            assert!(page
+                .rows()
+                .any(|(r, _)| r.id == appearance::MOVEMENT && r.checked == Some(false)));
+            drop(page);
             crate::check::frame(&a, name);
         };
         draw("depth-settings");
-        a.preferences.set(Settings { text_scale: 130, ..s });
+        a.preferences.set(Settings {
+            text_scale: 130,
+            ..s
+        });
         a.update_fonts();
         resize(710, 465);
         draw("depth-settings-compact");
@@ -104,6 +128,129 @@ fn depth_wallpaper_native_preview_and_chat() {
         assert_ne!(DestroyWindow(a.hwnd), 0);
         crate::visual_system::refresh(old.theme);
         crate::visual_system::set_text_scale(old.text_scale);
+    }
+}
+
+#[test]
+fn native_wallpaper_gallery_and_motion_preferences() {
+    // Only the hidden demo window and its synthetic conversation are used.
+    // Exercise the post-save renderer directly. Never write the user's file.
+    unsafe {
+        let _apartment = accessibility::Apartment::new();
+        let _graphics = rich_layout::ThreadGraphics;
+        let a = create().unwrap();
+        assert_eq!(IsWindowVisible(a.hwnd), 0);
+        assert!(a.model.borrow().demo);
+        let original = a.preferences.get();
+        let dpi = GetDpiForWindow(a.hwnd).max(96) as i32;
+        let resize = |w: i32, h: i32, s: Settings| {
+            a.preferences.set(s);
+            a.model.borrow_mut().wallpaper = s.wallpaper;
+            visual_system::set_colors(s.palette, s.accent);
+            visual_system::refresh(s.theme);
+            a.update_fonts();
+            let mut r = RECT {
+                left: 0,
+                top: 0,
+                right: scale(w, dpi),
+                bottom: scale(h, dpi),
+            };
+            AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, dpi as u32);
+            SetWindowPos(
+                a.hwnd,
+                null_mut(),
+                0,
+                0,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+            );
+            a.relayout();
+            a.panel.tab.set(LOOK);
+            a.panel.offset.set(0);
+            a.panel.hot.set(0);
+        };
+        let dark = Settings {
+            theme: 1,
+            wallpaper: 4,
+            wallpaper_intensity: 125,
+            wallpaper_speed: 75,
+            ..Default::default()
+        };
+        resize(1100, 725, dark);
+        let show =
+            |name: &str| {
+                let rows = a.accessible_settings();
+                let entry = rows.iter().find(|r| r.0 == appearance::GALLERY).unwrap();
+                assert!(entry
+                    .1
+                    .contains(appearance::wallpaper_name(a.preferences.get().wallpaper)));
+                let [x, y, w, h] = entry.2;
+                assert_eq!(a.settings_hit(x + w / 2, y + h / 2), appearance::GALLERY);
+                assert!(rows.iter().any(|r| r.0 == appearance::MOVEMENT
+                    && r.3 == a.preferences.get().wallpaper_animated));
+                crate::check::frame(&a, name);
+            };
+        show("wallpaper-settings-dark");
+        assert!(a
+            .settings_search_entries()
+            .iter()
+            .any(|(tab, id, label, _)| *tab == LOOK
+                && *id == appearance::command(15)
+                && label == wall::name(15)));
+        let light = Settings {
+            theme: 2,
+            text_scale: 130,
+            wallpaper: 15,
+            wallpaper_animated: false,
+            ..dark
+        };
+        resize(710, 465, light);
+        show("wallpaper-settings-light-130");
+        let down = a
+            .settings_focus_next("setting:320", VK_DOWN, false)
+            .unwrap();
+        assert_eq!(
+            a.settings_focus_next(&down, VK_UP, false).as_deref(),
+            Some("setting:320")
+        );
+        let mut current = "setting:320".to_string();
+        for _ in 0..32 {
+            current = a.settings_focus_next(&current, VK_TAB, false).unwrap();
+            if current == "setting:431" {
+                break;
+            }
+        }
+        assert_eq!(current, "setting:431");
+        assert!(a.panel.offset.get() > 0);
+        assert!(a.accessible_settings().iter().any(|r| r.0 == 431));
+        a.panel.tab.set(0);
+        a.bench_motion.set(true);
+        a.sync_motion();
+        assert!(a.clock.borrow().last.is_none());
+        crate::check::frame(&a, "wallpaper-chat-light-130");
+        let paused = Settings {
+            wallpaper: 5,
+            wallpaper_animated: false,
+            ..light
+        };
+        a.apply_wallpaper(paused);
+        assert!(a.clock.borrow().last.is_none());
+        assert!(a.preferences.get().motion);
+        crate::check::frame(&a, "wallpaper-chat-paused-130");
+        a.apply_wallpaper(Settings {
+            wallpaper_intensity: 0,
+            ..dark
+        });
+        assert!(a.clock.borrow().last.is_none());
+        a.bench_motion.set(false);
+        a.sync_motion();
+        assert_eq!(IsWindowVisible(a.hwnd), 0);
+        assert_ne!(DestroyWindow(a.hwnd), 0);
+        visual_system::refresh(original.theme);
+        visual_system::set_text_scale(original.text_scale);
+        visual_system::set_colors(original.palette, original.accent);
+        appearance::release_stills();
     }
 }
 

@@ -2,11 +2,20 @@
 use crate::{
     gdi::Geo,
     model::{BOTTOM, HEAD},
+    prefs_bundle::Personalization,
     wall,
 };
 use std::cell::RefCell;
 use std::time::Instant;
 use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct Stamp {
+    kind: u8,
+    time: Option<u32>,
+    speed: u16,
+    intensity: u16,
+}
 
 #[derive(Default)]
 pub struct Frame {
@@ -17,7 +26,8 @@ pub struct Frame {
     y: i32,
     dw: i32,
     dh: i32,
-    stamp: Option<(u8, u32)>,
+    stamp: Option<Stamp>,
+    tiled: bool,
     shapes: RefCell<Vec<(RECT, i32, u32)>>,
     mask_valid:std::cell::Cell<bool>,
 }
@@ -26,7 +36,11 @@ impl Frame {
         *self = Self::default();
     }
     #[cfg(test)]pub fn update(&mut self,g:Geo,kind:u8,t:f32){self.update_area(area(g),g.dpi,kind,t)}
-    pub fn update_area(&mut self,area:RECT,dpi:i32,kind:u8,t:f32){
+    #[cfg(test)]
+    fn update_area(&mut self,area:RECT,dpi:i32,kind:u8,t:f32){
+        self.update_styled(area,dpi,kind,Some(t),Personalization::default())
+    }
+    pub fn update_styled(&mut self,area:RECT,dpi:i32,kind:u8,time:Option<f32>,style:Personalization){
         if self.x!=area.left||self.y!=area.top||self.dw!=area.right-area.left||self.dh!=area.bottom-area.top{self.mask_valid.set(false);self.shapes.get_mut().clear();}
         let dw = (area.right - area.left).max(1);
         let dh = (area.bottom - area.top).max(1);
@@ -34,14 +48,15 @@ impl Frame {
         self.y = area.top;
         self.dw = dw;
         self.dh = dh;
-        // Depth's repeat is independent of window dimensions and clock time.
-        // Resizing or moving the chat changes only the destination rectangle.
-        let (w, h) = if kind == wall::DEPTH {
-            wall::depth::size(dpi)
-        } else {
-            (dw.min(1152), dh.min(820))
-        };
-        let stamp = Some((kind, if wall::animated(kind) { t.to_bits() } else { 0 }));
+        // A still uses a higher resolution and has no time or speed in the
+        // cache key. Repeated patterns depend on DPI, not window dimensions.
+        let time=time.filter(|_|wall::animated(kind)&&style.wallpaper_animated&&style.wallpaper_intensity>0);
+        let tile=wall::tile_size(kind,dpi);
+        self.tiled=tile.is_some();
+        let (w,h)=tile.unwrap_or_else(||wall::scene_size(dw,dh,time.is_some()));
+        let speed=if time.is_some(){style.wallpaper_speed}else{100};
+        let intensity=style.wallpaper_intensity;
+        let stamp=Some(Stamp{kind,time:time.map(f32::to_bits),speed,intensity});
         if self.w == w && self.h == h && self.stamp == stamp {
             return;
         }
@@ -54,25 +69,29 @@ impl Frame {
         } else {
             self.pixels.resize(len, 0);
         }
-        wall::render(&mut self.pixels, w as usize, h as usize, t, kind);
+        wall::render_with(&mut self.pixels, w as usize, h as usize, time.unwrap_or(0.), kind, speed, intensity);
     }
     pub unsafe fn paint(&self, dc: HDC) {
         self.shapes.borrow_mut().clear();
-        self.mask_valid.set(self.stamp.is_some_and(|(kind,_)| wall::animated(kind)));
+        self.mask_valid.set(self.stamp.is_some_and(|s|s.time.is_some()));
         self.blit(dc);
     }
     pub fn remember(&self, b: RECT, r: i32, c: u32) {
         if self.mask_valid.get() {
-            self.shapes.borrow_mut().push((b, r, c));
+            self.shapes.borrow_mut().push((b, r, crate::visual_system::resolve(c)));
         }
     }
     // Keep existing message pixels and glyphs on screen between WM_PAINT events.
     // Only the background and corners need new samples. For scaled surfaces,
     // fall back to the full renderer so that text always stays at native DPI.
     #[cfg(test)]pub unsafe fn animate(&mut self,dc:HDC,g:Geo,kind:u8,t:f32)->bool{self.animate_area(dc,area(g),g.dpi,kind,t)}
-    pub unsafe fn animate_area(&mut self,dc:HDC,a:RECT,dpi:i32,kind:u8,t:f32)->bool{
-        if !wall::animated(kind)||!self.mask_valid.get()||self.x!=a.left||self.y!=a.top||self.dw!=a.right-a.left||self.dh!=a.bottom-a.top{return false}
-        let saved=SaveDC(dc);if saved==0{return false}self.update_area(a,dpi,kind,t);IntersectClipRect(dc,a.left,a.top,a.right,a.bottom);
+    #[cfg(test)]
+    unsafe fn animate_area(&mut self,dc:HDC,a:RECT,dpi:i32,kind:u8,t:f32)->bool{
+        self.animate_styled(dc,a,dpi,kind,t,Personalization::default())
+    }
+    pub unsafe fn animate_styled(&mut self,dc:HDC,a:RECT,dpi:i32,kind:u8,t:f32,style:Personalization)->bool{
+        if !style.wallpaper_animated||style.wallpaper_intensity==0||!wall::animated(kind)||!self.mask_valid.get()||self.x!=a.left||self.y!=a.top||self.dw!=a.right-a.left||self.dh!=a.bottom-a.top{return false}
+        let saved=SaveDC(dc);if saved==0{return false}self.update_styled(a,dpi,kind,Some(t),style);IntersectClipRect(dc,a.left,a.top,a.right,a.bottom);
         for &(b,_,_) in self.shapes.get_mut().iter(){ExcludeClipRect(dc,b.left,b.top,b.right,b.bottom);}self.blit(dc);RestoreDC(dc,saved);
         let saved=SaveDC(dc);if saved==0{return true}IntersectClipRect(dc,a.left,a.top,a.right,a.bottom);
         let shapes=self.shapes.borrow();
@@ -107,7 +126,7 @@ impl Frame {
                             }
                             let coverage=if dd>(2*r+1).pow(2){0.0}else{((2*r+1)as f32-(dd as f32).sqrt())*0.5};
                             let bg=self.color(x,y);let mix=|shift:u32|{let lo=((bg>>shift)&255)as f32;let hi=((c>>shift)&255)as f32;((lo+(hi-lo)*coverage+0.5)as u32)<<shift};
-                            if run==0{start=x;}tile[run]=crate::visual_system::resolve(mix(16)|mix(8)|mix(0));run+=1;
+                            if run==0{start=x;}tile[run]=mix(16)|mix(8)|mix(0);run+=1;
                         }
                         flush(start,run,&tile);
                     }
@@ -123,7 +142,7 @@ impl Frame {
         info.bmiHeader.biHeight = -self.h;
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
-        if matches!(self.stamp, Some((wall::DEPTH, _))) {
+        if self.tiled {
             // Stagger alternating rows by half a repeat. Clip whole 1:1 DIB
             // copies, preserving the caller's dirty region and viewport origin.
             let saved = SaveDC(dc);
@@ -175,7 +194,7 @@ impl Frame {
         ((y - self.y).div_euclid(self.h) & 1) * (self.w / 2)
     }
     pub fn color(&self, x: i32, y: i32) -> u32 {
-        if matches!(self.stamp, Some((wall::DEPTH, _))) {
+        if self.tiled {
             let cx = (x - self.x + self.row_shift(y)).rem_euclid(self.w);
             let cy = (y - self.y).rem_euclid(self.h);
             return self.pixels[(cy * self.w + cx) as usize];
@@ -217,18 +236,77 @@ mod tests{
  unsafe fn pixels(&self)->Vec<u32>{GdiFlush();std::slice::from_raw_parts(self.bits,(self.w*self.h)as usize).iter().map(|p|p&0x00ff_ffff).collect()}}
  impl Drop for Canvas{fn drop(&mut self){unsafe{SelectObject(self.dc,self.old);DeleteObject(self.bmp);DeleteDC(self.dc);}}}
  #[test]
+ fn wallpaper_cache_keeps_static_repeats_and_reacts_to_style_changes() {
+    let mut frame=Frame::default();
+    let mut style=Personalization::default();
+    let rect=RECT{left:10,top:4,right:302,bottom:175};
+    for kind in [wall::DEPTH,10,15]{
+        style.wallpaper_animated=false;
+        frame.update_styled(rect,96,kind,Some(3.),style);
+        let marker=0xff12_3456;
+        frame.pixels[0]=marker;
+        style.wallpaper_speed=125;
+        frame.update_styled(rect,96,kind,Some(21.),style);
+        assert_eq!(frame.color(rect.left,rect.top),marker);
+        assert_eq!(frame.color(rect.left-frame.w/2,rect.top+frame.h),marker);
+        style.wallpaper_intensity=75;
+        frame.update_styled(rect,96,kind,Some(21.),style);
+        assert_ne!(frame.pixels[0],marker);
+        style=Personalization::default();
+    }
+    style.wallpaper_animated=false;
+    frame.update_styled(rect,96,1,Some(2.),style);
+    frame.pixels[0]=0xff12_3456;
+    frame.update_styled(rect,96,1,Some(12.),style);
+    assert_eq!(frame.pixels[0],0xff12_3456);
+    style.wallpaper_animated=true;
+    frame.update_styled(rect,96,1,Some(12.),style);
+    assert_ne!(frame.pixels[0],0xff12_3456);
+    frame.pixels[0]=0xff12_3456;
+    style.wallpaper_speed=200;
+    frame.update_styled(rect,96,1,Some(12.),style);
+    assert_ne!(frame.pixels[0],0xff12_3456);
+ }
+ #[test]
+ fn every_design_can_switch_motion_without_changing_the_wallpaper() {
+    let area=RECT{left:0,top:0,right:377,bottom:227};
+    let mut frame=Frame::default();
+    let live=Personalization::default();
+    let still=Personalization{wallpaper_animated:false,..live};
+    for kind in 1..=wall::MAX_WALLPAPER {
+        frame.update_styled(area,96,kind,Some(0.),live);
+        let reference=frame.pixels.clone();
+        frame.update_styled(area,96,kind,Some(3.2),live);
+        assert!(reference!=frame.pixels,"no motion in {}",wall::name(kind));
+        frame.update_styled(area,96,kind,Some(3.2),still);
+        assert!(reference==frame.pixels,"still frame mismatch in {}",wall::name(kind));
+        assert_eq!(frame.stamp.unwrap().time,None);
+        frame.pixels[0]=0xff00ff;
+        frame.update_styled(area,96,kind,Some(43.2),still);
+        assert_eq!(frame.pixels[0],0xff00ff);
+        frame.update_styled(area,96,kind,None,live);
+        assert_eq!(frame.pixels[0],0xff00ff);
+    }
+    let large=RECT{left:0,top:0,right:3840,bottom:2160};
+    frame.update_styled(large,144,1,Some(0.),still);
+    assert_eq!((frame.w,frame.h),(1920,1080));
+    frame.update_styled(large,144,1,Some(0.),live);
+    assert_eq!((frame.w,frame.h),(1152,648));
+ }
+ #[test]
  fn depth_reuses_one_bounded_repeat_until_dpi_changes() {
     let mut frame = Frame::default();
     let mut rect = RECT { left: 47, top: 81, right: 350, bottom: 233 };
-    frame.update_area(rect, 96, wall::DEPTH, 0.);
+    let still=Personalization{wallpaper_animated:false,..Default::default()};
+    frame.update_styled(rect,96,wall::DEPTH,Some(0.),still);
     assert_eq!((frame.w, frame.h), (576, 384));
     // A sentinel distinguishes a true cache hit from an identical reraster.
     frame.pixels[0] = 0xff00ff;
     rect.right = 4013;
     rect.bottom = 2171;
-    frame.update_area(rect, 96, wall::DEPTH, 30.);
+    frame.update_styled(rect,96,wall::DEPTH,Some(30.),still);
     assert_eq!(frame.color(rect.left, rect.top), 0xff00ff);
-    frame.update_area(rect, 192, wall::DEPTH, 30.);
+    frame.update_styled(rect,192,wall::DEPTH,Some(30.),still);
     assert_ne!(frame.color(rect.left, rect.top), 0xff00ff);
     assert_eq!((frame.w, frame.h), (1152, 768));
     assert!(frame.pixels.len() <= 1152 * 820);
@@ -248,7 +326,8 @@ mod tests{
             let canvas = Canvas::new(screen, w, h);
             let mut frame = Frame::default();
             let area = RECT { left: 31, top: 15, right: w - 24, bottom: h - 17 };
-            frame.update_area(area, dpi, wall::DEPTH, 0.);
+            let still=Personalization{wallpaper_animated:false,..Default::default()};
+            frame.update_styled(area,dpi,wall::DEPTH,Some(0.),still);
             assert_ne!(PatBlt(canvas.dc, 0, 0, w, h, WHITENESS), 0);
             let clip = SaveDC(canvas.dc);
             IntersectClipRect(canvas.dc, 0, 25, w, h);
@@ -266,6 +345,20 @@ mod tests{
             frame.remember(area, 10, 0xabcdef);
             assert!(frame.shapes.borrow().is_empty());
             assert!(!frame.animate_area(canvas.dc, area, dpi, wall::DEPTH, 5.));
+            // Turning motion back on uses the same repeat and excludes foreground.
+            frame.update_area(area,dpi,wall::DEPTH,0.);
+            frame.paint(canvas.dc);
+            let card = RECT{left:60,top:60,right:260,bottom:141};
+            frame.remember(card,0,0xabcdef);
+            PatBlt(canvas.dc,card.left,card.top,200,81,WHITENESS);
+            assert!(frame.animate_area(canvas.dc,area,dpi,wall::DEPTH,5.));
+            let live=canvas.pixels();
+            for y in (area.top..area.bottom).step_by(13) {
+                for x in (area.left..area.right).step_by(9) {
+                    let expected=if (card.left..card.right).contains(&x) && (card.top..card.bottom).contains(&y){0xffffff}else{frame.color(x,y)};
+                    assert_eq!(live[(y*w+x) as usize],expected,"live tile at {x},{y}, {dpi} dpi");
+                }
+            }
         }
         ReleaseDC(std::ptr::null_mut(), screen);
     }

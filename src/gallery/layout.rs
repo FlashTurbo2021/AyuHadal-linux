@@ -21,6 +21,7 @@ pub(crate) enum Command {
     Play,
     Position,
     Sound,
+    Volume,
     Minus,
     Plus,
     Original,
@@ -34,9 +35,9 @@ pub(crate) enum Command {
     Info,
 }
 use Command::*;
-pub(super) const ORDER: [Command; 17] = [
-    Close, Previous, Next, Play, Position, Sound, Minus, Plus, Original, Fit, Caption, Up, Down,
-    Source, Save, Retry, Info,
+pub(super) const ORDER: [Command; 18] = [
+    Close, Previous, Next, Play, Position, Sound, Volume, Minus, Plus, Original, Fit, Caption, Up,
+    Down, Source, Save, Retry, Info,
 ];
 #[derive(Clone, Copy, Default)]
 pub(super) struct Layout {
@@ -47,6 +48,7 @@ pub(super) struct Layout {
     pub status: Box4,
     pub error: Box4,
     pub value: Box4,
+    pub level: Box4,
     pub controls: [Box4; ORDER.len()],
     pub line_height: i32,
 }
@@ -60,10 +62,21 @@ impl Layout {
     pub fn at(&self, x: i32, y: i32) -> Option<Command> {
         ORDER.iter().copied().find(|&c| contains(self.r(c), x, y))
     }
+    // The full hit area is generous. Only the inset rail maps to time/volume.
+    pub fn rail(&self, c: Command) -> (i32, i32, i32) {
+        let [x, y, w, h] = self.r(c);
+        (x + 8, y + h / 2, (w - 16).max(1))
+    }
+    pub fn ratio(&self, c: Command, g: Geo, x: i32) -> f64 {
+        let (left, _, width) = self.rail(c);
+        let start = g.s(left);
+        let end = g.s(left + width);
+        (f64::from(x - start) / f64::from((end - start).max(1))).clamp(0., 1.)
+    }
     pub fn new(
         g: Geo,
         video: bool,
-        gif: bool,
+        silent: bool,
         caption: bool,
         expanded: bool,
         save: bool,
@@ -77,14 +90,28 @@ impl Layout {
         let w = (g.w - 2 * edge).clamp(1, 1040);
         let x = (g.w - w) / 2;
         let line_height = if scale >= 120 { 26 } else { 22 };
+        let stacked = video && !silent && w < 536;
+        let controls_h = if error {
+            72
+        } else if video {
+            if stacked {
+                144
+            } else {
+                92
+            }
+        } else if compact {
+            108
+        } else {
+            72
+        };
         let text_h = if !caption {
             0
         } else if !expanded {
             44
         } else {
-            ((g.h / 3).clamp(104, 288) / line_height).max(4) * line_height + 12
+            let available = (g.h - edge - controls_h - 84 - if error { 136 } else { 72 }).max(100);
+            (((g.h / 3).clamp(104, 288) / line_height).max(4) * line_height + 12).min(available)
         };
-        let controls_h = if compact && !error { 108 } else { 72 };
         let bar = controls_h + text_h;
         let y = g.h - edge - bar;
         let mut l = Self {
@@ -102,7 +129,11 @@ impl Layout {
             (Source, source, if scale > 110 { 172 } else { 148 }),
         ] {
             if on {
-                let b = if compact { 44 } else { width };
+                let b = if compact || (video && g.w < 760) {
+                    44
+                } else {
+                    width
+                };
                 right -= b;
                 buttons[c as usize] = [right, 14, b, 44];
                 right -= 8;
@@ -115,13 +146,7 @@ impl Layout {
         let control_y = y + if compact { 56 } else { 14 };
         let end = x + w - 16;
         let zoom_width = if scale >= 120 { 344 } else { 332 };
-        let start = if compact {
-            x + 16
-        } else if video {
-            x + (w * 36 / 100).clamp(208, 324)
-        } else {
-            end - zoom_width
-        };
+        let start = if compact { x + 16 } else { end - zoom_width };
         let info_end = if compact || error {
             x + w - 12
         } else {
@@ -134,15 +159,33 @@ impl Layout {
             52,
         ];
         if video && !error {
-            buttons[Play as usize] = [start, control_y, 44, 44];
-            let end_time = if gif { end } else { end - 52 };
-            if !gif {
-                buttons[Sound as usize] = [end - 44, control_y, 44, 44];
+            // A full-length timeline stays useful even on short portrait screens.
+            // Playback, time, metadata and volume have their own row below it.
+            let row = y + 38;
+            buttons[Position as usize] = [x + 12, y + 2, w - 24, 32];
+            buttons[Play as usize] = [x + 16, row, 44, 44];
+            let mut right = end;
+            if !silent {
+                if w >= 640 {
+                    let width = if scale > 110 { 60 } else { 48 };
+                    right -= width;
+                    l.level = [right, row, width, 44];
+                }
+                let width = (w / 6).clamp(60, 124);
+                right -= width;
+                buttons[Volume as usize] = [right, row, width, 44];
+                right -= 44;
+                buttons[Sound as usize] = [right, row, 44, 44];
             }
-            let time_w = if scale > 110 { 152 } else { 132 };
-            l.value = [end_time - time_w, control_y, time_w, 44];
-            buttons[Position as usize] =
-                [start + 52, control_y, (l.value[0] - start - 56).max(8), 44];
+            let ideal = if scale > 110 { 170 } else { 144 };
+            let time_w = (right - x - 68 - if stacked { 0 } else { 104 }).clamp(1, ideal);
+            l.value = [x + 68, row, time_w, 44];
+            let info = x + 68 + time_w + 12;
+            buttons[Info as usize] = if stacked {
+                [x + 20, row + 46, w - 40, 52]
+            } else {
+                [info, row - 4, (right - info - 8).max(1), 52]
+            };
         } else if !error {
             let s = if compact {
                 x + (w - zoom_width) / 2
@@ -194,6 +237,7 @@ impl Layout {
         self.panel[1] += shrink;
         self.panel[3] -= shrink;
         self.value[1] += shrink;
+        self.level[1] += shrink;
         self.error[1] += shrink / 2;
         for c in ORDER {
             if !self.visible(c) {
@@ -302,6 +346,59 @@ impl Zoom {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn video_rails_share_hit_and_paint_geometry_on_portrait_and_desktop() {
+        let disjoint = |[x, y, w, h]: Box4, [a, b, u, v]: Box4| {
+            x + w <= a || a + u <= x || y + h <= b || b + v <= y
+        };
+        for dpi in [96, 120, 144, 168, 192, 240] {
+            for (w, h) in [(320, 568), (432, 640), (540, 400), (710, 465), (1200, 780)] {
+                let g = Geo::from_pixels(w * dpi / 96, h * dpi / 96, dpi);
+                for scale in [90, 100, 130] {
+                    for expanded in [false, true] {
+                        for gif in [false, true] {
+                            let mut l = Layout::new(
+                                g, true, gif, true, expanded, true, true, false, false, scale,
+                            );
+                            assert_eq!(l.visible(Volume), !gif);
+                            assert_eq!(l.visible(Sound), !gif);
+                            assert!(l.stage[1] + l.stage[3] < l.panel[1]);
+                            assert!(l.r(Position)[2] >= l.panel[2] - 24);
+                            if expanded {
+                                l.fit_caption(42);
+                            }
+                            for c in ORDER.into_iter().filter(|&c| l.visible(c)) {
+                                let r = l.r(c);
+                                let (cx, cy) = center(r);
+                                assert_eq!(l.at(cx, cy), Some(c));
+                                for d in ORDER.into_iter().filter(|&d| d != c && l.visible(d)) {
+                                    assert!(disjoint(r, l.r(d)), "{c:?} {d:?} {w} {scale}");
+                                }
+                                assert!(disjoint(l.value, r), "{c:?} {w} {scale}");
+                                if l.level[2] > 0 {
+                                    assert!(disjoint(l.level, r));
+                                }
+                                if !matches!(c, Position | Volume) {
+                                    continue;
+                                }
+                                let (left, mid, width) = l.rail(c);
+                                for x in [left, left + width / 2, left + width] {
+                                    let px = g.s(x);
+                                    assert_eq!(l.at(g.hit_unit(px), mid), Some(c));
+                                    let fraction = l.ratio(c, g, px);
+                                    let painted =
+                                        left + (f64::from(width) * fraction).round() as i32;
+                                    assert!((x - painted).abs() <= 1);
+                                }
+                                assert_eq!(l.ratio(c, g, g.s(left) - 100), 0.);
+                                assert_eq!(l.ratio(c, g, g.s(left + width) + 100), 1.);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn layout_zones_do_not_overlap_at_all_dpis() {
         for dpi in [96, 120, 144, 192] {

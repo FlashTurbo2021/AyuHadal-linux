@@ -1383,9 +1383,11 @@ pub unsafe fn draw(p: &Pen, m: &Model, offset: i32, wall: Option<&crate::motion:
         app.reading_filter_draw(p, m, &t);
     }
     if RectVisible(p.dc, &app.history_region(m)) != 0 {
-        pos = crate::history::draw(&Pen { underlay: wall, ..*p }, m, &t, offset, app);
+        let history = Pen { underlay: wall, ..*p };
+        pos = crate::history::draw(&history, m, &t, offset, app);
+        app.remember_record_preview(&history);
     }
-    if RectVisible(
+    if app.ui.borrow().recording.is_some() || RectVisible(
         p.dc,
         &g.rect(g.side, app.composer_bands(m).sender_top, g.w - g.side, g.h - app.composer_bands(m).sender_top),
     ) != 0

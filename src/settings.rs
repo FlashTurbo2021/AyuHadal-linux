@@ -2,6 +2,8 @@
 use super::*;
 use crate::profiles::{Profile, Settings};
 mod layout;
+mod palettes;
+mod wallpapers;
 mod chat;
 mod privacy;
 mod notification_chats;
@@ -135,6 +137,7 @@ impl Panel {
         self.scroll_drag.set(None);
         self.tab.set(0);
         self.hot.set(0);
+        appearance::release_stills();
         self.layout.take();
         self.list.borrow_mut().clear();
     }
@@ -211,25 +214,24 @@ impl App {
             }
             LOOK => {
                 let s=self.preferences.get();
-                for (id,kind,label) in appearance::CHOICES {
-                    let detail = match kind {
-                        wall::DEPTH => "Обои для переписки без анимации",
-                        0 => "Однотонный фон переписки",
-                        _ => "Обои для переписки с анимацией",
-                    };
-                    rows.push(row(id,"",label,detail));
-                }
-                let mut motion=row(303,"\u{e768}","Анимация",appearance::motion_detail(s));
+                wallpapers::rows(&mut rows,s);
+                rows.push(row(430,"\u{e790}","Тема приложения",&appearance::label(430,appearance::value(s,430))));
+                palettes::rows(&mut rows, s);
+                let mut motion=row(303,"\u{e768}","Анимация интерфейса",appearance::motion_detail(s));
                 motion.checked=Some(s.motion);
                 rows.push(motion);
                 for (id,icon,label) in [
-                    (430,"\u{e790}","Тема приложения"),
                     (432,"\u{e8e9}","Размер текста"),
                     (434,"\u{e945}","Расход ресурсов"),
                 ] {
                     rows.push(row(id,icon,label,&appearance::label(id,appearance::value(s,id))));
                 }
                 rows.push(row(784,"\u{e713}","Профили спокойной работы","Готовые настройки для работы, игр и трансляций"));
+                let mut transfer=row(0,"","Перенос настроек","");
+                transfer.section=true;
+                rows.push(transfer);
+                rows.push(row(456,"","Экспорт интерфейса","Обои, палитра и сочетания клавиш в JSON"));
+                rows.push(row(457,"\u{e896}","Импорт интерфейса","Предпросмотр и выбор настроек из файла"));
                 let mut position=row(0,"","Расположение","");
                 position.section=true;
                 rows.push(position);
@@ -424,7 +426,14 @@ impl App {
         let mut out=vec![];
         for tab in SECTION_ORDER{
             let section=SECTIONS[tab-1].1;
-            for item in self.settings_rows_for(tab).into_iter().filter(|r|r.id!=0&&r.id<1000&&!(700..=731).contains(&r.id)){
+            let mut rows=self.settings_rows_for(tab);
+            if tab==LOOK {
+                for (id,kind,label) in appearance::gallery() {
+                    let detail=if kind==0{"Однотонный фон"}else{"Обои для чатов · статичные или живые"};
+                    rows.push(row(id,"",label,detail));
+                }
+            }
+            for item in rows.into_iter().filter(|r|r.id!=0&&r.id<1000&&!(700..=731).contains(&r.id)&&!(tab==3&&matches!(r.id,456|457))){
                 out.push((tab,item.id,item.label,format!("Настройки · {section} · {}",item.detail)));
             }
         }
@@ -433,6 +442,8 @@ impl App {
     pub(crate) unsafe fn settings_jump(&self,tab:usize,id:usize){
         self.show_settings(tab);
         if self.panel.tab.get()!=tab{return}
+        let wallpaper=if tab==LOOK{appearance::wallpaper(id)}else{None};
+        let id=if wallpaper.is_some(){appearance::GALLERY}else{id};
         let page=self.settings_layout(true);
         if let Some([_,top,_,h])=page.target(id){
             let g=self.geo.get();
@@ -447,6 +458,7 @@ impl App {
             self.panel.hot.set(id);
             drop(page);
             self.redraw();
+            if let Some(kind)=wallpaper{self.pick_wallpaper(kind);}
         }
     }
     pub unsafe fn panel_next(&self, n: i32) {
@@ -472,6 +484,7 @@ impl App {
         if self.contact_is_open(){self.contact_close();}
         self.picker_close();
         let previous=self.panel.tab.get();if previous!=0{self.panel.offsets.borrow_mut().insert(previous,self.panel.offset.get());}
+        if previous==LOOK && tab!=LOOK {appearance::release_stills();}
         self.panel.tab.set(tab);self.panel.last_tab.set(tab);
         self.panel.layout.take();
         self.panel.hot.set(0);
@@ -665,11 +678,15 @@ impl App {
                     } else { self.open_own_profile(); }
                 }
             }
-            430..=434 | 436 => self.settings_select_value(id),
-            300..=304 | 435 | 448 | 460 | 401 | 402 | 405 | 416 | 417 | 780 => {
+            palettes::PALETTE | palettes::ACCENT => self.pick_colors(id),
+            appearance::GALLERY=>self.pick_wallpaper(self.preferences.get().wallpaper),
+            appearance::MOVEMENT if self.preferences.get().wallpaper==0=>self.pick_wallpaper(0),
+            430..=434 | 436 | appearance::INTENSITY | appearance::SPEED => self.settings_select_value(id),
+            300..=316 | appearance::MOVEMENT | 435 | 448 | 460 | 401 | 402 | 405 | 416 | 417 | 780 => {
                 let mut s = self.preferences.get();
                 match id {
                     303 => s.motion = !s.motion,
+                    appearance::MOVEMENT=>s.wallpaper_animated=!s.wallpaper_animated,
                     448=>s.emoji_sound=!s.emoji_sound,
                     460=>s.compact_density=!s.compact_density,
                     435=>s.build_quiet=!s.build_quiet,
@@ -681,6 +698,7 @@ impl App {
                     _ => {
                         let Some(kind) = appearance::wallpaper(id) else { return };
                         s.wallpaper = kind;
+                        s.wallpaper_light=true;
                     }
                 }
                 if s==self.preferences.get(){return}
@@ -688,7 +706,9 @@ impl App {
                     self.alert(&e);
                     return;
                 }
-                self.apply_settings(s);
+                if appearance::wallpaper(id).is_some()||id==appearance::MOVEMENT {
+                    self.apply_wallpaper(s);
+                }else{self.apply_settings(s);}
 
             }
             404 => {
@@ -729,8 +749,9 @@ impl App {
         crate::visual_system::set_text_scale(s.text_scale);
         if previous.text_scale!=s.text_scale{self.update_fonts();crate::rich_layout::release_text_rasters();}
         self.audio_reconcile();
+        crate::visual_system::set_colors(s.palette,s.accent);
         crate::visual_system::refresh(s.theme);
-        if previous.theme != s.theme || previous.text_scale != s.text_scale {
+        if previous.theme != s.theme || previous.text_scale != s.text_scale || previous.palette!=s.palette || previous.accent!=s.accent {
             self.refresh_call_style();
         }
         self.titlebar();
@@ -769,9 +790,7 @@ impl App {
         }
         let page=self.settings_layout(true);
         for (item,rect) in page.visible(g,page.offset(self)) {
-            let selected=if let Some(kind)=appearance::wallpaper(item.id){
-                self.preferences.get().wallpaper==kind
-            }else{item.checked.unwrap_or(false)};
+            let selected=item.checked.unwrap_or(false);
             let mut label=format!("{} · {}",item.label,item.detail);
             if let Some(on)=item.checked {label.push_str(if on {" · включено"} else {" · выключено"});}
             out.push((item.id,label,rect,selected));
@@ -809,6 +828,10 @@ impl App {
         if self.preferences.get()!=s{return}
         if let Some(next)=appearance::pick(s,id,&values,choice){
             if let Err(e)=profiles::save_settings(next){self.alert(&e);return}
+            if matches!(id,appearance::INTENSITY|appearance::SPEED) {
+                self.apply_wallpaper(next);
+                return
+            }
             self.apply_settings(next);
             // A text scale change can reflow the whole page. Keep the chosen
             // control visible instead of retaining a stale pixel offset.

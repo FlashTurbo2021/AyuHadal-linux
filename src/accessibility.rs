@@ -271,7 +271,18 @@ unsafe fn nodes_with_detail(a:&App,detail:bool)->Vec<Node>{
                 out.push(Node::new(format!("msg:{:?}:{}:{}",m.current_id(),c.forum.active,h.id),name,h.rect,ITEM,ui.selected.contains(&h.id),Action::Message(h.id)));
                 if let Some(rect)=h.media{
                     let label=if detail {a.attachment_label(&r.data)} else {String::new()};
-                    add(&mut out,format!("media:{:?}:{}",m.current_id(),h.id),&label,rect,BUTTON,false);
+                    let key=format!("media:{:?}:{}",m.current_id(),h.id);
+                    if let Some((note,bounds))=r.data.attachment.as_ref().filter(|n|n.can_have_speech()&&!m.stream&&a.media_visible(&r.data)).zip(ui.history.note_rect(h.id)){
+                        let controls=crate::note_view::controls(bounds,note.kind=="video_note",a.note_speed_available(&r.data));
+                        let mut button=|key:String,title:&str,b:[i32;4]|{
+                            let x=b[0]+b[2]/2;let y=b[1]+b[3]/2;
+                            if crate::composer_geometry::contains(rect,x,y){add(&mut out,key,title,b,BUTTON,false);}
+                        };
+                        button(key.clone(),&label,controls.toggle);
+                        button(format!("seek:{key}"),"Перемотка. Стрелки влево и вправо на 5 секунд",controls.seek);
+                        if let Some(b)=controls.rate{button(format!("rate:{key}"),"Скорость воспроизведения",b);}
+                        if let Some(b)=controls.expand{button(format!("expand:{key}"),"На весь экран",b);}
+                    }else{add(&mut out,key,&label,rect,BUTTON,false);}
                 }
             }
             for (n,(r,id)) in ui.archive_hits.iter().enumerate(){
@@ -484,6 +495,14 @@ pub unsafe fn key(a:&App,key:u16,focus:HWND)->bool{
     let k=focused();
     let pos=list.iter().position(|n|match n.action{Action::Native(hwnd)=>hwnd==focus,_=>focus==a.hwnd&&k.as_ref()==Some(&n.key)});
     let shift=GetKeyState(VK_SHIFT as i32)<0;
+    if focus==a.hwnd && a.panel.open() && matches!(key,VK_UP|VK_DOWN|VK_LEFT|VK_RIGHT|VK_TAB) {
+        if let Some(next)=pos.and_then(|i|a.settings_focus_next(&list[i].key,key,shift)) {
+            if let Some(target)=nodes(a).iter().find(|n|n.key==next) {
+                focus_node(a,target);
+                return true
+            }
+        }
+    }
     if focus == a.hwnd && a.contact_is_open() && matches!(key, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_PRIOR | VK_NEXT | VK_TAB) {
         if let Some(next) = pos.and_then(|i| a.contact_focus_next(&list[i].key, key, shift)) {
             if let Some(target) = nodes(a).iter().find(|n| n.key == next) {
@@ -491,6 +510,12 @@ pub unsafe fn key(a:&App,key:u16,focus:HWND)->bool{
                 return true;
             }
         }
+    }
+    if focus==a.hwnd && !shift && matches!(key,VK_LEFT|VK_RIGHT){
+        if let Some(i)=pos{
+            if list[i].key.starts_with("seek:media:") && a.note_key(key){return true}
+            if list[i].key.starts_with("record:Seek:") && a.record_key(key){return true}
+        }else if a.record_key(key)||a.note_key(key){return true}
     }
     if focus==a.hwnd&&matches!(key,VK_UP|VK_DOWN|VK_PRIOR|VK_NEXT){
         if let Some(i)=pos{
@@ -610,11 +635,21 @@ impl Guid {
 extern "system"{fn SysAllocStringLen(src:*const u16,len:u32)->*mut u16;}
 #[link(name="user32")]
 extern "system"{fn NotifyWinEvent(event:u32,hwnd:HWND,object:i32,child:i32);}
-#[link(name="ole32")]
-extern "system"{fn CoInitializeEx(p:*mut c_void,mode:u32)->i32;fn CoUninitialize();}
+// The UI owns both MSAA (COM) and the initial WinRT camera consent call.
 pub struct Apartment(bool);
-impl Apartment{pub unsafe fn new()->Self{Self(CoInitializeEx(null_mut(),2)>=0)}}
-impl Drop for Apartment{fn drop(&mut self){if self.0{unsafe{CoUninitialize();}}}}
+impl Apartment {
+    pub unsafe fn new() -> Self {
+        use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};
+        Self(RoInitialize(RO_INIT_SINGLETHREADED).is_ok())
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::WinRT::RoUninitialize() }
+        }
+    }
+}
 const OK:i32=0;
 const FALSE:i32=1;
 const INVALID:i32=0x80070057u32 as i32;
@@ -840,6 +875,7 @@ unsafe extern "system" fn default_action(p:A,id:Variant,out:*mut Bstr)->i32{
         return match n.action{
             Action::Gallery(crate::gallery::Command::Info)=>FALSE,
             Action::Gallery(crate::gallery::Command::Position)=>string(out,"Изменить позицию"),
+            Action::Gallery(crate::gallery::Command::Volume)=>string(out,"Изменить громкость"),
             _=>string(out,"Нажать"),
         }
     }

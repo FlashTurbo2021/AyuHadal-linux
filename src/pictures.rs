@@ -425,7 +425,7 @@ fn bounded_wic<T:Send+'static>(work:impl FnOnce()->T+Send+'static)->Result<T,Pho
     rx.recv_timeout(Duration::from_secs(2)).map_err(|_|PhotoError::Timeout)
 }
 
-struct Bitmap(HBITMAP, (u32, u32));
+pub(crate) struct Bitmap(HBITMAP, (u32, u32));
 impl Drop for Bitmap {
     fn drop(&mut self) {
         unsafe {
@@ -434,6 +434,15 @@ impl Drop for Bitmap {
     }
 }
 impl Bitmap {
+    // Unlike decoded image files, these pixels are already premultiplied and
+    // clipped by the video producer. They never enter either thumbnail cache.
+    pub(crate) unsafe fn video(w:u32, h:u32, bgra:Vec<u8>) -> Option<Self> {
+        if w==0 || h==0 || w>2048 || h>2048 || bgra.len()!=(w*h*4) as usize { return None; }
+        Self::make(Pixels {w,h,bgra})
+    }
+    pub(crate) unsafe fn draw_video(&self, dc:HDC, area:RECT) -> bool {
+        self.paint(dc, area, Target {size:self.1,shape:Shape::Image(0)})
+    }
     unsafe fn make(pixels: Pixels) -> Option<Self> {
         let mut info: BITMAPINFO = zeroed();
         info.bmiHeader = pixels.header();

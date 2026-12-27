@@ -3,35 +3,62 @@ use crate::{gdi::*, profiles::Settings, view::theme, wall};
 use std::cell::RefCell;
 use windows_sys::Win32::Graphics::Gdi::*;
 
-const GAP: i32 = 12;
-const TILE: i32 = 128;
-const IMAGE: i32 = 88;
 pub const COMPARISON: i32 = 104;
-// Command 303 belongs to the animation switch, even when the wallpaper is still.
-pub const CHOICES: [(usize, u8, &str); 4] = [
-    (301, 1, "Волны"),
-    (302, 2, "Звёзды"),
-    (304, wall::DEPTH, "Глубина"),
-    (300, 0, "Без обоев"),
-];
-
+pub const GALLERY: usize = 320;
+pub const INTENSITY: usize = 323;
+pub const SPEED: usize = 324;
+pub const MOVEMENT: usize = 325;
+// The first four commands predate the catalog. Keep their IDs and their order.
+// 303 is the global animation switch, never a wallpaper command.
+pub fn command(kind: u8) -> usize {
+    300 + kind as usize + usize::from(kind >= 3)
+}
 pub fn wallpaper(id: usize) -> Option<u8> {
-    CHOICES.iter().find(|c| c.0 == id).map(|c| c.1)
+    let n = match id {
+        300..=302 => id - 300,
+        304.. => id - 301,
+        _ => return None,
+    };
+    wall::CATALOG.get(n).map(|w| w.id)
+}
+pub fn wallpaper_name(kind: u8) -> &'static str {
+    wall::name(kind)
 }
 
-pub fn wallpaper_name(kind: u8) -> &'static str {
-    CHOICES.iter().find(|c| c.1 == kind).map_or("", |c| c.2)
+pub fn gallery() -> impl Iterator<Item = (usize, u8, &'static str)> {
+    [1, 2, wall::DEPTH, 0]
+        .into_iter()
+        .chain(4..=wall::MAX_WALLPAPER)
+        .map(|id| (command(id), id, wallpaper_name(id)))
 }
+pub fn wall_visible(kind: u8, s: Settings) -> bool {
+    kind != 0
+        && kind <= wall::MAX_WALLPAPER
+        && s.wallpaper_intensity > 0
+        && !crate::visual_system::high_contrast()
+        && (s.wallpaper_light || crate::visual_system::wallpaper_allowed())
+}
+pub fn wall_moves(kind: u8, s: Settings) -> bool {
+    wall::animated(kind)
+        && s.wallpaper_animated
+        && wall_visible(kind, s)
+        && crate::visual_system::motion_enabled(s.effective_motion())
+}
+
 pub const THEME: usize = 430;
 pub const POSTS: usize = 431;
 pub const SCALE: usize = 432;
 pub const SIDEBAR: usize = 433;
 pub const RESOURCES: usize = 434;
 pub const ALIGNMENT: usize = 436;
-pub const SELECTORS: [usize; 6] = [THEME, POSTS, SCALE, SIDEBAR, RESOURCES, ALIGNMENT];
+pub const SELECTORS: [usize; 8] = [
+    INTENSITY, SPEED, THEME, POSTS, SCALE, SIDEBAR, RESOURCES, ALIGNMENT,
+];
 
 pub fn value(s: Settings, id: usize) -> u16 {
     match id {
+        INTENSITY => s.wallpaper_intensity,
+        SPEED => s.wallpaper_speed,
         THEME => s.theme.into(),
         POSTS => s.wide_channel.into(),
         SCALE => s.text_scale,
@@ -51,7 +78,7 @@ pub fn label(id: usize, n: u16) -> String {
             "Обычные"
         }
         .into(),
-        SCALE => format!("{n}%"),
+        SCALE | INTENSITY | SPEED => format!("{n}%"),
         SIDEBAR if n == 0 => "Авто".into(),
         SIDEBAR => {
             let unit = match (n % 100, n % 10) {
@@ -76,6 +103,17 @@ pub fn label(id: usize, n: u16) -> String {
 // Keep a dragged width in the list even when the window was resized since.
 pub fn options(s: Settings, id: usize, window_width: i32) -> Vec<u16> {
     match id {
+        INTENSITY | SPEED => {
+            let mut list = if id == INTENSITY {
+                vec![0, 25, 50, 75, 100, 125, 150]
+            } else {
+                vec![25, 50, 75, 100, 125, 150, 175, 200]
+            };
+            list.push(value(s, id));
+            list.sort_unstable();
+            list.dedup();
+            list
+        }
         THEME => vec![0, 1, 2],
         POSTS | ALIGNMENT => vec![0, 1],
         SCALE => crate::visual_data::TEXT_SCALES.to_vec(),
@@ -99,6 +137,8 @@ pub fn pick(mut s: Settings, id: usize, values: &[u16], choice: usize) -> Option
         return None;
     }
     match id {
+        INTENSITY if n <= 150 => s.wallpaper_intensity = n,
+        SPEED if (25..=200).contains(&n) => s.wallpaper_speed = n,
         THEME => s.theme = n as u8,
         POSTS => s.wide_channel = n == 1,
         SCALE => s.text_scale = n,
@@ -115,7 +155,7 @@ pub fn explanation(id: usize, s: Settings) -> &'static str {
         THEME if crate::visual_system::high_contrast() => "Включена контрастная тема Windows",
         THEME => match s.theme {
             1 => "Тёмная тема независимо от цвета Windows",
-            2 => "Светлая тема без обоев",
+            2 => "Светлая тема независимо от цвета Windows",
             _ => "Hadal меняет тему вместе с Windows",
         },
         RESOURCES => match s.resource_profile {
@@ -124,74 +164,77 @@ pub fn explanation(id: usize, s: Settings) -> &'static str {
             3 => "Без анимации, аватарок и миниатюр",
             _ => "Действуют выбранные настройки анимации и изображений",
         },
+        INTENSITY => "Для всех обоев. При 0% остаётся однотонный фон",
+        SPEED => "Скорость живых обоев. Обычная скорость — 100%",
+        MOVEMENT if s.wallpaper == 0 => "Выберите рисунок, чтобы настроить движение",
+        MOVEMENT if !s.wallpaper_animated => "Включить движение выбранных обоев",
+        MOVEMENT if !s.motion => "Анимация отключена в настройках приложения",
+        MOVEMENT if !wall_moves(s.wallpaper, s) => wallpaper_status(s),
+        MOVEMENT => "Остановить движение обоев, сохранив рисунок",
         SIDEBAR => "Ширину также можно менять перетаскиванием границы списка",
         _ => "",
     }
 }
 
-pub fn motion_detail(s: Settings) -> &'static str {
-    if !crate::visual_system::wallpaper_allowed() {
-        "Обои видны только в тёмной теме. Анимация зависит от настроек Windows"
+/// The saved mode can be live while the current resource policy pauses motion.
+pub fn wallpaper_status(s: Settings) -> &'static str {
+    if s.wallpaper == 0 {
+        "Без обоев"
+    } else if crate::visual_system::high_contrast() {
+        "Скрыты в контрастной теме"
+    } else if !s.wallpaper_light && !crate::visual_system::wallpaper_allowed() {
+        "Скрыты в светлой теме"
+    } else if s.wallpaper_intensity == 0 {
+        "Скрыты · интенсивность 0%"
+    } else if !s.wallpaper_animated {
+        "Статичные"
+    } else if !s.motion {
+        "Живые · анимация отключена"
     } else if s.build_quiet {
+        "Живые · пауза для медиа"
+    } else if s.resource_profile != 0 {
+        "Живые · пауза для экономии"
+    } else if !crate::visual_system::motion_enabled(true) {
+        "Живые · пауза в Windows"
+    } else {
+        "Живые"
+    }
+}
+
+pub fn motion_detail(s: Settings) -> &'static str {
+    if s.build_quiet {
         "Анимация на паузе, пока отключена автозагрузка медиа"
     } else if s.resource_profile != 0 {
         "Анимацию отключил профиль расхода ресурсов"
     } else if !crate::visual_system::motion_enabled(true) {
         "Анимацию ограничивают настройки Windows или экономия заряда"
-    } else if s.wallpaper == wall::DEPTH {
-        "Для стикеров и эффектов. Обои «Глубина» остаются неподвижными"
     } else {
-        "Только в активном окне, если разрешено в Windows"
+        "Для стикеров, эффектов и живых обоев в активном окне"
     }
 }
 
-// At 130% text, keep enough room for both the label and the checked state.
-// The measured page, hit tests and paint pass use these same card rectangles.
-pub fn bounds(w: i32, i: usize) -> [i32; 4] {
-    let columns = if w >= 4 * 112 + 3 * GAP { 4 } else { 2 };
-    let col = i as i32 % columns;
-    let row = i as i32 / columns;
-    let start = (w + GAP) * col / columns;
-    let end = (w + GAP) * (col + 1) / columns - GAP;
-    [start, row * (TILE + GAP), end - start, TILE]
-}
-
-pub fn cards_height(w: i32) -> i32 {
-    bounds(w, CHOICES.len() - 1)[1] + TILE
-}
-
-// Keep the vector sample at device resolution. Only a resize, DPI change or
-// palette change needs a new sample. Hover and selection reuse the same DIB.
+// One bounded sample per catalog entry. A hover, a scroll or changing
+// playback speed never re-rasterizes the scene.
 #[derive(Default)]
 struct Still {
-    key: (i32, i32, u32),
+    key: (i32, i32, u32, u16),
     pixels: Vec<u32>,
 }
 thread_local! {
-    static STILLS: RefCell<[Still; CHOICES.len() - 1]> = RefCell::new(Default::default());
+    static STILLS: RefCell<[Still;wall::CATALOG.len()]> = RefCell::new(Default::default());
+}
+pub fn release_stills() {
+    STILLS.with_borrow_mut(|cache| *cache = Default::default());
+}
+fn still(width: usize, height: usize, kind: u8, card: u32, intensity: u16) -> Vec<u32> {
+    let mut px = vec![0; width * height];
+    wall::preview(&mut px, width, height, kind, intensity);
+    round_sample(&mut px, width, height, card, (8 * height + 30) / 60);
+    px
 }
 
-fn still(width: usize, height: usize, kind: u8, card: u32) -> Vec<u32> {
-    let mut px = vec![0; width * height];
-    if kind == wall::DEPTH {
-        wall::depth::preview(&mut px, width, height);
-    } else if kind == 2 {
-        // Keep a full scene's density. Retain peak luminance when shrinking
-        // single-pixel stars, which would otherwise disappear at this scale.
-        let stride = width * 3;
-        let mut sky = vec![0; stride * height * 3];
-        wall::render(&mut sky, stride, height * 3, 7.5, kind);
-        for (y, row) in sky.chunks_exact(stride).enumerate() {
-            let dst = &mut px[y / 3 * width..];
-            for (p, stars) in dst.iter_mut().zip(row.chunks_exact(3)) {
-                *p = (*p).max(stars[0]).max(stars[1]).max(stars[2]);
-            }
-        }
-    } else {
-        wall::render(&mut px, width, height, 2.4, kind);
-    }
-    // Blend each RGB channel once into the resolved card colour.
-    let radius = ((10 * height + IMAGE as usize / 2) / IMAGE as usize).min(width / 2);
+pub fn round_sample(px: &mut [u32], width: usize, height: usize, card: u32, radius: usize) {
+    let radius = radius.min(width / 2).min(height / 2);
     for y in 0..radius {
         for x in 0..radius {
             let dx = (radius - x) as f32 - 0.5;
@@ -210,41 +253,33 @@ fn still(width: usize, height: usize, kind: u8, card: u32) -> Vec<u32> {
             }
         }
     }
-    px
 }
 
-// A single antialiased pass keeps the border aligned at fractional DPI.
-unsafe fn card(p: &Pen, x: i32, y: i32, w: i32, d: i32, edge: u32) {
-    let t = theme();
-    outlined(
-        p.dc,
-        p.g.rect(x, y, w, TILE),
-        p.g.s(18),
-        t.base,
-        t.wall,
-        edge,
-        p.g.s(d),
-    );
-}
-
-unsafe fn preview(p: &Pen, x: i32, y: i32, w: i32, kind: u8) {
-    let rect = p.g.rect(x, y, w, IMAGE);
-    if w <= 0 || RectVisible(p.dc, &rect) == 0 {
-        return;
+pub unsafe fn preview(
+    p: &Pen,
+    [x, y, w, h]: [i32; 4],
+    kind: u8,
+    background: u32,
+    intensity: u16,
+) -> u32 {
+    let rect = p.g.rect(x, y, w, h);
+    if w <= 0 || h <= 0 || RectVisible(p.dc, &rect) == 0 {
+        return background;
     }
     let t = theme();
-    if kind == 0 || crate::visual_system::high_contrast() {
-        p.pill(x, y, w, IMAGE, 10, t.wall, t.base);
-        return;
+    if kind == 0 || intensity == 0 || crate::visual_system::high_contrast() {
+        p.pill(x, y, w, h, 8, t.wall, background);
+        if w > 54 {
+            let span = (w * 2 / 5).min(60);
+            p.pill(x + 7, y + h / 2 - 13, span, 11, 6, t.bubble, t.wall);
+            p.pill(x + w - span - 7, y + h / 2 + 2, span, 11, 6, t.own, t.wall);
+        }
+        return t.wall;
     }
-    let (sw, sh) = if kind == wall::DEPTH {
-        (
-            (rect.right - rect.left).clamp(1, w * 2),
-            (rect.bottom - rect.top).clamp(1, IMAGE * 2),
-        )
-    } else {
-        (w, IMAGE)
-    };
+    // At fractional DPI the destination height can vary by one physical
+    // pixel during scrolling. Give the source a stable device-pixel size.
+    let sw = p.g.s(w).clamp(1, 280);
+    let sh = p.g.s(h).clamp(1, 136);
     let mut info: BITMAPINFO = std::mem::zeroed();
     info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
     info.bmiHeader.biWidth = sw;
@@ -252,14 +287,15 @@ unsafe fn preview(p: &Pen, x: i32, y: i32, w: i32, kind: u8) {
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
     STILLS.with_borrow_mut(|cache| {
-        let sample = &mut cache[(kind - 1) as usize];
-        let color = crate::visual_system::resolve(t.base);
-        if sample.key != (sw, sh, color) {
-            sample.pixels = still(sw as usize, sh as usize, kind, color);
-            sample.key = (sw, sh, color);
+        let sample = &mut cache[kind as usize];
+        let color = crate::visual_system::resolve(background);
+        if sample.key != (sw, sh, color, intensity) {
+            sample.pixels = still(sw as usize, sh as usize, kind, color, intensity);
+            sample.key = (sw, sh, color, intensity);
         }
-        let saved = SaveDC(p.dc);
-        if saved != 0 && p.g.dpi != 96 {
+        let scaled = sw != rect.right - rect.left || sh != rect.bottom - rect.top;
+        let saved = if scaled { SaveDC(p.dc) } else { 0 };
+        if saved != 0 {
             SetStretchBltMode(p.dc, HALFTONE);
             SetBrushOrgEx(p.dc, 0, 0, std::ptr::null_mut());
         }
@@ -281,102 +317,72 @@ unsafe fn preview(p: &Pen, x: i32, y: i32, w: i32, kind: u8) {
         if saved != 0 {
             RestoreDC(p.dc, saved);
         }
-    });
+        // Use the scene behind the checkmark when smoothing its outline,
+        // including a pale wallpaper on a dark settings page and vice versa.
+        let bx = ((w - 13) * sw / w).clamp(0, sw - 1);
+        let by = (13 * sh / h).clamp(0, sh - 1);
+        crate::visual_system::fixed_rgb(sample.pixels[(by * sw + bx) as usize])
+    })
 }
 
-/// The same miniature conversation leaves the upper half of each sample clear.
-pub unsafe fn draw(p: &Pen, x: i32, y: i32, w: i32, s: Settings, hot: usize) {
+pub unsafe fn draw_card(p: &Pen, [x, y, w, h]: [i32; 4], kind: u8, selected: bool) {
     let t = theme();
-    let p = &Pen {
-        underlay: None,
-        ..*p
+    let edge = if selected { t.accent } else { t.line };
+    outlined(
+        p.dc,
+        p.g.rect(x, y, w, h),
+        p.g.s(13),
+        t.base,
+        t.base,
+        edge,
+        p.g.s(if selected { 2 } else { 1 }),
+    );
+    let title_h = if crate::visual_system::text_scale() > 110 {
+        30
+    } else {
+        26
     };
-    for (i, (id, kind, name)) in CHOICES.into_iter().enumerate() {
-        let [dx, dy, width, _] = bounds(w, i);
-        let (left, y) = (x + dx, y + dy);
-        if RectVisible(p.dc, &p.g.rect(left, y, width, TILE)) == 0 {
-            continue;
-        }
-        let selected = s.wallpaper == kind;
-        let hover = hot == id;
-        let edge = if selected {
-            t.accent
-        } else if hover {
-            t.soft
-        } else {
-            t.line
-        };
-        card(p, left, y, width, if selected { 2 } else { 1 }, edge);
-        preview(p, left + 8, y + 8, width - 16, kind);
-        // Wallpapers use the dark palette even in a light settings window.
-        let sample_color = |c| {
-            if kind != 0 && !crate::visual_system::high_contrast() {
-                crate::visual_system::fixed_rgb(c)
-            } else {
-                c
-            }
-        };
-        let background = sample_color(t.wall);
-        let incoming = ((width - 28) * 55 / 100).min(84);
-        let outgoing = incoming * 3 / 4;
-        if incoming > 12 {
-            p.pill(
-                left + 15,
-                y + 49,
-                incoming,
-                17,
-                8,
-                sample_color(t.bubble),
-                background,
-            );
-            p.pill(
-                left + width - 15 - outgoing,
-                y + 70,
-                outgoing,
-                17,
-                8,
-                sample_color(t.own),
-                background,
-            );
-        }
-        if selected {
-            let badge = left + width - 34;
-            p.pill(
-                badge,
-                y + 12,
-                20,
-                20,
-                10,
-                sample_color(t.accent),
-                background,
-            );
-            p.text(
-                badge,
-                y + 12,
-                20,
-                20,
-                "\u{e73e}",
-                TINY_ICON,
-                sample_color(t.on_accent),
-                DT_CENTER,
-            );
-        }
-        let caption = if kind == 0 && p.label_width(name, BOLD, 36) > width - 12 {
-            "Нет"
-        } else {
-            name
-        };
+    // Keep alternative previews legible even when the current background is off.
+    let intensity = 100;
+    let badge_bg = preview(
+        p,
+        [x + 5, y + 5, w - 10, h - title_h - 5],
+        kind,
+        t.base,
+        intensity,
+    );
+    if selected {
+        let bx = x + w - 28;
+        p.pill(bx, y + 8, 20, 20, 10, t.accent, badge_bg);
         p.text(
-            left + 6,
-            y + IMAGE + 8,
-            width - 12,
-            TILE - IMAGE - 8,
-            caption,
-            if selected { BOLD } else { SUB },
-            if selected { t.accent } else { t.ink },
+            bx,
+            y + 8,
+            20,
+            20,
+            "\u{e73e}",
+            TINY_ICON,
+            t.on_accent,
             DT_CENTER,
         );
     }
+    let name = wallpaper_name(kind);
+    let font = if selected { BOLD } else { SUB };
+    let label = if kind == 0 && p.label_width(name, font, title_h) > w - 8 {
+        "Нет"
+    } else {
+        name
+    };
+    let fg = if selected { t.accent } else { t.ink };
+    p.text(
+        x + 3,
+        y + h - title_h,
+        w - 6,
+        title_h,
+        label,
+        font,
+        fg,
+        DT_CENTER,
+    );
 }
 
 pub unsafe fn comparison(p: &Pen, x: i32, y: i32, w: i32, s: Settings) {
@@ -438,23 +444,52 @@ mod tests {
             assert_eq!(wallpaper(command), Some(kind));
             assert!(!wallpaper_name(kind).is_empty());
         }
-        for w in [323, 483, 484, 580, 678, 960] {
-            let rects: Vec<_> = (0..CHOICES.len()).map(|i| bounds(w, i)).collect();
-            for (i, &[x, y, width, h]) in rects.iter().enumerate() {
-                assert!(x >= 0 && width >= 112 && x + width <= w);
-                assert!(y >= 0 && y + h <= cards_height(w));
-                for &[other_x, other_y, other_w, other_h] in &rects[..i] {
-                    assert!(other_x + other_w + GAP <= x || other_y + other_h + GAP <= y);
-                }
-            }
+        let mut ids = Vec::new();
+        for (command, kind, name) in gallery() {
+            assert_eq!(wallpaper(command), Some(kind));
+            assert_eq!(name, wall::name(kind));
+            ids.push(kind);
         }
+        ids.sort_unstable();
+        assert_eq!(ids, (0..=wall::MAX_WALLPAPER).collect::<Vec<_>>());
+        assert_eq!(wallpaper(GALLERY), None);
+    }
+
+    #[test]
+    fn wallpaper_status_respects_the_saved_mode_and_runtime_restrictions() {
+        if crate::visual_system::high_contrast() {
+            return;
+        }
+        let mut s = Settings {
+            wallpaper: wall::DEPTH,
+            wallpaper_animated: false,
+            ..Default::default()
+        };
+        assert_eq!(wallpaper_status(s), "Статичные");
+        assert!(!wall_moves(s.wallpaper, s));
+        s.wallpaper_animated = true;
+        s.motion = false;
+        assert!(wallpaper_status(s).contains("отключена"));
+        assert!(!wall_moves(s.wallpaper, s));
+        s.motion = true;
+        s.build_quiet = true;
+        assert!(wallpaper_status(s).contains("пауза"));
+        assert!(!wall_moves(s.wallpaper, s));
+        s.build_quiet = false;
+        assert_eq!(
+            wall_moves(s.wallpaper, s),
+            crate::visual_system::motion_enabled(true)
+        );
+        s.wallpaper = 0;
+        assert_eq!(wallpaper_status(s), "Без обоев");
+        assert!(!wall_moves(s.wallpaper, s));
     }
 
     #[test]
     fn depth_thumbnail_has_ink_and_blends_into_both_card_colours() {
         for (w, h) in [(96, 88), (185, 110), (247, 132), (329, 154), (430, 176)] {
             for card in [0x191c20, 0xf9faff] {
-                let px = still(w, h, wall::DEPTH, card);
+                let px = still(w, h, wall::DEPTH, card, 100);
                 assert_eq!(px.len(), w * h);
                 assert_eq!((px[0], px[px.len() - 1]), (card, card));
                 let wall = crate::visual_system::tone::WALL;

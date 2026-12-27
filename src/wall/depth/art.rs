@@ -2,7 +2,7 @@
 //! continue it with a line or cubic Bézier. O adds a separate round detail.
 use super::Stroke::{self, *};
 
-const JELLY: &[Stroke] = &[
+pub(super) const JELLY: &[Stroke] = &[
     M(-22, -6),
     C(-22, -33, 21, -34, 22, -6),
     C(22, 0, 15, 2, 11, -4),
@@ -47,7 +47,7 @@ const SATURN: &[Stroke] = &[
     L(-4, 13),
 ];
 
-const FISH: &[Stroke] = &[
+pub(super) const FISH: &[Stroke] = &[
     M(-14, 0),
     C(-7, -12, 12, -20, 25, -2),
     C(28, 1, 20, 11, 8, 13),
@@ -73,7 +73,7 @@ const FISH: &[Stroke] = &[
     L(23, 4),
 ];
 
-const WAVE: &[Stroke] = &[
+pub(super) const WAVE: &[Stroke] = &[
     M(-27, 10),
     C(-12, 7, -9, -18, 11, -17),
     C(22, -17, 25, -9, 23, -5),
@@ -295,7 +295,7 @@ const NAUTILUS: &[Stroke] = &[
     L(-1, 19),
 ];
 
-const MOON: &[Stroke] = &[
+pub(super) const MOON: &[Stroke] = &[
     M(-3, -18),
     C(-25, -13, -22, 18, 0, 18),
     C(8, 18, 16, 13, 18, 5),
@@ -322,7 +322,7 @@ const MOLECULE: &[Stroke] = &[
     L(11, 6),
 ];
 
-const GLINT: &[Stroke] = &[
+pub(super) const GLINT: &[Stroke] = &[
     M(0, -10),
     C(1, -2, 2, -1, 8, 0),
     C(2, 1, 1, 2, 0, 10),
@@ -330,9 +330,9 @@ const GLINT: &[Stroke] = &[
     C(-2, -1, -1, -2, 0, -10),
 ];
 
-const BUBBLES: &[Stroke] = &[O(3, -9, 3), O(-3, 2, 5), O(5, 11, 2)];
-const SPARK: &[Stroke] = &[M(-4, 0), L(4, 0), M(0, -4), L(0, 4)];
-const CURRENT: &[Stroke] = &[
+pub(super) const BUBBLES: &[Stroke] = &[O(3, -9, 3), O(-3, 2, 5), O(5, 11, 2)];
+pub(super) const SPARK: &[Stroke] = &[M(-4, 0), L(4, 0), M(0, -4), L(0, 4)];
+pub(super) const CURRENT: &[Stroke] = &[
     M(-12, -2),
     C(-7, -8, -4, 3, 2, -2),
     C(6, -6, 8, 1, 12, -4),
@@ -381,7 +381,7 @@ const COMET: &[Stroke] = &[
 // Path, centre in DIP, size in percent (negative mirrors horizontally),
 // clockwise rotation in degrees. The smaller accents sit in the gaps.
 #[rustfmt::skip]
-pub(super) const ART: &[(&[Stroke], i16, i16, i16, i16)] = &[
+pub(super) const ART: &[super::Motif] = &[
     (JELLY, 39, 38, 112, 21),
     (SATURN, 122, 43, 113, -32),
     (SHELL, 196, 21, 86, 28),

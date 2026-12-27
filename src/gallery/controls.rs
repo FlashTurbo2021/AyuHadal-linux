@@ -11,6 +11,9 @@ enum Hit {
 
 impl Gallery {
     pub(super) fn playback(&self) -> (bool, f64, f64) {
+        if let Some(preview) = self.transport.preview() {
+            return preview;
+        }
         if let Some(gif) = self.gif.borrow().as_ref() {
             let (at, count) = gif.frames();
             (gif.playing(), at as f64, count.saturating_sub(1) as f64)
@@ -32,10 +35,22 @@ impl Gallery {
     }
     pub(super) fn play_label(&self) -> String {
         let (_, pos, total) = self.playback();
+        self.time_label(pos, total)
+    }
+    pub(super) fn time_label(&self, pos: f64, total: f64) -> String {
         if self.gif.borrow().is_some() {
-            format!("Кадр {} из {}", pos as u32 + 1, total as u32 + 1)
+            format!("Кадр {} из {}", pos.round() as u32 + 1, total as u32 + 1)
         } else {
-            format!("{} / {}", timestamp(pos), timestamp(total))
+            let duration = if total > 0. {
+                total
+            } else {
+                self.transport.duration_hint.get()
+            };
+            if duration > 0. {
+                format!("{} / {}", timestamp(pos), timestamp(duration))
+            } else {
+                timestamp(pos)
+            }
         }
     }
     pub(super) fn scale_label(&self, g: Geo) -> String {
@@ -145,7 +160,7 @@ impl App {
             return;
         }
         let start = if l.visible(Play) {
-            l.r(Play)[0]
+            l.r(Position)[0]
         } else {
             l.r(Minus)[0]
         };
@@ -160,11 +175,16 @@ impl App {
             0,
         );
     }
-    unsafe fn invalidate_gallery_button(&self, c: Command) {
+    pub(super) unsafe fn invalidate_gallery_button(&self, c: Command) {
         let v = &self.gallery;
         let h = v.win.get();
         if !h.is_null() {
-            InvalidateRect(h, &px(geometry(h), v.layout.get().r(c)), 0);
+            let l = v.layout.get();
+            let mut r = l.r(c);
+            if c == Volume {
+                r[2] += l.level[2];
+            }
+            InvalidateRect(h, &px(geometry(h), r), 0);
         }
     }
     pub(super) unsafe fn gallery_status(&self, text: &str) {
@@ -199,6 +219,13 @@ impl App {
                     "Сохраню после загрузки".into()
                 };
             }
+        }
+        if !v.layout.get().visible(Save)
+            && !msg.pending
+            && !msg.failed
+            && v.status.borrow().is_empty()
+        {
+            return "Только просмотр".into();
         }
         if v.status.borrow().is_empty() && v.pages.borrow().partial() {
             return "В загруженной части чата".to_owned();
@@ -261,7 +288,7 @@ impl App {
                     || v.gif.borrow().as_ref().is_some_and(|p| p.frames().1 > 1)
             }
             Position => v.playback().2 > 0.,
-            Sound => v.player.borrow().is_some(),
+            Sound | Volume => v.player.borrow().is_some(),
             Original | Fit | Minus | Plus => {
                 let Some(size) = v.photo.borrow().dimensions() else {
                     return false;
@@ -277,7 +304,10 @@ impl App {
             Up => v.scroll.get() > 0,
             Down => v.scroll.get() < v.maximum.get(),
             Source => !v.pages.borrow().waiting(),
-            Save => !self.save_pending(),
+            Save => {
+                !self.save_pending()
+                    && self.inspect_gallery(|m| self.gallery_export(m)) == Some(true)
+            }
             Info => false,
             _ => true,
         }
@@ -286,6 +316,7 @@ impl App {
         let v = &self.gallery;
         match c {
             Position => Some(v.play_label()),
+            Volume => Some(v.level_label()),
             Play => Some(
                 if v.playback().0 {
                     "Воспроизводится"
@@ -344,6 +375,7 @@ impl App {
                     "Позиция. {}. Для перемотки используйте стрелки",
                     v.play_label()
                 ),
+                Volume => format!("Громкость {}. Изменить стрелками", v.level_label()),
                 Minus => "Уменьшить фото".into(),
                 Plus => "Увеличить фото".into(),
                 Original => format!("Исходный размер, 1. Масштаб {}", v.scale_label(g)),
@@ -377,7 +409,7 @@ impl App {
             };
             let role = match c {
                 Info => 0x29,
-                Position => 0x33,
+                Position | Volume => 0x33,
                 _ => 0x2b,
             };
             let checked = match c {
@@ -434,7 +466,7 @@ impl App {
         if !l.visible(Play) {
             return;
         }
-        let (playing, pos, _) = v.playback();
+        let (playing, pos, _) = v.render_playback();
         let new = (playing, pos as i64);
         let old = v.position.replace(Some(new));
         if old.map(|v| v.0) != Some(playing) {
@@ -478,9 +510,9 @@ impl App {
             }
         }
     }
-    unsafe fn gallery_seek(&self, ratio: Option<f64>, delta: f64) {
+    pub(super) unsafe fn gallery_seek(&self, ratio: Option<f64>, delta: f64) {
         let v = &self.gallery;
-        let (_, pos, total) = v.playback();
+        let (playing, pos, total) = v.playback();
         if total <= 0. {
             return;
         }
@@ -492,7 +524,12 @@ impl App {
             self.gallery_arm_gif();
             self.invalidate_gallery_stage();
         } else if let Some(p) = v.player.borrow().as_ref() {
+            if v.transport.resume.take().is_some() {
+                v.apply_mute(p);
+            }
             p.seek(target);
+            v.transport.seek_target(playing, target, total);
+            v.arm_video(40);
             v.started.set(None);
         }
         self.invalidate_gallery_controls();
@@ -561,14 +598,7 @@ impl App {
         match c {
             Close => self.close_from_gallery(true),
             Previous | Next => self.move_gallery(if c == Previous { -1 } else { 1 }),
-            Sound => {
-                v.muted.set(!v.muted.get());
-                if let Some(p) = v.player.borrow().as_ref() {
-                    p.mute(v.muted.get());
-                }
-                self.invalidate_gallery_button(Sound);
-                self.gallery_event_notify(0x800a, Some(Sound));
-            }
+            Sound => self.toggle_gallery_sound(),
             Play => {
                 if v.gif.borrow().is_some() {
                     if let Some(p) = v.gif.borrow_mut().as_mut() {
@@ -578,21 +608,15 @@ impl App {
                     self.invalidate_gallery_stage();
                 } else if let Some(p) = v.player.borrow().as_ref() {
                     p.toggle();
+                    v.transport.invalidate_sample();
                     v.started.set(None);
                 }
                 self.invalidate_gallery_controls();
                 self.gallery_event_notify(0x800a, Some(Play));
             }
-            Position => {
+            Position | Volume => {
                 if let Some((x, _)) = anchor {
-                    let r = px(geometry(v.win.get()), v.layout.get().r(Position));
-                    self.gallery_seek(
-                        Some((x - r.left) as f64 / (r.right - r.left - 1).max(1) as f64),
-                        0.,
-                    );
-                } else {
-                    // A slider's default action takes focus without seeking.
-                    self.gallery_access(Position, false);
+                    self.start_scrub(c, x);
                 }
             }
             Caption => {
@@ -631,14 +655,22 @@ impl App {
         if self.busy.get() {
             return true;
         }
-        if self.gallery_message().is_none() {
+        if self.inspect_gallery(|_| ()).is_none() {
             self.gallery_reconcile();
+            return true;
+        }
+        if v.transport.active().is_some() {
+            if key == VK_ESCAPE {
+                self.finish_scrub(None);
+                self.gallery_hover(None);
+            }
             return true;
         }
         let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
         let shift = GetKeyState(VK_SHIFT as i32) < 0;
         let focus = v.focus.get();
         let slider = focus == Some(Position);
+        let volume = focus == Some(Volume);
         let caption = v.expanded.get() && matches!(focus, Some(Caption | Up | Down));
         let image = v.photo.borrow().loaded();
         match key {
@@ -646,11 +678,14 @@ impl App {
             VK_TAB => self.gallery_tab(shift),
             VK_S if ctrl => self.gallery_save(false),
             VK_C if ctrl => self.gallery_save(true),
-            VK_RETURN | VK_SPACE if focus.is_some() && focus != Some(Position) => {
+            VK_RETURN | VK_SPACE if focus.is_some() && !slider && !volume => {
                 self.gallery_execute(focus.unwrap(), None)
             }
-            VK_SPACE => self.gallery_execute(Play, None),
+            VK_SPACE | VK_K => self.gallery_execute(Play, None),
             VK_M => self.gallery_execute(Sound, None),
+            VK_J | VK_L if !ctrl && self.gallery_enabled(Position) => {
+                self.gallery_seek(None, if key == VK_J { -10. } else { 10. });
+            }
             VK_OEM_PLUS | VK_ADD if image => self.gallery_zoom(Plus, None),
             VK_OEM_MINUS | VK_SUBTRACT if image => self.gallery_zoom(Minus, None),
             VK_0 | VK_NUMPAD0 if image => self.gallery_zoom(Fit, None),
@@ -683,6 +718,19 @@ impl App {
                     },
                 );
             }
+            VK_HOME | VK_END if volume => {
+                self.set_gallery_volume(if key == VK_HOME { 0 } else { 100 })
+            }
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if volume && !ctrl => {
+                self.change_volume(if matches!(key, VK_LEFT | VK_DOWN) {
+                    -1
+                } else {
+                    1
+                })
+            }
+            VK_UP | VK_DOWN if !ctrl && !slider && self.gallery_enabled(Volume) => {
+                self.change_volume(if key == VK_DOWN { -1 } else { 1 })
+            }
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if ctrl || slider => {
                 let seek = if v.gif.borrow().is_some() { 1. } else { 5. };
                 self.gallery_seek(
@@ -694,7 +742,7 @@ impl App {
                     },
                 );
             }
-            VK_HOME | VK_END if slider => {
+            VK_HOME | VK_END if self.gallery_enabled(Position) => {
                 self.gallery_seek(Some(if key == VK_HOME { 0. } else { 1. }), 0.)
             }
             VK_LEFT | VK_RIGHT => self.move_gallery(if key == VK_LEFT { -1 } else { 1 }),
@@ -706,6 +754,9 @@ impl App {
         let v = &self.gallery;
         if v.drag.get().is_some() {
             return IDC_SIZEALL;
+        }
+        if v.transport.active().is_some() {
+            return IDC_HAND;
         }
         let mut p: POINT = zeroed();
         if GetCursorPos(&mut p) == 0 || ScreenToClient(h, &mut p) == 0 {
@@ -722,6 +773,14 @@ impl App {
         if old == next {
             return;
         }
+        let v = &self.gallery;
+        if next != Some(Position) && v.transport.hover.take().is_some() && !v.win.get().is_null() {
+            InvalidateRect(
+                v.win.get(),
+                &px(geometry(v.win.get()), v.layout.get().value),
+                0,
+            );
+        }
         if let Some(c) = old {
             self.invalidate_gallery_button(c);
         }
@@ -731,8 +790,15 @@ impl App {
     }
     pub(super) unsafe fn gallery_mouse(&self, h: HWND, msg: u32, wp: usize, lp: isize) {
         let v = &self.gallery;
-        if msg == WM_CAPTURECHANGED {
+        if msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE {
+            if h == v.win.get() && v.transport.active().is_some() {
+                self.finish_scrub(None);
+                self.gallery_hover(None);
+            }
             if v.drag.take().is_some() {
+                if GetCapture() == h {
+                    ReleaseCapture();
+                }
                 self.invalidate_gallery_stage();
             }
             return;
@@ -756,6 +822,21 @@ impl App {
             y: (lp >> 16) as i16 as i32,
         };
         let g = geometry(v.win.get());
+        if v.transport.active().is_some() {
+            if h == v.win.get() {
+                if msg == WM_LBUTTONUP {
+                    self.finish_scrub(Some(pt.x));
+                    self.gallery_hover(None);
+                } else if msg == WM_MOUSEMOVE {
+                    if self.inspect_gallery(|_| ()).is_none() {
+                        self.gallery_reconcile();
+                    } else {
+                        self.scrub_to(pt.x);
+                    }
+                }
+            }
+            return;
+        }
         if msg == WM_MOUSEMOVE {
             if let Some((x, y)) = v.drag.get() {
                 self.gallery_pan(pt.x - x, pt.y - y);
@@ -766,6 +847,14 @@ impl App {
                 Hit::Button(c) if h == v.win.get() => Some(c),
                 _ => None,
             };
+            if hovered == Some(Position) {
+                let l = v.layout.get();
+                let ratio = l.ratio(Position, g, pt.x);
+                if v.transport.hover.replace(Some(ratio)) != Some(ratio) {
+                    self.invalidate_gallery_button(Position);
+                    InvalidateRect(h, &px(g, l.value), 0);
+                }
+            }
             if hovered.is_some() && v.hover.get().is_none() {
                 let mut event = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -778,7 +867,7 @@ impl App {
             self.gallery_hover(hovered);
             return;
         }
-        if self.gallery_message().is_none() {
+        if self.inspect_gallery(|_| ()).is_none() {
             self.gallery_reconcile();
             return;
         }
@@ -795,7 +884,21 @@ impl App {
                 return;
             }
             ScreenToClient(v.win.get(), &mut pt);
-            if ctrl {
+            let l = v.layout.get();
+            let (x, y) = (g.hit_unit(pt.x), g.hit_unit(pt.y));
+            let hit = l.at(x, y);
+            let over_controls =
+                contains(l.panel, x, y) && (!l.visible(Caption) || y < l.r(Caption)[1]);
+            if hit == Some(Position) {
+                if self.gallery_enabled(Position) {
+                    self.gallery_seek(
+                        None,
+                        f64::from(steps) * if v.gif.borrow().is_some() { 1. } else { 5. },
+                    );
+                }
+            } else if l.visible(Volume) && (over_controls || contains(v.bounds.get(), x, y)) {
+                self.change_volume(steps);
+            } else if ctrl {
                 if v.photo.borrow().loaded() {
                     self.gallery_zoom(if steps > 0 { Plus } else { Minus }, Some((pt.x, pt.y)));
                 }

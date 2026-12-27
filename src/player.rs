@@ -41,7 +41,10 @@ struct Vtable {
     duration: ReadTime,
     _rates: [usize; 3],
     state: unsafe extern "system" fn(Object, *mut i32) -> i32,
-    _items_volume_balance_mute: [usize; 10],
+    _items: [usize; 5],
+    get_volume: unsafe extern "system" fn(Object, *mut f32) -> i32,
+    set_volume: unsafe extern "system" fn(Object, f32) -> i32,
+    _balance_and_get_mute: [usize; 3],
     set_mute: unsafe extern "system" fn(Object, i32) -> i32,
     _video: [usize; 7],
     update: Action,
@@ -49,15 +52,17 @@ struct Vtable {
     shutdown: Action,
 }
 
-pub struct Player(Object,crate::tgs::codec::Locked);
+pub struct Player(Object, crate::tgs::codec::Locked);
 
 impl Player {
     /// # Safety
     /// Initialize COM on this thread and keep the video HWND alive through Drop.
     pub unsafe fn open(hwnd: HWND, path: &Path) -> Result<Self, String> {
         let invalid = "Медиафайл недоступен в кэше.";
-        if hwnd.is_null(){return Err(invalid.into())}
-        let locked=crate::tgs::codec::lock_local(path,u64::MAX).ok_or(invalid)?;
+        if hwnd.is_null() {
+            return Err(invalid.into());
+        }
+        let locked = crate::tgs::codec::lock_local(path, u64::MAX).ok_or(invalid)?;
         let file: Vec<_> = locked.path.as_os_str().encode_wide().chain([0]).collect();
         // Keep one module reference for the process. Media Foundation may
         // finish background work after the last COM reference is released.
@@ -79,9 +84,11 @@ impl Player {
         let mut obj = null_mut();
         let hr = create(file.as_ptr(), 1, 0, null_mut(), hwnd, &mut obj);
         if hr < 0 || obj.is_null() {
-            return Err(format!("Windows не удалось открыть медиафайл (0x{hr:08X})."));
+            return Err(format!(
+                "Windows не удалось открыть медиафайл (0x{hr:08X})."
+            ));
         }
-        Ok(Self(obj,locked))
+        Ok(Self(obj, locked))
     }
 
     fn vt(&self) -> &Vtable {
@@ -91,6 +98,26 @@ impl Player {
     pub fn playing(&self) -> bool {
         let mut state = 0;
         unsafe { (self.vt().state)(self.0, &mut state) >= 0 && state == 2 }
+    }
+
+    pub fn volume(&self) -> f32 {
+        let mut v = 1.0;
+        if unsafe { (self.vt().get_volume)(self.0, &mut v) } >= 0 && v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    pub fn set_volume(&self, volume: f32) -> bool {
+        volume.is_finite() && unsafe { (self.vt().set_volume)(self.0, volume.clamp(0.0, 1.0)) >= 0 }
+    }
+
+    pub fn set_playing(&self, playing: bool) {
+        let v = self.vt();
+        unsafe {
+            (if playing { v.play } else { v.pause })(self.0);
+        }
     }
 
     pub fn toggle(&self) {

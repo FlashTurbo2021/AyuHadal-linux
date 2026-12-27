@@ -146,6 +146,7 @@ impl Attachment {
 
     pub fn can_have_speech(&self)->bool{matches!(self.kind.as_str(),"voice"|"video_note")}
     pub fn is_audio(&self)->bool{matches!(self.kind.as_str(),"voice"|"audio")}
+    pub(crate) fn inline_playable(&self)->bool{self.is_audio()||self.kind=="video_note"}
     pub fn viewable(&self) -> bool {
         self.kind == "photo" || self.is_video()
     }

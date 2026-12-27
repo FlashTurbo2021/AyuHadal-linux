@@ -1,6 +1,6 @@
 //! Hadal profiles. Only opaque IDs become path components. The TDLib key is
 //! generated before the profile is published, then only ever read from DPAPI.
-use crate::prefs_bundle::MAX_WALLPAPER;
+use crate::prefs_bundle::{Personalization, MAX_WALLPAPER, WALLPAPER_DEPTH};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File, OpenOptions},
@@ -38,6 +38,12 @@ pub struct Target {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub wallpaper: u8,
+    pub wallpaper_speed: u16,
+    pub wallpaper_intensity: u16,
+    pub wallpaper_animated: bool,
+    pub wallpaper_light: bool,
+    pub palette: u8,
+    pub accent: Option<u32>,
     pub ctrl_enter: bool,
     pub hotkeys:crate::hotkey_data::Bindings,
     pub avatars: bool,
@@ -54,10 +60,31 @@ pub struct Settings {
 }
 
 impl Settings{pub fn effective_motion(self)->bool{crate::visual_data::profile_policy(self.resource_profile,self.build_quiet,self.motion,self.avatars,self.thumbnails).0}pub fn effective_avatars(self)->bool{crate::visual_data::profile_policy(self.resource_profile,self.build_quiet,self.motion,self.avatars,self.thumbnails).1}pub fn effective_thumbnails(self)->bool{crate::visual_data::profile_policy(self.resource_profile,self.build_quiet,self.motion,self.avatars,self.thumbnails).2}}
+impl Settings {
+    pub fn personalization(self) -> Personalization {
+        Personalization {
+            wallpaper_speed:self.wallpaper_speed, wallpaper_intensity:self.wallpaper_intensity,
+            wallpaper_animated:self.wallpaper_animated, wallpaper_light:self.wallpaper_light,
+            palette:self.palette, accent:self.accent,
+        }
+    }
+    pub fn set_personalization(&mut self, style: Personalization) {
+        self.wallpaper_speed=style.wallpaper_speed;
+        self.wallpaper_intensity=style.wallpaper_intensity;
+        self.wallpaper_animated=style.wallpaper_animated;
+        self.wallpaper_light=style.wallpaper_light;
+        self.palette=style.palette;
+        self.accent=style.accent;
+    }
+}
 impl Default for Settings {
     fn default() -> Self {
+        let style=Personalization::default();
         Self {
             wallpaper: 0,
+            wallpaper_speed: style.wallpaper_speed, wallpaper_intensity: style.wallpaper_intensity,
+            wallpaper_animated: style.wallpaper_animated, wallpaper_light: style.wallpaper_light,
+            palette: style.palette, accent: style.accent,
             ctrl_enter: false,
             hotkeys:Default::default(),
             avatars: true,
@@ -260,12 +287,23 @@ fn decode_settings(bytes: &[u8]) -> Option<Settings> {
     let value: Value = serde_json::from_slice(bytes).ok()?;
     let wallpaper = u8::try_from(value["wallpaper"].as_u64()?).ok()?;
     let version=value["version"].as_u64()?;
-    if !matches!(version,1|2)||wallpaper>MAX_WALLPAPER{return None}
+    let style=match version {
+        // The original wallpapers were intentionally hidden in light mode.
+        // Preserve that choice until the user picks a background explicitly.
+        1|2 if wallpaper<=WALLPAPER_DEPTH => Personalization{
+            wallpaper_light:wallpaper==0, ..Default::default()
+        },
+        3 if wallpaper<=MAX_WALLPAPER => Personalization::parse(&value["personalization"]).ok()?,
+        _=>return None,
+    };
     // Build16 wrote false even without an intentional opt-out. The requested
     // build17 default migrates that ambiguous legacy setting to true. A
     // choice saved under version 2 is explicit and must never be overwritten.
     Some(Settings {
         wallpaper,
+        wallpaper_speed: style.wallpaper_speed, wallpaper_intensity: style.wallpaper_intensity,
+        wallpaper_animated: style.wallpaper_animated, wallpaper_light: style.wallpaper_light,
+        palette: style.palette, accent: style.accent,
         ctrl_enter: value["ctrl_enter"].as_bool().unwrap_or(false),
         hotkeys:if value.get("hotkeys").is_none(){Default::default()}else{crate::hotkey_data::Bindings::parse(&value["hotkeys"],value["ctrl_enter"].as_bool().unwrap_or(false)).ok()?},
         avatars: value["avatars"].as_bool()?,
@@ -285,9 +323,11 @@ fn encode_settings(s: Settings) -> Result<String> {
     if s.wallpaper > MAX_WALLPAPER {
         return Err("Неизвестный вариант обоев.".into());
     }
+    let style=s.personalization().validate()?;
     Ok(json!({
-        "version": 2,
+        "version": 3,
         "wallpaper": s.wallpaper,
+        "personalization":style.value(),
         "ctrl_enter":s.ctrl_enter,"hotkeys":s.hotkeys.json(),"avatars": s.avatars,
         "thumbnails": s.thumbnails,
         "motion": s.motion,"emoji_sound":s.emoji_sound,"compact_density":s.compact_density,"quick_reply_mouse":s.quick_reply_mouse,"theme":s.theme,"text_scale":s.text_scale,"sidebar_width":s.sidebar_width,"resource_profile":s.resource_profile,"build_quiet":s.build_quiet,"wide_channel":s.wide_channel,"center_chats":s.center_chats,"minimize_to_tray":s.minimize_to_tray,"close_to_tray":s.close_to_tray,
@@ -745,6 +785,8 @@ mod tests {
         for wallpaper in 0..=MAX_WALLPAPER {
             let s = Settings {
                 wallpaper,
+                wallpaper_speed:175, wallpaper_intensity:65, wallpaper_animated:false, wallpaper_light:true,
+                palette:crate::visual_data::MAX_PALETTE, accent:Some(0xd67ca1),
                 ctrl_enter: false,
                 hotkeys:Default::default(),
                 avatars: false,
@@ -763,7 +805,11 @@ mod tests {
         let legacy=br#"{"version":1,"wallpaper":2,"avatars":false,"thumbnails":true,"motion":false,"ctrl_enter":true,"minimize_to_tray":true,"close_to_tray":false}"#;
         let migrated=decode_settings(legacy).unwrap();assert!(migrated.close_to_tray&&migrated.minimize_to_tray&&migrated.ctrl_enter);assert_eq!(migrated.wallpaper,2);assert!(!migrated.avatars&&!migrated.motion);
         let earlier=br#"{"version":1,"wallpaper":1,"avatars":true,"thumbnails":true,"motion":true}"#;assert!(decode_settings(earlier).unwrap().close_to_tray);
-        let explicit=Settings{close_to_tray:false,..migrated};let bytes=encode_settings(explicit).unwrap();assert_eq!(serde_json::from_str::<Value>(&bytes).unwrap()["version"],2);assert_eq!(decode_settings(bytes.as_bytes()),Some(explicit));
+        assert!(!migrated.wallpaper_light);
+        assert_eq!(migrated.wallpaper_speed,100);
+        assert_eq!(migrated.wallpaper_intensity,100);
+        assert!(migrated.wallpaper_animated);
+        let explicit=Settings{close_to_tray:false,..migrated};let bytes=encode_settings(explicit).unwrap();assert_eq!(serde_json::from_str::<Value>(&bytes).unwrap()["version"],3);assert_eq!(decode_settings(bytes.as_bytes()),Some(explicit));
     }
     #[test]
     fn invalid_settings_fall_back_to_defaults() {

@@ -6,13 +6,14 @@ use std::{fs::{self,OpenOptions},io::{Read,Write},os::windows::{ffi::OsStrExt,fs
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT,FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,MoveFileExW,MOVEFILE_WRITE_THROUGH};
 
 fn packet(s:profiles::Settings)->Bundle{
-    Bundle{view:View{wallpaper:s.wallpaper,theme:s.theme,wide_channel:s.wide_channel,minimize_to_tray:s.minimize_to_tray,close_to_tray:s.close_to_tray,text_scale:Some(s.text_scale),sidebar_width:Some(s.sidebar_width),compact_density:Some(s.compact_density),center_chats:Some(s.center_chats)},
+    Bundle{view:View{wallpaper:s.wallpaper,theme:s.theme,wide_channel:s.wide_channel,minimize_to_tray:s.minimize_to_tray,close_to_tray:s.close_to_tray,text_scale:Some(s.text_scale),sidebar_width:Some(s.sidebar_width),compact_density:Some(s.compact_density),center_chats:Some(s.center_chats),personalization:Some(s.personalization())},
         resource:Resource{avatars:s.avatars,thumbnails:s.thumbnails,motion:s.motion,profile:Some(s.resource_profile)},
         keyboard:Keyboard{ctrl_enter:s.ctrl_enter,hotkeys:s.hotkeys}}
 }
 fn merge(mut s:profiles::Settings,b:Bundle,selection:Selection)->profiles::Settings{
     let merged=packet(s).select(b,selection);
     s.wallpaper=merged.view.wallpaper;s.theme=merged.view.theme;s.wide_channel=merged.view.wide_channel;
+    if let Some(style)=merged.view.personalization {s.set_personalization(style);}
     s.minimize_to_tray=merged.view.minimize_to_tray;s.close_to_tray=merged.view.close_to_tray;if let Some(v)=merged.view.text_scale{s.text_scale=v}if let Some(v)=merged.view.sidebar_width{s.sidebar_width=v}if let Some(v)=merged.view.compact_density{s.compact_density=v}if let Some(v)=merged.view.center_chats{s.center_chats=v}
     s.avatars=merged.resource.avatars;s.thumbnails=merged.resource.thumbnails;s.motion=merged.resource.motion;if let Some(v)=merged.resource.profile{s.resource_profile=v}
     s.ctrl_enter=merged.keyboard.ctrl_enter;s.hotkeys=merged.keyboard.hotkeys;s
@@ -54,8 +55,19 @@ fn bool_label(v:bool)->&'static str{if v{"Да"}else{"Нет"}}
 fn changes(current:Bundle,next:Bundle)->[Vec<(usize,String)>;3]{
     let mut view=Vec::new();let mut resource=Vec::new();let mut keyboard=Vec::new();
     macro_rules! diff {($out:ident,$id:literal,$title:literal,$old:expr,$new:expr)=>{if $old!=$new{$out.push(($id,format!("{} → {} · {}",$old,$new,$title)));}}}
-    let theme=["По Windows","Тёмная монохромная","Светлая монохромная"];
-    diff!(view,0,"Обои",appearance::wallpaper_name(current.view.wallpaper),appearance::wallpaper_name(next.view.wallpaper));
+    let theme=["По Windows","Тёмная","Светлая"];
+    let current_style=current.view.personalization.unwrap_or_default();
+    let style=next.view.personalization.unwrap_or(current_style);
+    let wallpaper=|id,light:bool|{
+        let name=appearance::wallpaper_name(id);
+        if id!=0&&!light {format!("{name} (только в тёмной теме)")}else{name.to_owned()}
+    };
+    diff!(view,0,"Обои",wallpaper(current.view.wallpaper,current_style.wallpaper_light),wallpaper(next.view.wallpaper,style.wallpaper_light));
+    diff!(view,9,"Интенсивность обоев",format!("{}%",current_style.wallpaper_intensity),format!("{}%",style.wallpaper_intensity));
+    diff!(view,10,"Скорость обоев",format!("{}%",current_style.wallpaper_speed),format!("{}%",style.wallpaper_speed));
+    diff!(view,11,"Движение обоев",bool_label(current_style.wallpaper_animated),bool_label(style.wallpaper_animated));
+    diff!(view,12,"Палитра",crate::visual_data::palette_name(current_style.palette),crate::visual_data::palette_name(style.palette));
+    diff!(view,13,"Цвет акцента",crate::visual_data::accent_label(current_style.accent),crate::visual_data::accent_label(style.accent));
     diff!(view,1,"Тема",theme[current.view.theme as usize],theme[next.view.theme as usize]);
     diff!(view,2,"Ширина канала 850",bool_label(current.view.wide_channel),bool_label(next.view.wide_channel));
     diff!(view,3,"Сворачивать в трей",bool_label(current.view.minimize_to_tray),bool_label(next.view.minimize_to_tray));
@@ -145,6 +157,7 @@ impl App{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    use crate::prefs_bundle::VIEW_FIELDS;
     #[test]fn actual_packet_file_and_no_clobber(){
         let stamp=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir=std::env::temp_dir().join(format!("hadal-prefs-test-{}-{stamp}",std::process::id()));
@@ -156,6 +169,21 @@ impl App{
         let private=dir.join("session.json");fs::write(&private,b"not a preference packet").unwrap();
         assert!(write_packet(&private,a).is_err());assert_eq!(fs::read(&private).unwrap(),b"not a preference packet");
         assert!(read_packet(&private).is_err());
+    }
+    #[test]
+    fn wallpaper_controls_and_colors_are_independent_import_choices(){
+        let old=profiles::Settings{wallpaper:1,accent:Some(0x84b2e0),..Default::default()};
+        let new=profiles::Settings{wallpaper:14,wallpaper_speed:125,wallpaper_intensity:75,
+            wallpaper_animated:false,palette:1,accent:None,..old};
+        let incoming=Bundle::parse(&packet(new).bytes().unwrap()).unwrap();
+        let [view,resources,keyboard]=changes(packet(old),incoming);
+        assert!(resources.is_empty()&&keyboard.is_empty());
+        assert_eq!(view.iter().map(|(id,_)|*id).collect::<Vec<_>>(),[0,9,10,11,12,13]);
+        let mut choice=Selection{view:[false;VIEW_FIELDS],resource:[false;4],keyboard:false};
+        for id in [9,11,13]{choice.toggle_field(0,id);}
+        assert_eq!(merge(old,incoming,choice),profiles::Settings{
+            wallpaper_intensity:75,wallpaper_animated:false,accent:None,..old});
+        assert_eq!(merge(old,incoming,Selection::default()),new);
     }
     #[test]
     fn depth_import_names_the_change_and_leaves_motion_alone() {
@@ -170,8 +198,8 @@ impl App{
         assert_eq!(picked, profiles::Settings { wallpaper: wall::DEPTH, ..current });
     }
     #[test]fn groups_apply_independently(){let a=profiles::Settings::default();let mut b=packet(a);b.view.wallpaper=2;b.resource.motion=false;b.keyboard.ctrl_enter=true;
-        assert_eq!(merge(a,b,Selection{view:[false;9],resource:[false;4],keyboard:false}),a);
-        let x=merge(a,b,Selection{view:[false;9],resource:[false,false,true,false],keyboard:false});assert!(!x.motion);assert_eq!(x.wallpaper,a.wallpaper);assert_eq!(x.ctrl_enter,a.ctrl_enter);assert_eq!(x.hotkeys,a.hotkeys);
-        let x=merge(a,b,Selection{view:[true;9],resource:[false;4],keyboard:true});assert_eq!(x.wallpaper,2);assert!(x.ctrl_enter&&x.motion);
+        assert_eq!(merge(a,b,Selection{view:[false;VIEW_FIELDS],resource:[false;4],keyboard:false}),a);
+        let x=merge(a,b,Selection{view:[false;VIEW_FIELDS],resource:[false,false,true,false],keyboard:false});assert!(!x.motion);assert_eq!(x.wallpaper,a.wallpaper);assert_eq!(x.ctrl_enter,a.ctrl_enter);assert_eq!(x.hotkeys,a.hotkeys);
+        let x=merge(a,b,Selection{view:[true;VIEW_FIELDS],resource:[false;4],keyboard:true});assert_eq!(x.wallpaper,2);assert!(x.ctrl_enter&&x.motion);
     }
 }

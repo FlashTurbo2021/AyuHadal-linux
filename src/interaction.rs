@@ -159,6 +159,7 @@ pub struct State {
 impl State {
     pub fn clear_hits(&mut self) {
         self.reaction_sync.clear_frame();
+        self.history.clear_note_hits();
         self.hits.clear();
         self.quick_text_hits.clear();
         self.archive_hits.clear();
@@ -1285,7 +1286,8 @@ impl App {
                     let rect=hit.media.unwrap();
                     let speech_hit=self.ui.borrow().speech_hits.iter().any(|(r,id)|*id==msg.id&&contains(*r,x,y));
                     if speech_hit{self.speech_action(&msg);return true}
-                    if a.is_audio(){
+                    if a.inline_playable(){
+                        let rect=self.ui.borrow().history.note_rect(msg.id).unwrap_or(rect);
                         self.audio_action(&msg,rect,x,y);
                         return true;
                     }

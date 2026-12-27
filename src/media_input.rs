@@ -407,11 +407,8 @@ fn wav_seconds<R:Read+Seek>(r:&mut R,len:u64)->Option<f64>{
 }
 
 
-// Measured waveform for a user's own decoded recording. Reads only bounded
-// conventional PCM16 WAV and computes peak magnitude per 1/100 of the clip.
-pub fn waveform_pcm_wav(path:impl AsRef<std::path::Path>)->Option<[u8;63]>{
-    let mut file=std::fs::File::open(path).ok()?;let len=file.metadata().ok()?.len();waveform_from_pcm(&mut file,len)
-}
+// Reference PCM reader used by the waveform wire-format tests.
+#[cfg(test)]
 fn waveform_from_pcm<R:Read+Seek>(r:&mut R,len:u64)->Option<[u8;63]>{
     if len<44||len>128*1024*1024{return None}
     let mut header=[0u8;12];r.read_exact(&mut header).ok()?;

@@ -186,7 +186,7 @@ impl Submit {
                 && m.ready
                 && !m.demo
                 && m.current_id().is_some_and(|id| id != 0)
-                && m.can_media(Kind::Voice)
+                && !m.stream && m.can_media(Kind::Voice)
                 && a.show_editor()
             {
                 Self::Voice
@@ -298,7 +298,8 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, a: &App) {
         p.text(tx, sy, x + w - tx - 12, 22, &label, SUB, t.secondary, DT_LEFT);
     }
     if let Some(recorder) = &ui.recording {
-        recorder.paint(p, t, bands.context_top);
+        let top=HEAD+a.pinned_height(m)+a.chat_tabs_height(m)+a.reading_filter_height(m);
+        recorder.paint(p, t, bands.context_top,top,bands.sender_top);
         return;
     }
     if ui.bar() {

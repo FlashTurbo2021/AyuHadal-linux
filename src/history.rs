@@ -233,6 +233,10 @@ unsafe fn attachment(p: &Pen, a: &App,msg:&Message,item: &Attachment, rect: BoxD
         MediaShape::Tile => 4,
         MediaShape::Inset => 12,
     }.min(w / 2).min(h / 2);
+    if item.can_have_speech()&&(a.locked.get()||a.model.borrow().stream){
+        p.text(x,y,w,h,if item.kind=="voice"{"Голосовое сообщение"}else{"Видеосообщение"},SUB,t.secondary,DT_CENTER);
+        return;
+    }
     if !a.media_visible(msg){
         p.pill(x,y,w,h,radius,t.base,bg);
         p.text(x+4,y+h/2-22,w-8,20,"\u{e72e}",ICON,t.accent,DT_CENTER);
@@ -241,6 +245,10 @@ unsafe fn attachment(p: &Pen, a: &App,msg:&Message,item: &Attachment, rect: BoxD
     }
     a.auto_primary(msg,item);
     if item.is_audio(){a.draw_audio(p,msg,item,rect,bg);return;}
+    if item.kind=="video_note"{
+        a.with_note(msg,item,|state|crate::note_view::paint_video(p,a,item,rect,bg,state));
+        return;
+    }
     if item.is_sticker() {
         if item.sticker_tgs && a.tgs_preview(p,&item.file,rect,None,true){return;}
         if item.sticker_webm && a.webm_preview(p,&item.file,rect,None,true){return;}
@@ -261,11 +269,7 @@ unsafe fn attachment(p: &Pen, a: &App,msg:&Message,item: &Attachment, rect: BoxD
         {
             p.pill(x, y, w, h, radius, t.base, bg);
             if h >= 110 && w > 96 {
-                let title = if item.kind == "video_note" {
-                    "Видеосообщение"
-                } else {
-                    "Видео"
-                };
+                let title = "Видео";
                 p.text(
                     x + 5,
                     y + h / 2 + 28,
@@ -542,7 +546,8 @@ unsafe fn footer(
     let flow=row.flow;
     let shared=flow.shared;
     let view_text=(msg.views>0).then(||views(msg.views));
-    let footer_y=y+h-if row.article_inline{crate::articles::Preview::READ_HEIGHT}else if shared{30}else{24};
+    let footer_y=y+h-if row.speech_inline{TOP+(row.speech_h+FOOTER_H)/2}
+        else if row.article_inline{crate::articles::Preview::READ_HEIGHT}else if shared{30}else{24};
     let right=x+w-PAD;let left_bound=x+PAD;
     let room=(right-left_bound).max(1);let mut edge=right;let mut line=0;
     let mut slot=|reserve:i32|{
@@ -592,6 +597,9 @@ fn merged_history_rows<'a>(chat:&'a Chat,ghosts:&'a crate::dev_archive::GhostSli
 #[derive(Default)]
 pub struct Cache {
     rows: HashMap<i64, Row>,
+    // Visible controls only. Unlike a hit, the playback surface keeps its
+    // true origin when the header covers part of a note during scrolling.
+    notes: Vec<(i64,BoxDip)>,
     // Resizing the composer or window vertically need not invalidate an
     // ordinary conversation. Only inline articles depend on this limit.
     post_max_h: Option<i32>,
@@ -607,6 +615,11 @@ impl LineIndex{fn line<'a>(self,chat:&'a Chat,ghosts:&'a crate::dev_archive::Gho
 impl VisualIndex{fn resolve<'a>(&self,chat:&'a Chat,ghosts:&'a crate::dev_archive::GhostSlice,ad:&'a Message)->Visual<'a>{let line=self.main.line(chat,ghosts);Visual{msg:line.map_or(ad,|l|&l.data),time:self.time.line(chat,ghosts).map_or("",|l|l.time.as_str()),body:line.map_or_else(||chat.sponsored.as_ref().map_or("",|(_,s)|s.as_str()),|l|l.body.as_str()),members:self.members.iter().filter_map(|r|r.line(chat,ghosts).map(|l|&l.data)).collect()}}}
 impl Cache{
  pub fn invalidate(&mut self){self.dirty=true;self.ghosts=Default::default();self.visuals.clear();}
+ // Input still targets the last painted frame until WM_PAINT rebuilds all hits.
+ pub(crate) fn clear_note_hits(&mut self){self.notes.clear();}
+ pub(crate) fn note_rect(&self,id:i64)->Option<BoxDip>{
+    self.notes.iter().find(|(note,_)|*note==id).map(|(_,r)|*r)
+ }
  pub fn ghost_page_info(&self)->(Option<((i64,i64),(i64,i64))>,bool,bool){(self.ghosts.range,self.ghosts.older,self.ghosts.newer)}
  pub fn pending(&self)->bool{self.dirty||self.plan.is_some()&&self.sums.len()<self.visuals.len()}
  pub fn cancel_pending_anchor(&mut self){self.pending_anchor=None;}
@@ -645,6 +658,9 @@ struct Row {
     edge_media: bool,
     caption_above: bool,
     comment_h: i32,
+    speech_h: i32,
+    speech_inline: bool,
+    round_video: bool,
     flow: Flow,
     header: i32,
     reply: i32,
@@ -723,7 +739,7 @@ impl Row{
         self.mosaic.iter().flat_map(move |m|m.at(media[0],media[1]))
     }
     fn media_at(&self, x: i32, y: i32) -> BoxDip {
-        let left = if self.edge_media { (self.w - self.mw) / 2 } else { PAD };
+        let left = if self.edge_media || self.round_video { (self.w - self.mw) / 2 } else { PAD };
         let top = TOP + self.header + self.reply + if self.caption_above { self.th + self.gap } else { 0 };
         [x + left, y + top, self.mw, self.mh]
     }
@@ -737,6 +753,12 @@ unsafe fn archive_attachment(p:&Pen,a:&App,msg:&Message,item:&Attachment,rect:Bo
     let key=format!("dev-archive:{}:{}",msg.chat_id,msg.id);
     let memory=|b:BoxDip,rad:i32|->bool{if !a.preferences.get().effective_thumbnails(){return false}let mut files=a.files.borrow_mut();let area=p.g.rect(b[0],b[1],b[2],b[3]);let shape=if tile{crate::pictures::Shape::Tile(p.g.s(rad))}else{crate::pictures::Shape::Image(p.g.s(rad))};(!msg.local_preview.is_empty()&&files.pictures.paint_memory_arc(a.hwnd,p.dc,&key,&msg.local_preview,area,shape))||(!msg.local_fallback.is_empty()&&files.pictures.paint_memory_arc(a.hwnd,p.dc,&format!("{key}:thumb"),&msg.local_fallback,area,shape))};
     if item.is_sticker(){if !memory(rect,0){a.draw_sticker_fallback(p,rect,"Не сохранён",bg);}return}
+    if item.kind=="video_note"{
+        // The archive can have a local preview only. Never instantiate
+        // inline playback or a seek target for a deleted message.
+        if !memory(rect,(w.min(h)+1)/2){crate::note_view::archive_video(p,rect);}
+        return;
+    }
     if item.is_audio(){
         p.pill(x+4,y+4,44,44,22,t.field,bg);p.text(x+4,y+4,44,44,"\u{e8d6}",ICON,t.secondary,DT_CENTER);
         let left=x+54;let room=(w-62).max(1);p.text(left,y+1,room,18,&item.name,SUB,t.ink,DT_LEFT);
@@ -980,8 +1002,12 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
                 &&album[1..].iter().all(|m|m.attachment.as_ref().is_some_and(|f|f.kind=="photo"));
             Some(if lead_video{geom::video_album(dims,media_room)}else{geom::mosaic(dims,media_room)})
         };
+        let note=item.filter(|media|media.can_have_speech()&&!msg.local_deleted&&!msg.restricted&&album.is_empty());
+        let round_video=item.is_some_and(|media|media.kind=="video_note")&&album.is_empty();
         let (mw,mut mh)=if msg.card.is_some(){(body_room.min(360),68)}
         else if let Some(tiles)=&mosaic{(tiles.width,tiles.height)}
+        else if round_video{let side=crate::note_view::video_side(body_room);(side,side)}
+        else if let Some(note)=note{crate::note_view::voice_size(body_room,note.duration)}
         else{match item {
             Some(media) if media.is_sticker()=>geom::photo_size(media.width,media.height,body_room.min(144)),
             Some(media) if media.viewable()=>geom::photo_size(media.width,media.height,media_room),
@@ -989,7 +1015,10 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
             Some(_)=>(body_room.min(360),52),
             None=>(0,0),
         }};
-        if !msg.local_deleted&&crate::speech_ui::visible(msg,chat,m.stream,m.demo,m.bot)&&album.is_empty(){mh+=32;}
+        let speech_h=if note.is_some()&&crate::speech_ui::visible(msg,chat,m.stream,m.demo,m.bot){
+            if text_scale>110{32}else{28}
+        }else{0};
+        mh+=speech_h;
         let special_text=msg.special.as_ref().map(|v| {
             if m.stream {return v.label.clone();}
             let mut text=v.text();
@@ -1040,7 +1069,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         if !msg.reactions.is_empty(){reaction_key(&msg.reactions).hash(&mut hash);}
         for member in album {member.id.hash(&mut hash);member.local_deleted.hash(&mut hash);if let Some(file)=&member.attachment{file.file.id.hash(&mut hash);file.kind.hash(&mut hash);file.width.hash(&mut hash);file.height.hash(&mut hash);}}
         special_h.hash(&mut hash);
-        (edge_media,caption_above,comment_h).hash(&mut hash);
+        (edge_media,caption_above,comment_h,round_video,speech_h).hash(&mut hash);
         large_visual.hash(&mut hash);service_chip.hash(&mut hash);linked_service.hash(&mut hash);single_emoji.hash(&mut hash);
         if let Some(v)=rich_card {
             (&v.title,&v.description).hash(&mut hash);
@@ -1091,6 +1120,7 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
             let mut article_inline=false;
             let mut post_body=None;
             let mut flow=Flow::default();
+            let mut speech_inline=false;
             let name_width=author.as_deref().map_or(0, |name| p.label_width(name, BOLD, name_height()));
             let heading_width = if named {
                 name_width
@@ -1147,7 +1177,10 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
                         && button_end>0 && room>=button_end+FOOTER_GAP+meta;
                 }
                 if !msg.reactions.is_empty(){flow=Flow::new(msg,meta,width);}
-                let tail=flow.extra()+if inline||article_inline {TOP} else if flow.shared {CHIPS_H+10}
+                let inset=if round_video{(width-mw)/2}else{PAD};
+                speech_inline=speech_h>0&&th==0&&article.is_none()&&special_h==0&&msg.reactions.is_empty()
+                    &&width-PAD-inset-meta-FOOTER_GAP>=scaled(86);
+                let tail=flow.extra()+if inline||article_inline||speech_inline {TOP} else if flow.shared {CHIPS_H+10}
                     else {(if msg.reactions.is_empty(){26}else{60})+footer_extra(msg,receipt,width)};
                 let height=TOP+header+reply+mh+gap+th+tail+article_h+special_h;
                 (width,if post{height.max(34)}else{height})
@@ -1165,6 +1198,9 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
                 edge_media,
                 caption_above,
                 comment_h,
+                speech_h,
+                speech_inline,
+                round_video,
                 flow,
                 header,
                 reply,
@@ -1290,6 +1326,14 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         if msg.id != 0 && !msg.local_deleted {
             chat.visible.set(Some((msg.id,y)));a.unread_visible(msg.chat_id,chat.forum.active,msg.id,m.stream);
         }else if let Some(live)=album.iter().rev().find(|member|!member.local_deleted){chat.visible.set(Some((live.id,y)));a.unread_visible(live.chat_id,chat.forum.active,live.id,m.stream);}
+        let note_visible=item.is_some_and(|f|f.can_have_speech())&&!m.stream&&!msg.local_deleted&&!msg.restricted
+            &&!a.locked.get()&&a.media_visible(msg);
+        if note_visible&&msg.id!=0 {
+            if let Some([mx,my,mw,mh])=media{
+                let surface=[mx,my,mw,mh-row.speech_h];
+                if visible_from(surface,bottom,viewport_top).is_some(){cache.notes.push((msg.id,surface));}
+            }
+        }
         let selected = if msg.id != 0 {
             let mut ui = a.ui.borrow_mut();
             if !album.is_empty(){
@@ -1334,8 +1378,20 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
         }
         let bare_sticker=item.is_some_and(|f|f.is_sticker()) && !selected && !msg.restricted
             && header==0 && reply==0 && msg.reactions.is_empty() && row.comment_h==0;
-        if !bare_sticker {p.pill(x, y, w, h, 14, bg, t.wall);}
-        else {if let Some(frame)=p.underlay{frame.remember(g.rect(x,y,w,h),0,bg);}let fw=(footer_width(msg,receipt)+2*PAD).min(w);let fh=26+footer_extra(msg,receipt,w);p.pill(x+w-fw,y+h-fh-2,fw,fh,13,t.field,t.wall);}
+        let bare_note=row.round_video&&note_visible&&!selected&&msg.id!=chat.highlight&&!msg.failed&&!msg.pending
+            &&header==0&&reply==0&&th==0&&msg.reactions.is_empty()&&row.comment_h==0&&special_h==0&&row.article_h==0;
+        if !bare_sticker&&!bare_note {p.pill(x, y, w, h, 14, bg, t.wall);}
+        else {
+            if let Some(frame)=p.underlay{
+                if bare_note{
+                    if let Some([mx,my,mw,mh])=media{crate::note_view::remember_video(p,[mx,my,mw,mh-row.speech_h],a.note_speed_available(msg));}
+                }else{frame.remember(g.rect(x,y,w,h),0,bg);}
+            }
+            let fw=(footer_width(msg,receipt)+2*PAD).min(w);
+            let fh=26+footer_extra(msg,receipt,w);
+            let fy=if row.speech_inline{y+h-TOP-(row.speech_h+fh)/2}else{y+h-fh-2};
+            p.pill(x+w-fw,fy,fw,fh,13,t.field,t.wall);
+        }
         if row.notice_height()>0 {
             if let Some(copy)=local::subject(msg,album) {
                 local::notice(&inner,t,row,copy,x,y);
@@ -1408,11 +1464,19 @@ pub unsafe fn draw(p: &Pen, m: &Model, t: &Theme, mut offset: i32, a: &App) -> i
                     // Keep the side bands outside the photo's hit rectangle.
                     inner.fill(x, box_[1], w, mh, t.base);
                 }
-                if crate::speech_ui::visible(msg,chat,m.stream,m.demo,m.bot){
-                    let [mx,my,mw_,mh_]=box_;let media_h=(mh_-32).max(1);
-                    attachment(&inner,a,msg,file,[mx,my,mw_,media_h],bg,shape);
-                    a.speech_draw(&inner,msg,[mx,my+media_h,mw_,32],bg);
-                    if let Some(hit)=visible_from([mx,my+media_h,mw_,32],bottom,viewport_top){a.ui.borrow_mut().speech_hits.push((hit,msg.id));}
+                if file.can_have_speech(){
+                    let [mx,my,mw_,mh_]=box_;let media_h=(mh_-row.speech_h).max(1);
+                    let back=if bare_note{t.wall}else{bg};
+                    attachment(&inner,a,msg,file,[mx,my,mw_,media_h],back,shape);
+                    if note_visible&&row.speech_h>0{
+                        let reserved=if row.speech_inline{footer_width(msg,receipt)+FOOTER_GAP+if bare_note{PAD}else{0}}else{0};
+                        let room=mw_.min(x+w-PAD-mx-reserved);
+                        let button=crate::note_view::speech_rect([mx,my+media_h,room,row.speech_h],msg);
+                        if let Some(hit)=visible_from(button,bottom,viewport_top){
+                            a.ui.borrow_mut().speech_hits.push((hit,msg.id));
+                            crate::note_view::paint_speech(if bare_note{p}else{&inner},a,msg,button,back,bare_note);
+                        }
+                    }
                 }else if !crate::bot_social::draw_effect(&inner,a,msg,box_,bg){attachment(&inner,a,msg,file,box_,bg,shape);}
             }
             else{

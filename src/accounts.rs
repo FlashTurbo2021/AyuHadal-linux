@@ -163,6 +163,7 @@ impl App {
         self.input_visible();
     }
     pub unsafe fn reset_model(&self, label: &str, bot: bool, demo: bool) {
+        self.record_access.set((0,0));
         self.account_ui.welcome_hot.set(0);
         self.backing.borrow_mut().release();crate::rich_layout::release_text_rasters();
         self.local_extras.borrow_mut().clear();

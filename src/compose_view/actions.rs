@@ -10,6 +10,8 @@ pub(crate) enum Tool {
     Link,
     Inline,
     Keyboard,
+    VideoNote,
+    Video,
 }
 
 impl Tool {
@@ -20,6 +22,8 @@ impl Tool {
             Self::Link => "preview",
             Self::Inline => "inline",
             Self::Keyboard => "reply-keyboard",
+            Self::VideoNote => "record-round",
+            Self::Video => "record-video",
         }
     }
 
@@ -30,6 +34,8 @@ impl Tool {
             Self::Link => "Переключить предпросмотр ссылки",
             Self::Inline => "Поиск inline-бота",
             Self::Keyboard => "Клавиатура бота",
+            Self::VideoNote => "Записать кружок. Правая кнопка мыши открывает варианты записи",
+            Self::Video => "Записать видео",
         }
     }
 
@@ -39,6 +45,8 @@ impl Tool {
             Self::Link => a.toggle_link_preview(),
             Self::Inline => a.inline_search(),
             Self::Keyboard => a.reply_keyboard(),
+            Self::VideoNote => a.record_start(Kind::VideoNote),
+            Self::Video => a.record_start(Kind::Video),
         }
     }
 
@@ -52,6 +60,7 @@ impl Tool {
             Self::Markdown => p.text(x, y, w, h, "MD", BOLD, t.accent, DT_CENTER),
             Self::Inline => p.text(x, y, w, h, "@", BOLD, t.accent, DT_CENTER),
             Self::Keyboard => p.text(x, y, w, h, "\u{e765}", ICON, t.secondary, DT_CENTER),
+            Self::VideoNote | Self::Video => p.text(x, y, w, h, "\u{e714}", ICON, t.secondary, DT_CENTER),
             Self::Link => {
                 let enabled = ui.composition_format()["preview"]["is_disabled"] != true;
                 let ink = if enabled { t.accent } else { t.soft };
@@ -90,6 +99,13 @@ pub(crate) unsafe fn tools(a: &App, ui: &State) -> [Option<(Tool, [i32; 4])>; 2]
         Some(Tool::Inline)
     } else if a.reply_keyboard_available() {
         Some(Tool::Keyboard)
+    } else if input.units == 0 && !caption_input(ui) && ui.recovered_mode.is_none()
+        && !crate::editor_art::is_composing() && ui.send_mode == crate::text_data::SendMode::Normal
+        && a.recorder_available() {
+        let m=a.model.borrow();
+        if m.can_media(Kind::VideoNote) { Some(Tool::VideoNote) }
+        else if m.can_media(Kind::Video) { Some(Tool::Video) }
+        else { None }
     } else {
         None
     };

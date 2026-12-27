@@ -1,5 +1,6 @@
 use super::layout::center;
 use super::*;
+mod video;
 #[test]
 fn caption_area_consumes_both_text_and_chevron() {
     let l = Layout::new(
@@ -104,6 +105,87 @@ unsafe fn open(a: &App, id: i64) {
     a.attachment_action(&m, Goal::View);
     assert_eq!(a.ui.borrow().zoom, Some(id));
 }
+// MFPlay draws in a child HWND, so a hidden parent DC cannot contain its
+// pixels. Composite a still from the same synthetic clip through the actual
+// child window region. This helper never captures the desktop or other apps.
+unsafe fn fixture_video_frame(a: &App, dc: HDC) {
+    use std::os::windows::ffi::OsStrExt;
+    let child = a.gallery.video.get();
+    if child.is_null() || a.gallery.player.borrow().is_none() {
+        return;
+    }
+    let Some(dir) = std::env::var_os("HADAL_TEST_FRAMES") else {
+        return;
+    };
+    let round = a
+        .inspect_gallery(|m| m.attachment.as_ref().unwrap().kind == "video_note")
+        .unwrap();
+    let source = if round {
+        "gallery-native-note.bmp"
+    } else {
+        "gallery-native-fixture.bmp"
+    };
+    let path = PathBuf::from(dir).join(source);
+    if !path.is_file() {
+        return;
+    }
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let bitmap = LoadImageW(
+        null_mut(),
+        path.as_ptr(),
+        IMAGE_BITMAP,
+        0,
+        0,
+        LR_LOADFROMFILE | LR_CREATEDIBSECTION,
+    );
+    assert!(!bitmap.is_null());
+    let mut image: BITMAP = zeroed();
+    assert_ne!(
+        GetObjectW(
+            bitmap,
+            size_of::<BITMAP>() as i32,
+            (&mut image as *mut BITMAP).cast()
+        ),
+        0
+    );
+    let src = CreateCompatibleDC(dc);
+    assert!(!src.is_null());
+    let old = SelectObject(src, bitmap);
+    let mut offset = POINT { x: 0, y: 0 };
+    MapWindowPoints(child, a.gallery.win.get(), &mut offset, 1);
+    let rect = client(child);
+    let saved = SaveDC(dc);
+    assert!(saved > 0);
+    if round {
+        let r = CreateRectRgn(0, 0, 0, 0);
+        assert!(GetWindowRgn(child, r) > 0);
+        OffsetRgn(r, offset.x, offset.y);
+        SelectClipRgn(dc, r);
+        DeleteObject(r);
+    }
+    SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, null_mut());
+    assert_ne!(
+        StretchBlt(
+            dc,
+            offset.x,
+            offset.y,
+            rect.right,
+            rect.bottom,
+            src,
+            0,
+            0,
+            image.bmWidth,
+            image.bmHeight,
+            SRCCOPY
+        ),
+        0
+    );
+    RestoreDC(dc, saved);
+    SelectObject(src, old);
+    DeleteDC(src);
+    DeleteObject(bitmap);
+}
 pub(super) unsafe fn screenshot(a: &App, file: &str) {
     // Hidden windows have an empty system clip region, so render onto an
     // independent memory DC. File output is optional even for this test.
@@ -129,6 +211,9 @@ pub(super) unsafe fn screenshot(a: &App, file: &str) {
         fonts: &a.fonts.borrow(),
         underlay: None,
     });
+    if file.starts_with("gallery-video-") {
+        fixture_video_frame(a, dc);
+    }
     GdiFlush();
     let Some(dir) = std::env::var_os("HADAL_TEST_FRAMES").filter(|_| !file.is_empty()) else {
         SelectObject(dc, old);
@@ -248,6 +333,20 @@ fn hidden_gallery_native_buttons_gif_and_msaa() {
         assert_eq!(a.gallery.playback().0, !before);
         accessibility::verify_gallery_provider(&a, h, true);
         screenshot(&a, "gallery-gif-130");
+        let (start, mid, width) = a.gallery.layout.get().rail(Position);
+        pointer_at(&a, WM_LBUTTONDOWN, start, mid);
+        pointer_at(&a, WM_MOUSEMOVE, start + width + 60, mid - 42);
+        assert_eq!(a.gallery.transport.active(), Some(Position));
+        assert_eq!(a.gallery.playback().1, 1.);
+        pointer_at(&a, WM_LBUTTONUP, start + width + 60, mid - 42);
+        assert_eq!(a.gallery.transport.active(), None);
+        assert_eq!(a.gallery.playback(), (!before, 1., 1.));
+        pointer_at(&a, WM_LBUTTONDOWN, start, mid);
+        assert_eq!(a.gallery.playback().1, 0.);
+        SendMessageW(h, WM_CANCELMODE, 0, 0);
+        assert_eq!(a.gallery.transport.active(), None);
+        assert_eq!(a.gallery.playback(), (!before, 1., 1.));
+        assert!(!a.gallery_enabled(Volume));
         let [left, top, ..] = a.gallery.layout.get().panel;
         click_at(&a, left + 8, top + 40);
         assert_eq!(a.gallery.playback().0, !before);
@@ -736,7 +835,7 @@ fn hidden_native_video_sound_seek_and_keyboard() {
             .join("gallery-native-fixture.mp4");
         assert!(video.is_file());
         let mut data = photo(10, 100, "");
-        data["content"] = json!({"@type":"messageVideo","video":{"width":480,"height":270,"duration":7,"video":{
+        data["content"] = json!({"@type":"messageVideo","caption":{"text":"Последние минуты перед закатом"},"video":{"width":480,"height":270,"duration":7,"video":{
             "id":100,"local":{"is_downloading_completed":true,"path":video}}}});
         let mut rows = (1..=1000)
             .map(|id| {
@@ -787,9 +886,11 @@ fn hidden_native_video_sound_seek_and_keyboard() {
             a.gallery_key(h, VK_TAB);
             visited.push(a.gallery.focus.get().unwrap());
         }
-        assert!([Close, Previous, Play, Position, Sound, Source, Save]
-            .iter()
-            .all(|c| visited.contains(c)));
+        assert!(
+            [Close, Previous, Play, Position, Sound, Volume, Source, Save]
+                .iter()
+                .all(|c| visited.contains(c))
+        );
         assert!(!visited.contains(&Next));
         a.gallery_key(h, VK_M);
         assert!(a.gallery.muted.get());
@@ -799,6 +900,25 @@ fn hidden_native_video_sound_seek_and_keyboard() {
         );
         assert!(a.gallery_access(Sound, true));
         assert!(!a.gallery.muted.get());
+        assert!(a.gallery_access(Volume, false));
+        a.gallery_key(h, VK_END);
+        a.gallery_key(h, VK_LEFT);
+        assert_eq!(a.gallery_access_value(Volume).as_deref(), Some("95%"));
+        assert_eq!(a.ui.borrow().zoom, Some(1001));
+        a.gallery_key(h, VK_HOME);
+        assert!(a.gallery.muted.get());
+        a.gallery_key(h, VK_M);
+        assert_eq!(a.gallery.level_label(), "95%");
+        let (left, mid, width) = a.gallery.layout.get().rail(Volume);
+        pointer_at(&a, WM_LBUTTONDOWN, left, mid);
+        assert_eq!(a.gallery.level_label(), "0%");
+        pointer_at(&a, WM_MOUSEMOVE, left + width + 20, mid - 25);
+        assert_eq!(a.gallery.level_label(), "100%");
+        pointer_at(&a, WM_LBUTTONUP, left + width / 2, mid);
+        assert!((a.gallery.level() - 0.5).abs() < 0.02);
+        assert!(a.gallery.transport.active().is_none());
+        let actual = a.gallery.player.borrow().as_ref().unwrap().volume();
+        assert!((a.gallery.level() - actual).abs() < 0.02);
         assert!(a.gallery_access(Position, false));
         a.gallery_key(h, VK_RIGHT);
         assert_eq!(a.ui.borrow().zoom, Some(1001));
@@ -812,13 +932,33 @@ fn hidden_native_video_sound_seek_and_keyboard() {
         eprintln!("Verified MFPlay pause: {:?}", a.gallery.playback());
         screenshot(&a, "gallery-video-controls");
         assert!((4.0..7.0).contains(&a.gallery.playback().1));
+        let (left, mid, width) = a.gallery.layout.get().rail(Position);
+        pointer_at(&a, WM_LBUTTONDOWN, left, mid);
+        pointer_at(&a, WM_MOUSEMOVE, left + width / 3, mid - 48);
+        assert_eq!(a.gallery.transport.active(), Some(Position));
+        assert!((2.0..2.7).contains(&a.gallery.playback().1));
+        screenshot(&a, "gallery-video-scrub");
+        pointer_at(&a, WM_LBUTTONUP, left + width / 2, mid + 48);
+        assert!(a.gallery.transport.active().is_none());
+        pump_until(&a, || {
+            let (playing, now, _) = a.gallery.playback();
+            !playing && (3.0..4.0).contains(&now)
+        });
         a.gallery_key(h, VK_SPACE);
         pump_until(&a, || a.gallery.playback().0);
+        pointer_at(&a, WM_LBUTTONDOWN, left + width / 2, mid);
+        pointer_at(&a, WM_LBUTTONUP, left + width / 4, mid);
+        pump_until(&a, || {
+            let (playing, now, _) = a.gallery.playback();
+            playing && (1.3..3.0).contains(&now)
+        });
         assert_eq!(a.gallery.pages.borrow().builds, 1);
         let child = a.gallery.video.get();
         a.gallery_key(h, VK_ESCAPE);
         assert_eq!(IsWindow(child), 0);
         assert_eq!(IsWindow(h), 0);
+        assert!(a.gallery.player.borrow().is_none());
+        assert!(!a.gallery.com.get());
         DestroyWindow(a.hwnd);
     }
 }

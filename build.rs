@@ -5,7 +5,7 @@ use std::{env, fs, path::PathBuf};
 #[path = "tools/app_identity.rs"]
 mod app_identity;
 
-const BUILD: u16 = 4;
+const BUILD: u16 = 5;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">

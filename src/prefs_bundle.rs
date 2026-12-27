@@ -5,9 +5,59 @@ use crate::hotkey_data::Bindings;
 pub const MAX_BYTES:usize=16*1024;
 // Stable file IDs, independent of the order of the appearance cards.
 pub const WALLPAPER_DEPTH: u8 = 3;
-pub const MAX_WALLPAPER: u8 = WALLPAPER_DEPTH;
+pub const MAX_WALLPAPER: u8 = 15;
+pub const VIEW_FIELDS: usize = 14;
+
+// Local settings and portable packets use the same validated representation.
+// The optional block distinguishes an old packet from an explicit reset.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct View{pub wallpaper:u8,pub theme:u8,pub wide_channel:bool,pub minimize_to_tray:bool,pub close_to_tray:bool,pub text_scale:Option<u16>,pub sidebar_width:Option<u16>,pub compact_density:Option<bool>,pub center_chats:Option<bool>}
+pub struct Personalization {
+    pub wallpaper_speed: u16,
+    pub wallpaper_intensity: u16,
+    pub wallpaper_animated: bool,
+    pub wallpaper_light: bool,
+    pub palette: u8,
+    pub accent: Option<u32>,
+}
+impl Default for Personalization {
+    fn default() -> Self {
+        Self { wallpaper_speed: 100, wallpaper_intensity: 100, wallpaper_animated: true,
+            wallpaper_light: true, palette: 0, accent: None }
+    }
+}
+impl Personalization {
+    pub fn validate(self) -> Result<Self,String> {
+        if !(25..=200).contains(&self.wallpaper_speed) || self.wallpaper_intensity > 150 {
+            return Err("Недопустимая скорость или интенсивность обоев.".into())
+        }
+        if self.palette > crate::visual_data::MAX_PALETTE || self.accent.is_some_and(|c| c > 0xffffff) {
+            return Err("Неизвестная палитра или цвет акцента.".into())
+        }
+        Ok(self)
+    }
+    pub fn value(self) -> Value {
+        json!({"wallpaper_speed":self.wallpaper_speed,"wallpaper_intensity":self.wallpaper_intensity,
+            "wallpaper_animated":self.wallpaper_animated,"wallpaper_light":self.wallpaper_light,
+            "palette":self.palette,"accent":self.accent})
+    }
+    pub fn parse(v:&Value) -> Result<Self,String> {
+        exact(v,&["wallpaper_speed","wallpaper_intensity","wallpaper_animated","wallpaper_light","palette","accent"])?;
+        let percent = |key:&str| v[key].as_u64().and_then(|n|u16::try_from(n).ok()).ok_or_else(||format!("Некорректный параметр {key}."));
+        let accent = if v["accent"].is_null() { None } else {
+            Some(v["accent"].as_u64().and_then(|n|u32::try_from(n).ok()).ok_or("Недопустимый цвет акцента.")?)
+        };
+        Self {
+            wallpaper_speed:percent("wallpaper_speed")?,
+            wallpaper_intensity:percent("wallpaper_intensity")?,
+            wallpaper_animated:opt(v,"wallpaper_animated")?,
+            wallpaper_light:opt(v,"wallpaper_light")?,
+            palette:enum8(v,"palette",crate::visual_data::MAX_PALETTE)?,
+            accent,
+        }.validate()
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct View{pub wallpaper:u8,pub theme:u8,pub wide_channel:bool,pub minimize_to_tray:bool,pub close_to_tray:bool,pub text_scale:Option<u16>,pub sidebar_width:Option<u16>,pub compact_density:Option<bool>,pub center_chats:Option<bool>,pub personalization:Option<Personalization>}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Resource{pub avatars:bool,pub thumbnails:bool,pub motion:bool,pub profile:Option<u8>}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -45,13 +95,13 @@ fn unique_keys(bytes:&[u8])->Result<(),String>{
     Ok(())
 }
 #[derive(Clone,Copy)]
-pub struct Selection{pub view:[bool;9],pub resource:[bool;4],pub keyboard:bool}
-impl Default for Selection{fn default()->Self{Self{view:[true;9],resource:[true;4],keyboard:true}}}
+pub struct Selection{pub view:[bool;VIEW_FIELDS],pub resource:[bool;4],pub keyboard:bool}
+impl Default for Selection{fn default()->Self{Self{view:[true;VIEW_FIELDS],resource:[true;4],keyboard:true}}}
 impl Selection{
     pub fn any(&self)->bool{self.view.iter().any(|v|*v)||self.resource.iter().any(|v|*v)||self.keyboard}
     pub fn selected(&self,group:usize,field:usize)->bool{match group{0=>self.view[field],1=>self.resource[field],_=>self.keyboard}}
     pub fn group_mark(&self,group:usize)->&'static str{
-        let (yes,total)=match group{0=>(self.view.iter().filter(|v|**v).count(),9),1=>(self.resource.iter().filter(|v|**v).count(),4),_=>(usize::from(self.keyboard),1)};
+        let (yes,total)=match group{0=>(self.view.iter().filter(|v|**v).count(),self.view.len()),1=>(self.resource.iter().filter(|v|**v).count(),4),_=>(usize::from(self.keyboard),1)};
         if yes==total{"✓"}else if yes==0{"○"}else{"◐"}
     }
     pub fn toggle_group(&mut self,group:usize){let value=self.group_mark(group)!="✓";match group{0=>self.view.fill(value),1=>self.resource.fill(value),_=>self.keyboard=value}}
@@ -76,6 +126,17 @@ impl Bundle{
         if selection.view[6]&&incoming.view.sidebar_width.is_some(){self.view.sidebar_width=incoming.view.sidebar_width;}
         if selection.view[7]&&incoming.view.compact_density.is_some(){self.view.compact_density=incoming.view.compact_density;}
         if selection.view[8]&&incoming.view.center_chats.is_some(){self.view.center_chats=incoming.view.center_chats;}
+        if let Some(new)=incoming.view.personalization {
+            if selection.view[0] || selection.view[9..].iter().any(|&v|v) {
+                let dst=self.view.personalization.get_or_insert_with(Default::default);
+                if selection.view[0]{dst.wallpaper_light=new.wallpaper_light;}
+                if selection.view[9]{dst.wallpaper_intensity=new.wallpaper_intensity;}
+                if selection.view[10]{dst.wallpaper_speed=new.wallpaper_speed;}
+                if selection.view[11]{dst.wallpaper_animated=new.wallpaper_animated;}
+                if selection.view[12]{dst.palette=new.palette;}
+                if selection.view[13]{dst.accent=new.accent;}
+            }
+        }
         if selection.resource[0]{self.resource.avatars=incoming.resource.avatars;}
         if selection.resource[1]{self.resource.thumbnails=incoming.resource.thumbnails;}
         if selection.resource[2]{self.resource.motion=incoming.resource.motion;}
@@ -90,21 +151,45 @@ impl Bundle{
             "view":{"wallpaper":self.view.wallpaper,"theme":self.view.theme,"wide_channel":self.view.wide_channel,"minimize_to_tray":self.view.minimize_to_tray,"close_to_tray":self.view.close_to_tray},
             "resource":{"avatars":self.resource.avatars,"thumbnails":self.resource.thumbnails,"motion":self.resource.motion},
             "keyboard":{"ctrl_enter":self.keyboard.ctrl_enter,"hotkeys":self.keyboard.hotkeys.json()}});
-        if let (Some(scale),Some(width),Some(profile))=(self.view.text_scale,self.view.sidebar_width,self.resource.profile){v["version"]=json!(2);v["view"]["text_scale"]=json!(scale);v["view"]["sidebar_width"]=json!(width);v["resource"]["profile"]=json!(profile);if let Some(density)=self.view.compact_density{v["version"]=json!(3);v["view"]["compact_density"]=json!(density);if let Some(center)=self.view.center_chats{v["version"]=json!(4);v["view"]["center_chats"]=json!(center);}}}v
+        if let (Some(scale),Some(width),Some(profile))=(self.view.text_scale,self.view.sidebar_width,self.resource.profile){
+            v["version"]=json!(2);v["view"]["text_scale"]=json!(scale);v["view"]["sidebar_width"]=json!(width);v["resource"]["profile"]=json!(profile);
+            if let Some(density)=self.view.compact_density{
+                v["version"]=json!(3);v["view"]["compact_density"]=json!(density);
+                if let Some(center)=self.view.center_chats{
+                    v["version"]=json!(4);v["view"]["center_chats"]=json!(center);
+                    if let Some(style)=self.view.personalization{
+                        v["version"]=json!(5);v["view"]["personalization"]=style.value();
+                    }
+                }
+            }
+        }
+        v
     }
-    pub fn bytes(&self)->Result<Vec<u8>,String>{self.keyboard.hotkeys.validate(self.keyboard.ctrl_enter)?;let result=serde_json::to_vec_pretty(&self.value()).map_err(|_|"Не удалось создать пакет.")?;if result.len()>MAX_BYTES{return Err("Пакет слишком большой.".into())}Ok(result)}
+    pub fn bytes(&self)->Result<Vec<u8>,String>{
+        self.keyboard.hotkeys.validate(self.keyboard.ctrl_enter)?;
+        if let Some(style)=self.view.personalization{style.validate()?;}
+        let value=self.value();
+        if self.view.wallpaper>MAX_WALLPAPER || value["version"]!=5 && (self.view.wallpaper>WALLPAPER_DEPTH || self.view.personalization.is_some()) {
+            return Err("Обои не поддерживаются этой версией пакета.".into())
+        }
+        let result=serde_json::to_vec_pretty(&value).map_err(|_|"Не удалось создать пакет.")?;
+        if result.len()>MAX_BYTES{return Err("Пакет слишком большой.".into())}
+        Ok(result)
+    }
     pub fn parse(bytes:&[u8])->Result<Self,String>{
         if bytes.is_empty()||bytes.len()>MAX_BYTES{return Err("Пакет слишком большой или пуст.".into())}
         let v:Value=serde_json::from_slice(bytes).map_err(|_|"Файл — не корректный JSON.")?;
         unique_keys(bytes)?;
         exact(&v,&["format","version","view","resource","keyboard"])?;
-        if v["format"]!="hadal-ui-preferences"||!matches!(v["version"].as_u64(),Some(1|2|3|4)){return Err("Неизвестная версия пакета Hadal.".into())}
+        if v["format"]!="hadal-ui-preferences"||!matches!(v["version"].as_u64(),Some(1..=5)){return Err("Неизвестная версия пакета Hadal.".into())}
         let w=&v["view"];let r=&v["resource"];let k=&v["keyboard"];
-        let center_version=v["version"]==4;
+        let style_version=v["version"]==5;
+        let center_version=v["version"]==4||style_version;
         let density_version=v["version"]==3||center_version;
         let modern=v["version"]==2||density_version;
         if modern{
-            if center_version{exact(w,&["wallpaper","theme","wide_channel","minimize_to_tray","close_to_tray","text_scale","sidebar_width","compact_density","center_chats"])?;}else if density_version{exact(w,&["wallpaper","theme","wide_channel","minimize_to_tray","close_to_tray","text_scale","sidebar_width","compact_density"])?;}
+            if style_version{exact(w,&["wallpaper","theme","wide_channel","minimize_to_tray","close_to_tray","text_scale","sidebar_width","compact_density","center_chats","personalization"])?;}
+            else if center_version{exact(w,&["wallpaper","theme","wide_channel","minimize_to_tray","close_to_tray","text_scale","sidebar_width","compact_density","center_chats"])?;}else if density_version{exact(w,&["wallpaper","theme","wide_channel","minimize_to_tray","close_to_tray","text_scale","sidebar_width","compact_density"])?;}
             else{exact(w,&["wallpaper","theme","wide_channel","minimize_to_tray","close_to_tray","text_scale","sidebar_width"])?;}
             exact(r,&["avatars","thumbnails","motion","profile"])?;
         }else{exact(w,&["wallpaper","theme","wide_channel","minimize_to_tray","close_to_tray"])?;exact(r,&["avatars","thumbnails","motion"])?;}
@@ -115,17 +200,19 @@ impl Bundle{
         let profile=if modern{Some(enum8(r,"profile",3)?)}else{None};
         exact(k,&["ctrl_enter","hotkeys"])?;
         let ctrl_enter=opt(k,"ctrl_enter")?;
-        Ok(Self{view:View{wallpaper:enum8(w,"wallpaper",MAX_WALLPAPER)?,theme:enum8(w,"theme",2)?,wide_channel:opt(w,"wide_channel")?,minimize_to_tray:opt(w,"minimize_to_tray")?,close_to_tray:opt(w,"close_to_tray")?,text_scale,sidebar_width,compact_density,center_chats},
+        let personalization=if style_version{Some(Personalization::parse(&w["personalization"])?)}else{None};
+        let wallpaper=enum8(w,"wallpaper",if style_version{MAX_WALLPAPER}else{WALLPAPER_DEPTH})?;
+        Ok(Self{view:View{wallpaper,theme:enum8(w,"theme",2)?,wide_channel:opt(w,"wide_channel")?,minimize_to_tray:opt(w,"minimize_to_tray")?,close_to_tray:opt(w,"close_to_tray")?,text_scale,sidebar_width,compact_density,center_chats,personalization},
             resource:Resource{avatars:opt(r,"avatars")?,thumbnails:opt(r,"thumbnails")?,motion:opt(r,"motion")?,profile},
             keyboard:Keyboard{ctrl_enter,hotkeys:Bindings::parse(&k["hotkeys"],ctrl_enter)?}})
     }
 }
 #[cfg(test)]mod tests{
     use super::*;
-    fn fixture()->Bundle{Bundle{view:View{wallpaper:2,theme:1,wide_channel:true,minimize_to_tray:false,close_to_tray:true,text_scale:Some(110),sidebar_width:Some(420),compact_density:None,center_chats:None},resource:Resource{avatars:false,thumbnails:false,motion:false,profile:Some(3)},keyboard:Keyboard{ctrl_enter:true,hotkeys:Bindings::default()}}}
+    fn fixture()->Bundle{Bundle{view:View{wallpaper:2,theme:1,wide_channel:true,minimize_to_tray:false,close_to_tray:true,text_scale:Some(110),sidebar_width:Some(420),compact_density:None,center_chats:None,personalization:None},resource:Resource{avatars:false,thumbnails:false,motion:false,profile:Some(3)},keyboard:Keyboard{ctrl_enter:true,hotkeys:Bindings::default()}}}
     #[test]fn selected_fields_do_not_touch_other_groups(){
         let old=fixture();let mut new=old;new.view.theme=2;new.view.wallpaper=1;new.resource.motion=true;new.keyboard.ctrl_enter=false;
-        let mut selection=Selection{view:[false;9],resource:[false;4],keyboard:false};
+        let mut selection=Selection{view:[false;VIEW_FIELDS],resource:[false;4],keyboard:false};
         selection.toggle_field(0,1);assert_eq!(selection.group_mark(0),"◐");
         let merged=old.select(new,selection);
         assert_eq!(merged.view.theme,2);assert_eq!(merged.view.wallpaper,old.view.wallpaper);assert_eq!(merged.resource,old.resource);assert_eq!(merged.keyboard,old.keyboard);
@@ -137,7 +224,7 @@ impl Bundle{
         assert_eq!(dense.value()["version"],3);assert_eq!(Bundle::parse(&dense.bytes().unwrap()).unwrap(),dense);
         let legacy=Bundle::parse(&old.bytes().unwrap()).unwrap();assert_eq!(legacy.view.compact_density,None);
         assert_eq!(dense.select(legacy,Selection::default()).view.compact_density,Some(true));
-        let mut selected=Selection{view:[false;9],resource:[false;4],keyboard:false};selected.view[7]=true;
+        let mut selected=Selection{view:[false;VIEW_FIELDS],resource:[false;4],keyboard:false};selected.view[7]=true;
         assert_eq!(old.select(dense,selected).view.compact_density,Some(true));
         let mut centered=dense;centered.view.center_chats=Some(true);assert_eq!(centered.value()["version"],4);assert_eq!(Bundle::parse(&centered.bytes().unwrap()).unwrap(),centered);assert_eq!(centered.select(dense,Selection::default()).view.center_chats,Some(true));
         let mut bad=dense.value();bad["view"]["compact_density"]=json!("true");assert!(Bundle::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
@@ -158,6 +245,34 @@ impl Bundle{
         }
         let mut bad=p.value();bad["view"]["wallpaper"]=json!(4);
         assert!(Bundle::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
+    }
+    #[test]
+    fn personalization_v5_preserves_older_packets_and_rejects_bad_fields(){
+        let mut old=fixture();
+        old.view.compact_density=Some(false);
+        old.view.center_chats=Some(false);
+        let mut p=old;
+        p.view.personalization=Some(Personalization{wallpaper_speed:25,wallpaper_intensity:150,
+            wallpaper_animated:false,wallpaper_light:false,palette:crate::visual_data::MAX_PALETTE,accent:Some(0)});
+        assert_eq!(p.value()["version"],5);
+        assert_eq!(p.select(old,Selection::default()),p);
+        for id in 0..=MAX_WALLPAPER{
+            p.view.wallpaper=id;
+            assert_eq!(Bundle::parse(&p.bytes().unwrap()).unwrap(),p);
+        }
+        for (field,bad) in [("wallpaper_speed",json!(24)),("wallpaper_speed",json!(201)),
+            ("wallpaper_speed",json!(65561)),("wallpaper_intensity",json!(-1)),("wallpaper_intensity",json!(151)),
+            ("palette",json!(255)),("accent",json!(0x1000000)),("accent",json!("#fff")),
+            ("wallpaper_animated",json!(1)),("wallpaper_light",json!("false")),("token",json!("unexpected"))]{
+            let mut value=p.value();
+            value["view"]["personalization"][field]=bad;
+            assert!(Bundle::parse(&serde_json::to_vec(&value).unwrap()).is_err(),"{field}");
+        }
+        let mut missing=p.value();
+        missing["view"]["personalization"].as_object_mut().unwrap().remove("accent");
+        assert!(Bundle::parse(&serde_json::to_vec(&missing).unwrap()).is_err());
+        p.view.wallpaper=MAX_WALLPAPER+1;
+        assert!(p.bytes().is_err());
     }
     #[test]fn rejects_invalid_types_and_conflicts(){
         let mut bad=fixture().value();bad["view"]["wallpaper"]=json!(999);assert!(Bundle::parse(&serde_json::to_vec(&bad).unwrap()).is_err());

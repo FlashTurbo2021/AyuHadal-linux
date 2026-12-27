@@ -256,7 +256,13 @@ unsafe fn button(a: &App, p: &Pen, c: Command, text: &str, icon: bool, filled: b
     } else {
         t.ink
     };
-    let inset = if focused { 3 } else { 0 };
+    let inset = if focused {
+        3
+    } else if c == Play && !active {
+        2
+    } else {
+        0
+    };
     if surface != bg || focused {
         p.pill(
             x + inset,
@@ -281,6 +287,56 @@ unsafe fn button(a: &App, p: &Pen, c: Command, text: &str, icon: bool, filled: b
         if selected { t.accent } else { fg },
         DT_CENTER,
     );
+}
+unsafe fn slider(
+    v: &Gallery,
+    p: &Pen,
+    l: Layout,
+    command: Command,
+    ratio: f64,
+    enabled: bool,
+    hover: Option<f64>,
+) {
+    let r = l.r(command);
+    if RectVisible(p.dc, &px(p.g, r)) == 0 {
+        return;
+    }
+    let t = view::theme();
+    let (left, cy, width) = l.rail(command);
+    let active = enabled
+        && (v.hover.get() == Some(command)
+            || v.transport.active() == Some(command)
+            || v.focus.get() == Some(command));
+    let half = if active { 3 } else { 2 };
+    let at = |value: f64| (f64::from(width) * value.clamp(0., 1.)).round() as i32;
+    let done = at(ratio);
+    let track = if crate::visual_system::high_contrast() {
+        t.soft
+    } else {
+        t.line
+    };
+    p.pill(left, cy - half, width, 2 * half, half, track, t.base);
+    if enabled {
+        if done > 0 {
+            p.pill(left, cy - half, done, 2 * half, half, t.accent, t.base);
+        }
+        let radius = if active { 7 } else { 5 };
+        p.pill(
+            left + done - radius,
+            cy - radius,
+            radius * 2,
+            radius * 2,
+            radius,
+            t.accent,
+            t.base,
+        );
+        if let Some(probe) = hover.map(at).filter(|x| (x - done).abs() > 8) {
+            p.pill(left + probe - 2, cy - 7, 4, 14, 2, t.ink, t.base);
+        }
+    }
+    if v.focus.get() == Some(command) {
+        focus_ring(p, r, 12);
+    }
 }
 impl App {
     pub(super) fn gallery_labels(&self, msg: &Message) -> (String, String, String) {
@@ -382,14 +438,26 @@ impl App {
         let [x, y, w, h] = l.stage;
         let ready = v.pages.borrow().is_draft() || self.transfer_state(&media.file).0;
         let mut label = self.gallery_stage_label(msg);
+        let round = media.kind == "video_note";
+        if round && !l.visible(Retry) {
+            let b = video_rect(p.g, v.bounds.get(), true);
+            let shape = CreateEllipticRgn(b.left, b.top, b.right, b.bottom);
+            if !shape.is_null() {
+                SetDCBrushColor(p.dc, rgb(t.base));
+                FillRgn(p.dc, shape, GetStockObject(DC_BRUSH));
+                DeleteObject(shape);
+            }
+        }
         if !ready {
             if let Some(preview) = media
                 .thumb
                 .as_ref()
                 .filter(|_| self.preferences.get().effective_thumbnails())
             {
+                let b = v.bounds.get();
+                let radius = if round { (b[2] + 1) / 2 } else { 0 };
                 v.thumbnail_pending
-                    .set(!self.preview(p, preview, v.bounds.get(), 0));
+                    .set(!self.preview(p, preview, b, radius));
             }
         } else if let Some(gif) = v.gif.borrow().as_ref() {
             if !gif.draw(p.dc, px(p.g, v.bounds.get())) {
@@ -436,7 +504,15 @@ impl App {
                     .clamp(160, 530)
                     .min(w);
                 let left = x + (w - bw) / 2;
-                p.pill(left, y + h / 2 - 22, bw, 44, 22, t.field, t.wall);
+                p.pill(
+                    left,
+                    y + h / 2 - 22,
+                    bw,
+                    44,
+                    22,
+                    t.field,
+                    if round { t.base } else { t.wall },
+                );
                 p.text(
                     left + 12,
                     y + h / 2 - 22,
@@ -458,46 +534,83 @@ impl App {
         let t = view::theme();
         let [x, y, w, h] = l.value;
         if l.visible(Play) {
-            let (playing, pos, total) = v.playback();
-            button(
-                self,
-                p,
-                Play,
-                if playing { "\u{e769}" } else { "\u{e768}" },
-                true,
-                true,
-                t.base,
-            );
-            button(
-                self,
-                p,
-                Sound,
-                if v.muted.get() {
-                    "\u{e74f}"
-                } else {
-                    "\u{e767}"
-                },
-                true,
-                false,
-                t.base,
-            );
-            let [a, b, width, hh] = l.r(Position);
-            let cy = b + hh / 2;
-            if v.focus.get() == Some(Position) {
-                focus_ring(p, l.r(Position), 14);
+            let (playing, pos, total) = v.render_playback();
+            let symbol = if playing {
+                "\u{e769}"
+            } else if total > 0. && pos >= total {
+                "\u{e72c}"
+            } else {
+                "\u{e768}"
+            };
+            button(self, p, Play, symbol, true, true, t.base);
+            let hover = v
+                .transport
+                .hover
+                .get()
+                .filter(|_| v.transport.active().is_none());
+            let preview = hover.is_some() || v.transport.active() == Some(Position);
+            slider(v, p, l, Position, pos / total.max(0.001), total > 0., hover);
+            if l.visible(Volume) {
+                button(
+                    self,
+                    p,
+                    Sound,
+                    if v.muted.get() {
+                        "\u{e74f}"
+                    } else {
+                        "\u{e767}"
+                    },
+                    true,
+                    false,
+                    t.base,
+                );
+                let enabled = v.player.borrow().is_some();
+                slider(v, p, l, Volume, f64::from(v.level()), enabled, None);
+                let [a, b, width, height] = l.level;
+                if width > 0 && RectVisible(p.dc, &px(p.g, l.level)) != 0 {
+                    let active =
+                        v.transport.active() == Some(Volume) || v.hover.get() == Some(Volume);
+                    let color = if enabled && active {
+                        t.accent
+                    } else {
+                        t.secondary
+                    };
+                    p.text(
+                        a,
+                        b,
+                        width,
+                        height,
+                        &v.level_label(),
+                        SMALL,
+                        color,
+                        DT_CENTER,
+                    );
+                }
             }
-            let start = a + 6;
-            let len = (width - 12).max(1);
-            let done = (len as f64 * (pos / total.max(0.001)).clamp(0., 1.)).round() as i32;
-            p.pill(start, cy - 3, len, 6, 3, t.line, t.base);
-            if done > 0 {
-                p.pill(start, cy - 3, done, 6, 3, t.accent, t.base);
+            if RectVisible(p.dc, &px(p.g, l.value)) != 0 {
+                let at = hover.map_or(pos, |fraction| fraction * total);
+                let mut label = v.time_label(at, total);
+                if p.label_width(&label, SUB, h) + 10 > w {
+                    label = if v.gif.borrow().is_some() {
+                        format!("{} / {}", at.round() as u32 + 1, total as u32 + 1)
+                    } else {
+                        timestamp(at)
+                    };
+                }
+                if preview {
+                    p.pill(x, y + 5, w, h - 10, 12, t.picked, t.base);
+                }
+                p.text(
+                    x,
+                    y,
+                    w,
+                    h,
+                    &label,
+                    SUB,
+                    if preview { t.accent } else { t.ink },
+                    DT_CENTER,
+                );
             }
-            if total > 0. {
-                p.pill(start + done - 3, cy - 9, 6, 18, 3, t.accent, t.base);
-            }
-            let label = v.play_label();
-            p.text(x, y, w, h, &label, SUB, t.secondary, DT_CENTER);
         } else {
             button(self, p, Minus, "\u{e738}", true, false, t.base);
             button(self, p, Plus, "\u{e710}", true, false, t.base);
