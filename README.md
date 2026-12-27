@@ -1,6 +1,6 @@
 # Hadal 0.0.2.build.4 для Windows x64
 
-Выпуск build.3 на GitHub · [Установить Hadal](https://github.com/kpaakeh/Hadal/releases/latest/download/HadalInstaller.exe) · [Скачать переносимую сборку](https://github.com/kpaakeh/Hadal/releases/download/v0.0.2-build.3/Hadal-build3-portable-Windows-x64.zip) · [Все файлы выпуска](https://github.com/kpaakeh/Hadal/releases/tag/v0.0.2-build.3)
+[Установить Hadal](https://github.com/kpaakeh/Hadal/releases/latest/download/HadalInstaller.exe) · [Скачать переносимую сборку](https://github.com/kpaakeh/Hadal/releases/download/v0.0.2-build.4/Hadal-build4-portable-Windows-x64.zip) · [Все файлы выпуска](https://github.com/kpaakeh/Hadal/releases/tag/v0.0.2-build.4)
 
 Hadal — нативный клиент Telegram для Windows с поддержкой нескольких аккаунтов, ботов и локального MCP-сервера. Для переносимой версии распакуй весь архив и запусти `Hadal\Hadal.exe`.
 
