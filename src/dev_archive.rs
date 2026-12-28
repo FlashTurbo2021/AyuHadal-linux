@@ -7,6 +7,8 @@ use std::sync::{mpsc,atomic::{AtomicBool,Ordering}};
 use std::{cell::RefCell,sync::Arc};
 use crate::archive_data::{self,Key,Policy};
 #[path="archive_record.rs"]mod packed;use packed::Record;
+#[path="archive_pages.rs"]mod pages;
+pub(crate) use pages::PageCache;
 #[path="archive_retention.rs"]mod retention;
 #[path="archive_ui.rs"]mod journal;
 use retention::Scope;

@@ -140,19 +140,24 @@ impl BotCache {
             e.message["content"] == msg["content"] && e.message["sender_id"] == msg["sender_id"]
                 && e.date == date
         }).map(|e| e.revision);
-        let existed = self.remove(k);
         if self.is_protected(k.0) || !eligible(&msg, min) {
-            return existed;
+            return self.remove(k);
         }
         // Response routing data and quoted content from another chat need
         // not enter persistent history, since their protection is unknown.
         if let Some(obj) = msg.as_object_mut() {
             obj.remove("@extra");
         }
-        if let Some(reply) = msg["reply_to"].as_object_mut() {
+        if let Some(reply) = msg.get_mut("reply_to").and_then(Value::as_object_mut) {
             reply.remove("content");
             reply.remove("quote");
         }
+        // History refreshes and repeated last-message updates often carry
+        // exactly the same payload. Keep both the watermark and file stable.
+        if self.rows.get(&k).is_some_and(|entry|entry.message==msg) {
+            return false;
+        }
+        let existed = self.remove(k);
         let bytes = match serde_json::to_vec(&msg) {
             Ok(raw) if raw.len() <= MAX_ROW => raw.len() + 1,
             _ => return existed,
@@ -316,11 +321,13 @@ impl BotCache {
                 self.insert(msg.clone(), min);
             }
         }
-        self.dirty = true;
         self.restored = true;
         self.before_restore_chats.clear();
         self.before_restore_removed.clear();
         self.prune(min);
+        self.dirty = data["version"] != 1 || rows.is_none_or(|rows| {
+            rows.len()!=self.rows.len() || rows.iter().zip(self.rows.values()).any(|(a,b)|*a!=b.message)
+        });
     }
     pub fn snapshot(&self) -> Value {
         json!({"version":1,"rows": self.rows.values().map(|e| &e.message).collect::<Vec<_>>()})
@@ -332,6 +339,19 @@ mod tests {
     fn msg(chat: i64, id: i64, date: i64, text: &str) -> Value {
         json!({"@type":"message","chat_id":chat,"id":id,"date":date,"can_be_saved":true,
             "content":{"@type":"messageText","text":{"text":text}}})
+    }
+    #[test]
+    fn unchanged_bot_history_does_not_schedule_a_rewrite(){
+        let mut c = BotCache::default();
+        let row=msg(1,1,100,"hi");
+        c.restore(&json!({"version":1,"rows":[row]}),0);
+        assert!(!c.dirty);
+        let mut response=row;
+        response["@extra"]=json!("reload");
+        c.event(&response,0);
+        assert!(!c.dirty);
+        c.event(&msg(1,1,100,"new"),0);
+        assert!(c.dirty);
     }
     #[test]
     fn count_bytes_and_ttl_are_bounded_on_insert_and_restore() {

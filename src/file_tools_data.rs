@@ -24,9 +24,16 @@ pub struct Chat {pub title:String,pub observed:i64,pub read:i64,pub rows:Shared<
 #[derive(Clone,Default,Debug)]
 pub struct Stats {pub sends:u64,pub uploads:u64,pub downloads:u64,pub exports:u64}
 #[derive(Clone,Default,Debug)]
-pub struct State {pub recent:Shared<Vec<Recent>>,pub chats:Shared<BTreeMap<i64,Chat>>,pub rules:Shared<BTreeMap<String,String>>,pub stats:Stats,pub last_download:Option<(i64,i64)>,pub last_sync:i64,pub transfer_history:Shared<Vec<crate::transfer_data::Row>>,pub permissive_offline:bool,pub cache_target_mib:u32}
+pub struct State {pub recent:Shared<Vec<Recent>>,pub chats:Shared<BTreeMap<i64,Chat>>,pub rules:Shared<BTreeMap<String,String>>,pub stats:Stats,pub last_download:Option<(i64,i64)>,pub last_sync:i64,pub transfer_history:Shared<Vec<crate::transfer_data::Row>>,pub permissive_offline:bool,pub cache_target_mib:u32,
+ // In-memory signal only. Never include a generation counter in the saved packet.
+ pub(crate) cache_revision:u64,
+}
 pub const ACCESS_TTL:i64=24*3600;
 pub fn fresh_access(at:i64,now:i64)->bool{at>0&&at<=now&&now-at<=ACCESS_TTL}
+// Group timestamp-only observations across chats. Persist actual proof times
+// without rounding them forward or extending access after a restart.
+const STAMP_WINDOW:i64=15*60;
+fn save_stamp(at:i64,now:i64)->bool{at<=0||now<at||at/STAMP_WINDOW!=now/STAMP_WINDOW}
 pub fn short(s:&str,n:usize)->String{s.chars().take(n).collect()}
 /// TDLib 1.8.72: approximate aggregate; unknown file types excluded.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -88,18 +95,35 @@ impl State{
   let n=|i:usize|v["stats"][i].as_u64().unwrap_or(0);s.stats=Stats{sends:n(0),uploads:n(1),downloads:n(2),exports:n(3)};
   s.last_download=v["last_download"][0].as_i64().zip(v["last_download"][1].as_i64());if s.last_download.is_some_and(|(id,msg)|id==0||msg<=0||crate::secret_data::is_secret(id)){s.last_download=None;}s.permissive_offline=v["permissive_offline"]==true;s.cache_target_mib=v["cache_target_mib"].as_u64().filter(|n|matches!(n,256|1024|4096)).unwrap_or(1024)as u32;s.last_sync=v["last_sync"].as_i64().unwrap_or(0).min(now);s.transfer_history=crate::transfer_data::load(&v["transfer_history"]).into();s.prune(now);s}
  pub fn remember(&mut self,r:Recent){if self.recent.iter().any(|x|x.path.eq_ignore_ascii_case(&r.path)&&x.at>r.at){return}self.recent.retain(|x|!x.path.eq_ignore_ascii_case(&r.path));let now=r.at;self.recent.insert(0,r);self.prune(now);}
- // Refresh the durable freshness timestamp at most once per minute for the
- // same already-observed row. Actual text/read/title changes are immediate.
+ // The UI can refresh timestamps once a minute without forcing a disk write.
  pub fn observe(&mut self,id:i64,title:&str,read:i64,mut row:Row,now:i64)->bool{if id==0||crate::secret_data::is_secret(id)||row.id<=0||row.text.is_empty(){return false}
    row.text=short(&row.text,2000);let title=short(title,180);
-   let needs=self.chats.get(&id).is_none_or(|c|c.title!=title||read>c.read||now<c.observed||now.saturating_sub(c.observed)>=60||match c.rows.binary_search_by_key(&row.id,|r|r.id){Ok(i)=>c.rows[i]!=row,Err(i)=>c.rows.len()<24||i>0});
-   if !needs{return false}
+   let persist=if let Some(c)=self.chats.get(&id){
+     let changed=c.title!=title||read>c.read||match c.rows.binary_search_by_key(&row.id,|r|r.id){Ok(i)=>c.rows[i]!=row,Err(i)=>c.rows.len()<24||i>0};
+     if !changed&&now>=c.observed&&now.saturating_sub(c.observed)<60{return false}
+     changed||save_stamp(c.observed,now)||(now>c.access_at&&save_stamp(c.access_at,now))
+   }else{true};
+   if persist{self.cache_revision=self.cache_revision.wrapping_add(1);}
    if !self.chats.contains_key(&id)&&self.chats.len()>=48{if let Some((&old,_))=self.chats.iter().min_by_key(|(_,c)|c.observed){self.chats.remove(&old);}}
-   let c=self.chats.entry(id).or_default();if c.title!=title{c.title=title;}c.observed=now;c.read=read.max(c.read);c.access_at=now.max(c.access_at);
+   let c=self.chats.entry(id).or_default();
+   if c.title!=title{c.title=title;}c.observed=now;c.read=read.max(c.read);c.access_at=now.max(c.access_at);
    match c.rows.binary_search_by_key(&row.id,|r|r.id){Ok(i)=>{if c.rows[i]!=row{c.rows[i]=row;}},Err(i)=>{if c.rows.len()<24{c.rows.insert(i,row)}else if i>0{c.rows.remove(0);c.rows.insert(i-1,row)}}}
    self.last_sync=now;true
  }
- pub fn verify_access(&mut self,id:i64,now:i64)->bool{if self.chats.get(&id).is_some_and(|c|now<c.access_at||now.saturating_sub(c.access_at)>=60){if let Some(c)=self.chats.get_mut(&id){c.access_at=now;return true}}false}
+ pub fn verify_access(&mut self,id:i64,now:i64)->bool{
+   let Some(c)=self.chats.get(&id)else{return false};
+   if now>=c.access_at&&now.saturating_sub(c.access_at)<60{return false}
+   if save_stamp(c.access_at,now){self.cache_revision=self.cache_revision.wrapping_add(1);}
+   if let Some(c)=self.chats.get_mut(&id){c.access_at=now;return true}false
+ }
+ pub fn delete_messages(&mut self,chat:i64,event:&Value){
+   // TDLib may only be evicting rows from its own cache.
+   if event["from_cache"]==true{return}
+   for id in event["message_ids"].as_array().into_iter().flatten().filter_map(|v|v.as_i64().or_else(||v.as_str()?.parse().ok())){
+     self.remove(chat,id);
+     if self.last_download==Some((chat,id)){self.last_download=None;}
+   }
+ }
  pub fn remove(&mut self,chat:i64,id:i64){if self.chats.get(&chat).is_some_and(|c|c.rows.iter().any(|r|r.id==id)){if let Some(c)=self.chats.get_mut(&chat){c.rows.retain(|r|r.id!=id);}}}
  pub fn propose(&self,chat:i64,name:&str)->Option<&str>{self.rules.get(&format!("chat:{chat}")).or_else(||self.rules.get(kind(name))).map(String::as_str)}
 }
@@ -118,6 +142,47 @@ impl Snapshot{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn cache_eviction_keeps_offline_rows_and_last_download(){
+  let mut d=State::default();
+  for chat in [1,2]{d.observe(chat,"chat",0,Row{id:7,text:"saved".into(),..Default::default()},1000);}
+  d.last_download=Some((1,7));
+  let packet=d.packet();
+  let mut event=json!({"@type":"updateDeleteMessages","chat_id":1,"message_ids":[7],"from_cache":true});
+  d.delete_messages(1,&event);
+  assert_eq!(d.packet(),packet);
+  event["from_cache"]=json!(false);
+  d.delete_messages(1,&event);
+  assert!(d.chats[&1].rows.is_empty());
+  assert!(d.last_download.is_none());
+  assert_eq!(d.chats[&2].rows.len(),1);
+ }
+ #[test]fn only_timestamp_refreshes_can_skip_a_cache_write(){
+  let mut d=State::default();
+  let row=Row{id:1,text:"text".into(),..Default::default()};
+  let start=STAMP_WINDOW;
+  assert!(d.observe(1,"chat",0,row.clone(),start));
+  let revision=d.cache_revision;
+  for t in (60..STAMP_WINDOW).step_by(60){
+   assert!(d.verify_access(1,start+t));
+   assert!(d.observe(1,"chat",0,row.clone(),start+t));
+   assert_eq!(d.cache_revision,revision);
+   assert_eq!((d.chats[&1].observed,d.chats[&1].access_at),(start+t,start+t));
+  }
+  let next=start+STAMP_WINDOW;
+  assert!(d.verify_access(1,next));
+  assert_ne!(d.cache_revision,revision);
+  assert_eq!(d.chats[&1].observed,next-60);
+  let mut revision=d.cache_revision;
+  for (chat,read,text) in [("chat",0,"text"),("chat",1,"text"),("renamed",1,"text"),("renamed",1,"edited")]{
+   assert!(d.observe(1,chat,read,Row{text:text.into(),..row.clone()},next));
+   assert_ne!(d.cache_revision,revision);
+   revision=d.cache_revision;
+  }
+  let restored=State::load(&d.packet(),next+ACCESS_TTL+1);
+  assert!(!fresh_access(restored.chats[&1].access_at,next+ACCESS_TTL+1));
+  assert!(d.verify_access(1,next-1));
+  assert_ne!(d.cache_revision,revision);
+ }
  #[test]fn recent_is_bounded_and_expiring(){let mut s=State::default();for i in 0..30{s.remember(Recent{path:format!("C:/f{i}"),at:100+i,..Default::default()})}assert_eq!(s.recent.len(),24);assert_eq!(s.recent[0].path,"C:/f29");s.prune(WEEK+200);assert!(s.recent.is_empty());}
  #[test]fn cache_replaces_and_deletes(){let mut s=State::default();for i in 1..30{s.observe(1,"x",5,Row{id:i,text:"safe".into(),..Default::default()},1000);}assert_eq!(s.chats[&1].rows.len(),24);s.remove(1,29);assert!(s.chats[&1].rows.iter().all(|r|r.id!=29));let t=State::load(&s.packet(),1001);assert_eq!(t.chats[&1].read,5);assert_eq!(t.last_sync,1000);}
  #[test]fn secret_cache_is_rejected_on_observe_and_load(){let id=crate::secret_data::chat_id(42).unwrap();let mut s=State::default();s.observe(id,"private",1,Row{id:1,text:"secret".into(),..Default::default()},1000);assert!(s.chats.is_empty());s.chats.insert(id,Chat{title:"private".into(),observed:1000,..Default::default()});s.last_download=Some((id,1));let s=State::load(&s.packet(),1000);assert!(s.chats.is_empty()&&s.last_download.is_none());}

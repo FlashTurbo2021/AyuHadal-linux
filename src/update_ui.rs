@@ -51,9 +51,11 @@ pub fn migration_note(root: &Path, version: Version) -> &'static str {
     for item in items {
         let Ok(item) = item else { return UNKNOWN };
         let name = item.file_name();
-        let Some(stem) = name
-            .to_str()
-            .and_then(|s| s.strip_suffix(".targets.aux.dpapi"))
+        let paged = version >= Version([0, 0, 2, 7]);
+        let Some(stem) = name.to_str().and_then(|s| {
+            s.strip_suffix(".targets.aux.dpapi")
+                .or_else(|| if paged {s.strip_suffix(".targets.aux-v2.dpapi")} else {None})
+        })
         else {
             continue;
         };
@@ -65,6 +67,9 @@ pub fn migration_note(root: &Path, version: Version) -> &'static str {
         };
         if !m.is_file() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return UNKNOWN;
+        }
+        if paged {
+            return "\n\nHadal сохранит архив по блокам. Версии до 0.0.2.build.7 не откроют новый формат. Для возможности отката до установки закрой Hadal и скопируй папку профилей целиком.\n";
         }
         return "\n\nПри первом сохранении Hadal перенесёт локальный архив в новый формат. После этого ручной откат на версию старше 0.0.2.build.2 может сделать архив недоступным. Если нужен откат, перед установкой закрой клиент и сделай резервную копию папки профилей.\n";
     }
@@ -97,6 +102,7 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         let name = "00000000000000000000000000000000.targets";
         fs::write(folder.join(format!("{name}.aux-v2.dpapi")), b"fixture").unwrap();
+        assert!(!migration_note(&root,Version([0,0,2,7])).is_empty());
         assert_eq!(migration_note(&root, version), "");
         fs::write(
             folder.join(format!("{name}.aux.dpapi")),

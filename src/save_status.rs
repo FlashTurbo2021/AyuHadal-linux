@@ -160,8 +160,13 @@ impl App {
             self.redraw();
             self.alert(&format!("Без подтверждения осталось сообщений: {count}. Они могли дойти до адресата. Автоповтора нет. Проверь переписку и открой очередь восстановления в исходном чате или теме сочетанием {}.",
                 self.shortcut_label(crate::hotkey_data::Action::RestoreFailed)));
-        } else if self.checkpoint_later().is_err() {
-            self.alert("Данные пока только в памяти. Проверь место на диске и доступ к папке профиля, затем повтори сохранение.");
+        } else {
+            if let Some(writer) = &self.resume.borrow().writer {
+                writer.retry_now();
+            }
+            if self.checkpoint_later().is_err() {
+                self.alert("Данные пока только в памяти. Проверь место на диске и доступ к папке профиля, затем повтори сохранение.");
+            }
         }
     }
 

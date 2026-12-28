@@ -270,6 +270,7 @@ fn publish_with(path: &Path, write: impl FnOnce(&mut File) -> std::io::Result<()
             || s.ends_with(".snippets.dpapi")
             || s.ends_with(".aux.dpapi")
             || s.ends_with(".aux-v2.dpapi")
+            || s.ends_with(".aux-v3.dpapi")
             || s.ends_with(".aux-fence.dpapi")
             || s.ends_with(".notice-center.dpapi")
             || s.ends_with(".unique-local.dpapi")
@@ -955,20 +956,39 @@ mod tests {
     }
 }
 
+/// Scoped to one writer. Never keep a second copy of the user's drafts in RAM.
+#[derive(Default)]
+pub(crate) struct ResumeStamp(Option<(PathBuf, aux_pages::Digest, u64, u64)>);
+impl ResumeStamp {
+    pub(crate) fn save(&mut self, p:&Profile, me:i64, value:&Value)->Result<bool> {
+        let (path, context) = target_location(p, me, true)?;
+        let path = path.with_extension("resume.dpapi");
+        let mut bytes=serde_json::to_vec(value).map_err(|_|IO_ERROR)?;
+        let result=(||{
+            if bytes.len()>128*1024*1024{return Err(IO_ERROR.into())}
+            let hash=aux_pages::digest(&bytes)?;
+            let stamp=||fs::symlink_metadata(&path).ok()
+                .filter(|m|m.is_file() && m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT==0)
+                .map(|m|(path.clone(),hash,m.len(),m.last_write_time()));
+            if self.0.is_some() && self.0==stamp() {return Ok(false)}
+            let encrypted=dpapi(&bytes,&format!("{context}/resume/v1"),true)?;
+            publish(&path, encrypted.bytes())?;
+            self.0=stamp();
+            Ok(true)
+        })();
+        wipe(&mut bytes);
+        result
+    }
+}
+
 pub fn resume(p: &Profile, me: i64, data: Option<&Value>) -> Result<Value> {
+    if let Some(v)=data {
+        ResumeStamp::default().save(p,me,v)?;
+        return Ok(Value::Null)
+    }
     let (path, context) = target_location(p, me, true)?;
     let path = path.with_extension("resume.dpapi");
     let context = format!("{context}/resume/v1");
-    if let Some(v) = data {
-        let mut bytes = serde_json::to_vec(v).map_err(|_| IO_ERROR)?;
-        if bytes.len() > 128 * 1024 * 1024 {
-            return Err(IO_ERROR.into());
-        }
-        let result = dpapi(&bytes, &context, true);
-        wipe(&mut bytes);
-        publish(&path, result?.bytes())?;
-        return Ok(Value::Null);
-    }
     if !path.try_exists().map_err(|_| IO_ERROR)? {
         return Ok(Value::Null);
     }
@@ -1079,17 +1099,21 @@ pub(crate) const AUX_MAX_BYTES:usize=112*1024*1024;
 // with an empty one after failing to read the new envelope. Atomically move the
 // original first, so a failed migration leaves one intact, readable record.
 #[path="profiles_aux.rs"]mod aux_stream;
+#[path="profiles_pages.rs"]pub(crate) mod aux_pages;
+pub(crate) const AUX_PAGE_ERROR:&str="Не удалось прочитать все блоки локального архива. Исходные данные сохранены. Повтори загрузку клавишей F5.";
 pub(crate) const AUX_VERSION_CONFLICT: &str =
-    "После отката найдены два формата архива. Чтение и запись приостановлены. Сохрани копии обоих файлов, закрой Hadal и верни версию, записавшую новый архив. Старый файл aux перемести за пределы профиля только после резервного копирования. Запусти Hadal и выбери «Проверить снова» или F5.";
-struct AuxLocation{legacy:PathBuf,current:PathBuf,context:String,legacy_exists:bool,current_exists:bool}
+    "После отката найдены разные версии архива. Чтение и запись приостановлены. Закрой Hadal и сохрани резервную копию всей папки профилей вместе с блоками архива. Верни версию, записавшую новый архив. Перемести старые файлы aux за пределы профиля только после резервного копирования и нажми F5.";
+struct AuxLocation{legacy:PathBuf,current:PathBuf,paged:PathBuf,context:String,legacy_exists:bool,current_exists:bool,paged_exists:bool}
 fn aux_location(p:&Profile,me:i64)->Result<AuxLocation>{
  let(legacy,context,legacy_exists)=resume_section_location(p,me,"aux")?;
  let(current,_,current_exists)=resume_section_location(p,me,"aux-v2")?;
- if legacy_exists&&current_exists{return Err(AUX_VERSION_CONFLICT.into())}
- Ok(AuxLocation{legacy,current,context,legacy_exists,current_exists})
+ let(paged,_,paged_exists)=resume_section_location(p,me,"aux-v3")?;
+ if [legacy_exists,current_exists,paged_exists].into_iter().filter(|v|*v).count()>1{return Err(AUX_VERSION_CONFLICT.into())}
+ Ok(AuxLocation{legacy,current,paged,context,legacy_exists,current_exists,paged_exists})
 }
 pub(crate) fn resume_aux_stream(p:&Profile,me:i64,write:impl FnOnce(&mut dyn Write)->std::io::Result<()>)->Result<()> {
  let loc=aux_location(p,me)?;
+ if loc.paged_exists{return Err(AUX_VERSION_CONFLICT.into())}
  if loc.legacy_exists&&!publish_move(&loc.legacy,&loc.current,MOVEFILE_WRITE_THROUGH){return Err(IO_ERROR.into())}
  aux_stream::write_file(&loc.current,&loc.context,write)
 }
@@ -1097,7 +1121,11 @@ pub(crate) fn unique_store(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>
 pub(crate) fn notice_center(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{resume_section(p,me,"notice-center",128*1024,data)}
 pub fn resume_aux(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{
  if let Some(v)=data{resume_aux_stream(p,me,|out|serde_json::to_writer(out,v).map_err(std::io::Error::other))?;return Ok(Value::Null)}
- let loc=aux_location(p,me)?;if loc.current_exists{aux_stream::read_file(&loc.current,&loc.context)}else if loc.legacy_exists{aux_stream::read_file(&loc.legacy,&loc.context)}else{Ok(Value::Null)}
+ let loc=aux_location(p,me)?;
+ if loc.paged_exists {aux_pages::read(&loc).map_err(|_|AUX_PAGE_ERROR.to_owned())}
+ else if loc.current_exists {aux_stream::read_file(&loc.current,&loc.context)}
+ else if loc.legacy_exists {aux_stream::read_file(&loc.legacy,&loc.context)}
+ else {Ok(Value::Null)}
 }
 pub fn resume_fence(p:&Profile,me:i64,data:Option<&Value>)->Result<Value>{resume_section(p,me,"aux-fence",8192,data)}
 fn draft_blob_dir(p:&Profile,me:i64)->Result<(PathBuf,String)>{let (old,context)=target_location(p,me,true)?;Ok((folder(old.with_extension("draft-blobs"),true)?,format!("{context}/draft-blob/v1")))}

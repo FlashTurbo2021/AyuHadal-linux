@@ -2,6 +2,7 @@
 //! history painting. Stops on chat/profile changes.
 use super::*;
 use crate::audio_speed::Rate;
+use crate::tgs::codec::voice;
 use crate::{dialogs::Message, media::Attachment, player::Player, transfers::Goal};
 use std::time::{Duration, Instant};
 pub const AUDIO_TIMER: usize = crate::timer_ids::AUDIO;
@@ -33,7 +34,8 @@ pub struct Inline {
     started: Option<Instant>,
     error: String,
     original: Option<String>,
-    fallback: Option<crate::tgs::codec::PlaybackJob>,
+    fallback: Option<crate::tgs::codec::PlaybackJob<voice::Output>>,
+    voice_pcm: Option<voice::Cache>,
     converted: Option<std::sync::Arc<crate::paste::Temporary>>,
     fallback_tried: bool,
     opened: bool,
@@ -48,6 +50,7 @@ impl Inline {
         self.fallback.take();
         self.player.take();
         self.converted.take();
+        self.voice_pcm.take();
         if !self.window.is_null() {
             DestroyWindow(self.window);
             self.window = null_mut();
@@ -76,7 +79,11 @@ impl Inline {
             }
         }
     }
-    unsafe fn open_player(&mut self, owner: HWND, path: &str) -> Result<(), String> {
+    unsafe fn open_player(
+        &mut self,
+        owner: HWND,
+        open: impl FnOnce(HWND) -> Result<Player, String>,
+    ) -> Result<(), String> {
         self.close();
         let child = CreateWindowExW(
             0,
@@ -97,7 +104,7 @@ impl Inline {
         }
         self.window = child;
         self.initialized = CoInitializeEx(null_mut(), 2) >= 0;
-        match Player::open(child, std::path::Path::new(path)) {
+        match open(child) {
             Ok(p) => {
                 self.player = Some(p);
                 self.started = Some(Instant::now());
@@ -121,11 +128,8 @@ impl Inline {
             return;
         };
         self.close();
-        let job = if self.voice && self.wanted_rate != Rate::Normal {
-            crate::tgs::codec::PlaybackJob::start_rate(path, self.wanted_rate, ordinary)
-        } else {
-            crate::tgs::codec::PlaybackJob::start(path, false, ordinary)
-        };
+        let rate = if self.voice { self.wanted_rate } else { Rate::Normal };
+        let job = voice::start(path, rate, ordinary, voice::Source::Disk);
         match job {
             Ok(job) => {
                 self.fallback = Some(job);
@@ -472,7 +476,12 @@ impl App {
                         })
                     })
                     .unwrap_or((0., true));
-                let job = crate::tgs::codec::PlaybackJob::start_rate(path, rate, true);
+                let source = if s.converted.is_some() {
+                    voice::Source::Disk
+                } else {
+                    voice::Source::Voice(s.voice_pcm.clone())
+                };
+                let job = voice::start(path, rate, true, source);
                 match job {
                     Ok(job) => {
                         if let Some(p) = s.player.as_ref() {
@@ -800,14 +809,18 @@ impl App {
         } else if s.voice
             && ordinary
             && (s.wanted_rate != Rate::Normal
-                || path.to_ascii_lowercase().ends_with(".ogg")
-                || path.to_ascii_lowercase().ends_with(".opus"))
+                || std::path::Path::new(path)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_none_or(|ext| {
+                        ["ogg", "oga", "opus"].iter().any(|e| ext.eq_ignore_ascii_case(e))
+                    }))
         {
-            match crate::tgs::codec::PlaybackJob::start_rate(path.into(), s.wanted_rate, true) {
+            match voice::start(path.into(), s.wanted_rate, ordinary, voice::Source::Voice(None)) {
                 Ok(job) => s.fallback = Some(job),
                 Err(e) => s.error = e,
             }
-        } else if let Err(e) = s.open_player(self.hwnd, path) {
+        } else if let Err(e) = s.open_player(self.hwnd, |hwnd| Player::open(hwnd, path.as_ref())) {
             s.fallback(ordinary, e);
         }
         SetTimer(self.hwnd, AUDIO_TIMER, if s.round { 32 } else { 85 }, None);
@@ -838,7 +851,7 @@ impl App {
         let emoji = self.gallery.audio.borrow().emoji;
         let ordinary = emoji || self.ordinary_audio(chat, id);
         let mut s = self.gallery.audio.borrow_mut();
-        if !ordinary && (s.fallback.is_some() || s.converted.is_some()) {
+        if !ordinary && (s.fallback.is_some() || s.converted.is_some() || s.voice_pcm.is_some()) {
             s.close();
             s.error = "Доступ к медиа изменился.".into();
             KillTimer(self.hwnd, AUDIO_TIMER);
@@ -886,11 +899,20 @@ impl App {
                 s.error = "Доступ к медиа изменился.".into();
             } else {
                 match result {
-                    Ok(tmp) => {
-                        let path = tmp.0.to_str().unwrap_or_default().to_owned();
-                        match s.open_player(self.hwnd, &path) {
+                    Ok(voice::Output::Memory { original, playable }) => {
+                        match s.open_player(self.hwnd, |hwnd| Player::open_wav(hwnd, &playable)) {
+                            Ok(()) => {
+                                s.voice_pcm = Some(original);
+                                s.rate = s.wanted_rate;
+                            }
+                            Err(e) => s.fallback(ordinary, e),
+                        }
+                    }
+                    Ok(voice::Output::File(tmp)) => {
+                        match s.open_player(self.hwnd, |hwnd| Player::open(hwnd, &tmp.0)) {
                             Ok(()) => {
                                 s.converted = Some(tmp);
+                                s.fallback_tried = true;
                                 s.rate = s.wanted_rate;
                             }
                             Err(e) => s.error = e,

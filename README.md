@@ -1,10 +1,16 @@
-# Hadal 0.0.2.build.6 для Windows x64
+# Hadal 0.0.2.build.7 для Windows x64
 
-[Установить Hadal](https://github.com/kpaakeh/Hadal/releases/latest/download/HadalInstaller.exe) · [Скачать переносимую сборку](https://github.com/kpaakeh/Hadal/releases/download/v0.0.2-build.5/Hadal-build5-portable-Windows-x64.zip) · [Все файлы выпуска](https://github.com/kpaakeh/Hadal/releases/tag/v0.0.2-build.5)
+[Установить Hadal](https://github.com/kpaakeh/Hadal/releases/latest/download/HadalInstaller.exe) · [Скачать переносимую сборку](https://github.com/kpaakeh/Hadal/releases/download/v0.0.2-build.7/Hadal-build7-portable-Windows-x64.zip) · [Все файлы выпуска](https://github.com/kpaakeh/Hadal/releases/tag/v0.0.2-build.7)
 
 Hadal — нативный клиент Telegram для Windows с поддержкой нескольких аккаунтов, ботов и локального MCP-сервера. Для переносимой версии распакуй весь архив и запусти `Hadal\Hadal.exe`.
 
 Если у тебя уже установлен Hadal, открой настройки и нажми **Проверить обновления**. Клиент сам проверяет наличие релиза при запуске и каждые 10 минут. Установка начинается после подтверждения. Подпись манифеста связывает исходный коммит, установщик и файлы приложения.
+
+## Меньше записей на диск в build.7
+
+Локальный архив и кэш теперь сохраняются зашифрованными блоками. При первом сохранении Hadal один раз перенесёт старый архив. Для резервной копии закрой приложение и скопируй папку `%LOCALAPPDATA%\Hadal` целиком. Файл `*.targets.aux-v3.dpapi` и соответствующий каталог `*.targets.aux-pages` нужны вместе. Старые версии не читают новый формат.
+
+Фоновые изменения кэша объединяются в течение минуты. Черновики, отзыв доступа, явное сохранение и выход из профиля не ждут этого таймера. Короткие голосовые до минуты обрабатываются в памяти, если это поддерживает проигрыватель.
 
 ## Запись и оформление в build.6
 

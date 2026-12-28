@@ -45,7 +45,25 @@ pub fn work_points_load(v:&Value)->Vec<WorkPoint>{
 // privacy fences and explicit durable checkpoints always bypass this gate.
 #[derive(Default)]pub(crate) struct AuxWriteGate{last:Option<std::time::Instant>}
 impl AuxWriteGate{
- pub(crate) fn delay_ms(&self,now:std::time::Instant,force:bool)->Option<u32>{if force{return None}let left=std::time::Duration::from_secs(5).saturating_sub(now.saturating_duration_since(self.last?));if left.is_zero(){None}else{Some(left.as_millis().max(1).min(u32::MAX as u128)as u32)}}
+ pub(crate) fn delay_ms(&self,now:std::time::Instant,force:bool)->Option<u32>{
+    if force{return None}
+    // At most one background flush per minute. A new event never pushes
+    // the deadline back. Drafts and revocations use independent paths.
+    let left=std::time::Duration::from_secs(60).saturating_sub(now.saturating_duration_since(self.last?));
+    (!left.is_zero()).then(||left.as_millis().max(1) as u32)
+ }
  pub(crate) fn queued(&mut self,now:std::time::Instant){self.last=Some(now)}
 }
-#[cfg(test)]#[test]fn auxiliary_gate_blocks_only_routine_rewrites(){use std::time::{Instant,Duration};let at=Instant::now();let mut g=AuxWriteGate::default();assert_eq!(g.delay_ms(at,false),None);g.queued(at);assert_eq!(g.delay_ms(at+Duration::from_secs(2),false),Some(3000));assert_eq!(g.delay_ms(at+Duration::from_secs(2),true),None);assert_eq!(g.delay_ms(at+Duration::from_secs(5),false),None);}
+#[cfg(test)]#[test]fn auxiliary_gate_blocks_only_routine_rewrites(){
+    use std::time::{Instant,Duration};
+    let at=Instant::now();
+    let mut g=AuxWriteGate::default();
+    assert_eq!(g.delay_ms(at,false),None);
+    g.queued(at);
+    for secs in 0..60 {
+        let now=at+Duration::from_secs(secs);
+        assert_eq!(g.delay_ms(now,false),Some((60-secs as u32)*1000));
+        assert_eq!(g.delay_ms(now,true),None);
+    }
+    assert_eq!(g.delay_ms(at+Duration::from_secs(60),false),None);
+}

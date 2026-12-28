@@ -203,6 +203,10 @@ fn playback_destination(video:bool)->Result<Arc<Temporary>,String>{
 }
 pub fn playback_copy(path:&str,video:bool,ordinary:bool,cancel:&AtomicBool)->Result<Arc<Temporary>,String>{
     if !ordinary{return Err("Совместимая копия защищённого или секретного медиа запрещена.".into())}
+    let (file,format,probe)=playback_input(path,video,cancel)?;
+    playback_to_disk(&file,format,probe,video,cancel)
+}
+fn playback_input(path:&str,video:bool,cancel:&AtomicBool)->Result<(Locked,&'static str,media_input::PlaybackProbe),String>{
     if cancel.load(Ordering::Acquire){return Err("Отменено.".into())}
     let file=lock_local(Path::new(path),media_input::VIDEO_SOURCE_CAP).ok_or("Нужен обычный локальный медиафайл до 1 ГиБ.")?;
     let mut head=vec![0;4096];let mut source=&file._file;
@@ -210,6 +214,10 @@ pub fn playback_copy(path:&str,video:bool,ordinary:bool,cancel:&AtomicBool)->Res
     let n=source.read(&mut head).map_err(|_|"Не удалось прочитать контейнер.")?;head.truncate(n);
     let format=media_input::playback_demuxer(path,&head,video).ok_or("Контейнер не поддерживается локальным декодером.")?;
     let probe=playback_probe_file(&file,format,video,cancel)?;
+    Ok((file,format,probe))
+}
+fn playback_to_disk(file:&Locked,format:&str,probe:media_input::PlaybackProbe,video:bool,cancel:&AtomicBool)->Result<Arc<Temporary>,String>{
+    if cancel.load(Ordering::Acquire){return Err("Отменено.".into())}
     let cap=if video{PLAYBACK_VIDEO_CAP}else{PLAYBACK_AUDIO_CAP};
     // Do not produce a partial copy for very long media. Unknown duration is
     // fine: time, output bytes, process memory and codec result are checked.
@@ -220,7 +228,7 @@ pub fn playback_copy(path:&str,video:bool,ordinary:bool,cancel:&AtomicBool)->Res
     let dir_locks=crate::tgs_worker::lock_dirs(dest.0.parent().ok_or("Некорректный путь.")?).ok_or("Временная папка недоступна.")?;
     let mut args=base("error","file,pipe");
     add(&mut args,&["-xerror"]);
-    local_input(&mut args,&file,format).ok_or("Некорректный путь.")?;
+    local_input(&mut args,file,format).ok_or("Некорректный путь.")?;
     if video{
         let max=1920;
         let scale=format!("scale=w='if(gte(dar,1),trunc(min({max},iw*sar)/2)*2,-2)':h='if(gte(dar,1),-2,trunc(min({max},ih)/2)*2)',setsar=1,format=yuv420p");
@@ -249,9 +257,12 @@ pub fn playback_copy(path:&str,video:bool,ordinary:bool,cancel:&AtomicBool)->Res
     drop(output);drop(dir_locks);Ok(dest)
 }
 
+#[path="voice_playback.rs"]
+pub(crate) mod voice;
+
 /// One cancellable off-UI playback preparation task. Dropping the view
 /// invalidates the receiver and kills an in-flight codec process.
-pub struct PlaybackJob{cancel:Arc<AtomicBool>,recv:Receiver<Result<Arc<Temporary>,String>>}
+pub struct PlaybackJob<T=Arc<Temporary>>{cancel:Arc<AtomicBool>,recv:Receiver<Result<T,String>>}
 impl PlaybackJob{
     pub fn start(path:String,video:bool,ordinary:bool)->Result<Self,String>{
         if !ordinary{return Err("Совместимая копия защищённого медиа запрещена.".into())}
@@ -259,25 +270,13 @@ impl PlaybackJob{
         thread::Builder::new().name("Hadal playback compatibility".into()).spawn(move||{let result=playback_copy(&path,video,ordinary,&c);let _=tx.send(result);}).map_err(|_|"Не удалось запустить нативный декодер.")?;
         Ok(Self{cancel,recv})
     }
-    pub fn start_rate(path:String,rate:crate::audio_speed::Rate,ordinary:bool)->Result<Self,String>{
-        if !ordinary{return Err("Изменение скорости защищённого медиа запрещено.".into())}
-        let (tx,recv)=mpsc::sync_channel(1);let cancel=Arc::new(AtomicBool::new(false));let c=cancel.clone();
-        thread::Builder::new().name("Hadal voice time stretch".into()).spawn(move||{
-            let result=(||->Result<Arc<Temporary>,String>{let pcm=playback_copy(&path,false,true,&c)?;if rate==crate::audio_speed::Rate::Normal{return Ok(pcm)}
-                let dest=playback_destination(false)?;let locks=crate::tgs_worker::lock_dirs(dest.0.parent().ok_or("Недоступная папка")?).ok_or("Временная папка недоступна")?;
-                let src=lock_local(&pcm.0,PLAYBACK_AUDIO_CAP).ok_or("PCM недоступен")?;let mut src=&src._file;
-                let output=std::fs::OpenOptions::new().create_new(true).write(true).open(&dest.0).map_err(|e|e.to_string())?;
-                let mut out=std::io::BufWriter::new(output);crate::audio_speed::stretch(&mut src,&mut out,rate,||c.load(Ordering::Acquire)).map_err(|e|format!("Обработка скорости: {e}"))?;out.flush().map_err(|e|e.to_string())?;drop(out);drop(locks);
-                if c.load(Ordering::Acquire){return Err("Отменено.".into())}Ok(dest)
-            })();let _=tx.send(result);
-        }).map_err(|_|"Не удалось запустить обработку скорости.")?;
-        Ok(Self{cancel,recv})
-    }
-    pub fn poll(&self)->Option<Result<Arc<Temporary>,String>>{
+}
+impl<T> PlaybackJob<T>{
+    pub fn poll(&self)->Option<Result<T,String>>{
         match self.recv.try_recv(){Ok(v)=>Some(v),Err(TryRecvError::Disconnected)=>Some(Err("Нативный декодер завершился без результата.".into())),Err(TryRecvError::Empty)=>None}
     }
 }
-impl Drop for PlaybackJob{fn drop(&mut self){self.cancel.store(true,Ordering::Release);}}
+impl<T> Drop for PlaybackJob<T>{fn drop(&mut self){self.cancel.store(true,Ordering::Release);}}
 // Native progress dialog: receiver polled on its own HWND, conversion runs
 // in a cancellable worker. No app RefCell/Win32 UI is touched off-thread.
 struct Progress<'a,T>{

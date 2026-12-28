@@ -4,7 +4,7 @@
 //! streaming writer in bounded pieces, never copied into a whole image string.
 use super::*;
 use std::io::{self,Write};
-const FIELDS:[(&str,&str);4]=[("media","preview"),("media","fallback"),("article","preview"),("article","fallback")];
+use crate::profiles::aux_pages::{IMAGE_FIELDS as FIELDS, IMAGE_THRESHOLD};
 #[derive(Clone)]enum Image{Bytes(Arc<[u8]>),Text(Arc<str>)}
 impl Image{
  fn new(s:String)->Self{if let Some(b)=crate::calls_data::b64_decode(&s,archive_data::MAX_IMAGE_BYTES){Self::Bytes(Arc::from(b))}else{Self::Text(Arc::from(s))}}
@@ -15,6 +15,28 @@ impl Image{
 }
 pub(super) struct Record{raw:Box<[u8]>,images:[Option<Image>;4],pub key:Key,pub delete:bool,pub edit:bool,pub date:i64,pub retained_at:i64,pub event_at:i64,pub topic:Value,pub reply:Option<Key>,pub reply_neutral:bool,pub bytes:usize,pub rank:u8,pub files:Box<[i64]>,spoiler:bool}
 impl Record{
+ pub(super) fn page_images(&self) -> [Option<&[u8]>;4] {
+    self.images.each_ref().map(|img|match img {
+        Some(Image::Bytes(b)) if b.len()>=IMAGE_THRESHOLD=>Some(b.as_ref()),
+        _=>None,
+    })
+ }
+ pub(super) fn page_weight(&self)->usize{
+    self.page_images().into_iter().flatten().fold(self.bytes,|n,b|n.saturating_sub(b.len().div_ceil(3)*4))
+ }
+ pub(super) fn write_page_json(&self,out:&mut Vec<u8>)->io::Result<()>{
+    let images=self.page_images();
+    if images.iter().all(Option::is_none){return self.write_json(out)}
+    let mut face=self.face();
+    let mut mask=0u8;
+    for (i,(field,name)) in FIELDS.into_iter().enumerate(){
+        if images[i].is_some(){mask|=1<<i}
+        else if let Some(img)=&self.images[i]{face[field][name]=Value::String(img.string());}
+    }
+    // Archive records are objects. Only the on-disk representation may
+    // wrap one in an array, so user-provided JSON cannot forge a reference.
+    serde_json::to_writer(out,&(mask,face)).map_err(io::Error::other)
+ }
  pub fn new(mut v:Value,key:Key)->Self{
   let bytes=size(&v);let rank=archive_data::row_image_rank(&v).min(2);let files=image_refs(&v).into_iter().collect::<Vec<_>>().into_boxed_slice();let reply=reply_source(&v,key.0);let reply_neutral=v["reply"]["label"]=="Исходное сообщение недоступно";let delete=v["kind"]=="delete";let edit=v["kind"]=="edit";let date=live::number(&v["date"]);let topic=v["topic"].clone();let spoiler=v["media"]["spoiler"]==true;
   let observed = live::number(&v["observed"]);

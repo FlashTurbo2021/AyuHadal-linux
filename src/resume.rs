@@ -106,7 +106,10 @@ fn read_session_progress(p:&profiles::Profile,me:i64,cancel:&std::sync::atomic::
  let prepared=(||{
   let check=||if cancel.load(Acquire){Err("Загрузка отменена.".to_owned())}else{Ok(())};
   check()?;let at=Instant::now();let main=profiles::resume(p,me,None);durations[0]=Some(at.elapsed());let mut data=main?;if data.is_null(){data=json!({})}else if !data.is_object(){return Err("Сохранённое состояние повреждено.".into())}
-  check()?;progress(RestoreStage::Archive);let at=Instant::now();let aux=profiles::resume_aux(p,me,None);durations[1]=Some(at.elapsed());if aux.as_ref().is_err_and(|e|e==profiles::AUX_VERSION_CONFLICT){return Err(profiles::AUX_VERSION_CONFLICT.into())}
+  check()?;progress(RestoreStage::Archive);let at=Instant::now();let aux=profiles::resume_aux(p,me,None);durations[1]=Some(at.elapsed());
+  if let Err(e)=&aux {
+      if e==profiles::AUX_VERSION_CONFLICT || e==profiles::AUX_PAGE_ERROR {return Err(e.clone())}
+  }
   check()?;progress(RestoreStage::Access);let at=Instant::now();let fence=profiles::resume_fence(p,me,None);durations[2]=Some(at.elapsed());
   let fail_closed=crate::resume_data::auxiliary_fail_closed(fence.as_ref().ok(),aux.as_ref().ok(),data["aux_separated"]==true);
   let aux_needs_write=fail_closed||!aux.as_ref().is_ok_and(Value::is_object)||data["aux_separated"]!=true;
@@ -384,7 +387,8 @@ impl App {
         recover.extend(quick);
         recover.extend(book["rows"].as_array().into_iter().flatten().cloned());
         let m = self.model.borrow();
-        let bot=if p.bot&&r.bot_loaded&&(r.bot.dirty||r.bot_legacy.is_some()||r.writer.as_ref().is_some_and(|w|w.error().is_some())){r.bot.prune(cutoff());Some(r.bot.snapshot())}else{None};let had_bot=bot.is_some();
+        let (retry,bot_retry)=r.writer.as_ref().map(|w|w.retry_sections(durable)).unwrap_or_default();
+        let bot=if p.bot&&r.bot_loaded&&(r.bot.dirty||r.bot_legacy.is_some()||bot_retry){r.bot.prune(cutoff());Some(r.bot.snapshot())}else{None};let had_bot=bot.is_some();
         let mut state = json!({"aux_separated":true,"notices":r.notices.value(),"ghost":r.ghost,"overrides":r.overrides,"drafts":r.drafts.values().collect::<Vec<_>>(),"recover":recover,"keys":book["keys"]});
         state["scopes"]=m.group_state.scopes.packet();state["scope_watermark"]=json!(m.group_state.scopes.watermark());
         state["folder_view"]=json!({"id":m.folders.active,"first":m.folders.restore_first.unwrap_or(m.first)});
@@ -397,7 +401,6 @@ impl App {
         // Preserve legacy data on a failed migration without making the
         // new cache a prerequisite for saving drafts.
         if p.bot{if let Some(v)=&r.bot_legacy{state["bot"]=v.clone();}}
-        let retry=r.writer.as_ref().is_some_and(|w|w.error().is_some());
         let aux_needed=durable||r.dev_archive.dirty||r.aux_dirty||r.aux_critical||retry;
         let delay=if aux_needed{r.aux_write_gate.delay_ms(std::time::Instant::now(),durable||r.dev_archive.urgent||r.aux_critical||r.bot_revoked||retry)}else{None};
         if let Some(ms)=delay{SetTimer(self.hwnd,crate::timer_ids::AUX_FLUSH,ms.max(50),None);}
@@ -535,8 +538,17 @@ impl App {
         let Some(job)=self.resume.borrow_mut().session_load.take()else{return};KillTimer(self.hwnd,crate::timer_ids::SESSION_RESTORE);
         if self.profile().as_ref()!=Some(&job.profile)||self.model.borrow().me!=job.me{return}
         let p=&job.profile;let me=job.me;let attempt=job.attempt;
-        let mut conflict=false;let prepared=match result{Some(read)=>{for (d,span) in read.durations.into_iter().zip([crate::startup_timing::Span::Main,crate::startup_timing::Span::Aux,crate::startup_timing::Span::Fence,crate::startup_timing::Span::Bot,crate::startup_timing::Span::Prepare]){if let Some(d)=d{crate::startup_timing::finish_elapsed(attempt,span,d);}}conflict=read.prepared.as_ref().is_err_and(|e|e==profiles::AUX_VERSION_CONFLICT);read.prepared.ok()},None=>None};
-        let Some(mut loaded)=prepared else{self.restore_session_failed(attempt,&job.status,conflict.then_some(profiles::AUX_VERSION_CONFLICT));self.finish_identify(p,me,job.retry);self.drain();return};
+        let mut reason=None;
+        let prepared=result.and_then(|read|{
+            for (d,span) in read.durations.into_iter().zip([crate::startup_timing::Span::Main,crate::startup_timing::Span::Aux,crate::startup_timing::Span::Fence,crate::startup_timing::Span::Bot,crate::startup_timing::Span::Prepare]){
+                if let Some(d)=d{crate::startup_timing::finish_elapsed(attempt,span,d);}
+            }
+            if let Err(e)=&read.prepared{
+                reason=[profiles::AUX_VERSION_CONFLICT,profiles::AUX_PAGE_ERROR].into_iter().find(|msg|*msg==e);
+            }
+            read.prepared.ok()
+        });
+        let Some(mut loaded)=prepared else{self.restore_session_failed(attempt,&job.status,reason);self.finish_identify(p,me,job.retry);self.drain();return};
         let fail_closed=loaded.fail_closed;let startup_apply=crate::startup_timing::timer();let data=&mut loaded.data;
         let mut r=self.resume.borrow_mut();r.loaded=true;r.load_failed=false;r.aux_dirty=loaded.aux_needs_write;r.aux_critical=fail_closed;r.aux_blocked=true;r.startup_reconcile_pending=true;
         r.draft_sync=loaded.draft_sync;let policy=std::mem::take(&mut r.dev_archive.policy);r.dev_archive=loaded.archive;r.dev_archive.policy=policy;if r.dev_archive.purge_denied() || r.dev_archive.urgent {r.aux_critical=true;r.aux_blocked=true;}

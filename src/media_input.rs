@@ -360,7 +360,7 @@ pub fn playback_wav(path:&str)->Option<f64>{
     let mut f=std::fs::File::open(path).ok()?;let len=f.metadata().ok()?.len();
     wav_seconds(&mut f,len)
 }
-fn wav_seconds<R:Read+Seek>(r:&mut R,len:u64)->Option<f64>{
+pub(crate) fn wav_seconds<R:Read+Seek>(r:&mut R,len:u64)->Option<f64>{
     let mut head=[0u8;12];r.read_exact(&mut head).ok()?;
     if &head[..4]!=b"RIFF"||&head[8..]!=b"WAVE"{return None}
     let total=u32::from_le_bytes(head[4..8].try_into().ok()?)as u64+8;

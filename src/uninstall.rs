@@ -92,7 +92,7 @@ fn uninstall_inner(root:PathBuf,profile:PathBuf,offline_only:bool)->Result<Strin
   if preserved.is_empty(){String::new()}else{format!("\nНе принадлежат этому релизу, сохранены: {}.",preserved.join(", "))}))
 }
 
-use runtime_ownership::data::{profile_id,target_record,profile_record,draft_dir,draft_blob};
+use runtime_ownership::data::{profile_id,target_record,profile_record,draft_dir,draft_blob,page_dir,page_file};
 #[derive(Clone)]struct DeleteEntry{path:PathBuf,directory:bool}
 fn ordinary_dir(m:&fs::Metadata)->bool{m.is_dir()&&m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT==0}
 /// Explicit, bounded walk of *only* the recognized TDLib database/files for
@@ -140,7 +140,9 @@ fn purge_plan(root:&Path)->Result<(usize,Vec<DeleteEntry>)>{
  let keys=root.join("keys");if let Some(m)=meta(&keys)?{if !ordinary_dir(&m){return Err("Небезопасная папка ключей.".into())}let _d=update_winfile::lock_dirs(&keys)?;for e in fs::read_dir(&keys).map_err(|e|e.to_string())?{let e=e.map_err(|e|e.to_string())?;if e.file_name().to_str().and_then(|s|s.strip_suffix(".dpapi")).is_some_and(profile_id){exact_file(&e.path(),&mut entries)?;}}}
  let targets=root.join("targets");if let Some(m)=meta(&targets)?{if !ordinary_dir(&m){return Err("Небезопасная папка адресатов.".into())}
   let _d=update_winfile::lock_dirs(&targets)?;for e in fs::read_dir(&targets).map_err(|e|e.to_string())?{
-   let e=e.map_err(|e|e.to_string())?;if e.file_name().to_str().is_some_and(target_record){exact_file(&e.path(),&mut entries)?;}else if e.file_name().to_str().is_some_and(draft_dir){let path=e.path();let _lock=update_winfile::lock_dirs(&path)?;let mut unknown=false;for child in fs::read_dir(&path).map_err(|e|e.to_string())?{let child=child.map_err(|e|e.to_string())?;if child.file_name().to_str().is_some_and(draft_blob){exact_file(&child.path(),&mut entries)?;}else{unknown=true}}if !unknown{entries.push(DeleteEntry{path,directory:true});}}
+   let e=e.map_err(|e|e.to_string())?;if e.file_name().to_str().is_some_and(target_record){exact_file(&e.path(),&mut entries)?;}else if e.file_name().to_str().is_some_and(|s|draft_dir(s)||page_dir(s)){
+    let owned:fn(&str)->bool=if e.file_name().to_str().is_some_and(draft_dir){draft_blob}else{page_file};
+    let path=e.path();let _lock=update_winfile::lock_dirs(&path)?;let mut unknown=false;for child in fs::read_dir(&path).map_err(|e|e.to_string())?{let child=child.map_err(|e|e.to_string())?;if child.file_name().to_str().is_some_and(owned){exact_file(&child.path(),&mut entries)?;}else{unknown=true}}if !unknown{entries.push(DeleteEntry{path,directory:true});}}
   }
  }
  let active=root.join("active-profile");if meta(&active)?.is_some(){let bytes=read_record(&active,32)?;if std::str::from_utf8(&bytes).is_ok_and(profile_id){exact_file(&active,&mut entries)?}}

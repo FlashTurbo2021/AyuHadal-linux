@@ -21,6 +21,33 @@ pub struct Aux{pub archive:crate::dev_archive::ArchiveSnapshot,pub file_tools:cr
  fn flush(&mut self)->std::io::Result<()>{Ok(())}
 }
 impl Aux{
+ fn persist(self,p:&profiles::Profile,me:i64,cache:&mut crate::dev_archive::PageCache)->Result {
+     use profiles::aux_pages::{self,Kind};
+     aux_pages::write(p,me,|pages|{
+         self.archive.write_pages(pages,cache)?;
+         let mut files=self.file_tools.packet();
+         // Read receipts and freshness timestamps never rewrite chat text,
+         // saved destinations, recent uploads or the transfer history.
+         let mut headers=vec![files["last_sync"].take()];
+         let mut chats=files["cache"].take();
+         let result=(||{
+             pages.json(Kind::Files,&files)?;
+             for chat in chats.as_array_mut().ok_or("Недоступен список чатов")? {
+                 let mut rows=chat[4].take();
+                 let saved=pages.json(Kind::Chat,&rows);
+                 config::clear_value(&mut rows);
+                 saved?;
+                 headers.push(chat.take());
+             }
+             pages.push(Kind::ChatHeaders,None,|buf|serde_json::to_writer(buf,&headers).map_err(std::io::Error::other)).map(|_|())
+         })();
+         headers.iter_mut().for_each(config::clear_value);
+         config::clear_value(&mut files);
+         config::clear_value(&mut chats);
+         result
+     })
+ }
+ #[cfg(test)]
  fn write_packet(self,mut out:impl std::io::Write)->std::io::Result<()>{
      let mut file_tools=self.file_tools.packet();
      let result=(||->std::io::Result<()>{out.write_all(b"{\"dev_archive\":")?;self.archive.write_packet(&mut out)?;out.write_all(b",\"file_tools\":")?;serde_json::to_writer(&mut out,&file_tools).map_err(std::io::Error::other)?;out.write_all(b"}")})();
@@ -29,9 +56,52 @@ impl Aux{
  #[cfg(test)]fn encode(self)->Result<EncodedAux>{let mut out=EncodedAux::default();self.write_packet(&mut out).map_err(|e|e.to_string())?;Ok(out)}
 }
 #[derive(Default)]struct Job{main:Option<Main>,aux:Option<(u64,Aux)>,bot:Option<(u64,Value)>,generation:u64,acks:Vec<Ack>,#[cfg(test)] pause:Option<(mpsc::SyncSender<()>,mpsc::Receiver<()>)>}
+const RETRY_DELAY:std::time::Duration=std::time::Duration::from_secs(30);
+#[derive(Default)]
+struct Section {
+    error:Option<String>,
+    retry_at:Option<std::time::Instant>,
+    writing:bool,
+}
+impl Section {
+    fn finish(&mut self, result:Result, now:std::time::Instant) {
+        self.writing=false;
+        self.error=result.err();
+        self.retry_at=self.error.as_ref().map(|_|now+RETRY_DELAY);
+    }
+    fn retry(&self, now:std::time::Instant, durable:bool, queued:bool)->bool {
+        self.error.is_some() && (durable || !self.writing && !queued && self.retry_at.is_none_or(|at|now>=at))
+    }
+}
 #[derive(Default)]struct Queue{
-    job:Option<Job>,stop:bool,error:Option<String>,generation:u64,
+    job:Option<Job>,stop:bool,generation:u64,
+    main_error:Option<String>,fence_error:Option<String>,aux:Section,bot:Section,
     #[cfg(test)] writes:[u32;2],
+}
+impl Queue {
+    fn retry_sections(&self,now:std::time::Instant,durable:bool)->(bool,bool) {
+        let next=self.job.as_ref();
+        (self.aux.retry(now,durable,next.is_some_and(|j|j.aux.is_some())),
+         self.bot.retry(now,durable,next.is_some_and(|j|j.bot.is_some())))
+    }
+    fn error(&self)->Option<&String> {
+        self.main_error.as_ref().or(self.aux.error.as_ref()).or(self.bot.error.as_ref()).or(self.fence_error.as_ref())
+    }
+    // A full checkpoint must surface older, still unsaved sections. A standalone
+    // cache write cannot clear a draft error or be rolled back because of one.
+    fn finish(&mut self,main:Option<Result>,aux:Option<Result>,bot:Option<Result>,fence:Result,now:std::time::Instant)->Result {
+        let (wrote_aux,wrote_bot)=(aux.is_some(),bot.is_some());
+        if let Some(result)=aux { self.aux.finish(result,now); }
+        if let Some(result)=bot { self.bot.finish(result,now); }
+        self.fence_error=fence.err();
+        if let Some(result)=main {
+            self.main_error=result.err();
+            return self.error().map_or(Ok(()),|e|Err(e.clone()));
+        }
+        if wrote_aux { if let Some(e)=&self.aux.error { return Err(e.clone()); } }
+        if wrote_bot { if let Some(e)=&self.bot.error { return Err(e.clone()); } }
+        self.fence_error.as_ref().map_or(Ok(()),|e|Err(e.clone()))
+    }
 }
 enum Fence{Stop,Mark{generation:u64,aux:bool,bot:bool,ack:Ack},Complete{generation:u64,aux:Option<u64>,bot:Option<u64>,ack:Ack}}
 pub struct Writer{shared:Arc<(Mutex<Queue>,Condvar)>,thread:Option<thread::JoinHandle<()>>,fence:Option<mpsc::Sender<Fence>>,fence_thread:Option<thread::JoinHandle<()>>}
@@ -64,6 +134,12 @@ impl Writer{
  }
  pub fn handle(&self)->Handle{Handle{shared:self.shared.clone(),fence:self.fence.as_ref().expect("active writer").clone()}}
  pub fn error(&self)->Option<String>{self.handle().error()}
+ pub fn retry_sections(&self,durable:bool)->(bool,bool){
+    self.shared.0.lock().map(|q|q.retry_sections(std::time::Instant::now(),durable)).unwrap_or_default()
+ }
+ pub fn retry_now(&self){
+    if let Ok(mut q)=self.shared.0.lock(){q.aux.retry_at=None;q.bot.retry_at=None;}
+ }
  pub fn retire(mut self)->Retired{let(lock,cv)=&*self.shared;if let Ok(mut q)=lock.lock(){q.stop=true;cv.notify_one();}Retired{bulk:self.thread.take(),fence:self.fence.take(),fence_thread:self.fence_thread.take()}}
 
  /// On confirmed OS session end only, let the worker finish any accepted
@@ -90,7 +166,7 @@ impl Handle{
   }
   Ok(Ticket{fence:critical.then_some(f_rx),bulk:wait.then_some(a_rx)})
  }
- pub fn error(&self)->Option<String>{self.shared.0.lock().ok().and_then(|q|q.error.clone())}
+ pub fn error(&self)->Option<String>{self.shared.0.lock().ok().and_then(|q|q.error().cloned())}
 }
 impl Drop for Writer{fn drop(&mut self){let(lock,cv)=&*self.shared;if let Ok(mut q)=lock.lock(){q.stop=true;cv.notify_one();}if let Some(t)=self.thread.take(){let _=t.join();}if let Some(f)=self.fence.take(){let _=f.send(Fence::Stop);}if let Some(t)=self.fence_thread.take(){let _=t.join();}}}
 fn run_fence(p:profiles::Profile,me:i64,rx:mpsc::Receiver<Fence>){
@@ -103,24 +179,37 @@ fn run_fence(p:profiles::Profile,me:i64,rx:mpsc::Receiver<Fence>){
 }
 fn run(p:profiles::Profile,me:i64,shared:Arc<(Mutex<Queue>,Condvar)>,fence:mpsc::Sender<Fence>){
  let mut cache=BTreeMap::new();
+ let mut pages=crate::dev_archive::PageCache::default();
+ let mut resume_stamp=profiles::ResumeStamp::default();
  loop{
-  let mut j={let(lock,cv)=&*shared;let mut q=match lock.lock(){Ok(q)=>q,Err(_)=>return};while q.job.is_none()&&!q.stop{q=match cv.wait(q){Ok(q)=>q,Err(_)=>return}}let Some(j)=q.job.take()else{return};j};
+  let mut j={let(lock,cv)=&*shared;let mut q=match lock.lock(){Ok(q)=>q,Err(_)=>return};while q.job.is_none()&&!q.stop{q=match cv.wait(q){Ok(q)=>q,Err(_)=>return}}let Some(j)=q.job.take()else{return};
+    q.aux.writing=j.aux.is_some();q.bot.writing=j.bot.is_some();j};
   #[cfg(test)] if let Some((entered,release))=j.pause.take(){let _=entered.send(());let _=release.recv();}
-  let mut result:Result=Ok(());let mut a=None;let mut b=None;
+  let mut a=None;let mut b=None;
   #[cfg(test)]
   if let Ok(mut q) = shared.0.lock() {
       q.writes[0] += u32::from(j.main.is_some());
       q.writes[1] += u32::from(j.aux.is_some());
   }
-  if let Some((g,v))=j.aux.take(){match profiles::resume_aux_stream(&p,me,|out|v.write_packet(out)).map_err(|e|e.to_string()){Ok(_)=>a=Some(g),Err(e)=>result=Err(e)}}
-  if let Some((g,v))=j.bot.take(){match profiles::bot_history(&p,me,Some(&v)){Ok(_)=>b=Some(g),Err(e)=>result=Err(e.to_string())}}
-  let(ack,rx)=mpsc::sync_channel(1);let complete=fence.send(Fence::Complete{generation:j.generation,aux:a,bot:b,ack}).map_err(|_|"Очередь отзыва недоступна".to_owned()).and_then(|_|rx.recv().map_err(|_|"Не подтверждена очистка защищённых локальных данных".to_owned())?);if let Err(e)=complete{result=Err(e)}
-  if let Some(mut main)=j.main.take(){if b.is_some(){if let Some(o)=main.packet.as_object_mut(){o.remove("bot");}}if let Err(e)=persist_main(&p,me,main,&mut cache){result=Err(e)}}
-  if let Ok(mut q)=shared.0.lock(){q.error=result.as_ref().err().cloned();}
+  let aux=j.aux.take().map(|(g,v)|{
+    let result=v.persist(&p,me,&mut pages);
+    if result.is_ok(){a=Some(g)}
+    result
+  });
+  let bot=j.bot.take().map(|(g,v)|profiles::bot_history(&p,me,Some(&v)).map(|_|b=Some(g)).map_err(|e|e.to_string()));
+  let(ack,rx)=mpsc::sync_channel(1);let complete=fence.send(Fence::Complete{generation:j.generation,aux:a,bot:b,ack}).map_err(|_|"Очередь отзыва недоступна".to_owned()).and_then(|_|rx.recv().map_err(|_|"Не подтверждена очистка защищённых локальных данных".to_owned())?);
+  let main=j.main.take().map(|mut main|{
+    if b.is_some(){if let Some(o)=main.packet.as_object_mut(){o.remove("bot");}}
+    persist_main(&p,me,main,&mut cache,&mut resume_stamp)
+  });
+  let result=match shared.0.lock(){
+    Ok(mut q)=>q.finish(main,aux,bot,complete,std::time::Instant::now()),
+    Err(_)=>Err("Очередь сохранения недоступна".into())
+  };
   for ack in j.acks{let _=ack.send(result.clone());}
  }
 }
-fn persist_main(p:&profiles::Profile,me:i64,mut main:Main,cache:&mut BTreeMap<String,String>)->Result{
+fn persist_main(p:&profiles::Profile,me:i64,mut main:Main,cache:&mut BTreeMap<String,String>,stamp:&mut profiles::ResumeStamp)->Result{
  let mut live=BTreeSet::new();let mut budget=0u64;
  fn visit(p:&profiles::Profile,me:i64,v:&mut Value,holds:&BTreeMap<String,Upload>,cache:&mut BTreeMap<String,String>,live:&mut BTreeSet<String>,budget:&mut u64)->Result{
   if let Some(path)=v["volatile_temp"].as_str().map(str::to_owned){
@@ -139,7 +228,10 @@ fn persist_main(p:&profiles::Profile,me:i64,mut main:Main,cache:&mut BTreeMap<St
   Ok(())
  }
  visit(p,me,&mut main.packet,&main.holds,cache,&mut live,&mut budget)?;
- profiles::resume(p,me,Some(&main.packet))?;profiles::draft_blob_gc(p,me,&live);cache.retain(|path,id|main.holds.contains_key(path)&&live.contains(id));config::clear_value(&mut main.packet);Ok(())
+ let saved=stamp.save(p,me,&main.packet);
+ config::clear_value(&mut main.packet);
+ if saved?{profiles::draft_blob_gc(p,me,&live);}
+ cache.retain(|path,id|main.holds.contains_key(path)&&live.contains(id));Ok(())
 }
 #[cfg(test)]
 pub fn test_writer_commit(p:&profiles::Profile){
@@ -163,6 +255,27 @@ pub fn test_writer_commit(p:&profiles::Profile){
  let mark=done_rx.recv_timeout(std::time::Duration::from_secs(20));let pending=profiles::resume_fence(p,me,None).map(|v|v["pending"]==true);let _=release.send(());t.join().unwrap();mark.expect("critical ack blocked by bulk").unwrap();assert!(pending.unwrap());
  assert!(timeout.is_err());assert!(elapsed<std::time::Duration::from_secs(2));
  handle.commit(None,Some(aux()),None,false,true).unwrap();assert_eq!(profiles::resume_fence(p,me,None).unwrap()["pending"],false);assert_eq!(profiles::resume_aux(p,me,None).unwrap()["file_tools"]["cache"],json!([]));
+}
+
+#[cfg(test)]#[test]fn checkpoint_failure_survives_unrelated_success_until_retry(){
+    let mut q=Queue::default();
+    let now=std::time::Instant::now();
+    let later=now+RETRY_DELAY;
+    let failed=Err("aux".to_owned());
+    assert_eq!(q.finish(None,Some(failed.clone()),None,Ok(()),now),failed);
+    assert_eq!(q.finish(Some(Ok(())),None,None,Ok(()),now),failed);
+    assert_eq!(q.retry_sections(now,false),(false,false));
+    assert_eq!(q.retry_sections(now,true),(true,false));
+    assert_eq!(q.retry_sections(later,false),(true,false));
+    q.aux.writing=true;
+    assert_eq!(q.retry_sections(later,false),(false,false));
+    assert!(q.finish(None,Some(Ok(())),Some(Err("bot".into())),Err("pending".into()),later).is_err());
+    assert_eq!(q.retry_sections(later,true),(false,true));
+    assert!(q.finish(None,None,Some(Ok(())),Err("pending".into()),later).is_err());
+    assert_eq!(q.retry_sections(later,true),(false,false));
+    assert_eq!(q.error().map(String::as_str),Some("pending"));
+    q.finish(Some(Ok(())),None,None,Ok(()),later).unwrap();
+    assert!(q.error().is_none());
 }
 
 #[cfg(test)]#[test]fn ticket_requires_fence_then_bulk_in_order(){
@@ -202,3 +315,7 @@ pub fn test_writer_commit(p:&profiles::Profile){
 #[cfg(test)]
 #[path="check/writer.rs"]
 mod writer_bench;
+
+#[cfg(test)]
+#[path="check/disk.rs"]
+mod disk;

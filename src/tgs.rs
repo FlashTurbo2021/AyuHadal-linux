@@ -19,6 +19,7 @@ pub const TIMER:usize=crate::timer_ids::TGS;
 const TGS_FPS:u32=30;
 const WEBM_FPS:u32=15;
 const WEBM_CACHE_BYTES:usize=16*1024*1024;
+const TGS_SOURCE_BYTES:usize=16*tgs_data::MAX_COMPRESSED;
 const QUEUE:usize=6;
 // Dense expanded pickers contain more than 32 small visible tiles. The
 // byte budget remains the hard cap, independent of the slot count.
@@ -123,6 +124,29 @@ impl JobQueue{
         self.jobs.insert(i,(window,job));true
     }
 }
+// The same compressed sticker is needed on every frame. Keep a dense
+// viewport of small emoji within the previous 16 full-size source budget.
+#[derive(Default)]
+struct TgsSources{
+    entries:VecDeque<(String,Vec<u8>)>,
+    bytes:usize,
+}
+impl TgsSources{
+    fn get_or_load(&mut self,path:&str,load:impl FnOnce()->Option<Vec<u8>>)->Option<&[u8]>{
+        if let Some(i)=self.entries.iter().position(|(key,_)|key==path){
+            if i!=0{let hit=self.entries.remove(i)?;self.entries.push_front(hit);}
+        }else{
+            let data=load()?;
+            if data.len()>tgs_data::MAX_COMPRESSED{return None}
+            while self.entries.len()>=MAX_ROWS||self.bytes+data.len()>TGS_SOURCE_BYTES{
+                self.bytes-=self.entries.pop_back()?.1.len();
+            }
+            self.bytes+=data.len();
+            self.entries.push_front((path.to_owned(),data));
+        }
+        Some(&self.entries.front()?.1)
+    }
+}
 struct Worker{
     requests:Arc<(Mutex<JobQueue>,Condvar)>,recv:Receiver<(Job,ResultFrame)>,alive:Arc<AtomicBool>,motion:Arc<AtomicBool>,
 }
@@ -133,7 +157,7 @@ impl Worker{
         let alive=Arc::new(AtomicBool::new(true));let live=alive.clone();let play=motion.clone();
         thread::Builder::new().name("Hadal TGS renderer".into()).spawn(move||{
             let mut client:Option<Client>=None;
-            let mut bytes:VecDeque<(String,Vec<u8>)>=VecDeque::new();
+            let mut sources=TgsSources::default();
             let mut webm:VecDeque<(String,u16,bool,codec::WebmClip)>=VecDeque::new();
             loop{
                 let (window,job)={
@@ -161,19 +185,16 @@ impl Worker{
                         frame
                     }else if cancelled(){ResultFrame::Skipped}else{ResultFrame::Failed}
                 }else{
-                    let data=if let Some(i)=bytes.iter().position(|(p,_)|p==&job.path){bytes.remove(i)}
-                    else{pictures::local_bytes_bounded(&job.path,tgs_data::MAX_COMPRESSED as u64).map(|b|(job.path.clone(),b))};
+                    let data=sources.get_or_load(&job.path,||pictures::local_bytes_bounded(&job.path,tgs_data::MAX_COMPRESSED as u64));
                     if let Some(data)=data{
-                        let result=if cancelled(){ResultFrame::Skipped}else if tgs_data::gzip(&data.1).is_some(){
+                        if cancelled(){ResultFrame::Skipped}else if tgs_data::gzip(data).is_some(){
                             if client.is_none(){client=Client::spawn();}
-                            match client.as_mut().and_then(|c|c.render_cancellable(&data.1,job.size,job.mode,job.time,Some(job.cancel.clone()))){
+                            match client.as_mut().and_then(|c|c.render_cancellable(data,job.size,job.mode,job.time,Some(job.cancel.clone()))){
                                 Some(Some(p))=>ResultFrame::Pixels(p,None),
                                 Some(None)=>ResultFrame::Failed,
                                 None=>{client=None;ResultFrame::Failed}
                             }
-                        }else{ResultFrame::Failed};
-                        bytes.push_front(data);while bytes.len()>16{bytes.pop_back();}
-                        result
+                        }else{ResultFrame::Failed}
                     }else{ResultFrame::Failed}
                 };
                 let result=if cancelled(){ResultFrame::Skipped}else{result};
@@ -473,6 +494,27 @@ impl SecretTgs{
 #[cfg(test)]
 mod scheduler_tests{
  use super::*;
+ #[test]fn dense_emoji_reuse_sources_within_the_byte_budget(){
+    let mut sources=TgsSources::default();
+    let mut reads=0;
+    for _ in 0..3{for id in 0..MAX_ROWS{
+        let data=sources.get_or_load(&id.to_string(),||{reads+=1;Some(vec![id as u8;4096])}).unwrap();
+        assert_eq!(data[0],id as u8);
+    }}
+    assert_eq!(reads,MAX_ROWS);
+    assert!(sources.get_or_load("0",||None).is_some());
+    assert!(sources.get_or_load("new",||Some(vec![2;4096])).is_some());
+    assert!(sources.get_or_load("0",||None).is_some());
+    assert!(sources.get_or_load("1",||None).is_none());
+    for id in 0..17{
+        let data=sources.get_or_load(&format!("large-{id}"),||Some(vec![0;tgs_data::MAX_COMPRESSED]));
+        assert!(data.is_some());
+        assert!(sources.bytes<=TGS_SOURCE_BYTES&&sources.entries.len()<=MAX_ROWS);
+    }
+    assert_eq!(sources.bytes,TGS_SOURCE_BYTES);
+    assert_eq!(sources.entries.len(),16);
+    assert!(sources.get_or_load("large-0",||None).is_none());
+ }
  fn job(serial:u64,priority:u8)->Job{Job{serial,path:format!("synthetic-{serial}"),size:64,mode:Mode::First,time:0,key:0,queued:Instant::now(),animate:priority==0,webm:true,priority,cancel:Arc::new(AtomicBool::new(false))}}
  #[test]fn fifteen_seconds_viewport_churn_prunes_stale_and_preserves_manual_preview(){
     let mut q=JobQueue::default();let explicit=job(1,3);assert!(q.enqueue(0,explicit.clone()));let mut prior=vec![];let mut enqueued=0;let mut decoded=0;
