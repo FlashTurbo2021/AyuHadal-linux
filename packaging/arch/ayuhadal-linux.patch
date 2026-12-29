@@ -317,7 +317,7 @@
      <update_contact>helpdesk_at_radolyn.com</update_contact>
 -    <developer_name>Radolyn Labs</developer_name>
 -    <url type="homepage">https://ayugram.one/</url>
-+    <developer id="io.github.FlashTurbo2021"><name>AyuHadal-linux contributors</name></developer>
++    <developer id="flashturbo2021.github.io"><name>AyuHadal-linux contributors</name></developer>
 +    <url type="homepage">https://github.com/FlashTurbo2021/AyuHadal-linux</url>
      <url type="faq">https://t.me/AyuGramFAQ</url>
 -    <url type="bugtracker">https://t.me/ayugramchat/1262</url>
