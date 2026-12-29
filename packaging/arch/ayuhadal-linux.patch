@@ -348,3 +348,39 @@
 +        <binary>ayuhadal-linux</binary>
      </provides>
  </component>
+--- a/Telegram/SourceFiles/data/data_session.cpp
++++ b/Telegram/SourceFiles/data/data_session.cpp
+@@ -3101,7 +3101,9 @@
+ 		goto proceed;
+ 	}
+ 	edit = HistoryMessageEdition(_session, data.c_message());
+-	if (settings.saveMessagesHistory() && !existing->isLocal() && !existing->author()->isSelf() && !edit.isEditHide) {
++	if (settings.saveMessagesHistory()
++		&& !existing->isLocal()
++		&& (!edit.isEditHide || existing->author()->isSelf())) {
+ 		const auto &msg = existing->originalText();
+ 		const auto unchanged = edit.richPage
+ 			? (Iv::FlattenRichPageSummary(edit.richPage) == msg)
+--- a/Telegram/SourceFiles/ayu/ui/context_menu/context_menu.cpp
++++ b/Telegram/SourceFiles/ayu/ui/context_menu/context_menu.cpp
+@@ -487,17 +487,9 @@
+ }
+ 
+ void AddHistoryAction(not_null<Ui::PopupMenu*> menu, HistoryItem *item) {
+-	if (item->hideEditedBadge()) {
+-		return;
+-	}
+-
+-	const auto edited = item->Get<HistoryMessageEdited>();
+-	if (!edited) {
+-		return;
+-	}
+-
+-	const auto has = AyuMessages::hasRevisions(item);
+-	if (!has) {
++	if (!item->isHistoryEntry()
++		|| item->isLocal()
++		|| !AyuMessages::hasRevisions(item)) {
+ 		return;
+ 	}
+ 

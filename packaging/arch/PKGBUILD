@@ -1,6 +1,6 @@
 pkgname=ayuhadal-linux
 pkgver=7.2.9
-pkgrel=1
+pkgrel=2
 pkgdesc='Native Telegram client for Linux based on AyuGram Desktop'
 arch=('x86_64')
 url='https://github.com/FlashTurbo2021/AyuHadal-linux'
@@ -77,7 +77,7 @@ source=("AyuGram-$pkgver-full.tar.gz::https://github.com/AyuGram/AyuGramDesktop/
         'ayuhadal-linux.patch')
 sha256sums=('ead2665a32f38277e76d3041a5b780100afa0d87b7b1440c1278c5229936a842'
             'b4eb7ed255cbdce826211c9b8f84b05982dce0f02879b833e50020c3bff49576'
-            '507165f1bdf7881c04ada7a59c114f8d677003014059234a18c086a456620db5')
+            '909fd758ff44e94ebc6c5ad2c515c43212a93173b4e8775c8352930684afc574')
 
 prepare() {
     cd "$srcdir/AyuGramDesktop-$pkgver-full"
