@@ -347,16 +347,13 @@ impl App {
         let send_mode = self.ui.borrow().send_mode;
         let format = crate::rich::adjust(&self.ui.borrow().format, body);
 
-        self.busy.set(true);
-        let accepted = crate::modal::confirm(
-            self.hwnd,
+        let accepted = self.approve(
             "Подтвердить отправку",
             "Отправить текст в текущий чат?",
             "Отправить",
         );
-        self.busy.set(self.locked.get());
 
-        if !accepted || self.locked.get() || self.updating.get()
+        if !accepted || self.updating.get()
             || self.profile() != profile || self.current_topic() != topic
             || self.model.borrow().current_id() != Some(chat)
             || get_text(self.editor) != body || self.article_mode()
