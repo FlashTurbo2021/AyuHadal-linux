@@ -1,0 +1,337 @@
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -2571,7 +2571,7 @@
+         set(bundle_identifier "one.ayugram.AyuGramDesktop")
+     endif()
+     set(bundle_entitlements "Telegram.entitlements")
+-    set(output_name "AyuGram")
++    set(output_name "ayuhadal-linux")
+ endif()
+ 
+ if (CMAKE_GENERATOR STREQUAL Xcode)
+@@ -2620,7 +2620,7 @@
+ if (APPLE
+     OR is_multi_config
+     OR NOT CMAKE_EXECUTABLE_SUFFIX STREQUAL ""
+-    OR NOT "${output_name}" STREQUAL "AyuGram")
++    OR NOT "${output_name}" STREQUAL "ayuhadal-linux")
+     set(output_folder ${CMAKE_BINARY_DIR})
+ else()
+     set(output_folder ${CMAKE_BINARY_DIR}/bin)
+@@ -2804,24 +2804,24 @@
+     configure_file("../lib/xdg/com.ayugram.desktop.metainfo.xml" "${CMAKE_CURRENT_BINARY_DIR}/com.ayugram.desktop.metainfo.xml" @ONLY)
+     generate_appstream_changelog(Telegram "${CMAKE_SOURCE_DIR}/changelog.txt" "${CMAKE_CURRENT_BINARY_DIR}/com.ayugram.desktop.metainfo.xml")
+     install(TARGETS Telegram RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" BUNDLE DESTINATION "${CMAKE_INSTALL_BINDIR}")
+-    install(FILES "Resources/art/icon16.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/16x16/apps" RENAME "com.ayugram.desktop.png")
+-    install(FILES "Resources/art/icon16@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/16x16@2/apps" RENAME "com.ayugram.desktop.png")
+-    install(FILES "Resources/art/icon32.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/32x32/apps" RENAME "com.ayugram.desktop.png")
+-    install(FILES "Resources/art/icon32@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/32x32@2/apps" RENAME "com.ayugram.desktop.png")
+-    install(FILES "Resources/art/icon48.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/48x48/apps" RENAME "com.ayugram.desktop.png")
+-    install(FILES "Resources/art/icon48@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/48x48@2/apps" RENAME "com.ayugram.desktop.png")
+-    install(FILES "Resources/art/icon64.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/64x64/apps" RENAME "com.ayugram.desktop.png")
+-    install(FILES "Resources/art/icon64@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/64x64@2/apps" RENAME "com.ayugram.desktop.png")
+-    install(FILES "Resources/art/icon128.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/128x128/apps" RENAME "com.ayugram.desktop.png")
+-    install(FILES "Resources/art/icon128@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/128x128@2/apps" RENAME "com.ayugram.desktop.png")
+-    install(FILES "Resources/art/icon256.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/256x256/apps" RENAME "com.ayugram.desktop.png")
+-    install(FILES "Resources/art/icon256@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/256x256@2/apps" RENAME "com.ayugram.desktop.png")
+-    install(FILES "Resources/art/icon512.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/512x512/apps" RENAME "com.ayugram.desktop.png")
+-    install(FILES "Resources/art/icon512@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/512x512@2/apps" RENAME "com.ayugram.desktop.png")
+-    install(FILES "Resources/icons/tray_monochrome.svg" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/symbolic/apps" RENAME "com.ayugram.desktop-symbolic.svg")
+-    install(FILES "Resources/icons/tray_monochrome_attention.svg" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/symbolic/apps" RENAME "com.ayugram.desktop-attention-symbolic.svg")
+-    install(FILES "Resources/icons/tray_monochrome_mute.svg" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/symbolic/apps" RENAME "com.ayugram.desktop-mute-symbolic.svg")
+-    install(FILES "../lib/xdg/com.ayugram.desktop.desktop" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/applications")
+-    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/com.ayugram.desktop.service" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/dbus-1/services")
+-    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/com.ayugram.desktop.metainfo.xml" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/metainfo")
++    install(FILES "Resources/art/icon16.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/16x16/apps" RENAME "io.github.FlashTurbo2021.AyuHadalLinux.png")
++    install(FILES "Resources/art/icon16@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/16x16@2/apps" RENAME "io.github.FlashTurbo2021.AyuHadalLinux.png")
++    install(FILES "Resources/art/icon32.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/32x32/apps" RENAME "io.github.FlashTurbo2021.AyuHadalLinux.png")
++    install(FILES "Resources/art/icon32@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/32x32@2/apps" RENAME "io.github.FlashTurbo2021.AyuHadalLinux.png")
++    install(FILES "Resources/art/icon48.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/48x48/apps" RENAME "io.github.FlashTurbo2021.AyuHadalLinux.png")
++    install(FILES "Resources/art/icon48@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/48x48@2/apps" RENAME "io.github.FlashTurbo2021.AyuHadalLinux.png")
++    install(FILES "Resources/art/icon64.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/64x64/apps" RENAME "io.github.FlashTurbo2021.AyuHadalLinux.png")
++    install(FILES "Resources/art/icon64@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/64x64@2/apps" RENAME "io.github.FlashTurbo2021.AyuHadalLinux.png")
++    install(FILES "Resources/art/icon128.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/128x128/apps" RENAME "io.github.FlashTurbo2021.AyuHadalLinux.png")
++    install(FILES "Resources/art/icon128@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/128x128@2/apps" RENAME "io.github.FlashTurbo2021.AyuHadalLinux.png")
++    install(FILES "Resources/art/icon256.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/256x256/apps" RENAME "io.github.FlashTurbo2021.AyuHadalLinux.png")
++    install(FILES "Resources/art/icon256@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/256x256@2/apps" RENAME "io.github.FlashTurbo2021.AyuHadalLinux.png")
++    install(FILES "Resources/art/icon512.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/512x512/apps" RENAME "io.github.FlashTurbo2021.AyuHadalLinux.png")
++    install(FILES "Resources/art/icon512@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/512x512@2/apps" RENAME "io.github.FlashTurbo2021.AyuHadalLinux.png")
++    install(FILES "Resources/icons/tray_monochrome.svg" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/symbolic/apps" RENAME "io.github.FlashTurbo2021.AyuHadalLinux-symbolic.svg")
++    install(FILES "Resources/icons/tray_monochrome_attention.svg" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/symbolic/apps" RENAME "io.github.FlashTurbo2021.AyuHadalLinux-attention-symbolic.svg")
++    install(FILES "Resources/icons/tray_monochrome_mute.svg" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/symbolic/apps" RENAME "io.github.FlashTurbo2021.AyuHadalLinux-mute-symbolic.svg")
++    install(FILES "../lib/xdg/com.ayugram.desktop.desktop" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/applications" RENAME "io.github.FlashTurbo2021.AyuHadalLinux.desktop")
++    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/com.ayugram.desktop.service" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/dbus-1/services" RENAME "io.github.FlashTurbo2021.AyuHadalLinux.service")
++    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/com.ayugram.desktop.metainfo.xml" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/metainfo" RENAME "io.github.FlashTurbo2021.AyuHadalLinux.metainfo.xml")
+ endif()
+--- a/Telegram/SourceFiles/platform/linux/specific_linux.cpp
++++ b/Telegram/SourceFiles/platform/linux/specific_linux.cpp
+@@ -372,7 +372,7 @@
+ 		hashMd5Hex(d.constData(), d.size(), md5Hash);
+ 
+ 		if (!Core::Launcher::Instance().customWorkingDir()) {
+-			QFile::remove(u"%1ayugram.desktop._%2.desktop"_q.arg(
++			QFile::remove(u"%1io.github.FlashTurbo2021.AyuHadalLinux._%2.desktop"_q.arg(
+ 				targetPath,
+ 				md5Hash));
+ 
+@@ -381,7 +381,7 @@
+ 			hashMd5Hex(exePath.constData(), exePath.size(), md5Hash);
+ 		}
+ 
+-		QFile::remove(u"%1ayugram.desktop.%2.desktop"_q.arg(
++		QFile::remove(u"%1io.github.FlashTurbo2021.AyuHadalLinux.%2.desktop"_q.arg(
+ 			targetPath,
+ 			md5Hash));
+ 	}
+@@ -686,19 +686,6 @@
+ } // namespace Platform
+ 
+ QString psAppDataPath() {
+-	// Previously we used ~/.TelegramDesktop, so look there first.
+-	// If we find data there, we should still use it.
+-	auto home = QDir::homePath();
+-	if (!home.isEmpty()) {
+-		auto oldPath = home + u"/.TelegramDesktop/"_q;
+-		auto oldSettingsBase = oldPath + u"tdata/settings"_q;
+-		if (QFile::exists(oldSettingsBase + '0')
+-			|| QFile::exists(oldSettingsBase + '1')
+-			|| QFile::exists(oldSettingsBase + 's')) {
+-			return oldPath;
+-		}
+-	}
+-
+ 	return QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + '/';
+ }
+ 
+@@ -738,11 +725,11 @@
+ 		}
+ 
+ 		if (!Core::UpdaterDisabled()) {
+-			return u"com.ayugram.desktop._%1"_q.arg(
++			return u"io.github.FlashTurbo2021.AyuHadalLinux._%1"_q.arg(
+ 				Core::Launcher::Instance().instanceHash().constData());
+ 		}
+ 
+-		return u"com.ayugram.desktop"_q;
++		return u"io.github.FlashTurbo2021.AyuHadalLinux"_q;
+ 	}());
+ 
+ 	LOG(("App ID: %1").arg(QGuiApplication::desktopFileName()));
+--- a/Telegram/SourceFiles/core/launcher.cpp
++++ b/Telegram/SourceFiles/core/launcher.cpp
+@@ -340,7 +340,7 @@
+ 	prepareSettings();
+ 	initQtMessageLogging();
+ 
+-	QApplication::setApplicationName(u"AyuGramDesktop"_q);
++	QApplication::setApplicationName(u"AyuHadal-linux"_q);
+ 
+ #if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+ 	// fallback session management is useless for tdesktop since it doesn't have
+--- a/Telegram/SourceFiles/core/version.h
++++ b/Telegram/SourceFiles/core/version.h
+@@ -20,8 +20,8 @@
+ // used in Updater.cpp and Setup.iss for Windows
+ constexpr auto AppId = "{53F49750-6209-4FBF-9CA8-7A333C87D666}"_cs;
+ constexpr auto AppNameOld = "AyuGram for Windows"_cs;
+-constexpr auto AppName = "AyuGram Desktop"_cs;
+-constexpr auto AppFile = "AyuGram"_cs;
++constexpr auto AppName = "AyuHadal-linux"_cs;
++constexpr auto AppFile = "ayuhadal-linux"_cs;
+ constexpr auto AppVersion = 7002009;
+ constexpr auto AppVersionStr = "7.2.9";
+ constexpr auto AppBetaVersion = false;
+--- a/Telegram/SourceFiles/boxes/about_box.cpp
++++ b/Telegram/SourceFiles/boxes/about_box.cpp
+@@ -56,7 +56,7 @@
+ } // namespace
+ 
+ void AboutBox(not_null<Ui::GenericBox*> box, Window::SessionController* controller) {
+-	box->setTitle(rpl::single(u"AyuGram Desktop"_q));
++	box->setTitle(rpl::single(u"AyuHadal-linux"_q));
+ 
+ 	auto layout = box->verticalLayout();
+ 
+--- a/Telegram/SourceFiles/window/main_window.cpp
++++ b/Telegram/SourceFiles/window/main_window.cpp
+@@ -921,7 +921,7 @@
+ 		: Dialogs::Key();
+ 	const auto thread = key ? key.thread() : nullptr;
+ 	if (!thread) {
+-		setTitle((user.isEmpty() ? u"AyuGram"_q : user) + added + suffix);
++		setTitle((user.isEmpty() ? u"AyuHadal-linux"_q : user) + added + suffix);
+ 		return;
+ 	}
+ 	const auto history = thread->owningHistory();
+--- a/Telegram/SourceFiles/platform/linux/main_window_linux.cpp
++++ b/Telegram/SourceFiles/platform/linux/main_window_linux.cpp
+@@ -221,7 +221,7 @@
+ 		});
+ 
+ 	auto quit = file->addAction(
+-		tr::lng_mac_menu_quit_telegram(tr::now, lt_telegram, u"AyuGram"_q),
++		tr::lng_mac_menu_quit_telegram(tr::now, lt_telegram, u"AyuHadal-linux"_q),
+ 		this,
+ 		[=] { quitFromTray(); },
+ 		QKeySequence::Quit);
+@@ -420,7 +420,7 @@
+ 		tr::lng_mac_menu_about_telegram(
+ 			tr::now,
+ 			lt_telegram,
+-			u"AyuGram"_q),
++			u"AyuHadal-linux"_q),
+ 		[=] {
+ 			ensureWindowShown();
+ 			controller().show(Box(AboutBox, sessionController()));
+--- a/Telegram/SourceFiles/core/application.cpp
++++ b/Telegram/SourceFiles/core/application.cpp
+@@ -1277,7 +1277,7 @@
+ }
+ 
+ QString Application::changelogLink() const {
+-	return u"https://github.com/AyuGram/AyuGramDesktop/releases"_q;
++	return u"https://github.com/FlashTurbo2021/AyuHadal-linux/releases"_q;
+ }
+ 
+ bool Application::openCustomUrl(
+@@ -2054,7 +2054,7 @@
+ 		.arguments = arguments,
+ 		.protocol = u"tg"_q,
+ 		.protocolName = u"Telegram Link"_q,
+-		.shortAppName = u"AyuGram"_q,
++		.shortAppName = u"AyuHadal-linux"_q,
+ 		.longAppName = QCoreApplication::applicationName(),
+ 		.displayAppName = AppName.utf16(),
+ 		.displayAppDescription = AppName.utf16(),
+--- a/Telegram/SourceFiles/tray.cpp
++++ b/Telegram/SourceFiles/tray.cpp
+@@ -85,7 +85,7 @@
+ 			_activeForTrayIconAction = Core::App().isActiveForTrayMenu();
+ 			return _activeForTrayIconAction
+ 				? tr::lng_minimize_to_tray(tr::now)
+-				: tr::lng_open_from_tray(tr::now).replace("Telegram", "AyuGram");
++				: tr::lng_open_from_tray(tr::now).replace("Telegram", "AyuHadal-linux");
+ 		});
+ 
+ 		_tray.addAction(
+@@ -153,7 +153,7 @@
+ 	auto quitText = _textUpdates.events(
+ 	) | rpl::map([=]
+ 	{
+-		return tr::lng_quit_from_tray(tr::now).replace("Telegram", "AyuGram");
++		return tr::lng_quit_from_tray(tr::now).replace("Telegram", "AyuHadal-linux");
+ 	});
+ 	_tray.addAction(std::move(quitText), [] { Core::Quit(); });
+ 
+--- a/Telegram/SourceFiles/window/window_main_menu.cpp
++++ b/Telegram/SourceFiles/window/window_main_menu.cpp
+@@ -392,7 +392,7 @@
+ 	parentResized();
+ 
+ 	_telegram->setMarkedText(tr::link(
+-		u"AyuGram Desktop"_q,
++		u"AyuHadal-linux"_q,
+ 		u"https://ayugram.one"_q));
+ 	_telegram->setLinksTrusted();
+ 	// The canary version is too long for the "Version {version}" form.
+--- a/Telegram/SourceFiles/window/notifications_manager_default.cpp
++++ b/Telegram/SourceFiles/window/notifications_manager_default.cpp
+@@ -1025,7 +1025,7 @@
+ 				: TextWithEntities{ name };
+ 		};
+ 		auto title = options.hideNameAndPhoto
+-			? TextWithEntities{ u"AyuGram Desktop"_q }
++			? TextWithEntities{ u"AyuHadal-linux"_q }
+ 			: reminder
+ 			? tr::lng_notification_reminder(tr::now, tr::marked)
+ 			: topicWithChat();
+--- a/Telegram/SourceFiles/settings/sections/settings_notifications.cpp
++++ b/Telegram/SourceFiles/settings/sections/settings_notifications.cpp
+@@ -517,7 +517,7 @@
+ 		p.setPen(st::dialogsNameFg);
+ 		p.setFont(st::msgNameFont);
+ 
+-		auto notifyTitle = st::msgNameFont->elided(u"AyuGram Desktop"_q, rectForName.width());
++		auto notifyTitle = st::msgNameFont->elided(u"AyuHadal-linux"_q, rectForName.width());
+ 		p.drawText(rectForName.left(), rectForName.top() + st::msgNameFont->ascent, notifyTitle);
+ 
+ 		st::notifyClose.icon.paint(p, w - st::notifyClosePos.x() - st::notifyClose.width + st::notifyClose.iconPosition.x(), st::notifyClosePos.y() + st::notifyClose.iconPosition.y(), w);
+--- a/lib/xdg/com.ayugram.desktop.desktop
++++ b/lib/xdg/com.ayugram.desktop.desktop
+@@ -1,11 +1,11 @@
+ [Desktop Entry]
+-Name=AyuGram Desktop
+-Comment=Desktop version of AyuGram - ToS breaking Telegram client
+-TryExec=AyuGram
+-Exec=env DESKTOPINTEGRATION=1 AyuGram -- %U
+-Icon=com.ayugram.desktop
++Name=AyuHadal-linux
++Comment=Telegram client for Linux based on AyuGram Desktop
++TryExec=ayuhadal-linux
++Exec=env DESKTOPINTEGRATION=1 ayuhadal-linux -- %U
++Icon=io.github.FlashTurbo2021.AyuHadalLinux
+ Terminal=false
+-StartupWMClass=AyuGram
++StartupWMClass=AyuHadal-linux
+ Type=Application
+ Categories=Chat;Network;InstantMessaging;Qt;
+ MimeType=x-scheme-handler/tg;x-scheme-handler/tonsite;
+@@ -17,6 +17,6 @@
+ X-GNOME-SingleWindow=true
+ 
+ [Desktop Action quit]
+-Exec=AyuGram -quit
+-Name=Quit AyuGram
++Exec=ayuhadal-linux -quit
++Name=Quit AyuHadal-linux
+ Icon=application-exit
+--- a/lib/xdg/com.ayugram.desktop.service
++++ b/lib/xdg/com.ayugram.desktop.service
+@@ -1,3 +1,3 @@
+ [D-BUS Service]
+-Name=com.ayugram.desktop
+-Exec=@CMAKE_INSTALL_FULL_BINDIR@/AyuGram
++Name=io.github.FlashTurbo2021.AyuHadalLinux
++Exec=@CMAKE_INSTALL_FULL_BINDIR@/ayuhadal-linux
+--- a/lib/xdg/com.ayugram.desktop.metainfo.xml
++++ b/lib/xdg/com.ayugram.desktop.metainfo.xml
+@@ -1,10 +1,10 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <component type="desktop">
+-    <id>com.ayugram.desktop</id>
++    <id>io.github.FlashTurbo2021.AyuHadalLinux</id>
+     <metadata_license>CC0-1.0</metadata_license>
+     <project_license>GPL-3.0</project_license>
+-    <name>AyuGram Desktop</name>
+-    <summary>Desktop version of AyuGram - ToS breaking Telegram client</summary>
++    <name>AyuHadal-linux</name>
++    <summary>Telegram client for Linux based on AyuGram Desktop</summary>
+     <description>
+         <p>Telegram Desktop with Ghost Mode, Anti-Recall and cool design.</p>
+     </description>
+@@ -14,11 +14,11 @@
+     </categories>
+     <update_contact>helpdesk_at_radolyn.com</update_contact>
+     <developer_name>Radolyn Labs</developer_name>
+-    <url type="homepage">https://ayugram.one/</url>
++    <url type="homepage">https://github.com/FlashTurbo2021/AyuHadal-linux</url>
+     <url type="faq">https://t.me/AyuGramFAQ</url>
+-    <url type="bugtracker">https://t.me/ayugramchat/1262</url>
++    <url type="bugtracker">https://github.com/FlashTurbo2021/AyuHadal-linux/issues</url>
+     <url type="translate">https://crowdin.com/project/ayugram</url>
+-    <url type="vcs-browser">https://github.com/AyuGram/AyuGramDesktop</url>
++    <url type="vcs-browser">https://github.com/FlashTurbo2021/AyuHadal-linux</url>
+     <url type="contribute">https://github.com/AyuGram/AyuGramDesktop/blob/dev/.github/CONTRIBUTING.md</url>
+     <screenshots>
+       <screenshot type="default">
+@@ -75,8 +75,8 @@
+         <content_attribute id="money-gambling">none</content_attribute>
+         <content_attribute id="money-advertising">moderate</content_attribute>
+     </content_rating>
+-    <launchable type="desktop-id">com.ayugram.desktop.desktop</launchable>
++    <launchable type="desktop-id">io.github.FlashTurbo2021.AyuHadalLinux.desktop</launchable>
+     <provides>
+-        <binary>AyuGram</binary>
++        <binary>ayuhadal-linux</binary>
+     </provides>
+ </component>
