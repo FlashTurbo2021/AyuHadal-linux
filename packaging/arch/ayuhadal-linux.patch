@@ -295,7 +295,7 @@
 +Exec=@CMAKE_INSTALL_FULL_BINDIR@/ayuhadal-linux
 --- a/lib/xdg/com.ayugram.desktop.metainfo.xml
 +++ b/lib/xdg/com.ayugram.desktop.metainfo.xml
-@@ -1,10 +1,10 @@
+@@ -1,24 +1,24 @@
  <?xml version="1.0" encoding="utf-8"?>
  <component type="desktop">
 -    <id>com.ayugram.desktop</id>
@@ -307,13 +307,17 @@
 +    <name>AyuHadal-linux</name>
 +    <summary>Telegram client for Linux based on AyuGram Desktop</summary>
      <description>
-         <p>Telegram Desktop with Ghost Mode, Anti-Recall and cool design.</p>
+-        <p>Telegram Desktop with Ghost Mode, Anti-Recall and cool design.</p>
++        <p>AyuHadal-linux is a Telegram client for Linux based on AyuGram Desktop. It includes configurable reading and typing indicators, local message history, translation and appearance settings.</p>
      </description>
-@@ -14,11 +14,11 @@
+     <categories>
+         <category>Network</category>
+         <category>InstantMessaging</category>
      </categories>
      <update_contact>helpdesk_at_radolyn.com</update_contact>
-     <developer_name>Radolyn Labs</developer_name>
+-    <developer_name>Radolyn Labs</developer_name>
 -    <url type="homepage">https://ayugram.one/</url>
++    <developer id="io.github.FlashTurbo2021"><name>AyuHadal-linux contributors</name></developer>
 +    <url type="homepage">https://github.com/FlashTurbo2021/AyuHadal-linux</url>
      <url type="faq">https://t.me/AyuGramFAQ</url>
 -    <url type="bugtracker">https://t.me/ayugramchat/1262</url>
@@ -324,6 +328,15 @@
      <url type="contribute">https://github.com/AyuGram/AyuGramDesktop/blob/dev/.github/CONTRIBUTING.md</url>
      <screenshots>
        <screenshot type="default">
+@@ -37,7 +37,7 @@
+         <keyword>ayugram</keyword>
+     </keywords>
+     <requires>
+-        <display_length compare="ge">medium</display_length>
++        <display_length compare="ge">768</display_length>
+         <internet>always</internet>
+     </requires>
+     <supports>
 @@ -75,8 +75,8 @@
          <content_attribute id="money-gambling">none</content_attribute>
          <content_attribute id="money-advertising">moderate</content_attribute>

@@ -77,7 +77,7 @@ source=("AyuGram-$pkgver-full.tar.gz::https://github.com/AyuGram/AyuGramDesktop/
         'ayuhadal-linux.patch')
 sha256sums=('ead2665a32f38277e76d3041a5b780100afa0d87b7b1440c1278c5229936a842'
             'b4eb7ed255cbdce826211c9b8f84b05982dce0f02879b833e50020c3bff49576'
-            '5af6b81e7824ca65b286c98e679c7deb6b5947847e01f82e424cefecf402d5f6')
+            '3be165df86b19ac59d32efb3d74a63224b821befb89b9118488fe8493a675d09')
 
 prepare() {
     cd "$srcdir/AyuGramDesktop-$pkgver-full"
