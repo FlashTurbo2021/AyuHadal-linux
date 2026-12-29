@@ -367,7 +367,7 @@ impl App {
             appearance::GALLERY=>self.pick_wallpaper(self.preferences.get().wallpaper),
             appearance::MOVEMENT if self.preferences.get().wallpaper==0=>self.pick_wallpaper(0),
             430..=434 | 436 | appearance::INTENSITY | appearance::SPEED => self.settings_select_value(id),
-            300..=316 | appearance::MOVEMENT | 435 | 448 | 460 | 401 | 402 | 405 | 416 | 417 | 780 => {
+            300..=316 | appearance::MOVEMENT | 435 | 448 | 460 | 401 | 402 | 405 | 416 | 417 | 478 | 479 | 780 => {
                 let mut s = self.preferences.get();
                 match id {
                     303 => s.motion = !s.motion,
@@ -376,6 +376,8 @@ impl App {
                     460=>s.compact_density=!s.compact_density,
                     435=>s.build_quiet=!s.build_quiet,
                     405 => s.ctrl_enter = !s.ctrl_enter,
+                    478 => s.hide_typing = !s.hide_typing,
+                    479 => s.confirm_send_text = !s.confirm_send_text,
                     780=>s.quick_reply_mouse=!s.quick_reply_mouse,
                     416=>s.minimize_to_tray=!s.minimize_to_tray,417=>s.close_to_tray=!s.close_to_tray,
                     401 => s.avatars = !s.avatars,
@@ -401,6 +403,7 @@ impl App {
                 self.configure_read(None, Some(enabled));
             }
             475 => self.background_toggle(),
+            480 => { self.close_settings(); self.dev_settings(); }
             406 | 407 | 418 | 419 | 420 | 421 | 422 | 459 | 470 | 471 | 472 | 476 => self.notice_pref(id, None),
             424=>self.chat_tabs_menu(),
             408 => self.lock_configure(),

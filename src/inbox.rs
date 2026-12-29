@@ -374,7 +374,7 @@ impl App {
         let Some(chat) = m.current_id() else {
             return;
         };
-        if self.reading_hidden(&m,chat)
+        if self.preferences.get().hide_typing || self.reading_hidden(&m,chat)
             || chat == m.me
             || m.selected()
                 .is_some_and(|c| c.real.as_ref().is_some_and(|d| d.kind == "channel"))

@@ -328,12 +328,50 @@ impl App {
                 self.alert(&error);
                 return;
             }
-        } else if let Err(e) = self.queue_message(chat, &body, None, true) {
-            self.alert(&e);
-            return;
+        } else {
+            if !article && self.preferences.get().confirm_send_text
+                && !self.confirm_plain_text_send(chat, &body, reply)
+            {
+                return;
+            }
+            if let Err(error) = self.queue_message(chat, &body, None, true) {
+                self.alert(&error);
+                return;
+            }
         }
         self.finish_composition(chat);
     }
+    unsafe fn confirm_plain_text_send(&self, chat: i64, body: &str, reply: Option<i64>) -> bool {
+        let profile = self.profile();
+        let topic = self.current_topic();
+        let send_mode = self.ui.borrow().send_mode;
+        let format = crate::rich::adjust(&self.ui.borrow().format, body);
+
+        self.busy.set(true);
+        let accepted = crate::modal::confirm(
+            self.hwnd,
+            "Подтвердить отправку",
+            "Отправить текст в текущий чат?",
+            "Отправить",
+        );
+        self.busy.set(self.locked.get());
+
+        if !accepted || self.locked.get() || self.updating.get()
+            || self.profile() != profile || self.current_topic() != topic
+            || self.model.borrow().current_id() != Some(chat)
+            || get_text(self.editor) != body || self.article_mode()
+        {
+            return false;
+        }
+        let unchanged = {
+            let ui = self.ui.borrow();
+            ui.reply == reply && ui.send_mode == send_mode && ui.edit.is_none()
+                && ui.uploads.is_empty() && ui.forward.is_empty()
+                && crate::rich::adjust(&ui.format, body) == format
+        };
+        unchanged && self.send_mode_valid() && self.validate_reply_quote()
+    }
+
     pub unsafe fn finish_composition(&self,chat:i64){
         {
             let mut ui = self.ui.borrow_mut();
