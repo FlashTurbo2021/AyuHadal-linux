@@ -1,0 +1,40 @@
+pkgname=ayuhadal-linux
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='AyuHadal-linux Telegram client via Wine'
+arch=('x86_64')
+url='https://github.com/FlashTurbo2021/AyuHadal-linux'
+license=('0BSD')
+depends=('wine')
+makedepends=('mingw-w64-gcc' 'rustup')
+options=('!strip' '!debug')
+_upstream_tag='v0.0.2-build.7'
+_zip='Hadal-build7-portable-Windows-x64.zip'
+source=("${_zip}::https://github.com/kpaakeh/Hadal/releases/download/${_upstream_tag}/${_zip}"
+        'ayuhadal-linux' 'ayuhadal-linux.desktop')
+sha256sums=('e3837b8e7d51db887e5e5e2aa4b9830bdaee6afe7cd26431bef351328c65a181'
+            'b5d798a607ab027a9b0e2d20e28d338e6639bbcc1ac70b036a05eabc52cee893'
+            'a96d5aba8593badd0f2657a74d0943c29101ab7c95a0c874cfa59585fd363a38')
+
+build() {
+    cd "$startdir/../.."
+    export CARGO_TARGET_DIR="$srcdir/cargo-target"
+    export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+    export CARGO_PROFILE_RELEASE_LTO=false
+    export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+    cargo +1.90.0 build --locked --release --target x86_64-pc-windows-gnu --bin hadal
+}
+
+package() {
+    install -d "$pkgdir/opt/ayuhadal-linux"
+    for component in "$srcdir"/Hadal/*.dll "$srcdir"/Hadal/ffmpeg.exe; do
+        install -m644 -- "$component" "$pkgdir/opt/ayuhadal-linux/"
+    done
+    install -Dm644 "$srcdir/cargo-target/x86_64-pc-windows-gnu/release/hadal.exe" \
+        "$pkgdir/opt/ayuhadal-linux/Hadal.exe"
+    install -Dm755 "$srcdir/ayuhadal-linux" "$pkgdir/usr/bin/ayuhadal-linux"
+    install -Dm644 "$srcdir/ayuhadal-linux.desktop" "$pkgdir/usr/share/applications/ayuhadal-linux.desktop"
+    install -Dm644 "$startdir/../../LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -d "$pkgdir/usr/share/licenses/$pkgname/third-party"
+    cp -a -- "$startdir/../../licenses/." "$pkgdir/usr/share/licenses/$pkgname/third-party/"
+}

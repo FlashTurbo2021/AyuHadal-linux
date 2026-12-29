@@ -24,12 +24,17 @@ impl State {
         else if self.release.is_some(){Some(if !self.status.is_empty()&&!self.status.starts_with("Новая версия:"){"Повторить"}else{"Обновить"}.into())}else{None}
     }
 }
+fn package_managed() -> bool {
+    std::env::var("AYUHADAL_PACKAGE_MANAGED").as_deref() == Ok("1")
+}
+
 impl App{
     unsafe fn update_error_notice(&self,text:&str){
         if self.locked.get()||self.busy.get(){return}
         if IsWindowVisible(self.hwnd)==0||IsIconic(self.hwnd)!=0{self.tray_update_notice(text);}
     }
     pub unsafe fn update_start(&self){
+        if package_managed() { return; }
         self.updater.borrow_mut().next=Some(Instant::now());
         SetTimer(self.hwnd,timer_ids::UPDATE,500,None);
     }
@@ -44,6 +49,9 @@ impl App{
         }
     }
     pub fn update_setting(&self)->(String,String){
+        if package_managed() {
+            return ("Обновление через Arch Linux".into(), "Установи новую версию пакета AyuHadal-linux.".into());
+        }
         let s=self.updater.borrow();
         if let Some(caption)=s.caption(){
             let detail=if let Some(rel)=&s.release{
@@ -89,6 +97,10 @@ impl App{
         }
     }
     pub unsafe fn update_action(&self){
+        if package_managed() {
+            self.alert("Обновления этой сборки устанавливаются через пакет AyuHadal-linux.");
+            return;
+        }
         if self.busy.get()||self.locked.get(){return}
         let (active,install,release)={
             let s=self.updater.borrow();(s.download.is_some(),s.install.is_some(),s.release.clone())

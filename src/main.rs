@@ -1391,7 +1391,7 @@ unsafe fn create() -> Result<Box<App>, u32> {
     let hwnd = CreateWindowExW(
         0,
         class,
-        w!("Hadal"),
+        w!("AyuHadal-linux"),
         STYLE,
         work.left + (work.right - work.left - width) / 2,
         work.top + (work.bottom - work.top - height) / 2,

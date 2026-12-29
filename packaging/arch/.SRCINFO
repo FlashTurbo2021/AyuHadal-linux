@@ -1,0 +1,20 @@
+pkgbase = ayuhadal-linux
+	pkgdesc = AyuHadal-linux Telegram client via Wine
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/FlashTurbo2021/AyuHadal-linux
+	arch = x86_64
+	license = 0BSD
+	makedepends = mingw-w64-gcc
+	makedepends = rustup
+	depends = wine
+	options = !strip
+	options = !debug
+	source = Hadal-build7-portable-Windows-x64.zip::https://github.com/kpaakeh/Hadal/releases/download/v0.0.2-build.7/Hadal-build7-portable-Windows-x64.zip
+	source = ayuhadal-linux
+	source = ayuhadal-linux.desktop
+	sha256sums = e3837b8e7d51db887e5e5e2aa4b9830bdaee6afe7cd26431bef351328c65a181
+	sha256sums = b5d798a607ab027a9b0e2d20e28d338e6639bbcc1ac70b036a05eabc52cee893
+	sha256sums = a96d5aba8593badd0f2657a74d0943c29101ab7c95a0c874cfa59585fd363a38
+
+pkgname = ayuhadal-linux
